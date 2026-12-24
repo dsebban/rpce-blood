@@ -46,9 +46,8 @@ main() {
 
     mkdir -p "$bin_dir"
 
-    local tmpdir
     tmpdir="$(mktemp -d)"
-    trap 'rm -rf "$tmpdir"' EXIT
+    trap 'rm -rf "${tmpdir:-}"' EXIT
 
     printf 'install-bandage: cloning %s at %s\n' "$BANDAGE_REPO" "${BANDAGE_COMMIT:0:12}"
     git init -q "$tmpdir/src"

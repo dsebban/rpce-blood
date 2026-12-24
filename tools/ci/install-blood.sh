@@ -91,9 +91,8 @@ main() {
         esac
     fi
 
-    local tmpdir
     tmpdir="$(mktemp -d)"
-    trap 'rm -rf "$tmpdir"' EXIT
+    trap 'rm -rf "${tmpdir:-}"' EXIT
 
     local base_url="https://github.com/${BLOOD_REPO}/releases/download/v${BLOOD_VERSION}"
     local installer_url="https://raw.githubusercontent.com/${BLOOD_REPO}/v${BLOOD_VERSION}/tools/install/install.sh"
