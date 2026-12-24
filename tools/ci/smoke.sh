@@ -151,14 +151,23 @@ grep -q 'allow_implicit_invocation: false' "$FAKE_HOME/.agents/skills/rp-reminde
 jq -e '.tools | length == 32' "$TMPSTATE/snap.json" >/dev/null || fail "-s snapshot tool count != 32"
 pass "Managed skills installer (v65 MCP+CLI) & drop-in CLI flags (--list-tools=groups, -s)"
 
-# 8. `review.sh` state isolation when REPOPROMPT_MCP_HEADLESS_PROFILE_DIR is set in caller env
+# 8. `review.sh` state isolation, `[rpce-debug ...]`-only file sink, and single-lane OpenAI token accounting
 CALLER_PROF="$(mktemp -d)"
 MOCK_CLAUDE="$TMPSTATE/mock-claude.sh"
 cat > "$MOCK_CLAUDE" <<'EOF'
 #!/bin/sh
+echo 'RAW_STDERR_SHOULD_NEVER_ENTER_DEBUG_LOG' >&2
 echo '{"type":"result","subtype":"success","session_id":"smoke-rev","result":"Verdict: No findings — clean smoke test"}'
 EOF
 chmod +x "$MOCK_CLAUDE"
+MOCK_CODEX="$TMPSTATE/mock-codex.sh"
+cat > "$MOCK_CODEX" <<'EOF'
+#!/bin/sh
+echo '{"type":"thread.started","thread_id":"thr_smoke"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Verdict: No findings — codex single lane"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50}}'
+EOF
+chmod +x "$MOCK_CODEX"
 REVIEW_REPO="$TMPSTATE/review-repo"
 mkdir -p "$REVIEW_REPO"
 (
@@ -178,10 +187,27 @@ mkdir -p "$REVIEW_REPO"
     ANTHROPIC_API_KEY="sk-ant-smoke-dummy" \
     OPENAI_API_KEY="" \
     "$OLDPWD/tools/ci/review.sh" "$OLDPWD/$BIN" "HEAD~1" "$TMPSTATE/review-out.md" "$TMPSTATE/review-debug.log" >/dev/null 2>&1
+
+    # Single-lane OpenAI/codexExec (`provider: "codexExec"`, `input_tokens: 1000`, `cache_read_tokens: 800`):
+    # `input_tokens` already includes cached tokens, so footer MUST format `1000 in (800 cached)` (NOT `1800`)!
+    RPCE_REVIEW_DISCOVERY_MODEL="builtin" \
+    RPCE_REVIEW_ORACLE_MODEL="codexExec:gpt-5.3-codex" \
+    RPCE_REVIEW_SECOND_ORACLE="none" \
+    REPOPROMPT_CODEX_COMMAND="$MOCK_CODEX" \
+    OPENAI_API_KEY="sk-openai-smoke-dummy" \
+    "$OLDPWD/tools/ci/review.sh" "$OLDPWD/$BIN" "HEAD~1" "$TMPSTATE/review-codex.md" "$TMPSTATE/review-codex-debug.log" >/dev/null 2>&1
 )
 [ -z "$(ls -A "$CALLER_PROF")" ] || { rm -rf "$CALLER_PROF"; fail "review.sh mutated caller REPOPROMPT_MCP_HEADLESS_PROFILE_DIR!"; }
 rm -rf "$CALLER_PROF"
 grep -q 'Verdict: No findings' "$TMPSTATE/review-out.md" || fail "review.sh did not emit expected markdown review"
-pass "review.sh isolates REPOPROMPT_MCP_HEADLESS_PROFILE_DIR and REPOPROMPT_STATE_DIR"
+if grep -q 'RAW_STDERR_SHOULD_NEVER_ENTER_DEBUG_LOG' "$TMPSTATE/review-debug.log"; then
+    fail "review.sh leaked raw non-[rpce-debug] stderr into debug.log!"
+fi
+if grep -v '^\[rpce-debug ' "$TMPSTATE/review-debug.log" | grep -q .; then
+    fail "review.sh wrote non-[rpce-debug] lines into debug.log!"
+fi
+grep -q '1000 in (800 cached) / 50 out tokens' "$TMPSTATE/review-codex.md" \
+    || fail "review.sh double-counted single-lane OpenAI/Codex cached tokens: $(cat "$TMPSTATE/review-codex.md")"
+pass "review.sh state isolation, [rpce-debug]-only log sink, and single-lane OpenAI token accounting"
 
 printf 'smoke: all checks passed!\n'

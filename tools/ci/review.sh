@@ -50,6 +50,9 @@ case "$second_oracle" in
   azure/*|azure-openai/*|azure_openai/*)
     [ -n "${AZURE_OPENAI_API_KEY:-}" ] || second_oracle=""
     ;;
+  none|off|false)
+    second_oracle=""
+    ;;
 esac
 
 REPOPROMPT_STATE_DIR="$(mktemp -d)"
@@ -62,7 +65,7 @@ set_setting() {
   "$bin" --state-dir "$REPOPROMPT_STATE_DIR" -c app_settings -j "$(jq -nc --arg k "$1" --argjson v "$2" '{op:"set", key:$k, value:$v}')" --raw-json >/dev/null
 }
 "$bin" --state-dir "$REPOPROMPT_STATE_DIR" -c bind_context -j "$(jq -nc --arg d "$PWD" '{op:"bind", working_dirs:[$d]}')" --raw-json >/dev/null
-set_setting context_builder.model "$(jq -n --arg m "$discovery_model" '$m')"
+set_setting context_builder.model "$(jq -n --arg m "$discovery_model" 'if ($m == "" or $m == "none" or $m == "builtin") then null else $m end')"
 set_setting models.planning_model "$(jq -n --arg m "$oracle_model" '$m')"
 set_setting models.additional_oracle_models "$(jq -n --arg m "$second_oracle" 'if $m == "" then [] else [$m] end')"
 
@@ -73,7 +76,13 @@ args="$(jq -nc --arg c "$compare" '{
   compare: $c
 }')"
 
-if ! json="$("$bin" --state-dir "$REPOPROMPT_STATE_DIR" -c context_builder -j "$args" --raw-json 2> >(tee "$debug_log" >&2))"; then
+debug_sink_env=()
+if [ "$debug_log" != "/dev/null" ] && [ -n "$debug_log" ]; then
+  rm -f "$debug_log"
+  debug_sink_env=(REPOPROMPT_DEBUG_LOG="$debug_log")
+fi
+
+if ! json="$(env "${debug_sink_env[@]}" "$bin" --state-dir "$REPOPROMPT_STATE_DIR" -c context_builder -j "$args" --raw-json)"; then
   printf '%s\n' "$json" >&2
   exit 1
 fi
@@ -83,9 +92,14 @@ if ! printf '%s\n' "$json" | jq -e '.ok and (.response // "" | length > 0)' >/de
   exit 1
 fi
 
-# Claude Code's allowlisted tool telemetry comes from this run's debug log.
-skill_uses="$(grep -c 'claude\.tool name=Skill .*skill=blood' "$debug_log" || true)"
-blood_cmds="$(grep -c 'claude\.tool name=Bash .*blood_doc=true' "$debug_log" || true)"
+# Claude Code's allowlisted tool telemetry comes from this run's structured `[rpce-debug ...]` file sink.
+if [ -f "$debug_log" ]; then
+  skill_uses="$(grep -c '^\[rpce-debug .*claude\.tool name=Skill .*skill=blood' "$debug_log" || true)"
+  blood_cmds="$(grep -c '^\[rpce-debug .*claude\.tool name=Bash .*blood_doc=true' "$debug_log" || true)"
+else
+  skill_uses=0
+  blood_cmds=0
+fi
 
 {
   echo "## rpce-blood review"
@@ -96,13 +110,13 @@ blood_cmds="$(grep -c 'claude\.tool name=Bash .*blood_doc=true' "$debug_log" || 
     else .response end'
   echo
   printf '%s\n' "$json" | jq -r --arg c "$compare" --arg d "$discovery_model" --arg s "$skill_uses" --arg b "$blood_cmds" '
-    def lane_total_in:
-      if (.provider_id == "anthropic" or .provider_id == "claudeCode" or .provider_id == "claudeCodeGLM" or .provider_id == "kimiCode" or .provider_id == "customClaudeCompatible" or ((.cache_read_tokens // 0) > (.input_tokens // 0))) then
+    def obj_total_in($p):
+      if ($p == "anthropic" or $p == "claudeCode" or $p == "claudeCodeGLM" or $p == "kimiCode" or $p == "customClaudeCompatible" or ((.cache_read_tokens // 0) > (.input_tokens // 0))) then
         ((.input_tokens // 0) + (.cache_read_tokens // 0) + (.cache_creation_tokens // 0))
       else
         (.input_tokens // 0)
       end;
-    (if ((.lane_results // []) | length) > 0 then ([.lane_results[] | lane_total_in] | add) else ((.input_tokens // 0) + (.cache_read_tokens // 0) + (.cache_creation_tokens // 0)) end) as $tot_in |
+    (if ((.lane_results // []) | length) > 0 then ([.lane_results[] | obj_total_in(.provider_id // "")] | add) else obj_total_in(.provider // "") end) as $tot_in |
     (if ((.lane_results // []) | length) > 0 then ([.lane_results[] | (.output_tokens // 0)] | add) else (.output_tokens // 0) end) as $tot_out |
     (if ((.lane_results // []) | length) > 0 then ([.lane_results[] | (.cache_read_tokens // 0)] | add) else (.cache_read_tokens // 0) end) as $tot_cached |
     (if $tot_cached > 0 then " (\($tot_cached) cached)" else "" end) as $cache_note |

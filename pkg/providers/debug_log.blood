@@ -25,28 +25,39 @@ priv fn lock_debug_log_fd(fd: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Clo
     false
 }
 
-/// Append `line` (plus `\n`) to `log_path` with `0600` create mode under an advisory `flock`,
-/// refusing symlinks at `log_path` and parent directory.
-priv fn append_debug_log_file(log_path: str, line: str) needs { std.sys.Fs, std.sys.Clock } {
-    if (try std.path.parent(log_path)).ok() is .Some(pdir) && !pdir.is_empty() && pdir != "." {
-        if (try std.sys.Fs.lstat(pdir)).ok() is .Some(pst) {
-            if pst.kind != std.sys.FileKind.Dir {
-                return
-            }
-        }
-        let _ = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+priv fn resolve_debug_log_target(log_path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(fname) = (try std.path.file_name(log_path)).ok() else {
+        return .None
     }
-    // Reject symlink at `log_path` before opening/creating.
-    if (try std.sys.Fs.lstat(log_path)).ok() is .Some(st) {
+    if fname.is_empty() || fname == "." || fname == ".." {
+        return .None
+    }
+    if (try std.path.parent(log_path)).ok() is .Some(pdir) && !pdir.is_empty() && pdir != "." {
+        let _ = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+        let canon_pdir = (try std.sys.Fs.resolve(pdir)).ok() ?? pdir
+        return .Some(std.path.join(canon_pdir, fname))
+    }
+    .Some(log_path.clone())
+}
+
+/// Append `line` (plus `\n`) to `log_path` with `0600` create mode under an advisory `flock`,
+/// allowing normal system directory symlinks on ancestor directories (e.g. `/tmp -> private/tmp`)
+/// while strictly refusing symlinks at the final `log_path` file component.
+priv fn append_debug_log_file(log_path: str, line: str) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(eff_path) = resolve_debug_log_target(log_path) else {
+        return
+    }
+    // Reject symlink at final file component `eff_path` before opening/creating.
+    if (try std.sys.Fs.lstat(eff_path)).ok() is .Some(st) {
         if st.kind != std.sys.FileKind.File {
             return
         }
     }
     let fd_res = try {
-        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(log_path), std.sys.OpenHow.ReadWriteCreateNoFollow, 384u32)?
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(eff_path), std.sys.OpenHow.ReadWriteCreateNoFollow, 384u32)?
     } catch {
         std.sys.IoError { .. } => {
-            match (try std.sys.Fs.open(log_path, std.sys.OpenHow.ReadWriteCreateNoFollow)) {
+            match (try std.sys.Fs.open(eff_path, std.sys.OpenHow.ReadWriteCreateNoFollow)) {
                 .Ok(fd) => fd,
                 .Err(_) => return,
             }
@@ -100,6 +111,28 @@ priv fn is_token_body_byte(c: u8) -> bool {
         || c == '_'
         || c == '-'
         || c == '.'
+}
+
+priv fn is_model_id_body_byte(c: u8) -> bool {
+    is_token_body_byte(c) || c == ':' || c == '/'
+}
+
+/// Sanitize a model/target identifier (`[A-Za-z0-9_.:/-]`, max 80 bytes, secret-redacted) for debug telemetry.
+pub fn sanitize_model_id_for_debug(raw: str) -> str {
+    let redacted = redact_secrets_in_text(raw.trim())
+    let b: [u8] = redacted
+    let max_len: u64 = 80
+    let out = std.bytes.Bytes.with_capacity(if b.len() < max_len { b.len() } else { max_len })
+    for i in 0..b.len() {
+        if out.len() >= max_len { break }
+        let c = b[i]
+        if is_model_id_body_byte(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    if out.is_empty() { "none" } else { out.into_str_lossy() }
 }
 
 /// Sanitize an identifier/label for key=value debug telemetry (`[A-Za-z0-9_.-]`, others -> `_`),
@@ -160,7 +193,110 @@ priv fn detect_prefixed_secret_at(b: [u8], pos: u64) -> Option<(str, u64)> {
     .None
 }
 
-/// Redact `Bearer <token>` and common API key / PAT prefixes (`sk-...`, `rk-...`, `AIza...`,
+priv fn is_secret_delim_byte(c: u8) -> bool {
+    c <= ' ' || c == '"' || c == '\'' || c == ',' || c == ';' || c == ')' || c == '}' || c == '&'
+}
+
+priv fn skip_inline_ws(b: [u8], pos: u64) -> u64 {
+    let j = pos
+    while j < b.len() && (b[j] == ' ' || b[j] == '\t') {
+        j += 1
+    }
+    j
+}
+
+priv fn consume_unquoted_secret_token(b: [u8], start: u64) -> Option<u64> {
+    let end = start
+    while end < b.len() && !is_secret_delim_byte(b[end]) {
+        end += 1
+    }
+    if end > start { .Some(end) } else { .None }
+}
+
+priv fn consume_quoted_secret_token(b: [u8], quote_pos: u64) -> Option<(u64, u8)> {
+    let q = b[quote_pos]
+    let k = quote_pos + 1
+    while k < b.len() && b[k] != q && b[k] != '\n' && b[k] != '\r' {
+        k += 1
+    }
+    if k == quote_pos + 1 { return .None }
+    let after = if k < b.len() && b[k] == q { k + 1 } else { k }
+    .Some((after, q))
+}
+
+priv fn consume_kv_secret_value(b: [u8], val_start: u64) -> Option<(u64, u8, bool)> {
+    let j = skip_inline_ws(b, val_start)
+    if j >= b.len() { return .None }
+    if b[j] == '"' || b[j] == '\'' {
+        if consume_quoted_secret_token(b, j) is .Some((end, q)) {
+            return .Some((end, q, false))
+        }
+        return .None
+    }
+    if match_icase_prefix_at(b, j, "bearer ") {
+        let k = skip_inline_ws(b, j + 7)
+        if consume_unquoted_secret_token(b, k) is .Some(end) {
+            return .Some((end, 0u8, true))
+        }
+        return .None
+    }
+    match consume_unquoted_secret_token(b, j) {
+        .Some(end) => .Some((end, 0u8, false)),
+        .None => .None,
+    }
+}
+
+priv fn format_redacted_kv(kname: str, key_quote: u8, sep_byte: u8, val_quote: u8, is_bearer: bool) -> str {
+    let sep_ch = if sep_byte == ':' { ":" } else { "=" }
+    let core_redacted = if is_bearer { "Bearer [REDACTED]" } else { "[REDACTED]" }
+    if key_quote != 0u8 {
+        let q_str = if key_quote == '"' { "\"" } else { "'" }
+        let v_str = if val_quote == '"' { "\"[REDACTED]\"" } else if val_quote == '\'' { "'[REDACTED]'" } else { core_redacted }
+        return "${q_str}${kname}${q_str}${sep_ch}${v_str}"
+    }
+    if sep_byte == ':' { "${kname}: ${core_redacted}" } else { "${kname}=${core_redacted}" }
+}
+
+priv fn try_match_single_kv_key(b: [u8], pos: u64, key_quote: u8, kname: str) -> Option<(str, u64)> {
+    let key_pos = if key_quote != 0u8 { pos + 1 } else { pos }
+    if !match_icase_prefix_at(b, key_pos, kname) {
+        return .None
+    }
+    let after_key = key_pos + kname.len()
+    let after_quote = if key_quote != 0u8 {
+        if after_key >= b.len() || b[after_key] != key_quote { return .None }
+        after_key + 1
+    } else {
+        after_key
+    }
+    let sep_pos = skip_inline_ws(b, after_quote)
+    if sep_pos >= b.len() || (b[sep_pos] != ':' && b[sep_pos] != '=') {
+        return .None
+    }
+    let .Some((end_pos, val_quote, is_bearer)) = consume_kv_secret_value(b, sep_pos + 1) else {
+        return .None
+    }
+    .Some((format_redacted_kv(kname, key_quote, b[sep_pos], val_quote, is_bearer), end_pos))
+}
+
+/// Detect header / key-value secret patterns (`Authorization:`, `x-api-key:`, `api-key:`,
+/// `api_key=`, `"api_key":"..."`) starting at `pos`, returning `(replacement_str, next_pos)`.
+priv fn detect_kv_secret_at(b: [u8], pos: u64) -> Option<(str, u64)> {
+    let key_quote = if b[pos] == '"' || b[pos] == '\'' { b[pos] } else { 0u8 }
+    if key_quote == 0u8 && pos > 0 && is_token_body_byte(b[pos - 1]) {
+        return .None
+    }
+    let key_names: [str; 4] = ["authorization", "x-api-key", "api-key", "api_key"]
+    for idx in 0..key_names.len() {
+        if try_match_single_kv_key(b, pos, key_quote, key_names[idx]) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+/// Redact `Bearer <token>`, header/key-value secrets (`Authorization:`, `x-api-key:`, `api-key:`,
+/// `api_key=`, `"api_key":"..."`), and common API key / PAT prefixes (`sk-...`, `rk-...`, `AIza...`,
 /// `xai-...`, `ghp_...`, `github_pat_...`) from diagnostic strings before logging or surfacing errors.
 pub fn redact_secrets_in_text(text: str) -> str {
     let b: [u8] = text
@@ -168,11 +304,16 @@ pub fn redact_secrets_in_text(text: str) -> str {
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     while i < n {
+        if detect_kv_secret_at(b, i) is .Some((rep, end_pos)) {
+            out.push_str(rep)
+            i = end_pos
+            continue
+        }
         if (i == 0 || !is_token_body_byte(b[i - 1])) && match_icase_prefix_at(b, i, "bearer ") {
             let j = i + 7
             while j < n && b[j] == ' ' { j += 1 }
             let k = j
-            while k < n && b[k] > ' ' && b[k] != '"' && b[k] != '\'' && b[k] != ',' && b[k] != ';' && b[k] != ')' && b[k] != '}' {
+            while k < n && !is_secret_delim_byte(b[k]) {
                 k += 1
             }
             if k > j {

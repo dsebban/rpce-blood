@@ -313,6 +313,16 @@ pub fn export_oracle_response_at(
     (full_path, instruction)
 }
 
+/// Typed internal context handoff from `context_builder` into `execute_oracle_turn_with_builder_context`,
+/// avoiding spoofable private JSON fields in public `ask_oracle` / `oracle_send` arguments.
+pub struct BuilderTurnContext {
+    pub packaged_context: str
+    pub workspace_id: str = ""
+    pub tab_id: str = ""
+    pub selected_paths: Vec<str> = []
+    pub has_explicit_selected: bool = false
+}
+
 /// Active workspace/tab snapshot loaded before running an Oracle turn.
 priv struct ResolvedOracleContext {
     pub workspace_id: str
@@ -329,56 +339,99 @@ priv struct ResolvedOracleContext {
 
 priv fn resolve_target_tab_id_arg(args: std.json.Value) -> Option<str> {
     if rp_core.arg_opt_str(args, "tab_id") is .Some(t) { return .Some(t) }
-    if rp_core.arg_opt_str(args, "_target_tab_id") is .Some(t) { return .Some(t) }
     rp_core.arg_opt_str(args, "context_id")
 }
 
-priv fn resolve_untracked_paths_override_arg(args: std.json.Value) -> Option<Vec<str>> {
-    if args.get_view("_untracked_paths") is .Some(uv) && uv.is_array() {
-        return .Some(rp_core.json_value_as_str_vec(uv.clone()))
+priv fn find_tab_in_any_workspace(
+    store: rp_context.WorkspaceStore,
+    target_id: str,
+) -> Option<(rp_context.WorkspaceRecord, rp_context.ComposeTab)> {
+    if store.active_workspace() is .Some(aws) {
+        if aws.find_tab_index(target_id) is .Some(tidx) {
+            return .Some((aws.clone(), aws.tabs[tidx].clone()))
+        }
+    }
+    for i in 0..store.workspaces.len() {
+        let ws = store.workspaces[i]
+        if ws.find_tab_index(target_id) is .Some(tidx) {
+            return .Some((ws.clone(), ws.tabs[tidx].clone()))
+        }
     }
     .None
 }
 
-priv fn resolve_workspace_target_tab(
+priv fn workspace_active_tab_tuple(
     ws: rp_context.WorkspaceRecord,
-    target_tab_id: Option<str>,
-) -> Option<rp_context.ComposeTab> {
-    if target_tab_id is .Some(tid) {
-        if ws.find_tab_index(tid) is .Some(tidx) {
-            return .Some(ws.tabs[tidx].clone())
-        }
-    }
-    ws.active_tab()
+) -> (str, str, Vec<str>, Option<rp_context.ComposeTab>) {
+    let tab = ws.active_tab()
+    let cid = match tab { .Some(t) => t.id.clone(), .None => "" }
+    (ws.id.clone(), cid, ws.folders.clone(), tab)
 }
 
-/// Load workspace store and package the target/active compose tab's context via `rp_context.package_context`.
-/// Keeps `<workspace_context>` free of `<git_diff>` (`cfg.include_git_diff = false`) for cross-mode
-/// KV-cache sharing, collecting `git_diff_text` separately when `mode == .Review`!
+priv fn resolve_pinned_workspace_tab(
+    store: rp_context.WorkspaceStore,
+    pinned_ws_id: str,
+    explicit_target_id: Option<str>,
+) -> (str, str, Vec<str>, Option<rp_context.ComposeTab>) fails { rp_core.RpError } {
+    let .Some(widx) = store.find_workspace_index(pinned_ws_id) else {
+        fail rp_core.RpError.not_found("workspace '$pinned_ws_id' no longer exists")
+    }
+    let ws = store.workspaces[widx].clone()
+    let .Some(tid) = explicit_target_id else {
+        return workspace_active_tab_tuple(ws)
+    }
+    if tid.trim().is_empty() || ws.id == tid.trim() {
+        return workspace_active_tab_tuple(ws)
+    }
+    if ws.find_tab_index(tid) is .Some(tidx) {
+        let tab = ws.tabs[tidx].clone()
+        return (ws.id.clone(), tab.id.clone(), ws.folders.clone(), .Some(tab))
+    }
+    fail rp_core.RpError.not_found("unknown tab_id or context_id '$tid' in workspace '${ws.id}'")
+}
+
+/// Strictly resolve target workspace and compose tab from a single `WorkspaceStore` snapshot:
+/// - If `pinned_ws_id` is non-empty, requires `store.find_workspace_index(pinned_ws_id)` to exist.
+/// - If `explicit_target_id` is supplied, matches a tab (or workspace ID via `context_id`), failing
+///   with `RpError.not_found` instead of silently falling back to the active tab!
+priv fn resolve_target_workspace_and_tab(
+    store: rp_context.WorkspaceStore,
+    pinned_ws_id: str,
+    explicit_target_id: Option<str>,
+) -> (str, str, Vec<str>, Option<rp_context.ComposeTab>) fails { rp_core.RpError } {
+    if !pinned_ws_id.trim().is_empty() {
+        return resolve_pinned_workspace_tab(store, pinned_ws_id, explicit_target_id)?
+    }
+    if explicit_target_id is .Some(tid) && !tid.trim().is_empty() {
+        if find_tab_in_any_workspace(store, tid) is .Some((ws, tab)) {
+            return (ws.id.clone(), tab.id.clone(), ws.folders.clone(), .Some(tab))
+        }
+        if store.find_workspace_index(tid) is .Some(widx) {
+            return workspace_active_tab_tuple(store.workspaces[widx].clone())
+        }
+        fail rp_core.RpError.not_found("unknown tab_id or context_id '$tid'")
+    }
+    match store.active_workspace() {
+        .Some(ws) => workspace_active_tab_tuple(ws),
+        .None => ("", "", [], .None),
+    }
+}
+
+/// Package the resolved workspace/compose tab's context via `rp_context.package_context` from the
+/// already-loaded `store` snapshot. Keeps `<workspace_context>` free of `<git_diff>` (`cfg.include_git_diff = false`)
+/// for cross-mode KV-cache sharing, collecting `git_diff_text` separately when `mode == .Review`!
 priv fn package_active_workspace_context(
-    store_path: str,
+    store: rp_context.WorkspaceStore,
+    move ws_id: str,
+    move ctx_id: str,
+    move roots: Vec<str>,
+    tab_opt: Option<rp_context.ComposeTab>,
     settings: rp_settings.SettingsDocument,
     oracle_dir: str,
     mode: OracleMode,
-    context_pack_override: Option<str>,
+    builder_ctx: Option<BuilderTurnContext>,
     compare_override: Option<str>,
-    target_tab_id: Option<str>,
-    untracked_paths_override: Option<Vec<str>>,
-) -> ResolvedOracleContext needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
-    let store = rp_context.load_workspace_store_at(store_path, true)?
-    let ws_opt = store.active_workspace()
-    let (ws_id, ctx_id, roots, tab_opt): (str, str, Vec<str>, Option<rp_context.ComposeTab>) = match ws_opt {
-        .Some(ws) => {
-            let tab = resolve_workspace_target_tab(ws, target_tab_id)
-            let cid = match tab {
-                .Some(t) => t.id.clone(),
-                .None => target_tab_id.clone() ?? "",
-            }
-            (ws.id.clone(), cid, ws.folders.clone(), tab)
-        },
-        .None => ("", target_tab_id.clone() ?? "", [], .None),
-    }
-
+) -> ResolvedOracleContext needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     let export_base = if !roots.is_empty() && !roots[0].trim().is_empty() {
         roots[0].clone()
     } else {
@@ -386,8 +439,15 @@ priv fn package_active_workspace_context(
     }
     let state_dir = (try std.path.parent(oracle_dir)).ok() ?? oracle_dir.clone()
 
-    let selected_untracked_paths: Vec<str> = match untracked_paths_override {
-        .Some(ov) => ov,
+    let selected_untracked_paths: Vec<str> = match builder_ctx {
+        .Some(bctx) => if bctx.has_explicit_selected {
+            bctx.selected_paths.clone()
+        } else {
+            match tab_opt {
+                .Some(t) => t.selection.selected_paths.clone(),
+                .None => [],
+            }
+        },
         .None => match tab_opt {
             .Some(t) => t.selection.selected_paths.clone(),
             .None => [],
@@ -397,7 +457,8 @@ priv fn package_active_workspace_context(
     // If a pre-frozen context pack was supplied (e.g. from `context_builder`), use it directly.
     // Pack writers package with `include_git_diff = false`, so `.Review` always collects the diff
     // externally; a file that merely mentions `<git_diff>` must not suppress it.
-    if context_pack_override is .Some(frozen) {
+    if builder_ctx is .Some(bctx) {
+        let frozen = bctx.packaged_context.clone()
         let ext_diff = if mode == .Review && !roots.is_empty() {
             let ws_roots = rp_context.build_workspace_roots(roots.view_of())
             rp_context.collect_review_git_diff(ws_roots.view_of(), state_dir, selected_untracked_paths.view_of(), compare_override)
@@ -1065,7 +1126,8 @@ priv fn run_multi_oracle_lanes_with_timeout(
     }
     for i in 0..merged.len() {
         let r = merged[i]
-        rp_providers.debug_log("oracle.lane", "group=$oracle_group_id lane=${r.lane_index} role=${r.role} model=${r.model_id} transport=${if lane_is_cli[i] { "cli" } else { "http" }} status=${r.status} response_chars=${r.response.len()} error=${rp_providers.debug_snippet(r.error, 300)}")
+        let safe_model = rp_providers.sanitize_model_id_for_debug(r.model_id)
+        rp_providers.debug_log("oracle.lane", "group=$oracle_group_id lane=${r.lane_index} role=${r.role} model=$safe_model transport=${if lane_is_cli[i] { "cli" } else { "http" }} status=${r.status} response_chars=${r.response.len()} error_chars=${r.error.len()}")
     }
     rp_providers.debug_log("oracle.group.done", "group=$oracle_group_id status=$status http_phase_ms=$http_ms cli_phase_ms=$cli_ms total_ms=$group_ms")
 
@@ -1166,6 +1228,43 @@ priv fn format_multi_oracle_export(group: OracleGroupResult) -> str {
     out.into_str_lossy()
 }
 
+/// Core Oracle turn executor accepting an optional typed `BuilderTurnContext` from `context_builder`.
+pub fn execute_oracle_turn_with_builder_context(
+    args: std.json.Value,
+    store_path: str,
+    settings_path: str,
+    oracle_dir: str,
+    when_missing_chat_id: MissingChatIdPolicy,
+    builder_ctx: Option<BuilderTurnContext>,
+) -> str needs { std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+    execute_oracle_turn_core(
+        args,
+        store_path,
+        settings_path,
+        oracle_dir,
+        when_missing_chat_id,
+        builder_ctx,
+    )?
+}
+
+priv fn resolve_builder_pinned_ids(
+    args: std.json.Value,
+    builder_ctx: Option<BuilderTurnContext>,
+) -> (str, Option<str>) {
+    let pinned_ws_id = match builder_ctx {
+        .Some(bctx) => bctx.workspace_id.clone(),
+        .None => "",
+    }
+    let effective_target_tab_id: Option<str> = match resolve_target_tab_id_arg(args) {
+        .Some(t) => .Some(t),
+        .None => match builder_ctx {
+            .Some(bctx) => if !bctx.tab_id.trim().is_empty() { .Some(bctx.tab_id.clone()) } else { .None },
+            .None => .None,
+        },
+    }
+    (pinned_ws_id, effective_target_tab_id)
+}
+
 /// Core Oracle turn executor shared by `ask_oracle`, `oracle_send`, and `context_builder` follow-ups.
 pub fn execute_oracle_turn_at(
     args: std.json.Value,
@@ -1175,421 +1274,388 @@ pub fn execute_oracle_turn_at(
     when_missing_chat_id: MissingChatIdPolicy,
     context_pack_override: Option<str>,
 ) -> str needs { std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
-    // Reject `attachments` in direct headless mode.
+    let bctx_opt: Option<BuilderTurnContext> = match context_pack_override {
+        .Some(frozen) => .Some(BuilderTurnContext {
+            packaged_context: frozen.clone(),
+            workspace_id: "",
+            tab_id: "",
+            selected_paths: [],
+            has_explicit_selected: false,
+        }),
+        .None => .None,
+    }
+    execute_oracle_turn_core(
+        args,
+        store_path,
+        settings_path,
+        oracle_dir,
+        when_missing_chat_id,
+        bctx_opt,
+    )?
+}
+
+priv struct ValidatedOracleTurnArgs {
+    pub message: str
+    pub explicit_mode_opt: Option<OracleMode>
+    pub chat_id_arg: Option<str>
+    pub explicit_new: bool
+    pub export_response: bool
+    pub model_override: Option<str>
+    pub has_additional_arg: bool
+    pub additional_override: Option<Vec<str>>
+    pub compare_override: Option<str>
+    pub use_stream: Option<bool>
+}
+
+priv fn validate_oracle_turn_args(args: std.json.Value) -> ValidatedOracleTurnArgs fails { rp_core.RpError } {
     if args.get_view("attachments") is .Some(av) && !av.is_null() {
         if !av.is_array() || av.len() > 0 {
             fail rp_core.RpError.unsupported("attachments are not supported in the direct headless backend")
         }
     }
-
-    let op_raw = rp_core.arg_opt_str(args, "op") ?? "send"
-    let op = std.text.ascii_lower_str(op_raw)
+    let op = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "send")
     if op == "cancel" {
         fail rp_core.RpError.unsupported("op='cancel' is not supported in the synchronous direct headless backend")
     }
     if op != "send" {
         fail rp_core.RpError.invalid_params("unsupported oracle op '$op' (expected 'send')")
     }
-
     let message = rp_core.arg_opt_str(args, "message") ?? ""
     if message.is_empty() {
         fail rp_core.RpError.invalid_params("oracle turn requires a non-empty 'message'")
     }
-
+    if (rp_core.arg_opt_bool(args, "background") ?? false) {
+        fail rp_core.RpError.unsupported("background=true is not supported in the synchronous direct headless backend")
+    }
     let explicit_mode_opt: Option<OracleMode> = match rp_core.arg_opt_str(args, "mode") {
         .Some(raw) => .Some(parse_oracle_mode(raw)?)
         .None => .None
     }
-
-    let chat_id_arg = rp_core.arg_opt_str(args, "chat_id")
-    let new_chat_opt = rp_core.arg_opt_bool(args, "new_chat")
-    let export_response = rp_core.arg_opt_bool(args, "export_response") ?? false
-    let background = rp_core.arg_opt_bool(args, "background") ?? false
-    if background {
-        fail rp_core.RpError.unsupported("background=true is not supported in the synchronous direct headless backend")
+    ValidatedOracleTurnArgs {
+        message: move message,
+        explicit_mode_opt: explicit_mode_opt,
+        chat_id_arg: rp_core.arg_opt_str(args, "chat_id"),
+        explicit_new: rp_core.arg_opt_bool(args, "new_chat") ?? false,
+        export_response: rp_core.arg_opt_bool(args, "export_response") ?? false,
+        model_override: rp_core.arg_opt_str(args, "model"),
+        has_additional_arg: args.get_view("additional_oracles") is .Some(av) && !av.is_null(),
+        additional_override: parse_additional_oracles_arg(args)?,
+        compare_override: resolve_git_compare_arg(args),
+        use_stream: rp_core.arg_opt_bool(args, "stream"),
     }
+}
 
-    let model_override = rp_core.arg_opt_str(args, "model")
-    let has_additional_arg = args.get_view("additional_oracles") is .Some(av) && !av.is_null()
-    let additional_override = parse_additional_oracles_arg(args)?
-    let compare_override = resolve_git_compare_arg(args)
+priv fn resolve_continue_session(
+    oracle_dir: str,
+    explicit_new: bool,
+    chat_id_arg: Option<str>,
+    when_missing_chat_id: MissingChatIdPolicy,
+    snap_ws_id: str,
+    snap_ctx_id: str,
+) -> Option<OracleSession> needs { std.sys.Fs } fails { rp_core.RpError } {
+    if explicit_new {
+        return .None
+    }
+    if chat_id_arg is .Some(cid) {
+        return .Some(load_oracle_session_at(oracle_dir, cid)?)
+    }
+    if when_missing_chat_id != .ContinueCurrent {
+        return .None
+    }
+    let ws_filter: Option<str> = if snap_ws_id.is_empty() { .None } else { .Some(snap_ws_id.clone()) }
+    let ctx_filter: Option<str> = if snap_ctx_id.is_empty() { .None } else { .Some(snap_ctx_id.clone()) }
+    match latest_oracle_session_at(oracle_dir, ws_filter, ctx_filter)? {
+        .Some(s) => .Some(s),
+        .None => latest_oracle_session_at(oracle_dir, ws_filter, .None)?,
+    }
+}
 
-    let settings = rp_settings.load_settings_at(settings_path)?
-    let timeout_ms = resolve_effective_oracle_timeout_ms(args, settings)?
-    let use_stream = rp_core.arg_opt_bool(args, "stream")
-    let target_tab_id = resolve_target_tab_id_arg(args)
-    let untracked_paths_override = resolve_untracked_paths_override_arg(args)
-    let store_snap = rp_context.load_workspace_store_at(store_path, true)?
-    let (snap_ws_id, snap_ctx_id): (str, str) = match store_snap.active_workspace() {
-        .Some(ws) => {
-            let tab = resolve_workspace_target_tab(ws, target_tab_id)
-            let cid = match tab {
-                .Some(t) => t.id.clone(),
-                .None => target_tab_id.clone() ?? "",
-            }
-            (ws.id.clone(), cid)
+priv struct SingleExportRequest {
+    pub enabled: bool
+    pub export_base_dir: str
+    pub mode: OracleMode
+    pub session_name: str
+    pub display_id: str
+    pub chat_id: str
+    pub resp_text: str
+}
+
+priv fn maybe_export_single_response(
+    ereq: SingleExportRequest,
+) -> (Option<(str, str)>, Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !ereq.enabled {
+        return (.None, .None)
+    }
+    match (try export_oracle_response_at(ereq.export_base_dir, ereq.mode, ereq.session_name, ereq.display_id, ereq.chat_id, ereq.resp_text)) {
+        .Ok { value } => (.Some(value), .None),
+        .Err { error } => (.None, .Some(error.message)),
+    }
+}
+
+priv struct OracleTurnExecEnv {
+    pub oracle_dir: str
+    pub mode: OracleMode
+    pub system_prompt: str
+    pub mode_directive: str
+    pub temperature: Option<f64>
+    pub timeout_ms: u64
+    pub use_stream: Option<bool>
+    pub export_response: bool
+    pub cwd: str
+    pub now: str
+    pub message: str
+}
+
+priv fn run_continuation_turn(
+    existing: OracleSession,
+    ctx: ResolvedOracleContext,
+    settings: rp_settings.SettingsDocument,
+    tenv: OracleTurnExecEnv,
+) -> str needs { std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
+    let (prov, model_name, display_id) = resolve_oracle_model_target(existing.primary_model, settings)?
+    let (prov_msgs, cont_pack_ref) = build_continuation_messages_and_ref(
+        existing.messages.view_of(),
+        ContinuationPromptInput {
+            oracle_dir: tenv.oracle_dir.clone(),
+            current_context: ctx.packaged_context.clone(),
+            git_diff_text: ctx.git_diff_text.clone(),
+            mode_directive: tenv.mode_directive.clone(),
+            message: tenv.message.clone(),
         },
-        .None => ("", target_tab_id.clone() ?? ""),
-    }
-
-    // Determine whether this turn starts a new conversation or continues an existing one.
-    let explicit_new = new_chat_opt ?? false
-    let continue_session_opt: Option<OracleSession> = if explicit_new {
-        .None
-    } else if chat_id_arg is .Some(cid) {
-        .Some(load_oracle_session_at(oracle_dir, cid)?)
-    } else if when_missing_chat_id == .ContinueCurrent {
-        let ws_filter: Option<str> = if snap_ws_id.is_empty() { .None } else { .Some(snap_ws_id.clone()) }
-        let ctx_filter: Option<str> = if snap_ctx_id.is_empty() { .None } else { .Some(snap_ctx_id.clone()) }
-        let by_tab = latest_oracle_session_at(oracle_dir, ws_filter, ctx_filter)?
-        match by_tab {
-            .Some(s) => .Some(s),
-            .None => latest_oracle_session_at(oracle_dir, ws_filter, .None)?,
-        }
-    } else {
-        .None
-    }
-
-    // On continuation, preserve `existing.mode` when caller omitted `"mode"` (do not reset `plan`/`review` to `chat`).
-    let mode: OracleMode = match explicit_mode_opt {
-        .Some(m) => m
-        .None => match continue_session_opt {
-            .Some(existing) => (try parse_oracle_mode(existing.mode)).ok() ?? .Chat
-            .None => .Chat
-        }
-    }
-
-    let is_continuation = continue_session_opt.is_some()
-    if is_continuation {
-        if model_override.is_some() {
-            fail rp_core.RpError.invalid_params("'model' override is not allowed when continuing an existing oracle conversation; pass new_chat=true to start a new conversation")
-        }
-        if has_additional_arg {
-            fail rp_core.RpError.invalid_params("'additional_oracles' override is not allowed when continuing an existing oracle conversation; pass new_chat=true to start a new conversation")
-        }
-    }
-
-    let ctx = package_active_workspace_context(
-        store_path,
-        settings,
-        oracle_dir,
-        mode,
-        context_pack_override,
-        compare_override,
-        target_tab_id,
-        untracked_paths_override,
     )?
-
-    let system_prompt = build_oracle_system_prompt(mode, settings)
-    let mode_directive = build_oracle_mode_directive(mode, settings)
-    let temperature = resolve_oracle_temperature(settings)
-    let cwd = if !ctx.roots.is_empty() { ctx.roots[0].clone() } else { "." }
-    let now = rp_core.now_rfc3339()
-
-    // --- Branch A: Continuation turn (always single-session on the continued session's primary model) ---
-    if continue_session_opt is .Some(existing) {
-        let (prov, model_name, display_id) = resolve_oracle_model_target(existing.primary_model, settings)?
-        let (prov_msgs, cont_pack_ref) = build_continuation_messages_and_ref(
-            existing.messages.view_of(),
-            ContinuationPromptInput {
-                oracle_dir: oracle_dir.clone(),
-                current_context: ctx.packaged_context.clone(),
-                git_diff_text: ctx.git_diff_text.clone(),
-                mode_directive: mode_directive.clone(),
-                message: message.clone(),
-            },
-        )?
-        let new_user_msg = OracleMessage {
-            role: "user",
-            text: message.clone(),
-            timestamp: now.clone(),
-            context_pack_ref: cont_pack_ref.clone(),
-        }
-
-        // Pre-flight persistence: record `"running"` status with the user turn before calling the upstream provider.
-        let running_msgs = existing.messages.clone()
-        running_msgs.push(new_user_msg.clone())
-        let running_session = OracleSession {
-            id: existing.id.clone(),
-            short_id: existing.short_id.clone(),
-            workspace_id: existing.workspace_id.clone(),
-            context_id: existing.context_id.clone(),
-            name: existing.name.clone(),
-            mode: mode.as_str(),
-            status: "running",
-            primary_model: display_id.clone(),
-            additional_models: existing.additional_models.clone(),
-            lane_index: existing.lane_index,
-            messages: move running_msgs,
-            created_at: existing.created_at.clone(),
-            updated_at: now.clone(),
-        }
-        save_oracle_session_at(oracle_dir, running_session)?
-
-        let req = rp_providers.CompletionRequest {
-            provider: prov.clone(),
-            model: model_name.clone(),
-            system_prompt: system_prompt,
-            messages: move prov_msgs,
-            temperature: temperature,
-            max_tokens: .None,
-            reasoning_effort: "",
-            base_url_override: "",
-            api_key_override: "",
-            timeout_ms: timeout_ms,
-            stream: use_stream ?? default_stream_for_oracle(prov, model_name),
-        }
-        let resp_res = try rp_providers.dispatch_completion(req, cwd, "read-only")
-        let resp = match resp_res {
-            .Ok { value } => value,
-            .Err { error } => {
-                let failed_msgs = existing.messages.clone()
-                failed_msgs.push(new_user_msg.clone())
-                let failed_session = OracleSession {
-                    id: existing.id.clone(),
-                    short_id: existing.short_id.clone(),
-                    workspace_id: existing.workspace_id.clone(),
-                    context_id: existing.context_id.clone(),
-                    name: existing.name.clone(),
-                    mode: mode.as_str(),
-                    status: "failed",
-                    primary_model: display_id.clone(),
-                    additional_models: existing.additional_models.clone(),
-                    lane_index: existing.lane_index,
-                    messages: move failed_msgs,
-                    created_at: existing.created_at.clone(),
-                    updated_at: rp_core.now_rfc3339(),
-                }
-                let saved_fail = try {
-                    save_oracle_session_at(oracle_dir, failed_session)?
-                    true
-                } catch {
-                    rp_core.RpError { .. } => false
-                }
-                let _ = saved_fail
-                fail error
-            },
-        }
-
-        let updated_msgs = existing.messages.clone()
-        updated_msgs.push(move new_user_msg)
-        updated_msgs.push(OracleMessage { role: "assistant", text: resp.text.clone(), timestamp: rp_core.now_rfc3339() })
-
-        let updated_session = OracleSession {
-            id: existing.id.clone(),
-            short_id: existing.short_id.clone(),
-            workspace_id: existing.workspace_id.clone(),
-            context_id: existing.context_id.clone(),
-            name: existing.name.clone(),
-            mode: mode.as_str(),
-            status: "completed",
-            primary_model: display_id.clone(),
-            additional_models: existing.additional_models.clone(),
-            lane_index: existing.lane_index,
-            messages: move updated_msgs,
-            created_at: existing.created_at.clone(),
-            updated_at: rp_core.now_rfc3339(),
-        }
-        save_oracle_session_at(oracle_dir, updated_session)?
-
-        let export_opt: Option<(str, str)> = .None
-        let export_err_opt: Option<str> = .None
-        if export_response {
-            let exp_res = try export_oracle_response_at(
-                ctx.export_base_dir,
-                mode,
-                updated_session.name,
-                display_id,
-                updated_session.id,
-                resp.text,
-            )
-            match exp_res {
-                .Ok { value } => { export_opt = .Some(value) },
-                .Err { error } => { export_err_opt = .Some(error.message) },
-            }
-        }
-
-        return encode_single_oracle_response(
-            updated_session.id,
-            updated_session.short_id,
-            true,
-            mode,
-            display_id,
-            prov,
-            ctx,
-            resp,
-            export_opt,
-            export_err_opt,
-        )
-    }
-
-    // --- Branch B: New Oracle conversation (single-Oracle or Multi-Oracle parallel group) ---
-    let (primary_prov, primary_model_name, primary_display) = resolve_primary_oracle_model(model_override, settings)?
-    // Single-Oracle guard: when an explicit `model` override is passed without `additional_oracles`,
-    // default `additional_targets` to `[]` (primary-only) so ad-hoc `--model` calls never silently fan out
-    // to stale global `models.additional_oracle_models`.
-    let additional_targets: Vec<(str, str, str)> = if model_override.is_some() && !has_additional_arg {
-        []
-    } else {
-        resolve_additional_oracle_models(additional_override, primary_display, settings)?
-    }
-    let initial_pack_ref = save_turn_pack_ref_if_nonempty(oracle_dir, ctx.packaged_context)?
-    let initial_user_msg = OracleMessage {
+    let new_user_msg = OracleMessage {
         role: "user",
-        text: message.clone(),
-        timestamp: now.clone(),
-        context_pack_ref: initial_pack_ref,
+        text: tenv.message.clone(),
+        timestamp: tenv.now.clone(),
+        context_pack_ref: cont_pack_ref,
     }
-    let user_prompt = compose_user_turn_prompt(UserTurnPromptParts {
-        packaged_context: ctx.packaged_context.clone(),
-        git_diff_text: ctx.git_diff_text.clone(),
-        mode_directive: mode_directive,
-        message: message.clone(),
-        is_continuation: false,
-    })
-    let session_name = derive_session_name(mode, message)
+    let running_msgs = existing.messages.clone()
+    running_msgs.push(new_user_msg.clone())
+    let running_session = OracleSession {
+        id: existing.id.clone(),
+        short_id: existing.short_id.clone(),
+        workspace_id: existing.workspace_id.clone(),
+        context_id: existing.context_id.clone(),
+        name: existing.name.clone(),
+        mode: tenv.mode.as_str(),
+        status: "running",
+        primary_model: display_id.clone(),
+        additional_models: existing.additional_models.clone(),
+        lane_index: existing.lane_index,
+        messages: move running_msgs,
+        created_at: existing.created_at.clone(),
+        updated_at: tenv.now.clone(),
+    }
+    save_oracle_session_at(tenv.oracle_dir, running_session)?
 
-    // Single-Oracle fast path
-    if additional_targets.is_empty() {
-        let chat_id = rp_core.new_uuid()
-        let short_id = make_short_id(chat_id)
-
-        // Pre-flight persistence: write `"running"` session record before `dispatch_completion`.
-        let running_session = OracleSession {
-            id: chat_id.clone(),
-            short_id: short_id.clone(),
-            workspace_id: ctx.workspace_id.clone(),
-            context_id: ctx.context_id.clone(),
-            name: session_name.clone(),
-            mode: mode.as_str(),
-            status: "running",
-            primary_model: primary_display.clone(),
-            additional_models: [],
-            lane_index: 0,
-            messages: [
-                initial_user_msg.clone(),
-            ],
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        }
-        save_oracle_session_at(oracle_dir, running_session)?
-
-        let req = rp_providers.CompletionRequest {
-            provider: primary_prov.clone(),
-            model: primary_model_name.clone(),
-            system_prompt: system_prompt,
-            messages: [rp_providers.ChatMessage { role: "user", content: user_prompt }],
-            temperature: temperature,
-            max_tokens: .None,
-            reasoning_effort: "",
-            base_url_override: "",
-            api_key_override: "",
-            timeout_ms: timeout_ms,
-            stream: use_stream ?? default_stream_for_oracle(primary_prov, primary_model_name),
-        }
-        let resp_res = try rp_providers.dispatch_completion(req, cwd, "read-only")
-        let resp = match resp_res {
-            .Ok { value } => value,
-            .Err { error } => {
-                let failed_session = OracleSession {
-                    id: chat_id.clone(),
-                    short_id: short_id.clone(),
-                    workspace_id: ctx.workspace_id.clone(),
-                    context_id: ctx.context_id.clone(),
-                    name: session_name.clone(),
-                    mode: mode.as_str(),
-                    status: "failed",
-                    primary_model: primary_display.clone(),
-                    additional_models: [],
-                    lane_index: 0,
-                    messages: [
-                        initial_user_msg.clone(),
-                    ],
-                    created_at: now.clone(),
-                    updated_at: rp_core.now_rfc3339(),
-                }
-                let saved_fail = try {
-                    save_oracle_session_at(oracle_dir, failed_session)?
-                    true
-                } catch {
-                    rp_core.RpError { .. } => false
-                }
-                let _ = saved_fail
-                fail error
-            },
-        }
-
-        let finished_at = rp_core.now_rfc3339()
-        let session = OracleSession {
-            id: chat_id.clone(),
-            short_id: short_id.clone(),
-            workspace_id: ctx.workspace_id.clone(),
-            context_id: ctx.context_id.clone(),
-            name: session_name.clone(),
-            mode: mode.as_str(),
-            status: "completed",
-            primary_model: primary_display.clone(),
-            additional_models: [],
-            lane_index: 0,
-            messages: [
-                initial_user_msg.clone(),
-                OracleMessage { role: "assistant", text: resp.text.clone(), timestamp: finished_at.clone() },
-            ],
-            created_at: now.clone(),
-            updated_at: finished_at,
-        }
-        save_oracle_session_at(oracle_dir, session)?
-
-        let export_opt: Option<(str, str)> = .None
-        let export_err_opt: Option<str> = .None
-        if export_response {
-            let exp_res = try export_oracle_response_at(
-                ctx.export_base_dir,
-                mode,
-                session_name,
-                primary_display,
-                chat_id,
-                resp.text,
-            )
-            match exp_res {
-                .Ok { value } => { export_opt = .Some(value) },
-                .Err { error } => { export_err_opt = .Some(error.message) },
+    let req = rp_providers.CompletionRequest {
+        provider: prov.clone(),
+        model: model_name.clone(),
+        system_prompt: tenv.system_prompt.clone(),
+        messages: move prov_msgs,
+        temperature: tenv.temperature,
+        max_tokens: .None,
+        reasoning_effort: "",
+        base_url_override: "",
+        api_key_override: "",
+        timeout_ms: tenv.timeout_ms,
+        stream: tenv.use_stream ?? default_stream_for_oracle(prov, model_name),
+    }
+    let resp = match (try rp_providers.dispatch_completion(req, tenv.cwd, "read-only")) {
+        .Ok { value } => value,
+        .Err { error } => {
+            let failed_msgs = existing.messages.clone()
+            failed_msgs.push(new_user_msg.clone())
+            let failed_session = OracleSession {
+                id: existing.id.clone(),
+                short_id: existing.short_id.clone(),
+                workspace_id: existing.workspace_id.clone(),
+                context_id: existing.context_id.clone(),
+                name: existing.name.clone(),
+                mode: tenv.mode.as_str(),
+                status: "failed",
+                primary_model: display_id.clone(),
+                additional_models: existing.additional_models.clone(),
+                lane_index: existing.lane_index,
+                messages: move failed_msgs,
+                created_at: existing.created_at.clone(),
+                updated_at: rp_core.now_rfc3339(),
             }
-        }
-
-        return encode_single_oracle_response(
-            chat_id,
-            short_id,
-            false,
-            mode,
-            primary_display,
-            primary_prov,
-            ctx,
-            resp,
-            export_opt,
-            export_err_opt,
-        )
+            let _ = try { save_oracle_session_at(tenv.oracle_dir, failed_session)?; true } catch { rp_core.RpError { .. } => false }
+            fail error
+        },
     }
 
-    // Multi-Oracle concurrent lane execution (`2..=5` lanes)
-    let group_id = rp_core.new_uuid()
-    let lanes: Vec<(str, str, str, str)> = []
-    let primary_chat_id = rp_core.new_uuid()
-    lanes.push((primary_chat_id.clone(), primary_prov.clone(), primary_model_name.clone(), primary_display.clone()))
+    let updated_msgs = existing.messages.clone()
+    updated_msgs.push(move new_user_msg)
+    updated_msgs.push(OracleMessage { role: "assistant", text: resp.text.clone(), timestamp: rp_core.now_rfc3339() })
+    let updated_session = OracleSession {
+        id: existing.id.clone(),
+        short_id: existing.short_id.clone(),
+        workspace_id: existing.workspace_id.clone(),
+        context_id: existing.context_id.clone(),
+        name: existing.name.clone(),
+        mode: tenv.mode.as_str(),
+        status: "completed",
+        primary_model: display_id.clone(),
+        additional_models: existing.additional_models.clone(),
+        lane_index: existing.lane_index,
+        messages: move updated_msgs,
+        created_at: existing.created_at.clone(),
+        updated_at: rp_core.now_rfc3339(),
+    }
+    save_oracle_session_at(tenv.oracle_dir, updated_session)?
+    let (export_opt, export_err_opt) = maybe_export_single_response(SingleExportRequest {
+        enabled: tenv.export_response,
+        export_base_dir: ctx.export_base_dir.clone(),
+        mode: tenv.mode,
+        session_name: updated_session.name.clone(),
+        display_id: display_id.clone(),
+        chat_id: updated_session.id.clone(),
+        resp_text: resp.text.clone(),
+    })
+    encode_single_oracle_response(
+        updated_session.id,
+        updated_session.short_id,
+        true,
+        tenv.mode,
+        display_id,
+        prov,
+        ctx,
+        resp,
+        export_opt,
+        export_err_opt,
+    )
+}
 
-    let add_display_list: Vec<str> = []
-    for i in 0..additional_targets.len() {
-        let (aprov, amodel, adisp) = additional_targets[i].clone()
-        let lane_chat_id = rp_core.new_uuid()
-        add_display_list.push(adisp.clone())
-        lanes.push((lane_chat_id, aprov, amodel, adisp))
+priv fn run_new_single_oracle_turn(
+    primary_target: (str, str, str),
+    session_name: str,
+    initial_user_msg: OracleMessage,
+    user_prompt: str,
+    ctx: ResolvedOracleContext,
+    tenv: OracleTurnExecEnv,
+) -> str needs { std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
+    let (primary_prov, primary_model_name, primary_display) = primary_target.clone()
+    let chat_id = rp_core.new_uuid()
+    let short_id = make_short_id(chat_id)
+    let running_session = OracleSession {
+        id: chat_id.clone(),
+        short_id: short_id.clone(),
+        workspace_id: ctx.workspace_id.clone(),
+        context_id: ctx.context_id.clone(),
+        name: session_name.clone(),
+        mode: tenv.mode.as_str(),
+        status: "running",
+        primary_model: primary_display.clone(),
+        additional_models: [],
+        lane_index: 0,
+        messages: [initial_user_msg.clone()],
+        created_at: tenv.now.clone(),
+        updated_at: tenv.now.clone(),
+    }
+    save_oracle_session_at(tenv.oracle_dir, running_session)?
+
+    let req = rp_providers.CompletionRequest {
+        provider: primary_prov.clone(),
+        model: primary_model_name.clone(),
+        system_prompt: tenv.system_prompt.clone(),
+        messages: [rp_providers.ChatMessage { role: "user", content: user_prompt.clone() }],
+        temperature: tenv.temperature,
+        max_tokens: .None,
+        reasoning_effort: "",
+        base_url_override: "",
+        api_key_override: "",
+        timeout_ms: tenv.timeout_ms,
+        stream: tenv.use_stream ?? default_stream_for_oracle(primary_prov, primary_model_name),
+    }
+    let resp = match (try rp_providers.dispatch_completion(req, tenv.cwd, "read-only")) {
+        .Ok { value } => value,
+        .Err { error } => {
+            let failed_session = OracleSession {
+                id: chat_id.clone(),
+                short_id: short_id.clone(),
+                workspace_id: ctx.workspace_id.clone(),
+                context_id: ctx.context_id.clone(),
+                name: session_name.clone(),
+                mode: tenv.mode.as_str(),
+                status: "failed",
+                primary_model: primary_display.clone(),
+                additional_models: [],
+                lane_index: 0,
+                messages: [initial_user_msg.clone()],
+                created_at: tenv.now.clone(),
+                updated_at: rp_core.now_rfc3339(),
+            }
+            let _ = try { save_oracle_session_at(tenv.oracle_dir, failed_session)?; true } catch { rp_core.RpError { .. } => false }
+            fail error
+        },
     }
 
-    // Pre-flight persistence: write `"running"` session records and group entry before parallel dispatch.
+    let finished_at = rp_core.now_rfc3339()
+    let session = OracleSession {
+        id: chat_id.clone(),
+        short_id: short_id.clone(),
+        workspace_id: ctx.workspace_id.clone(),
+        context_id: ctx.context_id.clone(),
+        name: session_name.clone(),
+        mode: tenv.mode.as_str(),
+        status: "completed",
+        primary_model: primary_display.clone(),
+        additional_models: [],
+        lane_index: 0,
+        messages: [
+            initial_user_msg.clone(),
+            OracleMessage { role: "assistant", text: resp.text.clone(), timestamp: finished_at.clone() },
+        ],
+        created_at: tenv.now.clone(),
+        updated_at: finished_at,
+    }
+    save_oracle_session_at(tenv.oracle_dir, session)?
+    let (export_opt, export_err_opt) = maybe_export_single_response(SingleExportRequest {
+        enabled: tenv.export_response,
+        export_base_dir: ctx.export_base_dir.clone(),
+        mode: tenv.mode,
+        session_name: session_name.clone(),
+        display_id: primary_display.clone(),
+        chat_id: chat_id.clone(),
+        resp_text: resp.text.clone(),
+    })
+    encode_single_oracle_response(
+        chat_id,
+        short_id,
+        false,
+        tenv.mode,
+        primary_display,
+        primary_prov,
+        ctx,
+        resp,
+        export_opt,
+        export_err_opt,
+    )
+}
+
+priv fn persist_multi_oracle_preflight(
+    oracle_dir: str,
+    group_id: str,
+    lanes: [(str, str, str, str)],
+    add_display_list: [str],
+    session_name: str,
+    mode: OracleMode,
+    ctx: ResolvedOracleContext,
+    initial_user_msg: OracleMessage,
+    now: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
     let running_lane_entries: Vec<OracleGroupLaneResult> = Vec.with_capacity(lanes.len())
     for i in 0..lanes.len() {
         let (l_cid, l_prov, _, l_disp) = lanes[i].clone()
-        let lane_add = if i == 0 { add_display_list.clone() } else { [] }
+        let lane_add: Vec<str> = if i == 0 {
+            let cp: Vec<str> = Vec.with_capacity(add_display_list.len())
+            for k in 0..add_display_list.len() { cp.push(add_display_list[k].clone()) }
+            cp
+        } else {
+            []
+        }
         let running_lane_sess = OracleSession {
             id: l_cid.clone(),
             short_id: make_short_id(l_cid),
@@ -1601,9 +1667,7 @@ pub fn execute_oracle_turn_at(
             primary_model: l_disp.clone(),
             additional_models: move lane_add,
             lane_index: i,
-            messages: [
-                initial_user_msg.clone(),
-            ],
+            messages: [initial_user_msg.clone()],
             created_at: now.clone(),
             updated_at: now.clone(),
         }
@@ -1627,34 +1691,35 @@ pub fn execute_oracle_turn_at(
         warnings: [],
     }
     save_oracle_group_result_at(oracle_dir, running_group)?
+}
 
-    let group_res = run_multi_oracle_lanes_with_timeout(
-        group_id,
-        lanes,
-        system_prompt,
-        [rp_providers.ChatMessage { role: "user", content: user_prompt }],
-        temperature,
-        cwd,
-        timeout_ms,
-    )
-
-    // Update each lane's persisted OracleSession to `"completed"` or `"failed"` on finish.
-    // Record each lane's `lane_index` (0 = primary, 1.. = secondary) so `ContinueCurrent` prefers
-    // completed lane 0 sessions and never auto-selects a failed-primary group's secondary lane over
-    // a completed primary session.
-    let finished_at = rp_core.now_rfc3339()
+priv fn persist_multi_oracle_finished(
+    oracle_dir: str,
+    group_res: OracleGroupResult,
+    add_display_list: [str],
+    session_name: str,
+    mode: OracleMode,
+    ctx: ResolvedOracleContext,
+    initial_user_msg: OracleMessage,
+    now: str,
+    finished_at: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
     for i in 0..group_res.lane_results.len() {
         let lr = group_res.lane_results[i]
-        let lane_additional = if i == 0 { add_display_list.clone() } else { [] }
+        let lane_additional: Vec<str> = if i == 0 {
+            let cp: Vec<str> = Vec.with_capacity(add_display_list.len())
+            for k in 0..add_display_list.len() { cp.push(add_display_list[k].clone()) }
+            cp
+        } else {
+            []
+        }
         let lane_msgs: Vec<OracleMessage> = if lr.status == "completed" {
             [
                 initial_user_msg.clone(),
                 OracleMessage { role: "assistant", text: lr.response.clone(), timestamp: finished_at.clone() },
             ]
         } else {
-            [
-                initial_user_msg.clone(),
-            ]
+            [initial_user_msg.clone()]
         }
         let lane_sess = OracleSession {
             id: lr.chat_id.clone(),
@@ -1674,55 +1739,24 @@ pub fn execute_oracle_turn_at(
         save_oracle_session_at(oracle_dir, lane_sess)?
     }
     save_oracle_group_result_at(oracle_dir, group_res)?
+}
 
-    let primary_resp = if !group_res.lane_results.is_empty() {
-        group_res.lane_results[0].response.clone()
-    } else {
-        ""
-    }
-    let primary_in_tok: u64 = if !group_res.lane_results.is_empty() {
-        group_res.lane_results[0].input_tokens
-    } else {
-        0
-    }
-    let primary_out_tok: u64 = if !group_res.lane_results.is_empty() {
-        group_res.lane_results[0].output_tokens
-    } else {
-        0
-    }
-    let primary_cache_read: u64 = if !group_res.lane_results.is_empty() {
-        group_res.lane_results[0].cache_read_tokens
-    } else {
-        0
-    }
-    let primary_cache_create: u64 = if !group_res.lane_results.is_empty() {
-        group_res.lane_results[0].cache_creation_tokens
-    } else {
-        0
-    }
-    let primary_cache_hit_pct: u64 = if !group_res.lane_results.is_empty() {
-        group_res.lane_results[0].cache_hit_pct
-    } else {
-        0
-    }
-
-    let export_opt: Option<(str, str)> = .None
-    let export_err_opt: Option<str> = .None
-    if export_response && group_res.status != "failed" {
-        let combined = format_multi_oracle_export(group_res)
-        let exp_res = try export_oracle_response_at(
-            ctx.export_base_dir,
-            mode,
-            session_name,
-            primary_display,
-            group_res.oracle_group_id,
-            combined,
-        )
-        match exp_res {
-            .Ok { value } => { export_opt = .Some(value) },
-            .Err { error } => { export_err_opt = .Some(error.message) },
-        }
-    }
+priv fn encode_multi_oracle_group_response(
+    group_res: OracleGroupResult,
+    primary_chat_id: str,
+    primary_display: str,
+    mode: OracleMode,
+    ctx: ResolvedOracleContext,
+    export_opt: Option<(str, str)>,
+    export_err_opt: Option<str>,
+) -> str {
+    let has_primary = !group_res.lane_results.is_empty()
+    let primary_resp = if has_primary { group_res.lane_results[0].response.clone() } else { "" }
+    let primary_in_tok: u64 = if has_primary { group_res.lane_results[0].input_tokens } else { 0 }
+    let primary_out_tok: u64 = if has_primary { group_res.lane_results[0].output_tokens } else { 0 }
+    let primary_cache_read: u64 = if has_primary { group_res.lane_results[0].cache_read_tokens } else { 0 }
+    let primary_cache_create: u64 = if has_primary { group_res.lane_results[0].cache_creation_tokens } else { 0 }
+    let primary_cache_hit_pct: u64 = if has_primary { group_res.lane_results[0].cache_hit_pct } else { 0 }
 
     let out = std.bytes.Bytes.with_capacity(2048)
     out.push_byte('{')
@@ -1755,6 +1789,191 @@ pub fn execute_oracle_turn_at(
     push_oracle_export_fields(mut out, export_opt, export_err_opt)
     out.push_byte('}')
     out.into_str_lossy()
+}
+
+priv fn execute_oracle_turn_core(
+    args: std.json.Value,
+    store_path: str,
+    settings_path: str,
+    oracle_dir: str,
+    when_missing_chat_id: MissingChatIdPolicy,
+    builder_ctx: Option<BuilderTurnContext>,
+) -> str needs { std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+    let vargs = validate_oracle_turn_args(args)?
+    let settings = rp_settings.load_settings_at(settings_path)?
+    let timeout_ms = resolve_effective_oracle_timeout_ms(args, settings)?
+    let (pinned_ws_id, effective_target_tab_id) = resolve_builder_pinned_ids(args, builder_ctx)
+
+    // Load WorkspaceStore ONCE so session lookup and context packaging see the exact same snapshot.
+    let store_snap = rp_context.load_workspace_store_at(store_path, true)?
+    let (snap_ws_id, snap_ctx_id, snap_roots, snap_tab_opt) = resolve_target_workspace_and_tab(
+        store_snap,
+        pinned_ws_id,
+        effective_target_tab_id,
+    )?
+
+    let continue_session_opt = resolve_continue_session(
+        oracle_dir,
+        vargs.explicit_new,
+        vargs.chat_id_arg,
+        when_missing_chat_id,
+        snap_ws_id,
+        snap_ctx_id,
+    )?
+
+    // On continuation, preserve `existing.mode` when caller omitted `"mode"` (do not reset `plan`/`review` to `chat`).
+    let mode: OracleMode = match vargs.explicit_mode_opt {
+        .Some(m) => m
+        .None => match continue_session_opt {
+            .Some(existing) => (try parse_oracle_mode(existing.mode)).ok() ?? .Chat
+            .None => .Chat
+        }
+    }
+
+    if continue_session_opt.is_some() {
+        if vargs.model_override.is_some() {
+            fail rp_core.RpError.invalid_params("'model' override is not allowed when continuing an existing oracle conversation; pass new_chat=true to start a new conversation")
+        }
+        if vargs.has_additional_arg {
+            fail rp_core.RpError.invalid_params("'additional_oracles' override is not allowed when continuing an existing oracle conversation; pass new_chat=true to start a new conversation")
+        }
+    }
+
+    let ctx = package_active_workspace_context(
+        store_snap,
+        move snap_ws_id,
+        move snap_ctx_id,
+        move snap_roots,
+        snap_tab_opt,
+        settings,
+        oracle_dir,
+        mode,
+        builder_ctx,
+        vargs.compare_override,
+    )?
+
+    let tenv = OracleTurnExecEnv {
+        oracle_dir: oracle_dir.clone(),
+        mode: mode,
+        system_prompt: build_oracle_system_prompt(mode, settings),
+        mode_directive: build_oracle_mode_directive(mode, settings),
+        temperature: resolve_oracle_temperature(settings),
+        timeout_ms: timeout_ms,
+        use_stream: vargs.use_stream,
+        export_response: vargs.export_response,
+        cwd: if !ctx.roots.is_empty() { ctx.roots[0].clone() } else { "." },
+        now: rp_core.now_rfc3339(),
+        message: vargs.message.clone(),
+    }
+
+    if continue_session_opt is .Some(existing) {
+        return run_continuation_turn(existing, ctx, settings, tenv)?
+    }
+
+    let (primary_prov, primary_model_name, primary_display) = resolve_primary_oracle_model(vargs.model_override, settings)?
+    let additional_targets: Vec<(str, str, str)> = if vargs.model_override.is_some() && !vargs.has_additional_arg {
+        []
+    } else {
+        resolve_additional_oracle_models(vargs.additional_override, primary_display, settings)?
+    }
+    let initial_pack_ref = save_turn_pack_ref_if_nonempty(oracle_dir, ctx.packaged_context)?
+    let initial_user_msg = OracleMessage {
+        role: "user",
+        text: vargs.message.clone(),
+        timestamp: tenv.now.clone(),
+        context_pack_ref: initial_pack_ref,
+    }
+    let user_prompt = compose_user_turn_prompt(UserTurnPromptParts {
+        packaged_context: ctx.packaged_context.clone(),
+        git_diff_text: ctx.git_diff_text.clone(),
+        mode_directive: tenv.mode_directive.clone(),
+        message: vargs.message,
+        is_continuation: false,
+    })
+    let session_name = derive_session_name(mode, tenv.message)
+
+    if additional_targets.is_empty() {
+        return run_new_single_oracle_turn(
+            (primary_prov, primary_model_name, primary_display),
+            session_name,
+            initial_user_msg,
+            user_prompt,
+            ctx,
+            tenv,
+        )?
+    }
+
+    let group_id = rp_core.new_uuid()
+    let lanes: Vec<(str, str, str, str)> = []
+    let primary_chat_id = rp_core.new_uuid()
+    lanes.push((primary_chat_id.clone(), primary_prov, primary_model_name, primary_display.clone()))
+
+    let add_display_list: Vec<str> = []
+    for i in 0..additional_targets.len() {
+        let (aprov, amodel, adisp) = additional_targets[i].clone()
+        add_display_list.push(adisp.clone())
+        lanes.push((rp_core.new_uuid(), aprov, amodel, adisp))
+    }
+
+    persist_multi_oracle_preflight(
+        oracle_dir,
+        group_id,
+        lanes.view_of(),
+        add_display_list.view_of(),
+        session_name,
+        mode,
+        ctx,
+        initial_user_msg,
+        tenv.now,
+    )?
+
+    let group_res = run_multi_oracle_lanes_with_timeout(
+        group_id,
+        lanes,
+        tenv.system_prompt,
+        [rp_providers.ChatMessage { role: "user", content: user_prompt }],
+        tenv.temperature,
+        tenv.cwd,
+        tenv.timeout_ms,
+    )
+
+    let finished_at = rp_core.now_rfc3339()
+    persist_multi_oracle_finished(
+        oracle_dir,
+        group_res,
+        add_display_list.view_of(),
+        session_name,
+        mode,
+        ctx,
+        initial_user_msg,
+        tenv.now,
+        finished_at,
+    )?
+
+    let (export_opt, export_err_opt): (Option<(str, str)>, Option<str>) = if tenv.export_response && group_res.status != "failed" {
+        let combined = format_multi_oracle_export(group_res)
+        maybe_export_single_response(SingleExportRequest {
+            enabled: true,
+            export_base_dir: ctx.export_base_dir.clone(),
+            mode: mode,
+            session_name: session_name,
+            display_id: primary_display.clone(),
+            chat_id: group_res.oracle_group_id.clone(),
+            resp_text: combined,
+        })
+    } else {
+        (.None, .None)
+    }
+
+    encode_multi_oracle_group_response(
+        group_res,
+        primary_chat_id,
+        primary_display,
+        mode,
+        ctx,
+        export_opt,
+        export_err_opt,
+    )
 }
 
 priv fn push_oracle_export_fields(

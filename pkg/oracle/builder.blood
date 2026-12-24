@@ -1092,7 +1092,25 @@ priv fn clean_selected_file_line(raw: str) -> str {
 }
 
 /// Find a unique `<alias>/${unqualified}` match among eligible candidates (`0` or `>= 2` -> `.None`).
-priv fn match_unique_unqualified_candidate(unqualified: str, candidates: [ScoredCandidate]) -> Option<u64> {
+priv fn contains_root_alias(root_aliases: [str], alias_cand: str) -> bool {
+    for i in 0..root_aliases.len() {
+        if root_aliases[i] == alias_cand {
+            return true
+        }
+    }
+    false
+}
+
+/// Find a unique `<alias>/${unqualified}` match among eligible candidates when `root_aliases.len() > 1`
+/// and `<alias>` is an actual workspace root alias (`0` or `>= 2` -> `.None`).
+priv fn match_unique_unqualified_candidate(
+    unqualified: str,
+    candidates: [ScoredCandidate],
+    root_aliases: [str],
+) -> Option<u64> {
+    if root_aliases.len() <= 1 {
+        return .None
+    }
     let suffix = "/${unqualified}"
     let found: Option<u64> = .None
     for i in 0..candidates.len() {
@@ -1102,7 +1120,8 @@ priv fn match_unique_unqualified_candidate(unqualified: str, candidates: [Scored
         }
         let prefix_len = c.rel_path.len() - suffix.len()
         let alias_view: view str = c.rel_path[0..prefix_len]
-        if !alias_view.is_empty() && !alias_view.contains("/") {
+        let alias_str = alias_view.to_owned()
+        if !alias_str.is_empty() && !alias_str.contains("/") && contains_root_alias(root_aliases, alias_str) {
             if found.is_some() {
                 return .None
             }
@@ -1114,11 +1133,12 @@ priv fn match_unique_unqualified_candidate(unqualified: str, candidates: [Scored
 
 /// Map the agent's picks onto eligible scanned candidates, in the agent's order, at most
 /// `MAX_DISCOVERY_FULL_FILES` files within `budget`. Unqualified paths in multi-root workspaces
-/// match only when unambiguous across roots. Returns `(full_paths, rel_paths, tokens, unknown_picks)`.
-pub fn select_agent_candidates(
+/// (`root_aliases.len() > 1`) match only when `<alias>` is a real workspace root alias and unambiguous across roots.
+pub fn select_agent_candidates_for_roots(
     picks: [str],
     candidates: [ScoredCandidate],
     budget: u64,
+    root_aliases: [str],
 ) -> (Vec<str>, Vec<str>, u64, Vec<str>) {
     let by_rel: Map<str, u64> = Map.new()
     for i in 0..candidates.len() {
@@ -1131,7 +1151,7 @@ pub fn select_agent_candidates(
     for p in picks {
         let resolved_idx: Option<u64> = match by_rel.lookup(p) {
             .Some(idx) => .Some(idx),
-            .None => match_unique_unqualified_candidate(p, candidates),
+            .None => match_unique_unqualified_candidate(p, candidates, root_aliases),
         }
         match resolved_idx {
             .Some(idx) => {
@@ -1200,7 +1220,7 @@ priv fn discover_builder_context(
     let (cands, scanned) = scan_discovery_candidates(roots_raw, raw_instructions, response_type, ignore, git_changed_rel_paths)
     let (h_paths, h_rels, h_used) = pick_heuristic_candidates(cands.view_of(), budget)
     if rp_providers.debug_log_enabled() {
-        rp_providers.debug_log("builder.heuristic", "ms=${scan_timer.elapsed_ms()} scanned=$scanned candidates=${cands.len()} selected=${h_rels.len()} tokens=$h_used budget=$budget top=${rp_providers.debug_snippet(std.text.join(h_rels, ","), 300)}")
+        rp_providers.debug_log("builder.heuristic", "ms=${scan_timer.elapsed_ms()} scanned=$scanned candidates=${cands.len()} selected=${h_rels.len()} tokens=$h_used budget=$budget")
     }
 
     let .Some(target) = context_builder_agent_target(settings) else {
@@ -1210,6 +1230,15 @@ priv fn discover_builder_context(
         return (finish_discovery(roots_raw, move h_paths, h_rels, h_used, budget, scanned, sanitized_instructions, response_type, ignore)?, "heuristic")
     }
     let ws_roots = rp_context.build_workspace_roots(roots_raw)
+    let root_aliases: Vec<str> = if ws_roots.len() > 1 {
+        let ra: Vec<str> = Vec.with_capacity(ws_roots.len())
+        for ri in 0..ws_roots.len() {
+            ra.push(ws_roots[ri].alias.clone())
+        }
+        ra
+    } else {
+        []
+    }
     let agent_timer = std.time.Timer.start()
     let req = rp_providers.CliRunRequest {
         agent: target.agent.clone(),
@@ -1232,13 +1261,14 @@ priv fn discover_builder_context(
             parse_agent_selected_files(value.text)
         },
         .Err { error } => {
-            rp_providers.debug_log("builder.agent.fallback", "ms=${agent_timer.elapsed_ms()} reason=${rp_providers.debug_snippet(error.message, 300)}")
+            rp_providers.debug_log("builder.agent.fallback", "ms=${agent_timer.elapsed_ms()} error_code=${rp_providers.sanitize_debug_token(error.code, 40)} error_chars=${error.message.len()}")
             []
         },
     }
-    let (a_paths, a_rels, a_used, unknown) = select_agent_candidates(picks.view_of(), cands.view_of(), budget)
+    let (a_paths, a_rels, a_used, unknown) = select_agent_candidates_for_roots(picks.view_of(), cands.view_of(), budget, root_aliases.view_of())
     if rp_providers.debug_log_enabled() {
-        rp_providers.debug_log("builder.agent", "ms=${agent_timer.elapsed_ms()} model=${target.agent}:${target.model} picked=${picks.len()} accepted=${a_rels.len()} unknown=${rp_providers.debug_snippet(std.text.join(unknown, ","), 200)} tokens=$a_used files=${rp_providers.debug_snippet(std.text.join(a_rels, ","), 300)}")
+        let safe_agent_model = rp_providers.sanitize_model_id_for_debug("${target.agent}:${target.model}")
+        rp_providers.debug_log("builder.agent", "ms=${agent_timer.elapsed_ms()} model=$safe_agent_model picked=${picks.len()} accepted=${a_rels.len()} unknown_count=${unknown.len()} tokens=$a_used")
     }
     if picks.is_empty() || a_rels.is_empty() {
         return (finish_discovery(roots_raw, move h_paths, h_rels, h_used, budget, scanned, sanitized_instructions, response_type, ignore)?, "heuristic")
@@ -1251,8 +1281,6 @@ priv fn build_followup_oracle_turn_args(
     oracle_mode_str: str,
     follow_up_msg: str,
     export_response: bool,
-    created_tab_id_opt: Option<str>,
-    discovery_opt: Option<ContextDiscoveryResult>,
     effective_model_override: Option<str>,
     compare_override: Option<str>,
 ) -> std.json.Value {
@@ -1262,16 +1290,6 @@ priv fn build_followup_oracle_turn_args(
     turn_obj.push("message", std.json.Value.Str { value: follow_up_msg.clone() })
     turn_obj.push("new_chat", std.json.Value.Bool { value: true })
     turn_obj.push("export_response", std.json.Value.Bool { value: export_response })
-    if created_tab_id_opt is .Some(tid) {
-        turn_obj.push("_target_tab_id", std.json.Value.Str { value: tid.clone() })
-    }
-    if discovery_opt is .Some(disc) {
-        let up_buf = std.bytes.Bytes.with_capacity(256)
-        rp_core.json_push_str_list(mut up_buf, disc.selected_paths.view_of())
-        if (try std.json.Value.parse(up_buf.into_str_lossy())).ok() is .Some(up_val) {
-            turn_obj.push("_untracked_paths", up_val)
-        }
-    }
     if effective_model_override is .Some(m) {
         turn_obj.push("model", std.json.Value.Str { value: m.clone() })
     }
@@ -1289,12 +1307,13 @@ priv fn push_forwarded_oracle_fields(mut out: std.bytes.Bytes, oracle_json: std.
     if oracle_json.get_view("included_git_diff") is .Some(v) && v.as_bool() is .Some(b) {
         rp_core.json_push_bool_field(mut out, "included_git_diff", b, false)
     }
-    let str_keys: [str; 8] = [
+    let str_keys: [str; 9] = [
         "chat_id",
         "short_id",
         "oracle_group_id",
         "status",
         "model",
+        "provider",
         "response",
         "oracle_export_path",
         "oracle_export_instruction",
@@ -1396,17 +1415,21 @@ pub fn handle_context_builder_at(
     }
     let discovery_mode = if frozen_pack_opt.is_some() { "frozen_pack" } else { "heuristic" }
     if rp_providers.debug_log_enabled() {
-        rp_providers.debug_log("builder.start", "response_type=${response_type.as_str()} discovery_agent=${settings.get_opt_str("context_builder.model") ?? "none"} instructions_chars=${raw_instructions.len()} compare=${compare_override ?? "default"}")
+        let safe_agent_cfg = rp_providers.sanitize_model_id_for_debug(settings.get_opt_str("context_builder.model") ?? "none")
+        rp_providers.debug_log("builder.start", "response_type=${response_type.as_str()} discovery_agent=$safe_agent_cfg instructions_chars=${raw_instructions.len()} compare_set=${compare_override.is_some()}")
     }
 
     let packaged_pack_body_opt: Option<str> = .None
     let created_tab_id_opt: Option<str> = .None
+    let pinned_ws_id = ""
+    let effective_tab_id = ""
     let discovery_opt: Option<ContextDiscoveryResult> = if frozen_pack_opt.is_none() {
         let ws_idx_opt = store.active_workspace_index()
         let .Some(ws_idx) = ws_idx_opt else {
             fail rp_core.RpError.not_found("no active workspace found in workspace store")
         }
         let target_ws_id = store.workspaces[ws_idx].id.clone()
+        pinned_ws_id = target_ws_id.clone()
         let roots = store.workspaces[ws_idx].folders.clone()
         let git_timer = std.time.Timer.start()
         let git_changed: Vec<str> = if response_type == .Review || compare_override.is_some() {
@@ -1430,7 +1453,7 @@ pub fn handle_context_builder_at(
             []
         }
         if rp_providers.debug_log_enabled() {
-            rp_providers.debug_log("builder.git_changed", "ms=${git_timer.elapsed_ms()} compare=${compare_override ?? "default"} files=${git_changed.len()} paths=${rp_providers.debug_snippet(std.text.join(git_changed, ","), 300)}")
+            rp_providers.debug_log("builder.git_changed", "ms=${git_timer.elapsed_ms()} compare_set=${compare_override.is_some()} files=${git_changed.len()}")
         }
         let (disc, mode_used) = discover_builder_context(
             roots.view_of(),
@@ -1460,6 +1483,7 @@ pub fn handle_context_builder_at(
             pack_custom_presets = fresh_store.custom_presets.clone()
 
             if effective_ws_idx_opt is .Some(f_ws_idx) {
+                pinned_ws_id = fresh_store.workspaces[f_ws_idx].id.clone()
                 pack_roots = fresh_store.workspaces[f_ws_idx].folders.clone()
                 let now = rp_core.now_rfc3339()
                 let new_sel = rp_context.StoredSelection {
@@ -1485,7 +1509,8 @@ pub fn handle_context_builder_at(
                     fresh_store.workspaces[f_ws_idx].tabs.push(move isolated_tab)
                     fresh_store.workspaces[f_ws_idx].updated_at = now
                     rp_context.save_workspace_store_at(store_path, fresh_store)?
-                    created_tab_id_opt = .Some(tab_id)
+                    created_tab_id_opt = .Some(tab_id.clone())
+                    effective_tab_id = tab_id
                     pack_tab_opt = .Some(saved_tab)
                 } else {
                     let tab_idx_opt = fresh_store.workspaces[f_ws_idx].active_tab_index()
@@ -1495,6 +1520,7 @@ pub fn handle_context_builder_at(
                         fresh_store.workspaces[f_ws_idx].tabs[t_idx].updated_at = now.clone()
                         fresh_store.workspaces[f_ws_idx].updated_at = now
                         let updated_tab = fresh_store.workspaces[f_ws_idx].tabs[t_idx].clone()
+                        effective_tab_id = updated_tab.id.clone()
                         rp_context.save_workspace_store_at(store_path, fresh_store)?
                         pack_tab_opt = .Some(updated_tab)
                     }
@@ -1627,27 +1653,41 @@ pub fn handle_context_builder_at(
         oracle_mode_str,
         follow_up_msg,
         export_response,
-        created_tab_id_opt,
-        discovery_opt,
         effective_model_override,
         compare_override,
     )
 
-    // Pass the already-packaged prefix-first context directly to `execute_oracle_turn_at` so:
-    // (a) `new_tab=true` uses its own isolated context (not the shared active tab), and
+    // Pass the typed `BuilderTurnContext` directly to `execute_oracle_turn_with_builder_context` so:
+    // (a) `new_tab=true` pins its own workspace + isolated tab + discovered untracked paths without JSON spoofing, and
     // (b) the shared repo prefix is guaranteed to appear before the per-task user query.
     let turn_context_override: Option<str> = match frozen_pack_opt {
         .Some(fpack) => .Some(fpack),
         .None => packaged_pack_body_opt,
     }
+    let builder_turn_ctx: Option<BuilderTurnContext> = match turn_context_override {
+        .Some(pack_txt) => {
+            let (sel_paths, has_sel): (Vec<str>, bool) = match discovery_opt {
+                .Some(disc) => (disc.selected_paths.clone(), true),
+                .None => ([], false),
+            }
+            .Some(BuilderTurnContext {
+                packaged_context: pack_txt,
+                workspace_id: pinned_ws_id,
+                tab_id: effective_tab_id,
+                selected_paths: move sel_paths,
+                has_explicit_selected: has_sel,
+            })
+        },
+        .None => .None,
+    }
 
-    let oracle_raw = execute_oracle_turn_at(
+    let oracle_raw = execute_oracle_turn_with_builder_context(
         turn_args,
         store_path,
         settings_path,
         oracle_dir,
         .StartNew,
-        turn_context_override,
+        builder_turn_ctx,
     )?
 
     let oracle_json = try {

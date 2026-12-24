@@ -1824,12 +1824,20 @@ test "parse_claude_stream_usage, parse_codex_jsonl_usage, redact_secrets_in_text
     assert parse_claude_stream_usage(claude_raw) == (9u64, 300u64, 5000u64, 800u64)
 
     let fake_proj_tok = "${"sk-proj-"}${"testfake1234567890"}"
-    let dirty = "Authorization: Bearer super_secret_token_999 and key $fake_proj_tok failed"
+    let dirty = "Authorization: Bearer super_secret_token_999 and key $fake_proj_tok and x-api-key: private_tok_abc and api-key: custom_hdr_99 and api_key=query_tok_77 and \"api_key\":\"json_tok_88\" failed"
     let clean = redact_secrets_in_text(dirty)
     assert clean.contains("Bearer [REDACTED]")
     assert clean.contains("sk-[REDACTED]")
+    assert clean.contains("x-api-key: [REDACTED]")
+    assert clean.contains("api-key: [REDACTED]")
+    assert clean.contains("api_key=[REDACTED]")
+    assert clean.contains("\"api_key\":\"[REDACTED]\"")
     assert !clean.contains("super_secret_token_999")
     assert !clean.contains("testfake1234567890")
+    assert !clean.contains("private_tok_abc")
+    assert !clean.contains("custom_hdr_99")
+    assert !clean.contains("query_tok_77")
+    assert !clean.contains("json_tok_88")
 
     let fake_live_tok = "${"sk-live-"}${"testfake987654321"}"
     let http_err = summarize_http_error_body("openai", 401u16, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\",\"message\":\"Incorrect key $fake_live_tok\"}}")
@@ -1856,6 +1864,56 @@ test "parse_claude_stream_usage, parse_codex_jsonl_usage, redact_secrets_in_text
         std.sys.Env.Test.set("REPOPROMPT_DEBUG_LOG", "/logs/sym-debug.log")
         debug_log("unit.sym", "should_not_write=1")
         assert std.sys.Fs.read_text("/logs/victim.txt")? == "keep"
+
+        // Symlinked ancestor directory (e.g. `/sym_parent -> /real_parent`, like `/tmp -> private/tmp` on macOS)
+        // writes cleanly to `/real_parent/rpce.log`, while a symlink at `/real_parent/rpce.log -> /victim2` is rejected!
+        std.sys.Fs.make_dir_all("/real_parent")?
+        std.sys.Fs.symlink("/real_parent", "/sym_parent")?
+        std.sys.Env.Test.set("REPOPROMPT_DEBUG_LOG", "/sym_parent/rpce.log")
+        debug_log("unit.sym_parent", "ok=1")
+        let sym_parent_txt = std.sys.Fs.read_text("/real_parent/rpce.log")?
+        assert sym_parent_txt.contains("unit.sym_parent ok=1")
+
+        std.sys.Fs.write("/victim2", std.bytes.of_str("untouched"))?
+        std.sys.Fs.symlink("/victim2", "/real_parent/sym_leaf.log")?
+        std.sys.Env.Test.set("REPOPROMPT_DEBUG_LOG", "/sym_parent/sym_leaf.log")
+        debug_log("unit.sym_leaf", "blocked=1")
+        assert std.sys.Fs.read_text("/victim2")? == "untouched"
+    }
+
+    // Subprocess exit and completion failure telemetry must log ONLY structural counts/codes (ZERO raw stderr or error message text).
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Null } {
+            let td_tel = std.r#test.TempDir.with_prefix("rp-dbg-telemetry-")?
+            defer { std.r#test.TempDir.close_quiet(move td_tel) }
+            let tdir = td_tel.path()
+            let tlog = std.path.join(tdir, "telemetry.log")
+            let bad_cli = std.path.join(tdir, "bad-codex-tel.sh")
+            std.sys.write_text(bad_cli, "#!/bin/sh\necho 'OPAQUE_STDERR_CREDENTIAL_XYZ_999' >&2\nexit 2\n")?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", bad_cli.clone()],
+                cwd: tdir.clone(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
+            provide { std.sys.Env.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+                std.sys.Env.Test.set("REPOPROMPT_DEBUG_LOG", tlog)
+                std.sys.Env.Test.set("REPOPROMPT_CODEX_COMMAND", bad_cli)
+                let r_fail = try dispatch_completion(simple_completion_request("codexExec", "gpt-5.3-codex", "OPAQUE_PROMPT_ECHO_888"), tdir, "read-only")
+                assert r_fail.is_err()
+            }
+            let tel_txt = std.sys.Fs.read_text(tlog)?
+            assert tel_txt.contains("codex.exit code=2")
+            assert tel_txt.contains("stderr_bytes=")
+            assert tel_txt.contains("completion.failed")
+            assert tel_txt.contains("error_code=internal_error")
+            assert tel_txt.contains("error_chars=")
+            assert !tel_txt.contains("OPAQUE_STDERR_CREDENTIAL_XYZ_999")
+            assert !tel_txt.contains("OPAQUE_PROMPT_ECHO_888")
+        }
     }
 
     // Also verify flock-serialized append on real TempDir filesystem (`SystemFs`).

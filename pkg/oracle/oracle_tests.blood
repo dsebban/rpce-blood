@@ -2163,7 +2163,7 @@ test "agent discovery picks are parsed, confined to scanned files, in agent orde
         ScoredCandidate { full_path: "/r/package.lock", rel_path: "package.lock", score: 0, est_tokens: 0, eligible: false },
     ]
     let picks = ["package.lock", "src/c.blood", "src/a.blood", "src/b.blood", "src/missing.blood"]
-    let (paths, rels, used, unknown) = select_agent_candidates(picks, cands.view_of(), 600)
+    let (paths, rels, used, unknown) = select_agent_candidates_for_roots(picks, cands.view_of(), 600, [])
     // Ineligible files (package.lock / binary) are rejected; eligible 0-score text files (src/c.blood) are accepted!
     assert rels == ["src/c.blood", "src/a.blood"]
     assert paths == ["/r/src/c.blood", "/r/src/a.blood"]
@@ -2190,10 +2190,11 @@ test "discovery agent prompt preserves guidelines, multi-root aliases disambigua
 
     // Ambiguous unqualified pick ("src/main.blood" exists in both repo-a and repo-b) -> rejected as unknown;
     // unique unqualified pick ("src/only_b.blood") and qualified pick ("repo-b/src/main.blood") -> resolved accurately!
-    let (m_paths, m_rels, _, m_unknown) = select_agent_candidates(
+    let (m_paths, m_rels, _, m_unknown) = select_agent_candidates_for_roots(
         ["src/main.blood", "src/only_b.blood", "repo-b/src/main.blood"],
         cands.view_of(),
         5000,
+        ["repo-a", "repo-b"],
     )
     assert m_rels == ["repo-b/src/only_b.blood", "repo-b/src/main.blood"]
     assert m_paths == ["/work/repo-b/src/only_b.blood", "/work/repo-b/src/main.blood"]
@@ -2385,6 +2386,273 @@ test "monorepo subroot confinement, overlapping roots deduplication, literal pat
 
         let saved_sess = load_oracle_session_at(oracle_dir, chat_id)?
         assert saved_sess.context_id == new_tab_id
+        // Verify single-oracle `provider` field is forwarded by `context_builder`!
+        assert cb_j.get_view("provider") is .Some(pv) && pv.as_str() == .Some("ollama")
+    }
+}
+
+priv fn init_test_git_repo(dir: str, initial_file: str, initial_content: str) needs { std.sys.Fs, std.sys.Process } fails { rp_core.RpError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = rp_vcs.run_git_checked(dir, ["init", "-b", "main"], 10)?
+    let _ = rp_vcs.run_git_checked(dir, ["config", "user.email", "test@repoprompt.dev"], 10)?
+    let _ = rp_vcs.run_git_checked(dir, ["config", "user.name", "RP Test"], 10)?
+    write_text_atomic(std.path.join(dir, initial_file), initial_content)?
+    let _ = rp_vcs.run_git_checked(dir, ["add", "."], 10)?
+    let _ = rp_vcs.run_git_checked(dir, ["commit", "--no-gpg-sign", "-m", "init"], 10)?
+}
+
+test "round3: git root deduplication by git_top_level preserves non-git parent child repo and nested independent repos" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-r3-git-dedup-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let base = tmp.path()
+        let state_dir = std.path.join(base, "state")
+
+        // Case 1: Non-git parent `/work` + git child `/work/repo` in BOTH orders!
+        let work_dir = std.path.join(base, "work")
+        let child_repo = std.path.join(work_dir, "repo")
+        init_test_git_repo(child_repo, "child.txt", "v1\n")?
+        write_text_atomic(std.path.join(child_repo, "child.txt"), "CHILD_GIT_DIFF_V2\n")?
+
+        let roots_order1 = rp_context.build_workspace_roots([work_dir.clone(), child_repo.clone()])
+        let diff_order1 = rp_context.collect_review_git_diff(roots_order1.view_of(), state_dir, [], .None)
+        assert diff_order1.contains("+CHILD_GIT_DIFF_V2")
+        assert diff_order1.contains("# Repo: repo")
+
+        let roots_order2 = rp_context.build_workspace_roots([child_repo.clone(), work_dir])
+        let diff_order2 = rp_context.collect_review_git_diff(roots_order2.view_of(), state_dir, [], .None)
+        assert diff_order2.contains("+CHILD_GIT_DIFF_V2")
+
+        // Case 2: Outer git repo `/outer` + independent nested git repo `/outer/subrepo` (its own `.git`)!
+        let outer_repo = std.path.join(base, "outer")
+        init_test_git_repo(outer_repo, "outer.txt", "o1\n")?
+        let sub_repo = std.path.join(outer_repo, "subrepo")
+        init_test_git_repo(sub_repo, "sub.txt", "s1\n")?
+        write_text_atomic(std.path.join(outer_repo, "outer.txt"), "OUTER_REPO_DIFF_V2\n")?
+        write_text_atomic(std.path.join(sub_repo, "sub.txt"), "NESTED_SUBREPO_DIFF_V2\n")?
+
+        let nested_roots = rp_context.build_workspace_roots([outer_repo.clone(), sub_repo])
+        let nested_diff = rp_context.collect_review_git_diff(nested_roots.view_of(), state_dir, [], .None)
+        assert nested_diff.contains("+OUTER_REPO_DIFF_V2")
+        assert nested_diff.contains("+NESTED_SUBREPO_DIFF_V2")
+
+        // Case 3: Same git repo `/outer` + subdir `/outer/sub_plain` (same `git_top_level`) -> emitted ONCE!
+        let sub_plain = std.path.join(outer_repo, "sub_plain")
+        std.sys.Fs.make_dir_all(sub_plain)?
+        let same_top_roots = rp_context.build_workspace_roots([outer_repo, sub_plain])
+        let same_top_diff = rp_context.collect_review_git_diff(same_top_roots.view_of(), state_dir, [], .None)
+        assert std.text.count(same_top_diff, "+OUTER_REPO_DIFF_V2") == 1u64
+    }
+}
+
+test "round3: ..frontend subroot confinement, public git diff globs, and >4 KiB untracked binary skipping" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-r3-subroot-bin-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let base = tmp.path()
+        let repo_dir = std.path.join(base, "repo")
+        let dotdot_fe = std.path.join(repo_dir, "..frontend")
+        let be_dir = std.path.join(repo_dir, "backend")
+        let outside_dir = std.path.join(base, "outside")
+        let state_dir = std.path.join(base, "state")
+        std.sys.Fs.make_dir_all(dotdot_fe)?
+        std.sys.Fs.make_dir_all(be_dir)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+
+        init_test_git_repo(repo_dir, "README.md", "root\n")?
+        let fe_app = std.path.join(dotdot_fe, "app.txt")
+        let be_other = std.path.join(be_dir, "other.txt")
+        write_text_atomic(fe_app, "fe_v1\n")?
+        write_text_atomic(be_other, "be_v1\n")?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "subroots"], 10)?
+
+        write_text_atomic(fe_app, "DOTDOT_FRONTEND_MODIFIED\n")?
+        write_text_atomic(be_other, "BACKEND_OTHER_SECRET\n")?
+
+        // 1. `repo_subroot_prefix` distinguishes valid `..frontend` from actual parent traversal `..` / `../outside`!
+        assert rp_vcs.repo_subroot_prefix(repo_dir, repo_dir) == .Some("")
+        assert rp_vcs.repo_subroot_prefix(repo_dir, dotdot_fe) == .Some("..frontend")
+        assert rp_vcs.repo_subroot_prefix(repo_dir, outside_dir) == .None
+
+        // Binding `..frontend` confines both `list_git_changed_rel_paths` and `collect_review_git_diff`!
+        assert rp_vcs.list_git_changed_rel_paths(dotdot_fe, state_dir, .None) == ["app.txt"]
+        let fe_roots = rp_context.build_workspace_roots([dotdot_fe])
+        let fe_diff = rp_context.collect_review_git_diff(fe_roots.view_of(), state_dir, [], .None)
+        assert fe_diff.contains("+DOTDOT_FRONTEND_MODIFIED")
+        assert !fe_diff.contains("BACKEND_OTHER_SECRET")
+
+        // 2. Public `handle_git_tool` `op="diff"` with `paths: ["*.txt"]` and `paths: ["."]` matches untracked `.txt` files,
+        //    while review diff literal untracked filter (`report[12].txt`) still excludes `report1.txt`!
+        let untracked_note = std.path.join(repo_dir, "fresh_note.txt")
+        let untracked_other = std.path.join(repo_dir, "fresh_skip.md")
+        let bracket_sel = std.path.join(repo_dir, "report[12].txt")
+        let bracket_bystander = std.path.join(repo_dir, "report1.txt")
+        write_text_atomic(untracked_note, "UNTRACKED_GLOB_TXT\n")?
+        write_text_atomic(untracked_other, "UNTRACKED_MD\n")?
+        write_text_atomic(bracket_sel, "LITERAL_BRACKET_PICK\n")?
+        write_text_atomic(bracket_bystander, "GLOB_BYSTANDER_DO_NOT_LEAK\n")?
+
+        let repo_roots_arr: [str; 1] = [repo_dir.clone()]
+        let pub_glob_raw = rp_vcs.handle_git_tool(
+            repo_roots_arr,
+            state_dir,
+            parse_json_t("{\"op\":\"diff\",\"detail\":\"files\",\"paths\":[\"*.txt\"]}")?,
+        )?
+        assert pub_glob_raw.contains("fresh_note.txt")
+        assert !pub_glob_raw.contains("fresh_skip.md")
+
+        let pub_dot_raw = rp_vcs.handle_git_tool(
+            repo_roots_arr,
+            state_dir,
+            parse_json_t("{\"op\":\"diff\",\"detail\":\"files\",\"paths\":[\".\"]}")?,
+        )?
+        assert pub_dot_raw.contains("fresh_note.txt")
+        assert pub_dot_raw.contains("fresh_skip.md")
+
+        let repo_ws_roots = rp_context.build_workspace_roots([repo_dir.clone()])
+        let rev_lit = rp_context.collect_review_git_diff(repo_ws_roots.view_of(), state_dir, [bracket_sel], .None)
+        assert rev_lit.contains("+LITERAL_BRACKET_PICK")
+        assert !rev_lit.contains("GLOB_BYSTANDER_DO_NOT_LEAK")
+
+        // 3. Untracked binary file > 4 KiB (`10_000` bytes containing NUL bytes) is skipped by `collect_review_git_diff`!
+        let big_bin_path = std.path.join(repo_dir, "large_blob.bin")
+        let bin_buf: Vec<u8> = Vec.with_capacity(10_000)
+        for idx in 0..10_000u64 {
+            if idx % 250u64 == 0u64 {
+                bin_buf.push(0u8)
+            } else {
+                bin_buf.push('B')
+            }
+        }
+        std.sys.Fs.write(big_bin_path, bin_buf)?
+        let rev_bin = rp_context.collect_review_git_diff(repo_ws_roots.view_of(), state_dir, [big_bin_path], .None)
+        assert !rev_bin.contains("large_blob.bin")
+        assert !rev_bin.contains("Binary files")
+    }
+}
+
+test "round3: _untracked_paths spoofing blocked, strict tab_id/context_id lookup, single-root candidate safety, and collision-free root aliases" {
+    // 1. Single-root workspace: unqualified agent pick `"lib.blood"` must NOT match `"pkg/lib.blood"`!
+    let single_cands: Vec<ScoredCandidate> = [
+        ScoredCandidate { full_path: "/repo/pkg/lib.blood", rel_path: "pkg/lib.blood", score: 50, est_tokens: 100 },
+    ]
+    let (s_paths, s_rels, _, s_unknown) = select_agent_candidates_for_roots(["lib.blood"], single_cands.view_of(), 5000, [])
+    assert s_paths.is_empty()
+    assert s_rels.is_empty()
+    assert s_unknown == ["lib.blood"]
+
+    // Multi-root workspace: prefix `"pkg"` that is NOT in `root_aliases` (`["repo-a", "repo-b"]`) also does NOT match!
+    let multi_sub_cands: Vec<ScoredCandidate> = [
+        ScoredCandidate { full_path: "/work/repo-a/pkg/lib.blood", rel_path: "repo-a/pkg/lib.blood", score: 50, est_tokens: 100 },
+        ScoredCandidate { full_path: "/work/pkg/lib.blood", rel_path: "pkg/lib.blood", score: 40, est_tokens: 100 },
+    ]
+    let (_, m_sub_rels, _, m_sub_unknown) = select_agent_candidates_for_roots(
+        ["lib.blood"],
+        multi_sub_cands.view_of(),
+        5000,
+        ["repo-a", "repo-b"],
+    )
+    assert m_sub_rels.is_empty()
+    assert m_sub_unknown == ["lib.blood"]
+
+    // 2. `build_workspace_roots` produces globally distinct aliases for `["/a/repo", "/b/repo", "/c/repo#2"]`!
+    provide { std.sys.MemFs } {
+        let aliased = rp_context.build_workspace_roots(["/a/repo", "/b/repo", "/c/repo#2"])
+        assert aliased.len() == 3
+        assert aliased[0].alias == "repo"
+        assert aliased[1].alias == "repo#3"
+        assert aliased[2].alias == "repo#2"
+    }
+
+    // 3. External `ask_oracle` spoofing `_untracked_paths`, unknown `tab_id` rejection, and cross-workspace `context_id` resolution!
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-r3-oracle-strict-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let base = tmp.path()
+        let repo_a = std.path.join(base, "repo_a")
+        let repo_b = std.path.join(base, "repo_b")
+        let state_dir = std.path.join(base, "state")
+        let store_path = std.path.join(state_dir, "workspaces/store.json")
+        let settings_path = std.path.join(state_dir, "settings.json")
+        let oracle_dir = std.path.join(state_dir, "oracle")
+
+        init_test_git_repo(repo_a, "main_a.blood", "namespace a\npub fn a_fn() -> u64 { 1 }\n")?
+        init_test_git_repo(repo_b, "main_b.blood", "namespace b\npub fn b_workspace_marker() -> u64 { 2 }\n")?
+        let secret_untracked = std.path.join(repo_a, "unselected_secret.txt")
+        write_text_atomic(secret_untracked, "SPOOFED_UNTRACKED_SECRET_PAYLOAD\n")?
+
+        let canon_a = std.sys.Fs.resolve(std.path.join(repo_a, "main_a.blood"))?
+        let canon_b = std.sys.Fs.resolve(std.path.join(repo_b, "main_b.blood"))?
+        let ws_a = rp_context.create_workspace_record("WS_A", [repo_a])
+        let ws_a_id = ws_a.id.clone()
+        ws_a.tabs[0].selection.selected_paths = [canon_a]
+
+        let ws_b = rp_context.create_workspace_record("WS_B", [repo_b])
+        let ws_b_id = ws_b.id.clone()
+        let ws_b_tab_id = ws_b.active_tab_id.clone()
+        ws_b.tabs[0].selection.selected_paths = [canon_b]
+
+        let store = rp_context.WorkspaceStore {
+            version: rp_context.WORKSPACE_STORE_VERSION,
+            workspaces: [ws_a, ws_b],
+            active_workspace_id: .Some(ws_a_id),
+            custom_presets: [],
+        }
+        rp_context.save_workspace_store_at(store_path, store)?
+
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        // 3a. External caller passing `"_untracked_paths": ["unselected_secret.txt"]` does NOT include `unselected_secret.txt`!
+        let spoof_args = std.json.object()
+        spoof_args.push("mode", std.json.Value.Str { value: "review" })
+        spoof_args.push("message", std.json.Value.Str { value: "Review repo_a" })
+        spoof_args.push("_untracked_paths", parse_json_t("[\"unselected_secret.txt\"]")?)
+        let _ = handle_ask_oracle_at(spoof_args.finish(), store_path, settings_path, oracle_dir)?
+        let reqs1 = http.ClientStubCtrl.requests()
+        assert reqs1.len() == 1
+        let spoof_body = request_body_str(reqs1[0])?
+        assert !spoof_body.contains("SPOOFED_UNTRACKED_SECRET_PAYLOAD")
+
+        // 3b. External caller passing `"tab_id": "nonexistent-tab"` fails with `not_found` instead of using active tab!
+        let bad_tab_res = try handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"chat\",\"message\":\"Check\",\"tab_id\":\"nonexistent-tab\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )
+        match bad_tab_res {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.code == "not_found",
+        }
+
+        // 3c. External caller passing `"context_id": ws_b_id` (non-active workspace ID) resolves `ws_b` and its active tab!
+        let wsb_raw = handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"chat\",\"message\":\"Inspect WS_B\",\"context_id\":\"${ws_b_id}\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let wsb_j = parse_json_t(wsb_raw)?
+        let wsb_cid = match wsb_j.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let wsb_sess = load_oracle_session_at(oracle_dir, wsb_cid)?
+        assert wsb_sess.workspace_id == ws_b_id
+        assert wsb_sess.context_id == ws_b_tab_id
+        let reqs2 = http.ClientStubCtrl.requests()
+        assert reqs2.len() == 2
+        assert request_body_str(reqs2[1])?.contains("b_workspace_marker")
     }
 }
 

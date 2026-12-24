@@ -976,22 +976,47 @@ priv fn write_private_file_atomic(path: str, bytes: [u8]) -> bool needs { std.sy
     }
 }
 
+@derive(std.Eq, Copy)
+priv enum SeedFileOutcome {
+    Skipped
+    Copied
+    Failed
+}
+
 /// Copy a regular non-symlink file from `src` to `dst` if `src` is a regular file and `dst` does not exist.
-priv fn seed_regular_file_if_missing(src: str, dst: str) -> bool needs { std.sys.Fs } {
-    let dst_exists = (try std.sys.Fs.exists(dst)).ok() ?? false
-    if dst_exists { return false }
-    let st_opt = (try std.sys.Fs.lstat(src)).ok()
-    let .Some(st) = st_opt else { return false }
-    if st.kind != std.sys.FileKind.File { return false }
-    let raw_opt = (try std.sys.Fs.read_regular_bounded_nofollow(src, 4_194_304)).ok()
-    let .Some(raw) = raw_opt else { return false }
-    write_private_file_atomic(dst, raw.view_of())
+/// Distinguishes `.Skipped` (missing/symlink/already-present) from `.Failed` (transient I/O error).
+priv fn seed_regular_file_if_missing(src: str, dst: str) -> SeedFileOutcome needs { std.sys.Fs } {
+    let dst_exists = try {
+        std.sys.Fs.exists(dst)?
+    } catch {
+        std.sys.IoError { .. } => return .Failed
+    }
+    if dst_exists { return .Skipped }
+    let st = try {
+        std.sys.Fs.lstat(src)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return if kind == std.sys.IoKind.NotFound { .Skipped } else { .Failed }
+        }
+    }
+    if st.kind != std.sys.FileKind.File { return .Skipped }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(src, 4_194_304)?
+    } catch {
+        std.sys.IoError { .. } => return .Failed
+    }
+    if write_private_file_atomic(dst, raw.view_of()) {
+        .Copied
+    } else {
+        .Failed
+    }
 }
 
 priv fn is_ignored_debug_dir_entry(name: str) -> bool {
     name == "bin"
         || name == "rpce-debug.log"
         || name == ".DS_Store"
+        || name == ".debugSeed.in_progress"
         || name.starts_with(".rpce-blood-debug")
 }
 
@@ -1028,7 +1053,7 @@ priv fn debug_seed_destination_safe(debug_dir: str, release_dir: str) -> bool ne
     !dirs_share_resolved_identity(debug_dir, release_dir)
 }
 
-priv fn write_debug_seed_marker(marker_path: str, source_dir: str, clean_slate: bool) needs { std.sys.Fs, std.sys.Clock } {
+priv fn write_debug_seed_marker(marker_path: str, source_dir: str, clean_slate: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let out = std.bytes.Bytes.with_capacity(192)
     out.push_byte('{')
     json_push_u64_field(mut out, "version", 1, true)
@@ -1036,13 +1061,33 @@ priv fn write_debug_seed_marker(marker_path: str, source_dir: str, clean_slate: 
     json_push_str_field(mut out, "source_dir", source_dir, false)
     json_push_bool_field(mut out, "clean_slate", clean_slate, false)
     out.push_str("}\n")
-    let _ = write_private_file_atomic(marker_path, out.view_of())
+    write_private_file_atomic(marker_path, out.view_of())
+}
+
+priv fn seed_release_files_into_debug(release_dir: str, debug_dir: str) -> bool needs { std.sys.Fs } {
+    let r1 = seed_regular_file_if_missing(
+        std.path.join(release_dir, "providers.json"),
+        std.path.join(debug_dir, "providers.json"),
+    )
+    let r2 = seed_regular_file_if_missing(
+        std.path.join(release_dir, "credentials.json"),
+        std.path.join(debug_dir, "credentials.json"),
+    )
+    let r3 = if is_non_symlink_dir_or_missing(std.path.join(release_dir, "settings")) {
+        seed_regular_file_if_missing(
+            std.path.join(release_dir, "settings/direct-settings.json"),
+            std.path.join(debug_dir, "settings/direct-settings.json"),
+        )
+    } else {
+        SeedFileOutcome.Skipped
+    }
+    r1 != .Failed && r2 != .Failed && r3 != .Failed
 }
 
 /// Seed `<debug_dir>` once from `<release_dir>` (`providers.json`, `credentials.json`,
 /// `settings/direct-settings.json` — never workspaces or symlinks) under an advisory lock on
-/// `<parent>/.repoprompt-ce-debug-seed.lock`. Skips seeding when `debugSeed.json` or existing
-/// debug app state is already present, or when `REPOPROMPT_DEBUG_CLEAN_SLATE=1` is set.
+/// `<parent>/.repoprompt-ce-debug-seed.lock`. Uses `.debugSeed.in_progress` so interrupted or
+/// partially failed copies resume cleanly on the next run before writing `debugSeed.json`.
 pub fn bootstrap_debug_state_from_release(
     debug_dir: str,
     release_dir: str,
@@ -1069,35 +1114,35 @@ pub fn bootstrap_debug_state_from_release(
     if ((try std.sys.Fs.exists(marker_path)).ok() ?? false) {
         return
     }
-    if debug_dir_has_app_state(debug_dir) {
-        write_debug_seed_marker(marker_path, "", false)
+    let in_progress_path = std.path.join(debug_dir, ".debugSeed.in_progress")
+    let resuming = (try std.sys.Fs.exists(in_progress_path)).ok() ?? false
+    if !resuming && debug_dir_has_app_state(debug_dir) {
+        let _ = write_debug_seed_marker(marker_path, "", false)
         return
     }
-    let clean_slate = env_flag_truthy("REPOPROMPT_DEBUG_CLEAN_SLATE")
-    if clean_slate {
-        write_debug_seed_marker(marker_path, "", true)
+    if env_flag_truthy("REPOPROMPT_DEBUG_CLEAN_SLATE") {
+        if write_debug_seed_marker(marker_path, "", true) && resuming {
+            remove_file_quiet(in_progress_path)
+        }
         return
     }
     let rel_is_dir = match (try std.sys.Fs.lstat(release_dir)).ok() {
         .Some(st) => st.kind == std.sys.FileKind.Dir,
         .None => false,
     }
-    if rel_is_dir {
-        let _ = seed_regular_file_if_missing(
-            std.path.join(release_dir, "providers.json"),
-            std.path.join(debug_dir, "providers.json"),
-        )
-        let _ = seed_regular_file_if_missing(
-            std.path.join(release_dir, "credentials.json"),
-            std.path.join(debug_dir, "credentials.json"),
-        )
-        let _ = seed_regular_file_if_missing(
-            std.path.join(release_dir, "settings/direct-settings.json"),
-            std.path.join(debug_dir, "settings/direct-settings.json"),
-        )
-        write_debug_seed_marker(marker_path, release_dir, false)
-    } else {
-        write_debug_seed_marker(marker_path, "", false)
+    if !rel_is_dir {
+        if write_debug_seed_marker(marker_path, "", false) && resuming {
+            remove_file_quiet(in_progress_path)
+        }
+        return
+    }
+    if !resuming && !write_private_file_atomic(in_progress_path, std.bytes.of_str("1\n")) {
+        return
+    }
+    if seed_release_files_into_debug(release_dir, debug_dir) {
+        if write_debug_seed_marker(marker_path, release_dir, false) {
+            remove_file_quiet(in_progress_path)
+        }
     }
 }
 

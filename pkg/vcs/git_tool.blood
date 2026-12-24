@@ -441,30 +441,9 @@ priv fn normalize_rename_path(raw: str) -> str {
     combined.replace("//", "/")
 }
 
-/// Collect untracked files when diffing uncommitted/unstaged changes (restricted by literal `paths` if given).
-/// Uses `--literal-pathspecs` and NUL-delimited output so brackets, globs, quotes, tabs, and newlines stay literal.
-priv fn collect_untracked_files(
-    repo_dir: str,
-    paths: [str],
-) -> Vec<str> needs { std.sys.Process } {
-    let args: Vec<str> = ["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z"]
-    let exact_filter: Set<str> = Set.new()
-    let prefix_filters: Vec<str> = []
-    let has_filter = paths.len() > 0
-    if has_filter {
-        args.push("--")
-        for i in 0..paths.len() {
-            let raw_p = paths[i].clone()
-            let trimmed_p = strip_trailing_path_slashes(raw_p)
-            args.push(raw_p)
-            if !trimmed_p.is_empty() {
-                exact_filter.insert(trimmed_p.clone())
-                prefix_filters.push("${trimmed_p}/")
-            }
-        }
-    }
+priv fn run_ls_files_untracked_raw(repo_dir: str, args: [str]) -> Vec<str> needs { std.sys.Process } {
     let out = try {
-        run_git(repo_dir, args.view_of(), 10)?
+        run_git(repo_dir, args, 10)?
     } catch {
         rp_core.RpError { .. } => return []
     }
@@ -473,7 +452,104 @@ priv fn collect_untracked_files(
     let res: Vec<str> = Vec.with_capacity(records.len())
     for i in 0..records.len() {
         let rec = records[i]
-        if !rec.is_empty() && (!has_filter || matches_literal_file_or_dir(rec, exact_filter, prefix_filters.view_of())) {
+        if !rec.is_empty() {
+            res.push(rec.clone())
+        }
+    }
+    res
+}
+
+/// Collect untracked files when diffing uncommitted/unstaged changes via standard Git pathspecs.
+/// Used by public `git` tool (`handle_git_diff` / `changed_rel_paths_for_spec`) so `paths: ["."]` and globs like `*.txt` work identically across tracked and untracked files.
+priv fn collect_untracked_files(
+    repo_dir: str,
+    paths: [str],
+) -> Vec<str> needs { std.sys.Process } {
+    let args: Vec<str> = ["ls-files", "--others", "--exclude-standard", "-z"]
+    if paths.len() > 0 {
+        args.push("--")
+        for i in 0..paths.len() {
+            args.push(paths[i].clone())
+        }
+    }
+    run_ls_files_untracked_raw(repo_dir, args.view_of())
+}
+
+priv fn normalize_literal_rel_path(p: str) -> str {
+    let cur = strip_trailing_path_slashes(p.trim())
+    while cur.starts_with("./") {
+        let rest: view str = cur[2..]
+        cur = rest.to_owned()
+    }
+    cur
+}
+
+priv fn is_existing_dir_under(repo_dir: str, rel_p: str) -> bool needs { std.sys.Fs } {
+    let full = std.path.join(repo_dir, rel_p)
+    match (try std.sys.Fs.stat(full)).ok() {
+        .Some(st) => st.kind == std.sys.FileKind.Dir,
+        .None => false,
+    }
+}
+
+priv fn matches_literal_file_or_dir(rec: str, match_all: bool, exact_filter: Set<str>, dir_prefixes: [str]) -> bool {
+    if match_all || exact_filter.contains(rec) {
+        return true
+    }
+    for i in 0..dir_prefixes.len() {
+        if rec.starts_with(dir_prefixes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Collect untracked files matching literal `repo_dir`-relative paths (`--literal-pathspecs`).
+/// Brackets/globs/quotes stay literal, and prefix matching is allowed ONLY when the entry on disk is a directory.
+priv fn collect_untracked_files_literal(
+    repo_dir: str,
+    literal_rel_paths: [str],
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
+    if literal_rel_paths.len() == 0 {
+        return []
+    }
+    let args: Vec<str> = ["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z"]
+    let exact_filter: Set<str> = Set.new()
+    let dir_prefixes: Vec<str> = []
+    let match_all = false
+    let path_args: Vec<str> = []
+
+    for i in 0..literal_rel_paths.len() {
+        let clean = normalize_literal_rel_path(literal_rel_paths[i])
+        if clean.is_empty() {
+            continue
+        }
+        if clean == "." {
+            match_all = true
+            continue
+        }
+        exact_filter.insert(clean.clone())
+        if is_existing_dir_under(repo_dir, clean) {
+            dir_prefixes.push("${clean}/")
+        }
+        path_args.push(move clean)
+    }
+
+    if !match_all {
+        if path_args.is_empty() {
+            return []
+        }
+        args.push("--")
+        for i in 0..path_args.len() {
+            args.push(path_args[i].clone())
+        }
+    }
+
+    let raw_records = run_ls_files_untracked_raw(repo_dir, args.view_of())
+    let res: Vec<str> = Vec.with_capacity(raw_records.len())
+    for i in 0..raw_records.len() {
+        let rec = raw_records[i]
+        if matches_literal_file_or_dir(rec, match_all, exact_filter, dir_prefixes.view_of()) {
             res.push(rec.clone())
         }
     }
@@ -487,18 +563,6 @@ priv fn strip_trailing_path_slashes(p: str) -> str {
     }
     let v: view str = p[0..end]
     v.to_owned()
-}
-
-priv fn matches_literal_file_or_dir(rec: str, exact_filter: Set<str>, prefix_filters: [str]) -> bool {
-    if exact_filter.contains(rec) {
-        return true
-    }
-    for i in 0..prefix_filters.len() {
-        if rec.starts_with(prefix_filters[i]) {
-            return true
-        }
-    }
-    false
 }
 
 /// Truncate patch text to at most `max_lines` lines, returning `(text, truncated, total_lines)`.
@@ -668,16 +732,25 @@ pub fn write_diff_artifacts(
     }
 }
 
-/// Compute the repo-relative directory prefix when `workspace_root` is a subdirectory of `git_root`
-/// (e.g. `"frontend"`), or `""` when `workspace_root` equals `git_root` (or lies outside it).
-pub fn repo_subroot_prefix(git_root: str, workspace_root: str) -> str needs { std.sys.Fs } {
+priv fn is_parent_traversal_rel(rel: str) -> bool {
+    rel == ".." || rel.starts_with("../") || rel.starts_with("..\\")
+}
+
+/// Compute the repo-relative directory prefix when `workspace_root` is inside `git_root`:
+/// - `.Some("")` when `workspace_root` equals `git_root`,
+/// - `.Some(rel)` when `workspace_root` is a child directory of `git_root` (including valid names like `"..frontend"`),
+/// - `.None` when `workspace_root` lies outside `git_root` (fail closed).
+pub fn repo_subroot_prefix(git_root: str, workspace_root: str) -> Option<str> needs { std.sys.Fs } {
     let norm_git = (try std.sys.Fs.resolve(git_root)).ok() ?? std.path.normalize(git_root)
     let norm_ws = (try std.sys.Fs.resolve(workspace_root)).ok() ?? std.path.normalize(workspace_root)
     let rel = std.path.relative(norm_git, norm_ws)
-    if rel.is_empty() || rel == "." || rel.starts_with("..") {
-        return ""
+    if rel.is_empty() || rel == "." {
+        return .Some("")
     }
-    rel
+    if is_parent_traversal_rel(rel) {
+        return .None
+    }
+    .Some(rel)
 }
 
 /// Filter and strip `sub_prefix` from repo-top-level-relative paths so returned paths are strictly
@@ -718,11 +791,11 @@ priv fn normalize_workspace_filter_paths(
             (try std.sys.Fs.resolve(joined)).ok() ?? std.path.normalize(joined)
         }
         let rel_ws = std.path.relative(norm_ws, abs_cand)
-        if rel_ws.starts_with("..") || rel_ws.is_empty() {
+        if is_parent_traversal_rel(rel_ws) || rel_ws.is_empty() {
             continue
         }
         let rel_git = std.path.relative(norm_git, abs_cand)
-        if !rel_git.starts_with("..") && !rel_git.is_empty() && rel_git != "." {
+        if !is_parent_traversal_rel(rel_git) && !rel_git.is_empty() && rel_git != "." {
             if !rel_paths.contains(rel_git) {
                 rel_paths.push(move rel_git)
             }
@@ -760,10 +833,29 @@ pub fn cap_review_diff_bytes(diff: str, max_bytes: u64) -> str {
 
 priv fn is_untracked_binary_file(root: str, rel_up: str) -> bool needs { std.sys.Fs } {
     let full = std.path.join(root, rel_up)
-    let raw_opt = (try std.sys.Fs.read_regular_bounded_nofollow(full, 4096)).ok()
-    let .Some(raw) = raw_opt else { return false }
-    let slice = raw.view_of()
-    let limit = if slice.len() < 4096 { slice.len() } else { 4096 }
+    let fd_res = try {
+        std.sys.Fs.open(full, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let fd = move fd_res
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let .Ok(st) = (try std.sys.Fs.stat_fd(fd)) else { return false }
+    if st.kind != std.sys.FileKind.File {
+        return false
+    }
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let ok_read = try {
+        let _ = std.sys.Fs.read_at(fd, 0u64, 8192u64, mut buf)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok_read {
+        return false
+    }
+    let slice = buf.view_of()
+    let limit = if slice.len() < 8192 { slice.len() } else { 8192 }
     std.bytes.find_byte(slice, 0u64, limit, 0u8) < limit
 }
 
@@ -854,8 +946,12 @@ priv fn render_review_diff_for_spec(
     }
 
     let untracked: Vec<str> = match untracked_paths {
-        .Some(upaths) => if upaths.is_empty() { [] } else { collect_untracked_files(root, upaths) },
-        .None => collect_untracked_files(root, tracked_paths),
+        .Some(upaths) => collect_untracked_files_literal(root, upaths),
+        .None => if tracked_paths.is_empty() {
+            collect_untracked_files(root, [])
+        } else {
+            collect_untracked_files_literal(root, tracked_paths)
+        },
     }
     let combined = append_untracked_diffs(root, patch, untracked.view_of(), byte_cap > 0, byte_cap)?
     cap_review_diff_bytes(combined, byte_cap)
@@ -889,7 +985,9 @@ priv fn resolve_review_diff_with_fallback(
     byte_cap: u64,
 ) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
     let root = git_top_level(repo_dir)?
-    let sub_prefix = repo_subroot_prefix(root, repo_dir)
+    let .Some(sub_prefix) = repo_subroot_prefix(root, repo_dir) else {
+        return ""
+    }
     let tracked_rel: Vec<str> = if tracked_filter.len() > 0 {
         normalize_workspace_filter_paths(root, repo_dir, tracked_filter)
     } else if !sub_prefix.is_empty() {
@@ -996,7 +1094,9 @@ pub fn list_git_changed_rel_paths(
         .Ok(r) => r
         .Err(_) => return []
     }
-    let sub_prefix = repo_subroot_prefix(root, repo_dir)
+    let .Some(sub_prefix) = repo_subroot_prefix(root, repo_dir) else {
+        return []
+    }
 
     if compare_override is .Some(cmp_raw) && !cmp_raw.trim().is_empty() {
         if (try resolve_compare_spec(root, cmp_raw)).ok() is .Some(spec) {
