@@ -50,12 +50,13 @@ RUN apt-get update \
     && chown -R rpce:rpce /workspace /state
 
 COPY --from=builder /out/rpce-blood /usr/local/bin/rpce-blood
+COPY LICENSE NOTICE /usr/share/doc/rpce-blood/
 
 LABEL org.opencontainers.image.title="rpce-blood" \
       org.opencontainers.image.description="Pure Blood RepoPrompt CE backend, dual-era MCP stdio server, and CLI" \
       org.opencontainers.image.source="https://github.com/dsebban/rpce-blood" \
       org.opencontainers.image.url="https://github.com/dsebban/rpce-blood" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="Apache-2.0"
 
 USER rpce:rpce
 WORKDIR /workspace
