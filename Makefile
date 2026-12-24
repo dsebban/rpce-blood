@@ -7,7 +7,7 @@ BANDAGE_BASE ?= origin/main
 DOCKER ?= docker
 DOCKER_IMAGE ?= rpce-blood:local
 
-.PHONY: help check test lint bandage bandage-audit build bench smoke verify install install-cli install-skills uninstall install-bandage docker-build docker-smoke clean
+.PHONY: help check test lint bandage bandage-audit build bench smoke parity tear verify install install-cli install-skills uninstall install-bandage docker-build docker-smoke clean
 
 help:
 	@printf '%s\n' \
@@ -20,7 +20,9 @@ help:
 		'  make build            Build optimized release binary ($(BIN))' \
 		'  make bench            Run Blood benchmark harness' \
 		'  make smoke            Run end-to-end CLI and dual-era MCP stdio smoke tests' \
-		'  make verify           Run check + lint + test + bandage + build + smoke' \
+		'  make parity           Run 32-tool differential parity validator against rpce-cli (or standalone)' \
+		'  make tear             Run @anomaly/tear black-box model & concurrency suites' \
+		'  make verify           Run check + lint + test + bandage + build + smoke + parity' \
 		'  make install          Build and install rpce-blood to $(BINDIR)/rpce-blood' \
 		'  make install-cli      Install rpce-blood + drop-in symlink $(BINDIR)/rpce-cli -> rpce-blood' \
 		'  make install-skills   Install global RepoPrompt MCP skills into ~/.agents/skills' \
@@ -68,7 +70,13 @@ bench:
 smoke:
 	./tools/ci/smoke.sh $(BIN)
 
-verify: check lint test bandage build smoke
+parity:
+	python3 ./tools/bench/verify_parity.py --blood-bin $(BIN)
+
+tear:
+	cd tools/tear && bun run test:all
+
+verify: check lint test bandage build smoke parity
 
 install: build
 	install -d "$(BINDIR)"

@@ -263,15 +263,6 @@ pub fn session_to_index_entry(session: OracleSession) -> OracleSessionIndexEntry
     }
 }
 
-/// Stale lock threshold: 30 seconds in nanoseconds.
-priv const STALE_LOCK_NS: i64 = 30_000_000_000
-
-/// Maximum retry attempts when acquiring an atomic lockfile (~5 seconds total at 25ms backoff).
-priv const LOCK_MAX_ATTEMPTS: u64 = 200
-
-/// Retry sleep interval between lock acquisition attempts (25ms in nanoseconds).
-priv const LOCK_RETRY_NS: i64 = 25_000_000
-
 /// Compute integer prompt-cache hit percentage (`cache_read_tokens * 100 / total_input`).
 /// Handles both OpenAI-style (where `input_tokens` already includes cached tokens) and
 /// Anthropic-style (where `input_tokens` is uncached and total input is `input_tokens + cache_read_tokens + cache_creation_tokens`).
@@ -297,80 +288,14 @@ pub fn compute_cache_hit_pct(
     if pct > 100 { 100 } else { pct }
 }
 
-/// Acquire an atomic cross-process lockfile at `lock_path` using `OpenHow.CreateNew`
-/// with bounded retry and 30-second stale lock cleanup.
-pub fn acquire_file_lock(lock_path: str) needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
-    let parent_opt: Option<str> = try {
-        .Some(std.path.parent(lock_path)?)
-    } catch {
-        NotFound { .. } => .None
-    }
-    if parent_opt is .Some(parent) && !parent.is_empty() {
-        try {
-            std.sys.Fs.make_dir_all(parent)?
-        } catch {
-            err => {
-                fail rp_core.RpError.io("failed to create lock directory '$parent': ${err.kind}")
-            }
-        }
-    }
-
-    for attempt in 0..LOCK_MAX_ATTEMPTS {
-        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(lock_path, std.sys.OpenHow.CreateNew)
-        match opened {
-            .Ok { value } => {
-                let fd = move value
-                let stamp = rp_core.now_rfc3339()
-                let stamp_bytes: [u8] = stamp
-                let wrote = try {
-                    std.sys.Fs.write_all(fd, stamp_bytes)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false
-                }
-                std.sys.Fs.close_quiet(move fd)
-                let _ = wrote
-                return
-            },
-            .Err { error } => {
-                if error.kind != std.sys.IoKind.Exists {
-                    fail rp_core.RpError.io("failed to acquire lock '$lock_path': ${error.kind}")
-                }
-                // Check for stale lock (>30s old) using wall-clock timestamp.
-                let now_ns = std.sys.Clock.wall().ns
-                let st_res = try std.sys.Fs.stat(lock_path)
-                if st_res is .Ok { value } {
-                    let mod_ns = value.modified.ns
-                    if mod_ns > 0 && now_ns > mod_ns && (now_ns - mod_ns) >= STALE_LOCK_NS {
-                        let removed = try {
-                            std.sys.Fs.remove(lock_path)?
-                            true
-                        } catch {
-                            std.sys.IoError { .. } => false
-                        }
-                        if removed {
-                            continue
-                        }
-                    }
-                }
-                if attempt + 1 < LOCK_MAX_ATTEMPTS {
-                    std.sys.Clock.sleep(std.time.Duration { ns: LOCK_RETRY_NS })
-                }
-            },
-        }
-    }
-    fail rp_core.RpError.io("timed out waiting for lock '$lock_path'")
+/// Acquire an OS-level exclusive advisory lock (`flock`) on `lock_path` via `rp_core.acquire_exclusive_lock`.
+pub fn acquire_file_lock(lock_path: str) -> rp_core.HeldFileLock needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    rp_core.acquire_exclusive_lock(lock_path)?
 }
 
-/// Release a previously acquired lockfile, ignoring `NotFound`.
-pub fn release_file_lock(lock_path: str) needs { std.sys.Fs } {
-    let removed = try {
-        std.sys.Fs.remove(lock_path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    let _ = removed
+/// Release a previously acquired advisory lock.
+pub fn release_file_lock(move lock: rp_core.HeldFileLock) needs { std.sys.Fs } {
+    rp_core.release_exclusive_lock(move lock)
 }
 
 /// Path to the oracle session index lockfile: `<oracle_dir>/.index.lock`.
@@ -379,16 +304,15 @@ pub fn oracle_index_lock_path_at(oracle_dir: str) -> str {
 }
 
 /// Atomically save an `OracleSession` to `<oracle_dir>/sessions/<id>.json` and update `<oracle_dir>/index.json`
-/// under an atomic cross-process lockfile (`<oracle_dir>/.index.lock`).
+/// under an OS-level exclusive advisory lock (`<oracle_dir>/.index.lock`).
 pub fn save_oracle_session_at(oracle_dir: str, session: OracleSession) needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
     let valid_id = validate_chat_id(session.id)?
     let path = oracle_session_path_at(oracle_dir, valid_id)
     let encoded = std.json.encode_pretty<OracleSession>(session)
     write_text_atomic(path, encoded)?
 
-    let lock_path = oracle_index_lock_path_at(oracle_dir)
-    acquire_file_lock(lock_path)?
-    defer { release_file_lock(lock_path) }
+    let lock = acquire_file_lock(oracle_index_lock_path_at(oracle_dir))?
+    defer { release_file_lock(move lock) }
 
     let index = load_oracle_index_at(oracle_dir)?
     let entry = session_to_index_entry(session)
@@ -415,9 +339,8 @@ pub fn save_oracle_group_result_at(
     oracle_dir: str,
     group: OracleGroupResult,
 ) needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
-    let lock_path = oracle_index_lock_path_at(oracle_dir)
-    acquire_file_lock(lock_path)?
-    defer { release_file_lock(lock_path) }
+    let lock = acquire_file_lock(oracle_index_lock_path_at(oracle_dir))?
+    defer { release_file_lock(move lock) }
 
     let index = load_oracle_index_at(oracle_dir)?
     let updated: Vec<OracleGroupResult> = Vec.with_capacity(index.groups.len() + 1)

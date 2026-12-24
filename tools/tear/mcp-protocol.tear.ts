@@ -27,10 +27,12 @@ interface McpReply {
   jsonrpc: string | null;
   hasResult: boolean;
   hasError: boolean;
+  isToolError: boolean;
   errorCode: number | null;
   toolCount: number | null;
   protocolVersion: string | null;
   supports2026: boolean;
+  hasModernEnvelope: boolean;
 }
 
 interface McpSnap {
@@ -334,10 +336,12 @@ const mcpHost = host<McpHostApp, McpAction, McpReply, McpSnap>({
         jsonrpc: null,
         hasResult: false,
         hasError: false,
+        isToolError: false,
         errorCode: null,
         toolCount: null,
         protocolVersion: null,
         supports2026: false,
+        hasModernEnvelope: false,
       };
     }
 
@@ -361,6 +365,17 @@ const mcpHost = host<McpHostApp, McpAction, McpReply, McpSnap>({
     const supportedVersions = Array.isArray(resultObj?.supportedProtocolVersions)
       ? resultObj.supportedProtocolVersions
       : [];
+    const metaObj =
+      resultObj?._meta && typeof resultObj._meta === "object"
+        ? (resultObj._meta as Record<string, unknown>)
+        : null;
+    const serverInfoObj =
+      metaObj?.["io.modelcontextprotocol/serverInfo"] &&
+      typeof metaObj["io.modelcontextprotocol/serverInfo"] === "object"
+        ? (metaObj["io.modelcontextprotocol/serverInfo"] as Record<string, unknown>)
+        : null;
+    const hasModernEnvelope =
+      resultObj?.resultType === "complete" && typeof serverInfoObj?.name === "string";
 
     return {
       op: action.op,
@@ -369,11 +384,13 @@ const mcpHost = host<McpHostApp, McpAction, McpReply, McpSnap>({
       jsonrpc: typeof parsed.jsonrpc === "string" ? parsed.jsonrpc : null,
       hasResult: resultObj !== null,
       hasError: errorObj !== null,
+      isToolError: resultObj?.isError === true,
       errorCode,
       toolCount: toolsArr ? toolsArr.length : null,
       protocolVersion:
         typeof resultObj?.protocolVersion === "string" ? resultObj.protocolVersion : null,
       supports2026: supportedVersions.includes("2026-07-28"),
+      hasModernEnvelope,
     };
   },
 
@@ -448,23 +465,23 @@ export default test<McpAction, McpState, { mcp: typeof mcpHost }>({
 
     switch (r.op) {
       case "discover_2026":
-        if (!r.hasResult || !r.supports2026) {
+        if (!r.hasResult || !r.supports2026 || !r.hasModernEnvelope) {
           w.state.protocolViolations.push(
-            `step ${sent.step} discover_2026: missing 2026-07-28 in supportedProtocolVersions`,
+            `step ${sent.step} discover_2026: missing 2026-07-28 or modern envelope`,
           );
         }
         break;
       case "init_2025":
-        if (!r.hasResult || r.protocolVersion !== "2025-11-25") {
+        if (!r.hasResult || r.protocolVersion !== "2025-11-25" || r.hasModernEnvelope) {
           w.state.protocolViolations.push(
-            `step ${sent.step} init_2025: expected protocolVersion=2025-11-25 got ${String(r.protocolVersion)}`,
+            `step ${sent.step} init_2025: expected legacy protocolVersion=2025-11-25 without modern envelope, got ${String(r.protocolVersion)}`,
           );
         }
         break;
       case "tools_list":
-        if (!r.hasResult || r.toolCount !== 32) {
+        if (!r.hasResult || r.toolCount !== 32 || !r.hasModernEnvelope) {
           w.state.toolCountViolations.push(
-            `step ${sent.step} tools_list: expected 32 canonical tools, got ${String(r.toolCount)}`,
+            `step ${sent.step} tools_list: expected 32 canonical tools with modern envelope, got count=${String(r.toolCount)} modern=${r.hasModernEnvelope}`,
           );
         }
         break;
@@ -472,9 +489,9 @@ export default test<McpAction, McpState, { mcp: typeof mcpHost }>({
       case "search":
       case "read_file":
       case "code_structure":
-        if (!r.hasResult || r.hasError) {
+        if (!r.hasResult || r.hasError || r.isToolError || r.hasModernEnvelope) {
           w.state.protocolViolations.push(
-            `step ${sent.step} ${r.op}: expected ok tool result, got errorCode=${String(r.errorCode)}`,
+            `step ${sent.step} ${r.op}: expected non-error legacy tool result (isError=false), got errorCode=${String(r.errorCode)} isToolError=${r.isToolError}`,
           );
         }
         break;

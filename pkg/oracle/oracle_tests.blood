@@ -1351,9 +1351,15 @@ test "context_builder new_tab=true isolates tabs and atomic lockfiles preserve c
         assert after_store.workspaces[0].tabs[1].id == tab1_id
         assert after_store.workspaces[0].tabs[2].id == tab2_id
 
-        // Verify lockfiles were cleaned up after release.
-        assert !std.sys.Fs.exists("${store_path}.lock")?
-        assert !std.sys.Fs.exists(oracle_index_lock_path_at(oracle_dir))?
+        // Verify advisory locks were released cleanly (re-acquirable without blocking).
+        {
+            let check_s = rp_context.acquire_store_lock(store_path)?
+            defer rp_context.release_store_lock(move check_s)
+        }
+        {
+            let check_o = acquire_file_lock(oracle_index_lock_path_at(oracle_dir))?
+            defer release_file_lock(move check_o)
+        }
 
         // Verify concurrent `save_oracle_session_at` across 6 parallel tasks never drops any session from index.json.
         let sessions_to_save: Vec<OracleSession> = []
@@ -1384,30 +1390,46 @@ test "context_builder new_tab=true isolates tabs and atomic lockfiles preserve c
         }
         let listed = list_oracle_sessions_at(oracle_dir, .Some("ws-par"), .None, .None)?
         assert listed.len() == 6
-        assert !std.sys.Fs.exists(oracle_index_lock_path_at(oracle_dir))?
     }
 }
 
-test "acquire_file_lock cleans up stale lockfiles older than 30 seconds" {
+test "acquire_file_lock uses OS advisory flock: never stolen after 60s while held, and released on close" {
     provide { std.sys.Host } {
-        let td = std.r#test.TempDir.with_prefix("rp-oracle-stale-lock-")?
+        let td = std.r#test.TempDir.with_prefix("rp-oracle-flock-")?
         let dir = td.path()
         let lock_path = std.path.join(dir, ".index.lock")
         let run_err: Option<str> = try {
-            // Create a lockfile and backdate its mtime by 60 seconds (> 30s stale threshold).
-            std.sys.write_text(lock_path, "stale-holder")?
-            let now_ns = std.sys.Clock.wall().ns
-            let old_ts = std.time.Timestamp { ns: now_ns - 60_000_000_000 }
-            std.sys.Fs.set_times(lock_path, std.sys.FileTime.At { value: old_ts }, std.sys.FileTime.At { value: old_ts })?
+            // 1. Pre-existing leftover lockfile on disk (e.g. after a crashed holder closed its fd)
+            //    does NOT block acquisition for 25-30s — OS `flock` acquires instantaneously!
+            std.sys.write_text(lock_path, "crashed-holder")?
+            let blocked = {
+                let lock1 = acquire_file_lock(lock_path)?
+                defer release_file_lock(move lock1)
 
-            // acquire_file_lock must detect the stale lock, remove it, and acquire cleanly.
-            acquire_file_lock(lock_path)?
-            assert std.sys.Fs.exists(lock_path)?
-            release_file_lock(lock_path)
-            assert !std.sys.Fs.exists(lock_path)?
+                // 2. Backdating mtime by 60s while `lock1` is STILL HELD must NEVER allow another caller to steal it!
+                let now_ns = std.sys.Clock.wall().ns
+                let old_ts = std.time.Timestamp { ns: now_ns - 60_000_000_000 }
+                std.sys.Fs.set_times(lock_path, std.sys.FileTime.At { value: old_ts }, std.sys.FileTime.At { value: old_ts })?
+                let probe_fd = std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+                let b = match (try std.sys.Fs.lock(probe_fd, std.os.FlockMode.ExclusiveNonBlocking)) {
+                    .Ok(_) => false,
+                    .Err(err) => err.kind == std.sys.IoKind.WouldBlock,
+                }
+                std.sys.Fs.close_quiet(move probe_fd)
+                b
+            }
+            if !blocked {
+                fail rp_core.RpError.conflict("expected second non-blocking flock to block while lock1 is held")
+            }
+
+            // 3. Once `lock1` is released, `lock2` acquires immediately.
+            {
+                let lock2 = acquire_file_lock(lock_path)?
+                defer release_file_lock(move lock2)
+            }
             .None
         } catch {
-            std.sys.IoError { .. } => .Some("io error in stale lock test"),
+            std.sys.IoError { .. } => .Some("io error in flock test"),
             rp_core.RpError { message, .. } => .Some(message),
         }
         std.r#test.TempDir.close(move td)?

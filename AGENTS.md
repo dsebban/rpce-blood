@@ -4,39 +4,87 @@
 
 Use this guide to install, configure models/providers, register as an MCP server, run day-to-day agent workflows, or contribute to `rpce-blood` itself.
 
+**Changing the code, or porting something else to Blood?** Start with [`docs/README.md`](docs/README.md). It covers the porting process, Blood pitfalls, testing with `verify` and Tear, CI/CD, performance and known gaps.
+
 ---
 
-## 1. Quick Install (Zero-Friction for Agents)
+## 1. Quick Install Directly onto `$PATH` & Agent Bootstrap
 
-### Option A — Prebuilt GitHub Release Tarball (Recommended)
+### Option A — One-Command Verified Installer (Linux & macOS, Recommended)
 
-Targets: `linux-x86_64`, `linux-arm64`, `macos-arm64`.
+`install.sh` automatically selects a writable directory already on `$PATH` (or `~/.local/bin`, appending `export PATH="$HOME/.local/bin:$PATH"` to your shell profile if missing), verifies SHA-256 digests strictly on Linux release tarballs (or builds from the signed tag on macOS `arm64`), installs `rpce-blood` + drop-in `rpce-cli -> rpce-blood` symlink, and optionally installs all 9 managed RepoPrompt workflow skills:
 
 ```sh
-# Download latest release tarball + SHA256SUMS.txt (using curl)
-TARGET="linux-x86_64" # or linux-arm64 | macos-arm64
-TAG="v0.1.0"
-curl -fsSLO "https://github.com/dsebban/rpce-blood/releases/latest/download/rpce-blood-${TAG}-${TARGET}.tar.gz"
-curl -fsSLO "https://github.com/dsebban/rpce-blood/releases/latest/download/SHA256SUMS.txt"
+# Install rpce-blood + drop-in rpce-cli symlink + global skills directly onto PATH
+curl -fsSL https://raw.githubusercontent.com/dsebban/rpce-blood/main/install.sh | bash -s -- --with-skills
+export PATH="$HOME/.local/bin:$PATH"
+rpce-blood --version
+```
 
-# Verify SHA-256 (sha256sum on Linux, shasum -a 256 on macOS)
-grep "rpce-blood-${TAG}-${TARGET}.tar.gz" SHA256SUMS.txt | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+Flags: `--version v0.2.0`, `--bin-dir /custom/bin`, `--no-cli-symlink` (keep an existing `rpce-cli` untouched), `--with-skills`.
 
-tar -xzf "rpce-blood-${TAG}-${TARGET}.tar.gz" rpce-blood
+### Copy-Paste Zero-Touch Agent Self-Bootstrap Playbook
+
+An AI coding agent can install, configure models/providers, install workflow skills, and self-verify end-to-end in 4 commands:
+
+```sh
+# 1. Install rpce-blood (+ drop-in rpce-cli & global ~/.agents/skills) onto PATH
+curl -fsSL https://raw.githubusercontent.com/dsebban/rpce-blood/main/install.sh | bash -s -- --with-skills
+export PATH="$HOME/.local/bin:$PATH"
+
+# 2. Configure your primary Oracle / planning model (uses ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY,
+#    or a local proxy via providers.json — see Section 3 below)
+rpce-blood -c app_settings -j '{"op":"set","key":"models.planning_model","value":"anthropic/claude-opus-4-6"}'
+rpce-blood -c app_settings -j '{"op":"set","key":"models.preferred_compose_model","value":"anthropic/claude-sonnet-4-6"}'
+
+# 3. Verify binary version, available models, and installed skills
+rpce-blood --version
+rpce-blood -c oracle_utils -j '{"op":"models"}' --raw-json
+rpce-blood skills status --global --target agents
+
+# 4. Bind and inspect your current repository
+rpce-blood -c bind_context -j "{\"op\":\"bind\",\"working_dirs\":[\"$PWD\"]}" --raw-json
+rpce-blood -e 'tree --max-depth 2'
+```
+
+### Option B — Manual Verified Linux Release Tarball (`v0.2.0`)
+
+Targets: `linux-x86_64`, `linux-arm64`.
+
+```sh
+# Ensure ~/.local/bin exists and is on PATH
+mkdir -p "${HOME}/.local/bin"
+export PATH="${HOME}/.local/bin:${PATH}"
+
+TARGET="linux-x86_64" # or linux-arm64
+TAG="v0.2.0"
+ARCHIVE="rpce-blood-${TAG}-${TARGET}.tar.gz"
+curl -fsSLO "https://github.com/dsebban/rpce-blood/releases/download/${TAG}/${ARCHIVE}"
+curl -fsSLO "https://github.com/dsebban/rpce-blood/releases/download/${TAG}/SHA256SUMS.txt"
+
+# Verify SHA-256 (fails closed if ${ARCHIVE} is missing from SHA256SUMS.txt!)
+line="$(grep -F "  ${ARCHIVE}" SHA256SUMS.txt)" && [ -n "$line" ]
+printf '%s\n' "$line" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+
+tar -xzf "${ARCHIVE}" rpce-blood
 install -m 0755 rpce-blood "${HOME}/.local/bin/rpce-blood"
+ln -sfn rpce-blood "${HOME}/.local/bin/rpce-cli"
 rpce-blood --version
 ```
 
 Or using the GitHub CLI (`gh`), which automatically resolves the latest tag:
 
 ```sh
-TARGET="macos-arm64" # or linux-x86_64 | linux-arm64
+TARGET="linux-x86_64" # or linux-arm64
 gh release download -R dsebban/rpce-blood -p "rpce-blood-*-${TARGET}.tar.gz" -p "SHA256SUMS.txt"
-grep "${TARGET}.tar.gz" SHA256SUMS.txt | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
-tar -xzf rpce-blood-*-"${TARGET}".tar.gz rpce-blood
+ARCHIVE="$(ls rpce-blood-*-"${TARGET}".tar.gz)"
+line="$(grep -F "  ${ARCHIVE}" SHA256SUMS.txt)" && [ -n "$line" ]
+printf '%s\n' "$line" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+tar -xzf "${ARCHIVE}" rpce-blood
+install -m 0755 rpce-blood "${HOME}/.local/bin/rpce-blood"
 ```
 
-### Option B — Docker One-Liner
+### Option C — Docker One-Liner
 
 The runtime image runs non-root (`rpce`), sets `REPOPROMPT_STATE_DIR=/state`, `WORKDIR /workspace`, and defaults to `["--backend", "headless"]`:
 
@@ -49,16 +97,16 @@ docker run -i --rm \
 
 Pass provider keys via `-e OPENAI_API_KEY` / `-e ANTHROPIC_API_KEY` (or mount/store `credentials.json` inside the `rpce-state` volume). For local Docker builds and smoke tests, see `make docker-build` and `make docker-smoke`.
 
-### Option C — Build from Source (Blood `0.0.22`)
+### Option D — Build from Source & Install onto `$PATH` (Blood `0.0.22`, Linux & macOS)
 
 Prerequisites: `clang`, `lld`, `jq` on Linux; Xcode Command Line Tools + `jq` on macOS.
 
 ```sh
 ./tools/ci/install-blood.sh
-export PATH="$HOME/.blood/bin:$PATH"
+export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
 blood pkg fetch
-make build
-./rpce-blood --version
+make install-cli install-skills   # installs ~/.local/bin/rpce-blood, ~/.local/bin/rpce-cli, and ~/.agents/skills
+rpce-blood --version
 ```
 
 ---
@@ -345,6 +393,13 @@ make install-cli
 ## 5. Developer & Contributor Guidelines (Modifying `rpce-blood`)
 
 If you are editing `.blood` source files in this repository, follow these Blood `0.0.22` language rules and workspace gates. Run `blood guide` (syntax/laws) and `blood guide std` (typed stdlib signatures) before guessing APIs.
+
+Read these first:
+
+- [`docs/blood-pitfalls.md`](docs/blood-pitfalls.md) before writing Blood.
+- [`docs/testing.md`](docs/testing.md) before adding tests, and [`docs/tear.md`](docs/tear.md) when you change shared state, locking or the MCP protocol.
+- [`docs/ci-cd.md`](docs/ci-cd.md) before editing workflows, install scripts or Dockerfiles.
+- [`docs/known-gaps.md`](docs/known-gaps.md) for open problems. Remove an entry when you fix it.
 
 ### Blood `0.0.22` Language Rules
 

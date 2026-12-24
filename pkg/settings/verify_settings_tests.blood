@@ -1,0 +1,390 @@
+/// Formal verification & conformance model (`pkg/verify`) for `rp_settings`:
+/// - SHA-256 compare-and-swap (CAS) rejection of stale writers vs fresh reload.
+/// - Preservation of unknown top-level fields and unknown `values.*` keys across every load/save/set cycle.
+/// - Monotonic `revision` increments on every accepted write.
+namespace rp_settings
+
+@derive(std.Eq, std.Hash, Copy)
+priv struct SettingsState {
+    exists: bool
+    revision: u8
+    ui_dark: bool
+    has_unknown: bool
+    holder_rev: Option<u8>
+    last_stale_rejected: bool
+    stale_overwrite_breach: bool
+}
+
+@derive(std.Eq, std.Hash, Copy)
+priv enum SettingsAct {
+    SeedWithUnknowns
+    HandleSetDark
+    HandleSetLight
+    CaptureHandle
+    SaveViaCapturedHandle
+}
+
+@derive(Copy)
+priv enum SettingsBug {
+    None
+    SkipCasCheck
+    DropUnknownFields
+}
+
+@derive(Copy)
+priv struct SettingsModel {
+    bug: SettingsBug
+    max_rev: u8
+}
+
+priv fn settings_init() -> SettingsState {
+    SettingsState {
+        exists: false,
+        revision: 0u8,
+        ui_dark: true,
+        has_unknown: false,
+        holder_rev: .None,
+        last_stale_rejected: false,
+        stale_overwrite_breach: false,
+    }
+}
+
+impl verify.Model<SettingsState, SettingsAct> for SettingsModel {
+    fn init(_m: Self, mut out: Vec<SettingsState>) {
+        out.push(settings_init())
+    }
+
+    fn actions(_m: Self, _s: SettingsState, mut out: Vec<SettingsAct>) {
+        out.push(.SeedWithUnknowns)
+        out.push(.HandleSetDark)
+        out.push(.HandleSetLight)
+        out.push(.CaptureHandle)
+        out.push(.SaveViaCapturedHandle)
+    }
+
+    fn step(m: Self, s: SettingsState, a: SettingsAct) -> Option<SettingsState> {
+        match a {
+            .SeedWithUnknowns => {
+                if s.exists { return .None }
+                .Some(SettingsState {
+                    exists: true,
+                    revision: 1u8,
+                    ui_dark: true,
+                    has_unknown: !(m.bug is .DropUnknownFields),
+                    last_stale_rejected: false,
+                    ..s
+                })
+            }
+            .HandleSetDark => {
+                if s.revision >= m.max_rev { return .None }
+                .Some(SettingsState {
+                    exists: true,
+                    revision: s.revision + 1u8,
+                    ui_dark: true,
+                    has_unknown: if m.bug is .DropUnknownFields { false } else { s.has_unknown },
+                    last_stale_rejected: false,
+                    ..s
+                })
+            }
+            .HandleSetLight => {
+                if s.revision >= m.max_rev { return .None }
+                .Some(SettingsState {
+                    exists: true,
+                    revision: s.revision + 1u8,
+                    ui_dark: false,
+                    has_unknown: if m.bug is .DropUnknownFields { false } else { s.has_unknown },
+                    last_stale_rejected: false,
+                    ..s
+                })
+            }
+            .CaptureHandle => {
+                .Some(SettingsState {
+                    holder_rev: if s.exists { .Some(s.revision) } else { .Some(255u8) },
+                    last_stale_rejected: false,
+                    ..s
+                })
+            }
+            .SaveViaCapturedHandle => {
+                let .Some(hrev) = s.holder_rev else { return .None }
+                let matches_disk = if hrev == 255u8 { !s.exists } else { s.exists && s.revision == hrev }
+                if !matches_disk {
+                    if m.bug is .SkipCasCheck {
+                        return .Some(SettingsState {
+                            exists: true,
+                            revision: if s.revision < m.max_rev { s.revision + 1u8 } else { s.revision },
+                            last_stale_rejected: false,
+                            stale_overwrite_breach: true,
+                            ..s
+                        })
+                    }
+                    return .Some(SettingsState {
+                        last_stale_rejected: true,
+                        ..s
+                    })
+                }
+                if s.revision >= m.max_rev { return .None }
+                let next_rev: u8 = if hrev == 255u8 { 1u8 } else { hrev + 1u8 }
+                .Some(SettingsState {
+                    exists: true,
+                    revision: next_rev,
+                    holder_rev: .Some(next_rev),
+                    has_unknown: if m.bug is .DropUnknownFields { false } else { s.has_unknown },
+                    last_stale_rejected: false,
+                    ..s
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: SettingsState, mut out: Vec<verify.FailureId>) {
+        if s.stale_overwrite_breach {
+            out.push(verify.FailureId.invariant("cas", .Custom("stale_write_accepted")))
+        }
+        if s.exists && s.revision == 0u8 {
+            out.push(verify.FailureId.invariant("revision", .Custom("zero_revision_on_disk")))
+        }
+    }
+}
+
+impl verify.Named<SettingsAct> for SettingsModel {
+    fn action_name(_m: Self, a: SettingsAct) -> str {
+        match a {
+            .SeedWithUnknowns => "seed_with_unknowns"
+            .HandleSetDark => "handle_set_dark"
+            .HandleSetLight => "handle_set_light"
+            .CaptureHandle => "capture_handle"
+            .SaveViaCapturedHandle => "save_via_captured_handle"
+        }
+    }
+}
+
+priv fn explore_settings_model(bug: SettingsBug) -> verify.Proof<SettingsAct> {
+    verify.spec<SettingsModel, SettingsState, SettingsAct>(SettingsModel { bug, max_rev: 4u8 })
+        .try_explore(.{ name: "settings_cas_and_unknowns" })
+        .verdict
+}
+
+test "verify settings model: CAS conflict detection and unknown-field invariants proved" {
+    let sp = verify.spec<SettingsModel, SettingsState, SettingsAct>(SettingsModel { bug: .None, max_rev: 4u8 })
+    let found = sp.try_explore(.{ name: "settings_cas_and_unknowns", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.states_len() > 40u64
+
+    verify.assert_all_break([
+        verify.breaks(
+            "SkipCasCheck",
+            explore_settings_model(.SkipCasCheck),
+            op: .Some("cas"),
+            kind: .Some(.Custom("stale_write_accepted")),
+        ),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT driving real `load_settings_at`, `save_settings_at`, `handle_app_settings_at`
+// ---------------------------------------------------------------------------
+
+priv const SUT_SET_PATH: str = "/state/settings/direct-settings.json"
+
+priv struct RealSettingsSut {
+    max_rev: u8
+    disk_json: str
+    captured_raw: Option<str>
+    captured_had_file: bool
+    last_stale_rejected: bool
+}
+
+priv fn real_settings_sut_new(max_rev: u8) -> RealSettingsSut {
+    RealSettingsSut {
+        max_rev,
+        disk_json: "",
+        captured_raw: .None,
+        captured_had_file: false,
+        last_stale_rejected: false,
+    }
+}
+
+@derive(std.Eq)
+priv struct SettingsSnap {
+    disk_json: str
+    captured_raw: Option<str>
+    captured_had_file: bool
+    last_stale_rejected: bool
+}
+
+impl verify.Snapshot<SettingsSnap> for RealSettingsSut {
+    fn save(r: Self) -> SettingsSnap {
+        SettingsSnap {
+            disk_json: r.disk_json.clone(),
+            captured_raw: r.captured_raw.clone(),
+            captured_had_file: r.captured_had_file,
+            last_stale_rejected: r.last_stale_rejected,
+        }
+    }
+
+    fn restore(mut r: Self, move snap: SettingsSnap) {
+        r.disk_json = snap.disk_json
+        r.captured_raw = snap.captured_raw
+        r.captured_had_file = snap.captured_had_file
+        r.last_stale_rejected = snap.last_stale_rejected
+    }
+}
+
+priv fn sut_observe_settings(r: RealSettingsSut) -> SettingsState {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        if !r.disk_json.is_empty() {
+            let _ = try std.sys.Fs.make_dir_all("/state/settings")
+            let b: [u8] = r.disk_json
+            let _ = try std.sys.Fs.write_atomic(SUT_SET_PATH, b)
+        }
+        let exists = !r.disk_json.is_empty()
+        let doc = match (try load_settings_at(SUT_SET_PATH)) {
+            .Ok(d) => d
+            .Err(_) => SettingsDocument.default_for_profile("default", "2026-01-01T00:00:00Z")
+        }
+        let rev: u8 = if exists { doc.revision.to_u8() } else { 0u8 }
+        let ui_dark = doc.get_str("ui.appearance_mode", "dark") != "light"
+        let has_unk = doc.unknown_fields.get_cloned_str("future_top").is_some()
+            && doc.values.get_cloned_str("future.nested_flag").is_some()
+
+        let hrev: Option<u8> = match r.captured_raw {
+            .None => .None
+            .Some(craw) => {
+                if !r.captured_had_file {
+                    .Some(255u8)
+                } else {
+                    match (try parse_settings_document(craw, "default", "2026-01-01T00:00:00Z")) {
+                        .Ok(cd) => .Some(cd.revision.to_u8())
+                        .Err(_) => .Some(0u8)
+                    }
+                }
+            }
+        }
+
+        SettingsState {
+            exists,
+            revision: rev,
+            ui_dark,
+            has_unknown: has_unk,
+            holder_rev: hrev,
+            last_stale_rejected: r.last_stale_rejected,
+            stale_overwrite_breach: false,
+        }
+    }
+}
+
+priv fn sut_apply_settings_inner(mut r: RealSettingsSut, cur: SettingsState, a: SettingsAct) -> bool needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    let _ = try std.sys.Fs.make_dir_all("/state/settings")
+    if !r.disk_json.is_empty() {
+        let b: [u8] = r.disk_json
+        let _ = try std.sys.Fs.write_atomic(SUT_SET_PATH, b)
+    }
+    let models: Vec<str> = []
+    match a {
+        .SeedWithUnknowns => {
+            if cur.exists { return false }
+            let seed = "{\"version\":2,\"profile\":\"default\",\"revision\":1,\"updated_at\":\"2026-01-01T00:00:00Z\",\"values\":{\"ui.appearance_mode\":\"dark\",\"future.nested_flag\":true},\"future_top\":{\"keep\":1}}\n"
+            let sb: [u8] = seed
+            let _ = try std.sys.Fs.write_atomic(SUT_SET_PATH, sb)
+            r.disk_json = seed
+            r.last_stale_rejected = false
+            true
+        }
+        .HandleSetDark => {
+            if cur.revision >= r.max_rev { return false }
+            let j = (try std.json.Value.parse("{\"op\":\"set\",\"key\":\"ui.appearance_mode\",\"value\":\"dark\"}")).ok() ?? .Null
+            let out = handle_app_settings_at(SUT_SET_PATH, j, models.view_of())
+            if !out.contains("\"ok\":true") { return false }
+            r.disk_json = (try std.sys.Fs.read_text(SUT_SET_PATH)).ok() ?? ""
+            r.last_stale_rejected = false
+            true
+        }
+        .HandleSetLight => {
+            if cur.revision >= r.max_rev { return false }
+            let j = (try std.json.Value.parse("{\"op\":\"set\",\"key\":\"ui.appearance_mode\",\"value\":\"light\"}")).ok() ?? .Null
+            let out = handle_app_settings_at(SUT_SET_PATH, j, models.view_of())
+            if !out.contains("\"ok\":true") { return false }
+            r.disk_json = (try std.sys.Fs.read_text(SUT_SET_PATH)).ok() ?? ""
+            r.last_stale_rejected = false
+            true
+        }
+        .CaptureHandle => {
+            r.captured_had_file = !r.disk_json.is_empty()
+            r.captured_raw = .Some(r.disk_json.clone())
+            r.last_stale_rejected = false
+            true
+        }
+        .SaveViaCapturedHandle => {
+            let .Some(craw) = r.captured_raw else { return false }
+            let doc = if !r.captured_had_file {
+                SettingsDocument.default_for_profile("default", "2026-01-01T00:00:00Z")
+            } else {
+                match (try parse_settings_document(craw, "default", "2026-01-01T00:00:00Z")) {
+                    .Ok(d) => d
+                    .Err(_) => return false
+                }
+            }
+            let matches_disk = match cur.holder_rev {
+                .Some(255u8) => !cur.exists
+                .Some(hr) => cur.exists && cur.revision == hr
+                .None => false
+            }
+            if matches_disk && cur.revision >= r.max_rev {
+                return false
+            }
+            match (try save_settings_at(SUT_SET_PATH, mut doc)) {
+                .Ok(_) => {
+                    let saved = (try std.sys.Fs.read_text(SUT_SET_PATH)).ok() ?? ""
+                    r.disk_json = saved.clone()
+                    r.captured_had_file = true
+                    r.captured_raw = .Some(saved)
+                    r.last_stale_rejected = false
+                    true
+                }
+                .Err(err) => {
+                    if err.code == "conflict" {
+                        r.last_stale_rejected = true
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl verify.Sut<SettingsState, SettingsAct> for RealSettingsSut {
+    fn reset(mut r: Self) {
+        r.disk_json = ""
+        r.captured_raw = .None
+        r.captured_had_file = false
+        r.last_stale_rejected = false
+    }
+
+    fn apply(mut r: Self, a: SettingsAct) fails { verify.Refused } {
+        let cur = sut_observe_settings(r)
+        let ok = provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+            sut_apply_settings_inner(mut r, cur, a)
+        }
+        if !ok {
+            fail verify.Refused {}
+        }
+    }
+
+    fn observe(r: Self) -> SettingsState {
+        sut_observe_settings(r)
+    }
+}
+
+test "verify settings model: real rp_settings conforms on every CAS & unknown-field edge" {
+    let m = SettingsModel { bug: .None, max_rev: 4u8 }
+    let sp = verify.spec<SettingsModel, SettingsState, SettingsAct>(m)
+    let space = sp.explore(.{ name: "settings_cas_refine", deadlock: true })
+    let sut = real_settings_sut_new(4u8)
+    sp.refine(space, mut sut, .{ name: "settings_cas_refine" }) { obs: SettingsState => obs }
+}

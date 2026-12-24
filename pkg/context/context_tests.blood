@@ -861,26 +861,33 @@ test "workspace store locking: atomic acquire/release, stale lock eviction, and 
         write_file_test(std.path.join(repo, "src/a.rs"), "pub struct Alpha { pub x: u64 }\n")?
         write_file_test(std.path.join(repo, "src/b.rs"), "pub fn use_alpha(a: Alpha) -> u64 { a.x }\n")?
 
-        // 1. Acquire creates `${store_path}.lock`, release removes it
-        let lock1 = acquire_store_lock(store_path)?
-        assert lock1 == "${store_path}.lock"
-        assert std.sys.Fs.exists(lock1)?
-        release_store_lock(lock1)
-        assert !std.sys.Fs.exists(lock1)?
+        // 1. Acquire holds an OS-level exclusive advisory `flock` on `${store_path}.lock`!
+        //    While `lock1` is held, a non-blocking `flock` probe on a second descriptor MUST fail with `WouldBlock`,
+        //    and even backdating mtime by 60s NEVER allows a second caller to steal a live owner's lock!
+        let second_blocked = {
+            let lock1 = acquire_store_lock(store_path)?
+            defer release_store_lock(move lock1)
+            assert std.sys.Fs.exists("${store_path}.lock")?
+            let stale_ts = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 60_000_000_000i64 }
+            std.sys.Fs.set_times("${store_path}.lock", std.sys.FileTime.At(stale_ts), std.sys.FileTime.At(stale_ts))?
+            let probe_fd = std.sys.Fs.open("${store_path}.lock", std.sys.OpenHow.ReadWriteCreateNoFollow)?
+            let blocked = match (try std.sys.Fs.lock(probe_fd, std.os.FlockMode.ExclusiveNonBlocking)) {
+                .Ok(_) => false,
+                .Err(err) => err.kind == std.sys.IoKind.WouldBlock,
+            }
+            std.sys.Fs.close_quiet(move probe_fd)
+            blocked
+        }
+        assert second_blocked
 
-        // 2. Stale lockfile (mtime > 30s in the past) is evicted automatically on acquire
-        let fd = std.sys.Fs.open(lock1, std.sys.OpenHow.CreateNew)?
-        std.sys.Fs.close(move fd)?
-        let stale_ts = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 60_000_000_000i64 }
-        std.sys.Fs.set_times(lock1, std.sys.FileTime.At(stale_ts), std.sys.FileTime.At(stale_ts))?
-        let lock2 = acquire_store_lock(store_path)?
-        assert std.sys.Fs.exists(lock2)?
-        release_store_lock(lock2)
-        assert !std.sys.Fs.exists(lock2)?
+        // 2. Releasing `lock1` immediately allows `lock2` to acquire the exclusive lock!
+        {
+            let lock2 = acquire_store_lock(store_path)?
+            defer release_store_lock(move lock2)
+        }
 
-        // 3. Locked RMW via bind_context_at + manage_selection_at persists selection cleanly and leaves no lock behind
+        // 3. Locked RMW via bind_context_at + manage_selection_at persists selection cleanly
         let _ = bind_context_at(store_path, parse_json_test("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"LockedWS\"}")?)?
-        assert !std.sys.Fs.exists(lock1)?
 
         let ignore = rp_fs.IgnoreSettings.default()
         let res = manage_selection_at(
@@ -893,7 +900,6 @@ test "workspace store locking: atomic acquire/release, stale lock eviction, and 
         assert res.changed
         assert res.selection.selected_paths.len() == 1
         assert res.output.contains("src/a.rs")
-        assert !std.sys.Fs.exists(lock1)?
 
         let persisted = load_workspace_store_at(store_path, false)?
         let .Some(ws) = persisted.active_workspace() else { assert false; return }

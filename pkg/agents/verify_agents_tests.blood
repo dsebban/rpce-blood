@@ -1,0 +1,471 @@
+/// Formal verification & conformance model (`pkg/verify`) for `rp_agents` (`session_admin` & `cleanup_sessions`):
+/// - Parent-tree acyclicity: `session_admin op=reparent` NEVER creates a self-parent or ancestor cycle across A/B/C.
+/// - Cleanup safety: `agent_manage op=cleanup_sessions` NEVER deletes an active (`Running`) or non-MCP session.
+namespace rp_agents
+
+/// Parent pointer encoding: `0` = root (`""`), `1` = Session A, `2` = Session B, `3` = Session C.
+@derive(std.Eq, std.Hash, Copy)
+priv struct AgentsState {
+    parent_a: u8
+    parent_b: u8
+    parent_c: u8
+    active_b: bool
+    exists_b: bool
+    exists_ui: bool
+    last_conflict: bool
+    safety_breach: bool
+}
+
+@derive(std.Eq, std.Hash, Copy)
+priv enum AgentsAct {
+    ReparentBToA
+    ReparentCToB
+    ReparentAToC
+    ReparentBToSelf
+    ToggleActiveB
+    CleanupBAndUi
+    RecreateB
+}
+
+@derive(Copy)
+priv enum AgentsBug {
+    None
+    AllowParentCycle
+    DeleteActiveOrUiOnCleanup
+}
+
+@derive(Copy)
+priv struct AgentsModel {
+    bug: AgentsBug
+}
+
+priv fn agents_init() -> AgentsState {
+    AgentsState {
+        parent_a: 0u8,
+        parent_b: 0u8,
+        parent_c: 0u8,
+        active_b: true,
+        exists_b: true,
+        exists_ui: true,
+        last_conflict: false,
+        safety_breach: false,
+    }
+}
+
+priv fn parent_of_node(s: AgentsState, node: u8) -> u8 {
+    match node {
+        1u8 => s.parent_a
+        2u8 => s.parent_b
+        3u8 => s.parent_c
+        _ => 0u8
+    }
+}
+
+priv fn has_parent_cycle(s: AgentsState) -> bool {
+    for start in 1u8..4u8 {
+        let cur = parent_of_node(s, start)
+        for _ in 0u8..4u8 {
+            if cur == 0u8 { break }
+            if cur == start { return true }
+            cur = parent_of_node(s, cur)
+        }
+    }
+    false
+}
+
+priv fn would_cycle(s: AgentsState, child: u8, new_parent: u8) -> bool {
+    if new_parent == 0u8 { return false }
+    if child == new_parent { return true }
+    let cur = new_parent
+    for _ in 0u8..4u8 {
+        if cur == 0u8 { return false }
+        if cur == child { return true }
+        cur = parent_of_node(s, cur)
+    }
+    false
+}
+
+impl verify.Model<AgentsState, AgentsAct> for AgentsModel {
+    fn init(_m: Self, mut out: Vec<AgentsState>) {
+        out.push(agents_init())
+    }
+
+    fn actions(_m: Self, _s: AgentsState, mut out: Vec<AgentsAct>) {
+        out.push(.ReparentBToA)
+        out.push(.ReparentCToB)
+        out.push(.ReparentAToC)
+        out.push(.ReparentBToSelf)
+        out.push(.ToggleActiveB)
+        out.push(.CleanupBAndUi)
+        out.push(.RecreateB)
+    }
+
+    fn step(m: Self, s: AgentsState, a: AgentsAct) -> Option<AgentsState> {
+        match a {
+            .ReparentBToA => {
+                if !s.exists_b { return .None }
+                if would_cycle(s, 2u8, 1u8) && !(m.bug is .AllowParentCycle) {
+                    return .Some(AgentsState { last_conflict: true, ..s })
+                }
+                .Some(AgentsState { parent_b: 1u8, last_conflict: false, ..s })
+            }
+            .ReparentCToB => {
+                if !s.exists_b { return .None }
+                if would_cycle(s, 3u8, 2u8) && !(m.bug is .AllowParentCycle) {
+                    return .Some(AgentsState { last_conflict: true, ..s })
+                }
+                .Some(AgentsState { parent_c: 2u8, last_conflict: false, ..s })
+            }
+            .ReparentAToC => {
+                if would_cycle(s, 1u8, 3u8) && !(m.bug is .AllowParentCycle) {
+                    return .Some(AgentsState { last_conflict: true, ..s })
+                }
+                .Some(AgentsState { parent_a: 3u8, last_conflict: false, ..s })
+            }
+            .ReparentBToSelf => {
+                if !s.exists_b { return .None }
+                if m.bug is .AllowParentCycle {
+                    return .Some(AgentsState { parent_b: 2u8, last_conflict: false, ..s })
+                }
+                .Some(AgentsState { last_conflict: true, ..s })
+            }
+            .ToggleActiveB => {
+                if !s.exists_b { return .None }
+                .Some(AgentsState { active_b: !s.active_b, last_conflict: false, ..s })
+            }
+            .CleanupBAndUi => {
+                if m.bug is .DeleteActiveOrUiOnCleanup {
+                    return .Some(AgentsState {
+                        exists_b: false,
+                        exists_ui: false,
+                        last_conflict: false,
+                        safety_breach: s.active_b || s.exists_ui,
+                        ..s
+                    })
+                }
+                let next_exists_b = if s.exists_b && !s.active_b { false } else { s.exists_b }
+                let next_parent_b = if !next_exists_b { 0u8 } else { s.parent_b }
+                .Some(AgentsState {
+                    exists_b: next_exists_b,
+                    parent_b: next_parent_b,
+                    last_conflict: false,
+                    ..s
+                })
+            }
+            .RecreateB => {
+                if s.exists_b { return .None }
+                .Some(AgentsState {
+                    exists_b: true,
+                    active_b: true,
+                    parent_b: 0u8,
+                    last_conflict: false,
+                    ..s
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: AgentsState, mut out: Vec<verify.FailureId>) {
+        if has_parent_cycle(s) {
+            out.push(verify.FailureId.invariant("tree", .Custom("parent_cycle_detected")))
+        }
+        if !s.exists_ui || s.safety_breach {
+            out.push(verify.FailureId.invariant("cleanup", .Custom("protected_session_deleted")))
+        }
+    }
+}
+
+impl verify.Named<AgentsAct> for AgentsModel {
+    fn action_name(_m: Self, a: AgentsAct) -> str {
+        match a {
+            .ReparentBToA => "reparent(B->A)"
+            .ReparentCToB => "reparent(C->B)"
+            .ReparentAToC => "reparent(A->C)"
+            .ReparentBToSelf => "reparent(B->B)"
+            .ToggleActiveB => "toggle_active(B)"
+            .CleanupBAndUi => "cleanup_sessions([B,UI])"
+            .RecreateB => "recreate(B)"
+        }
+    }
+}
+
+priv fn explore_agents_model(bug: AgentsBug) -> verify.Proof<AgentsAct> {
+    verify.spec<AgentsModel, AgentsState, AgentsAct>(AgentsModel { bug })
+        .try_explore(.{ name: "agents_tree_and_cleanup" })
+        .verdict
+}
+
+test "verify agents model: session parent-tree acyclicity and cleanup safety proved" {
+    let sp = verify.spec<AgentsModel, AgentsState, AgentsAct>(AgentsModel { bug: .None })
+    let found = sp.try_explore(.{ name: "agents_tree_and_cleanup", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.states_len() > 20u64
+
+    verify.assert_all_break([
+        verify.breaks(
+            "AllowParentCycle",
+            explore_agents_model(.AllowParentCycle),
+            op: .Some("tree"),
+            kind: .Some(.Custom("parent_cycle_detected")),
+        ),
+        verify.breaks(
+            "DeleteActiveOrUiOnCleanup",
+            explore_agents_model(.DeleteActiveOrUiOnCleanup),
+            op: .Some("cleanup"),
+            kind: .Some(.Custom("protected_session_deleted")),
+        ),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Conformance SUT driving real `handle_session_admin` & `handle_agent_manage`
+// ---------------------------------------------------------------------------
+
+priv const SID_A: str = "00000000-0000-4000-8000-00000000000a"
+priv const SID_B: str = "00000000-0000-4000-8000-00000000000b"
+priv const SID_C: str = "00000000-0000-4000-8000-00000000000c"
+priv const SID_UI: str = "00000000-0000-4000-8000-00000000000d"
+priv const SUT_AGENTS_DIR: str = "/state"
+
+priv struct RealAgentsSut {
+    raw_a: Option<str>
+    raw_b: Option<str>
+    raw_c: Option<str>
+    raw_ui: Option<str>
+    last_conflict: bool
+}
+
+priv fn sut_make_rec(id: str, name: str, is_mcp: bool, active: bool) -> AgentSessionRecord {
+    let rec = AgentSessionRecord.new(
+        id,
+        "/repo",
+        name,
+        "claudeCode",
+        "claudeCode:claude-sonnet-4-6",
+        is_mcp,
+        "2026-01-01T00:00:00Z",
+    )
+    rec.status = if active { .Running } else { .Completed }
+    rec
+}
+
+priv fn real_agents_sut_new() -> RealAgentsSut {
+    RealAgentsSut {
+        raw_a: .Some(encode_session_record(sut_make_rec(SID_A, "A", true, false))),
+        raw_b: .Some(encode_session_record(sut_make_rec(SID_B, "B", true, true))),
+        raw_c: .Some(encode_session_record(sut_make_rec(SID_C, "C", true, false))),
+        raw_ui: .Some(encode_session_record(sut_make_rec(SID_UI, "UI", false, false))),
+        last_conflict: false,
+    }
+}
+
+@derive(std.Eq)
+priv struct AgentsSnap {
+    raw_a: Option<str>
+    raw_b: Option<str>
+    raw_c: Option<str>
+    raw_ui: Option<str>
+    last_conflict: bool
+}
+
+impl verify.Snapshot<AgentsSnap> for RealAgentsSut {
+    fn save(r: Self) -> AgentsSnap {
+        AgentsSnap {
+            raw_a: r.raw_a.clone(),
+            raw_b: r.raw_b.clone(),
+            raw_c: r.raw_c.clone(),
+            raw_ui: r.raw_ui.clone(),
+            last_conflict: r.last_conflict,
+        }
+    }
+
+    fn restore(mut r: Self, move snap: AgentsSnap) {
+        r.raw_a = snap.raw_a
+        r.raw_b = snap.raw_b
+        r.raw_c = snap.raw_c
+        r.raw_ui = snap.raw_ui
+        r.last_conflict = snap.last_conflict
+    }
+}
+
+priv fn encode_parent_code(pid: str) -> u8 {
+    if pid == SID_A { 1u8 }
+    else if pid == SID_B { 2u8 }
+    else if pid == SID_C { 3u8 }
+    else { 0u8 }
+}
+
+priv fn sut_observe_agents(r: RealAgentsSut) -> AgentsState {
+    let pa = match r.raw_a {
+        .Some(raw) => match (try decode_session_record(raw)) {
+            .Ok(rec) => encode_parent_code(rec.parent_session_id)
+            .Err(_) => 0u8
+        }
+        .None => 0u8
+    }
+    let (exists_b, active_b, pb) = match r.raw_b {
+        .Some(raw) => match (try decode_session_record(raw)) {
+            .Ok(rec) => (true, rec.status.is_active(), encode_parent_code(rec.parent_session_id))
+            .Err(_) => (false, false, 0u8)
+        }
+        .None => (false, false, 0u8)
+    }
+    let pc = match r.raw_c {
+        .Some(raw) => match (try decode_session_record(raw)) {
+            .Ok(rec) => encode_parent_code(rec.parent_session_id)
+            .Err(_) => 0u8
+        }
+        .None => 0u8
+    }
+    AgentsState {
+        parent_a: pa,
+        parent_b: pb,
+        parent_c: pc,
+        active_b,
+        exists_b,
+        exists_ui: r.raw_ui.is_some(),
+        last_conflict: r.last_conflict,
+        safety_breach: false,
+    }
+}
+
+priv fn sut_seed_session_opt(sid: str, raw_opt: Option<str>) needs { std.sys.Fs, std.sys.Clock } {
+    if raw_opt is .Some(raw) {
+        if (try decode_session_record(raw)) is .Ok(rec) {
+            let _ = try save_session_at(SUT_AGENTS_DIR, rec)
+        }
+    }
+}
+
+priv fn sut_read_norm_session(sid: str) -> Option<str> needs { std.sys.Fs } {
+    match (try load_session_at(SUT_AGENTS_DIR, sid)) {
+        .Ok(.Some(rec)) => {
+            rec.updated_at = "2026-01-01T00:00:00Z"
+            .Some(encode_session_record(rec))
+        }
+        _ => .None
+    }
+}
+
+priv fn sut_reparent_call(mut r: RealAgentsSut, child_sid: str, parent_sid: str) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let args = (try std.json.Value.parse("{\"op\":\"reparent\",\"session_id\":\"${child_sid}\",\"parent_session_id\":\"${parent_sid}\"}")).ok() ?? .Null
+    match (try handle_session_admin(args, SUT_AGENTS_DIR, "", "/repo")) {
+        .Ok(_) => {
+            r.last_conflict = false
+            true
+        }
+        .Err(err) => {
+            if err.code == "conflict" {
+                r.last_conflict = true
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn sut_apply_agents_inner(mut r: RealAgentsSut, cur: AgentsState, a: AgentsAct) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+} {
+    sut_seed_session_opt(SID_A, r.raw_a)
+    sut_seed_session_opt(SID_B, r.raw_b)
+    sut_seed_session_opt(SID_C, r.raw_c)
+    sut_seed_session_opt(SID_UI, r.raw_ui)
+
+    let ok = match a {
+        .ReparentBToA => {
+            if !cur.exists_b { return false }
+            sut_reparent_call(mut r, SID_B, SID_A)
+        }
+        .ReparentCToB => {
+            if !cur.exists_b { return false }
+            sut_reparent_call(mut r, SID_C, SID_B)
+        }
+        .ReparentAToC => {
+            sut_reparent_call(mut r, SID_A, SID_C)
+        }
+        .ReparentBToSelf => {
+            if !cur.exists_b { return false }
+            sut_reparent_call(mut r, SID_B, SID_B)
+        }
+        .ToggleActiveB => {
+            let .Some(rec) = (try load_session_at(SUT_AGENTS_DIR, SID_B)).ok() ?? .None else {
+                return false
+            }
+            rec.status = if rec.status.is_active() { .Completed } else { .Running }
+            let _ = try save_session_at(SUT_AGENTS_DIR, rec)
+            r.last_conflict = false
+            true
+        }
+        .CleanupBAndUi => {
+            let args = (try std.json.Value.parse("{\"op\":\"cleanup_sessions\",\"session_ids\":[\"${SID_B}\",\"${SID_UI}\"]}")).ok() ?? .Null
+            if (try handle_agent_manage(args, SUT_AGENTS_DIR, "", "/repo")).is_err() {
+                return false
+            }
+            r.last_conflict = false
+            true
+        }
+        .RecreateB => {
+            if cur.exists_b { return false }
+            let _ = try save_session_at(SUT_AGENTS_DIR, sut_make_rec(SID_B, "B", true, true))
+            r.last_conflict = false
+            true
+        }
+    }
+    if !ok { return false }
+
+    r.raw_a = sut_read_norm_session(SID_A)
+    r.raw_b = sut_read_norm_session(SID_B)
+    r.raw_c = sut_read_norm_session(SID_C)
+    r.raw_ui = sut_read_norm_session(SID_UI)
+    true
+}
+
+impl verify.Sut<AgentsState, AgentsAct> for RealAgentsSut {
+    fn reset(mut r: Self) {
+        let fresh = real_agents_sut_new()
+        r.raw_a = fresh.raw_a
+        r.raw_b = fresh.raw_b
+        r.raw_c = fresh.raw_c
+        r.raw_ui = fresh.raw_ui
+        r.last_conflict = false
+    }
+
+    fn apply(mut r: Self, a: AgentsAct) fails { verify.Refused } {
+        let cur = sut_observe_agents(r)
+        let ok = provide {
+            std.sys.Env.Test,
+            std.sys.MemFs,
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+            std.sys.Process.Test,
+        } {
+            sut_apply_agents_inner(mut r, cur, a)
+        }
+        if !ok {
+            fail verify.Refused {}
+        }
+    }
+
+    fn observe(r: Self) -> AgentsState {
+        sut_observe_agents(r)
+    }
+}
+
+test "verify agents model: real handle_session_admin & cleanup_sessions conform across all edges" {
+    let m = AgentsModel { bug: .None }
+    let sp = verify.spec<AgentsModel, AgentsState, AgentsAct>(m)
+    let space = sp.explore(.{ name: "agents_tree_cleanup_refine", deadlock: true })
+    let sut = real_agents_sut_new()
+    sp.refine(space, mut sut, .{ name: "agents_tree_cleanup_refine" }) { obs: AgentsState => obs }
+}

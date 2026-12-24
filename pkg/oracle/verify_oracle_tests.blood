@@ -1,0 +1,131 @@
+/// Formal verification & property proofs (`pkg/verify`) for `rp_oracle`:
+/// - Content-addressed context pack integrity: `save_context_pack_at` -> `load_context_pack_at` round-trips
+///   arbitrary UTF-8 payloads on `MemFs`, while ANY 1-byte mutation to `<sha256>.blob` is deterministically
+///   rejected by SHA-256 verification.
+/// - `validate_chat_id` rejects all path-traversal vectors (`..`, `/`, `\`) while accepting valid UUID/short IDs.
+/// - Short-ID prefix resolution (`resolve_oracle_session_id_at`): unique prefix resolves cleanly while ambiguous
+///   prefix across >= 2 sessions fails with `conflict` (never silently picks an arbitrary session).
+namespace rp_oracle
+
+priv fn gen_pack_body(mut t: std.Tape) -> str {
+    let n = t.uint_span(1u64, 64u64)
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        let ch: u8 = (32u64 + t.pick(94u64)).to_u8()
+        buf.push_byte(ch)
+    }
+    buf.into_str_lossy()
+}
+
+test "verify oracle model 1: context pack SHA-256 round-trip and tamper rejection" {
+    verify.property(.{ name: "oracle_pack_sha256_integrity", seed: 707u64, trials: 250u64 }) { mut t =>
+        let body = gen_pack_body(mut t)
+        let tamper_pos = t.pick(body.len())
+
+        provide { std.sys.MemFs } {
+            let pack_ref = match (try save_context_pack_at("/oracle", body)) {
+                .Ok(r) => r
+                .Err(_) => return false
+            }
+            // 1. Untampered load returns exact byte-identical payload.
+            let loaded = match (try load_context_pack_at("/oracle", pack_ref)) {
+                .Ok(s) => s
+                .Err(_) => return false
+            }
+            if loaded != body { return false }
+
+            // 2. Flipping any byte inside `<sha256>.blob` MUST fail integrity verification!
+            let digest = match (try parse_context_pack_ref(pack_ref)) {
+                .Ok(d) => d
+                .Err(_) => return false
+            }
+            let blob_path = "/oracle/artifacts/${digest}.blob"
+            let raw: [u8] = body
+            let tampered = std.bytes.Bytes.with_capacity(raw.len())
+            for i in 0..raw.len() {
+                if i == tamper_pos {
+                    let next_b: u8 = if raw[i] == 'X' { 'Y' } else { 'X' }
+                    tampered.push_byte(next_b)
+                } else {
+                    tampered.push_byte(raw[i])
+                }
+            }
+            let tampered_s = tampered.into_str_lossy()
+            let tb: [u8] = tampered_s
+            let _ = try std.sys.Fs.write_atomic(blob_path, tb)
+
+            let tampered_res = try load_context_pack_at("/oracle", pack_ref)
+            match tampered_res {
+                .Ok(_) => false
+                .Err(err) => err.code == "internal_error" && err.message.contains("integrity mismatch")
+            }
+        }
+    }
+}
+
+test "verify oracle model 2: validate_chat_id blocks traversal and resolve_oracle_session_id_at rejects ambiguous prefixes" {
+    verify.property(.{ name: "oracle_chat_id_and_prefix_resolution", seed: 808u64, trials: 200u64 }) { mut t =>
+        let shared_hex_n = t.uint_span(4u64, 8u64)
+        let hex_chars = "0123456789abcdef"
+        let hb: [u8] = hex_chars
+        let pbuf = std.bytes.Bytes.with_capacity(shared_hex_n)
+        for _ in 0..shared_hex_n {
+            pbuf.push_byte(hb[t.pick(16u64)])
+        }
+        let shared_prefix = pbuf.into_str_lossy()
+        let id1 = "${shared_prefix}aaaa-0000-4000-8000-000000000001"
+        let id2 = "${shared_prefix}bbbb-0000-4000-8000-000000000002"
+
+        // Traversal vectors MUST always be rejected by `validate_chat_id`.
+        let bad1 = (try validate_chat_id("../${shared_prefix}")).is_err()
+        let bad2 = (try validate_chat_id("${shared_prefix}/etc")).is_err()
+        let bad3 = (try validate_chat_id("${shared_prefix}\\win")).is_err()
+        if !bad1 || !bad2 || !bad3 { return false }
+
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let s1 = OracleSession {
+                id: id1.clone(),
+                short_id: "${shared_prefix}aa",
+                workspace_id: "ws1",
+                context_id: "ctx1",
+                name: "S1",
+                mode: "chat",
+                primary_model: "openai/gpt-5.2",
+                additional_models: [],
+                messages: [],
+                created_at: "2026-01-01T00:00:00Z",
+                updated_at: "2026-01-01T00:00:00Z",
+            }
+            if (try save_oracle_session_at("/oracle", s1)).is_err() { return false }
+
+            // Unique prefix resolves to `id1` when only `s1` exists.
+            let uniq_ok = (try resolve_oracle_session_id_at("/oracle", shared_prefix)).ok() == .Some(id1.clone())
+
+            // Adding `s2` with the same leading prefix makes `shared_prefix` ambiguous -> MUST fail with `conflict`!
+            let s2 = OracleSession {
+                id: id2.clone(),
+                short_id: "${shared_prefix}bb",
+                workspace_id: "ws1",
+                context_id: "ctx1",
+                name: "S2",
+                mode: "chat",
+                primary_model: "openai/gpt-5.2",
+                additional_models: [],
+                messages: [],
+                created_at: "2026-01-01T00:00:01Z",
+                updated_at: "2026-01-01T00:00:01Z",
+            }
+            if (try save_oracle_session_at("/oracle", s2)).is_err() { return false }
+
+            let ambig_ok = match (try resolve_oracle_session_id_at("/oracle", shared_prefix)) {
+                .Ok(_) => false
+                .Err(err) => err.code == "conflict"
+            }
+            // Longer disambiguating prefixes still resolve uniquely!
+            let d1_ok = (try resolve_oracle_session_id_at("/oracle", "${shared_prefix}aa")).ok() == .Some(id1)
+            let d2_ok = (try resolve_oracle_session_id_at("/oracle", "${shared_prefix}bb")).ok() == .Some(id2)
+
+            uniq_ok && ambig_ok && d1_ok && d2_ok
+        }
+    }
+}

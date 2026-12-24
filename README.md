@@ -19,9 +19,24 @@ A 100% pure [Blood](https://github.com/anomalyco/blood) rewrite of the **RepoPro
 
 ## Quickstart
 
-### Prebuilt Binary or Docker
+### One-Command Install onto `$PATH` (Linux `x86_64`/`arm64` & macOS `arm64`)
 
-Download a verified release tarball (`linux-x86_64`, `linux-arm64`, or `macos-arm64`) from [GitHub Releases](https://github.com/dsebban/rpce-blood/releases), or run via Docker:
+Install `rpce-blood`, the drop-in `rpce-cli -> rpce-blood` symlink, and global RepoPrompt workflow skills (`~/.agents/skills`) directly onto `$PATH` (`~/.local/bin`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dsebban/rpce-blood/main/install.sh | bash -s -- --with-skills
+export PATH="$HOME/.local/bin:$PATH"
+rpce-blood --version
+```
+
+Configure your primary Oracle model and register as an MCP server (full agent bootstrap guide in [`AGENTS.md`](AGENTS.md)):
+
+```sh
+rpce-blood -c app_settings -j '{"op":"set","key":"models.planning_model","value":"anthropic/claude-opus-4-6"}'
+rpce-blood -c oracle_utils -j '{"op":"models"}' --raw-json
+```
+
+Or run via Docker (multi-arch `linux/amd64` + `linux/arm64`):
 
 ```sh
 docker run -i --rm \
@@ -30,7 +45,7 @@ docker run -i --rm \
   ghcr.io/dsebban/rpce-blood:latest --backend headless
 ```
 
-See [`AGENTS.md`](AGENTS.md) for full tarball verification, MCP client registration, API key / local gateway setup (`credentials.json`, `providers.json`), and Oracle model configuration via `app_settings`.
+See [`AGENTS.md`](AGENTS.md) for manual tarball SHA-256 verification, MCP client JSON snippets (`claude`, `codex`, `cursor`, `pi`, `opencode`), API key / local gateway setup (`credentials.json`, `providers.json`), and Oracle model configuration.
 
 ### Build from Source
 
@@ -150,11 +165,12 @@ cd tools/tear && bunx tear test concurrent-workspace.tear.ts --runs 30 && bunx t
 
 `rpce-blood` uses Blood's native [`verify`](https://github.com/anomalyco/blood) formal verification library to exhaustively model-check safety invariants, enforce mutation break-gates, and prove conformance of the live implementations:
 
-- **Workspace, Tab & Root-Confinement Model (`pkg/context/verify_models_tests.blood`):** exhaustively `Proved` across **872 states** (>4,000 edges, deadlock-free); catches 3/3 injected mutation bugs (`SkipPruneOnRemoveFolder`, `AllowExportOutsideRoot`, `AllowZeroTabs`) via `verify.assert_all_break`; proves exact `spec.conform` & `spec.refine` against the real `rp_context` engine over `MemFs`.
+- **Workspace, Tab & Root-Confinement Model (`pkg/context/verify_models_tests.blood`):** exhaustively `Proved` across **872 states** (>4,000 edges, deadlock-free); catches 3/3 injected mutation bugs (`SkipPruneOnRemoveFolder`, `AllowExportOutsideRoot`, `AllowZeroTabs`) via `verify.assert_all_break`; proves exact `spec.conform` & `spec.refine` against the real locked `manage_selection_at` / `manage_workspaces_at` / `workspace_context_at` engine over `MemFs`.
 - **Dual-Era MCP Protocol Model (`pkg/mcp/verify_protocol_tests.blood`):** exhaustively `Proved` across **50 states / 550 edges** covering `2026-07-28` (`server/discover` + `_meta`), legacy `2025-11-25` `initialize`, `-32022`, and `-32600` rejections; catches 3/3 mutation bugs; proves `spec.conform` against real `rp_mcp.handle_jsonrpc_line` plus 32-tool catalog schema parity.
-- **Filesystem Confinement, Glob & Edit Properties (`pkg/fs/verify_fs_tests.blood`):** 1,600+ `verify.property` & `verify.compare` differential trials proving root confinement under adversarial `..`/prefix-collision paths, `rp_core.wildmatch` equivalence against an independent reference oracle, and CRLF-preserving edit round-trips.
-- **Adversarial Concurrency MBT (`tools/tear/`):** [`@anomaly/tear`](https://www.npmjs.com/package/@anomaly/tear) concurrent model-based suites (`concurrent-workspace.tear.ts` at `concurrency: 3` and `mcp-protocol.tear.ts`) prove deterministic replay and zero lost-update races across concurrent workspace/tab/selection mutations.
-- **Live Differential Parity (`tools/bench/verify_parity.py`):** compares `./rpce-blood --backend headless` side-by-side against original `rpce-cli --backend headless` on this repository (**8/8 checks passing**: `initialize`, `tools/list` 21/21 overlap + 32 total tools, `get_file_tree`, `file_search`, `read_file`, `manage_selection`, `workspace_context`, and `get_code_structure`).
+- **Settings CAS, Skills Lifecycle, Agents Tree & Oracle Integrity Models (`pkg/{settings,workflows,agents,oracle}/verify_*_tests.blood`):** exhaustive `verify.Model` + `spec.refine` proofs of SHA-256 compare-and-swap conflict rejection and unknown-field preservation (`rp_settings`), unmanaged skill clobber protection across `install`/`update`/`uninstall` (`rp_workflows`), session parent-tree acyclicity and active/UI cleanup safety (`rp_agents`), and content-addressed context-pack SHA-256 tamper rejection + short-ID disambiguation (`rp_oracle`).
+- **Filesystem Confinement, Glob & Edit Properties (`pkg/fs/verify_fs_tests.blood`):** 2,000+ `verify.property` & `verify.compare` differential trials proving root confinement under adversarial `..`/prefix-collision paths, `rp_core.wildmatch` equivalence against an independent reference oracle, CRLF-preserving edit round-trips (exact, `\n` escape, and trimmed-indentation fallback), ambiguity rejection, echo-guard enforcement, and atomic batch rollback.
+- **Adversarial Concurrency MBT (`tools/tear/`):** [`@anomaly/tear`](https://www.npmjs.com/package/@anomaly/tear) concurrent model-based suites (`concurrent-workspace.tear.ts` at `concurrency: 3` and `mcp-protocol.tear.ts`, including `--plant-bug` verification) run in CI on every push/PR and prove deterministic replay and zero lost-update races under OS-level `flock` advisory locking.
+- **Live 32-Tool Differential Parity (`tools/bench/verify_parity.py`):** exercises **all 32 canonical MCP tools** (**34/34 checks passing**), comparing all **21 headless tools** side-by-side against original `rpce-cli --backend headless` in an isolated disposable Git repo + `codex` CLI shim and verifying the remaining **11 headless-extended oversight/self-control tools** end-to-end.
 
 ## Workspace Architecture
 
@@ -177,5 +193,5 @@ The workspace is structured as a strict 12-package acyclic DAG enforced by `band
 
 ## CI/CD & Releases
 
-- **CI (`.github/workflows/ci.yml`)**: fast Linux-native matrix (`ubuntu-24.04` `linux-x86_64` + `ubuntu-24.04-arm` `linux-arm64`). Verifies pinned Blood `0.0.22` SHA-256 digests, runs `blood check`, `blood lint`, `blood test` (227 tests including `pkg/verify` formal proofs), `bandage`, optimized release builds, and `tools/ci/smoke.sh`.
+- **CI (`.github/workflows/ci.yml`)**: fast Linux-native matrix (`ubuntu-24.04` `linux-x86_64` + `ubuntu-24.04-arm` `linux-arm64`). Verifies pinned Blood `0.0.22` SHA-256 digests, runs `blood check`, `blood lint`, `blood test` (237 tests including all `pkg/verify` formal proofs), `bandage` + PR delta `bandage audit --fail-on warn`, optimized release builds, `tools/ci/smoke.sh`, 32-tool standalone `verify_parity.py`, `@anomaly/tear` black-box suites (`bun run test:all` + `--plant-bug`), and native container smoke tests.
 - **Releases (`.github/workflows/release.yml`)**: triggered by `v*` tags or `workflow_dispatch`. Builds, tests, and smoke-tests Linux `x86_64` + `arm64` release tarballs with `SHA256SUMS.txt` and publishes multi-arch `ghcr.io/dsebban/rpce-blood` images with zero QEMU emulation.

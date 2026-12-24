@@ -295,12 +295,27 @@ priv fn count_bare_lf(text: str) -> u64 {
 }
 
 test "verify model 3c: apply_single_edit round-trips unique lines and preserves CRLF line endings" {
-    verify.property(.{ name: "apply_single_edit_roundtrip_crlf", seed: 404u64, trials: 300u64 }) { mut t =>
+    verify.property(.{ name: "apply_single_edit_roundtrip_crlf", seed: 404u64, trials: 400u64 }) { mut t =>
         let use_crlf = t.bool()
         let eol = if use_crlf { "\r\n" } else { "\n" }
         let n_before = t.uint_span(0u64, 3u64)
         let n_after = t.uint_span(0u64, 3u64)
         let multi_line = t.bool()
+        // Randomly exercise exact match (mode 0), `\n`/`\t` escape fallback (mode 1),
+        // and trimmed-indentation fallback with nested relative indentation (mode 2)!
+        let edit_mode = t.pick(3u64)
+        let file_indent = match t.pick(3u64) {
+            0u64 => ""
+            1u64 => "    "
+            _ => "\t\t"
+        }
+        let search_indent = if edit_mode == 2u64 {
+            // Strictly LARGER leading indent than `file_indent` (e.g. 6 spaces vs 0/4 spaces or 2 tabs)
+            // so single-line `search` CANNOT substring-match inside `file_indent + old_line1` and MUST hit trimmed fallback!
+            "      "
+        } else {
+            file_indent
+        }
 
         // Construct unique prefix/suffix lines and distinct `old_block` / `new_block` tagged so
         // neither can appear elsewhere in the generated document.
@@ -308,12 +323,27 @@ test "verify model 3c: apply_single_edit round-trips unique lines and preserves 
         let old_line2 = gen_token_body(mut t, "OLD2")
         let new_line1 = gen_token_body(mut t, "NEW1")
         let new_line2 = gen_token_body(mut t, "NEW2")
+        let nested_pad = if t.bool() { "    " } else { "" }
 
-        // Search and replace strings intentionally use LF (`\n`) even when the file uses CRLF,
-        // exercising `normalize_replacement_line_endings` and trimmed-line/CRLF preservation!
-        let old_block_file = if multi_line { "${old_line1}${eol}${old_line2}" } else { old_line1.clone() }
-        let old_block_lf = if multi_line { "${old_line1}\n${old_line2}" } else { old_line1.clone() }
-        let new_block_lf = if multi_line { "${new_line1}\n${new_line2}" } else { new_line1.clone() }
+        let old_block_file = if multi_line {
+            "${file_indent}${old_line1}${eol}${file_indent}${nested_pad}${old_line2}"
+        } else {
+            "${file_indent}${old_line1}"
+        }
+        let (old_search, new_replace) = if edit_mode == 1u64 && multi_line {
+            // Mode 1: literal `\n` escape fallback (single-line string with `\\n` and no real LF)
+            let esc_in_file = if use_crlf { "\\r\\n" } else { "\\n" }
+            (
+                "${file_indent}${old_line1}${esc_in_file}${file_indent}${nested_pad}${old_line2}",
+                "${file_indent}${new_line1}\\n${file_indent}${nested_pad}${new_line2}",
+            )
+        } else {
+            // Mode 0 (exact or CRLF-normalized) or Mode 2 (mismatched indentation -> trimmed fallback + reindent)
+            (
+                if multi_line { "${search_indent}${old_line1}\n${search_indent}${nested_pad}${old_line2}" } else { "${search_indent}${old_line1}" },
+                if multi_line { "${search_indent}${new_line1}\n${search_indent}${nested_pad}${new_line2}" } else { "${search_indent}${new_line1}" },
+            )
+        }
 
         let doc = std.bytes.Bytes.with_capacity(256)
         for i in 0..n_before {
@@ -334,11 +364,20 @@ test "verify model 3c: apply_single_edit round-trips unique lines and preserves 
         let w1: Vec<str> = []
         let fwd_res = try apply_single_edit(
             orig,
-            EditSpec { search: old_block_lf.clone(), replace: new_block_lf.clone(), all: false },
+            EditSpec { search: old_search.clone(), replace: new_replace.clone(), all: false },
             0u64,
             mut w1,
         )
         let .Ok(edited) = fwd_res else { return false }
+
+        // Verify expected fallback path fired when requested:
+        let mode_ok = if edit_mode == 1u64 && multi_line {
+            !w1.is_empty()
+        } else if edit_mode == 2u64 {
+            !w1.is_empty() && edited.contains("${file_indent}${new_line1}")
+        } else {
+            true
+        }
 
         // CRLF invariant: if original file was CRLF-only (0 bare LF), edited file MUST have 0 bare LF!
         let crlf_ok = if use_crlf {
@@ -348,16 +387,128 @@ test "verify model 3c: apply_single_edit round-trips unique lines and preserves 
         }
         let changed_ok = edited != orig && edited.contains(new_line1) && !edited.contains(old_line1)
 
-        // Reverse edit: `b -> a` must restore the EXACT byte-for-byte original document!
+        // Reverse edit: `b -> a` (also through `search_indent` / escape mode!) must restore the EXACT byte-for-byte original document!
+        let (rev_search, rev_replace) = if edit_mode == 1u64 && multi_line {
+            let esc_in_file = if use_crlf { "\\r\\n" } else { "\\n" }
+            (
+                "${file_indent}${new_line1}${esc_in_file}${file_indent}${nested_pad}${new_line2}",
+                "${file_indent}${old_line1}\\n${file_indent}${nested_pad}${old_line2}",
+            )
+        } else {
+            (new_replace, old_search)
+        }
         let w2: Vec<str> = []
         let rev_res = try apply_single_edit(
             edited,
-            EditSpec { search: new_block_lf, replace: old_block_lf, all: false },
+            EditSpec { search: rev_search, replace: rev_replace, all: false },
             0u64,
             mut w2,
         )
         let .Ok(restored) = rev_res else { return false }
 
-        crlf_ok && changed_ok && restored == orig
+        mode_ok && crlf_ok && changed_ok && restored == orig
+    }
+}
+
+test "verify model 3d: apply_single_edit rejects ambiguous duplicate blocks (exact & trimmed) unless all=true" {
+    verify.property(.{ name: "apply_single_edit_ambiguity_and_all", seed: 505u64, trials: 200u64 }) { mut t =>
+        let use_crlf = t.bool()
+        let eol = if use_crlf { "\r\n" } else { "\n" }
+        let trimmed_mode = t.bool()
+        let dup_copies = t.uint_span(2u64, 4u64)
+        let tok = gen_token_body(mut t, "DUP")
+        let repl = gen_token_body(mut t, "REPL")
+
+        let doc = std.bytes.Bytes.with_capacity(256)
+        for i in 0..dup_copies {
+            let indent = if trimmed_mode {
+                if i % 2u64 == 0u64 { "  " } else { "    " }
+            } else {
+                "  "
+            }
+            doc.push_str(indent)
+            doc.push_str(tok)
+            doc.push_str(eol)
+            doc.push_str("SEP_${i}")
+            doc.push_str(eol)
+        }
+        let orig = doc.into_str_lossy()
+        let search_str = if trimmed_mode { tok.clone() } else { "  ${tok}" }
+        let replace_str = if trimmed_mode { repl.clone() } else { "  ${repl}" }
+
+        // 1. `all: false` MUST fail with `Conflict` (never silently edit only the first occurrence)!
+        let w_ambig: Vec<str> = []
+        let ambig_res = try apply_single_edit(
+            orig,
+            EditSpec { search: search_str.clone(), replace: replace_str.clone(), all: false },
+            0u64,
+            mut w_ambig,
+        )
+        let rejected_conflict = match ambig_res {
+            .Ok(_) => false,
+            .Err(err) => err.code == "conflict",
+        }
+
+        // 2. `all: true` MUST succeed and replace every occurrence while preserving CRLF!
+        let w_all: Vec<str> = []
+        let all_res = try apply_single_edit(
+            orig,
+            EditSpec { search: search_str, replace: replace_str, all: true },
+            0u64,
+            mut w_all,
+        )
+        let .Ok(edited_all) = all_res else { return false }
+        let crlf_ok = if use_crlf { count_bare_lf(edited_all) == 0u64 } else { !edited_all.contains("\r\n") }
+
+        rejected_conflict && !edited_all.contains(tok) && edited_all.contains(repl) && crlf_ok
+    }
+}
+
+test "verify model 3e: apply_edits enforces echo guard and atomic batch rollback on MemFs" {
+    verify.property(.{ name: "apply_edits_echo_guard_and_rollback", seed: 606u64, trials: 150u64 }) { mut t =>
+        let tok1 = gen_token_body(mut t, "LINE1")
+        let tok2 = gen_token_body(mut t, "LINE2")
+        let repl1 = gen_token_body(mut t, "MOD1")
+        let missing = gen_token_body(mut t, "MISSING")
+        let orig = "${tok1}\n${tok2}\n"
+        let path = "/repo/sample.blood"
+
+        provide { std.sys.MemFs } {
+            let _ = try std.sys.Fs.make_dir_all("/repo")
+            let raw_orig: [u8] = orig
+            let _ = try std.sys.Fs.write_atomic(path, raw_orig)
+
+            // 1. Multi-edit batch where edit #1 matches and edit #2 fails MUST leave disk byte-identical!
+            let batch_res = try apply_edits(ApplyEditsRequest {
+                path: path.clone(),
+                edits: [
+                    EditSpec { search: tok1.clone(), replace: repl1, all: false },
+                    EditSpec { search: missing, replace: "X", all: false },
+                ],
+                rewrite: .None,
+                verbose: false,
+            })
+            let rollback_ok = batch_res.is_err() && ((try std.sys.Fs.read_text(path)).ok() == .Some(orig.clone()))
+
+            // 2. Echo guard rejects corrupted LLM tool-call echo artifacts (`to=functions`, `RepoPrompt__apply_edits`,
+            //    or >= 10x `apply_edits`) before touching disk!
+            let echo_payload = match t.pick(3u64) {
+                0u64 => "${tok1}\nto=functions.apply_edits {}\n"
+                1u64 => "${tok1}\nRepoPrompt__apply_edits\n"
+                _ => "apply_edits apply_edits apply_edits apply_edits apply_edits apply_edits apply_edits apply_edits apply_edits apply_edits"
+            }
+            let echo_res = try apply_edits(ApplyEditsRequest {
+                path: path.clone(),
+                edits: [],
+                rewrite: .Some(echo_payload),
+                verbose: false,
+            })
+            let echo_ok = match echo_res {
+                .Ok(_) => false,
+                .Err(err) => err.code == "invalid_params",
+            } && ((try std.sys.Fs.read_text(path)).ok() == .Some(orig))
+
+            rollback_ok && echo_ok
+        }
     }
 }

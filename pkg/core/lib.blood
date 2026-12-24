@@ -678,3 +678,105 @@ pub fn count_newlines_simd(data: [u8]) -> u64 {
     }
     count
 }
+
+// =============================================================================
+// Cross-process OS advisory file locking (`flock` / `MemFs` safe, crash-safe)
+// =============================================================================
+
+/// Maximum wait time (15 seconds) while contending for a cross-process advisory file lock.
+pub const FILE_LOCK_TIMEOUT_NS: u64 = 15_000_000_000
+
+/// Poll interval (5 ms) while contending for a non-blocking `flock`.
+priv const FILE_LOCK_POLL_MS: i64 = 5
+
+/// Hold an OS-level exclusive advisory file lock (`flock` `ExclusiveNonBlocking` with bounded
+/// timeout, also supported in `std.sys.MemFs`) on `lock_path`.
+///
+/// Unlike mtime-based `.lock` file deletion:
+/// - The kernel automatically releases the lock on process crash/`SIGKILL` with **0s recovery delay**.
+/// - A long-running lock owner can **never** have its lock stolen after 30 seconds.
+/// - A second process can **never** unlink or release another owner's lock.
+pub linear struct HeldFileLock {
+    pub path: str
+    pub fd: std.os.Fd
+}
+
+/// Acquire an OS-level exclusive advisory lock on `lock_path` (creating parent directories if needed).
+/// Must be paired with `defer release_exclusive_lock(move lock)`!
+pub fn acquire_exclusive_lock(
+    lock_path: str,
+) -> HeldFileLock needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(lock_path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent_dir) && !parent_dir.is_empty() && parent_dir != "." {
+        try {
+            std.sys.Fs.make_dir_all(parent_dir)?
+        } catch {
+            std.sys.IoError { .. } => fail rp_core.RpError.io("failed to create lock directory '$parent_dir'")
+        }
+    }
+
+    let fd = try {
+        std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.io("failed to open lockfile '$lock_path'")
+    }
+
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    match st_res {
+        .Ok { value } => {
+            if value.kind != std.sys.FileKind.File {
+                std.sys.Fs.close_quiet(move fd)
+                fail rp_core.RpError.io("lockfile '$lock_path' is not a regular file")
+            }
+        },
+        .Err { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail rp_core.RpError.io("failed to stat lockfile '$lock_path'")
+        },
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let max_attempts: u64 = 3_500
+    for _attempt in 0..max_attempts {
+        let locked = try {
+            std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.WouldBlock {
+                    false
+                } else {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail rp_core.RpError.io("failed to acquire advisory lock on '$lock_path'")
+                }
+            }
+        }
+        if locked {
+            return HeldFileLock { path: lock_path.clone(), fd: move fd }
+        }
+        let now_ns = std.sys.Clock.now()
+        let elapsed = if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+        if elapsed >= FILE_LOCK_TIMEOUT_NS {
+            std.sys.Fs.close_quiet(move fd)
+            fail rp_core.RpError.conflict("timed out waiting for advisory lock '$lock_path'")
+        }
+        std.sys.Clock.sleep(std.time.millis(FILE_LOCK_POLL_MS))
+    }
+
+    std.sys.Fs.close_quiet(move fd)
+    fail rp_core.RpError.conflict("timed out waiting for advisory lock '$lock_path'")
+}
+
+/// Release an `HeldFileLock` acquired via `acquire_exclusive_lock` (unlocks and closes the descriptor).
+pub fn release_exclusive_lock(move lock: HeldFileLock) needs { std.sys.Fs } {
+    let HeldFileLock { path: _, fd } = move lock
+    match (try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    std.sys.Fs.close_quiet(move fd)
+}

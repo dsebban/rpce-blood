@@ -327,6 +327,9 @@ export default test<WorkspaceAction, WorkspaceState, { workspace: typeof workspa
     ];
   },
   act(w, action) {
+    // Only increment sequences once per step (first concurrent lane increments `tabSeq` / `escapeSeq`
+    // while simultaneous lanes within the same concurrent round share `tabNum` with distinct `-a`/`-b`
+    // suffixes or unique `${w.seed}-${w.step}-${lane}` escape paths).
     if (action.op === "create_tab") {
       w.state.tabSeq += 1;
     } else if (action.op === "escape_export") {
@@ -344,10 +347,22 @@ export default test<WorkspaceAction, WorkspaceState, { workspace: typeof workspa
       w.state.crashes.push(
         `step ${sent.step} ${reply.op}: exit=${reply.exitCode} signal=${reply.signal} stderr=${reply.stderr.slice(0, 200)}`,
       );
+    } else if (reply.op !== "escape_export" && reply.exitCode !== 0) {
+      // Every valid workspace/selection/context/codemap action MUST succeed with exitCode === 0
+      // under OS advisory flock contention (never silently fail with lock conflict or error)!
+      w.state.crashes.push(
+        `step ${sent.step} ${reply.op} non-zero exit=${reply.exitCode}: stderr=${reply.stderr.slice(0, 200)} stdout=${reply.stdout.slice(0, 200)}`,
+      );
     }
-    if (reply.op === "create_tab" && reply.createdTabName) {
-      if (!w.state.createdTabNames.includes(reply.createdTabName)) {
-        w.state.createdTabNames.push(reply.createdTabName);
+    if (reply.op === "create_tab") {
+      if (reply.createdTabName) {
+        if (!w.state.createdTabNames.includes(reply.createdTabName)) {
+          w.state.createdTabNames.push(reply.createdTabName);
+        }
+      } else {
+        w.state.crashes.push(
+          `step ${sent.step} create_tab did not return ok=true tab payload: stdout=${reply.stdout.slice(0, 200)}`,
+        );
       }
     }
     if (reply.op === "escape_export" && !reply.rejected) {
