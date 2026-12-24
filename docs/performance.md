@@ -27,13 +27,22 @@ Use a large repository. The problems below were invisible on a small one.
 ## What helped, biggest first
 
 1. **Do only the work that was asked for.** Asking for one file's structure used to parse all 4,122. Now it reads that file, and scans others only when their relationships are needed.
-2. **Reject files early.** Search the raw bytes for the pattern before splitting a file into lines.
+2. **Reject files early for literal searches.** Check the raw bytes before walking lines. Run regexes per line: a whole-file check can miss an anchored match in the middle of a file.
 3. **Work in small batches.** `std.tasks.par_map` over everything keeps every result in memory. Batches of 16 files cut the peak.
 4. **Stop allocating per line.** One function that removed comments made 1.7 million allocations. Reuse one buffer, and skip lines that have no comments or strings.
 5. **Change trees in place.** Cloning a subtree on each insert makes building it quadratic.
 6. **Skip `stat` calls** until something needs the size or time.
 7. **Use Blood's own packages.** `walk` replaced a hand-written directory walker, and `cache.Lru` replaced ad hoc caching.
 8. **SIMD last.** `std.bytes.find_byte` already uses it. Only newline counting needed hand-written `std.simd`.
+
+## Where Pulse and bdiff could help
+
+Neither project is a runtime dependency. These are optimization ideas, not measured speedups for `rpce-blood`.
+
+- [Pulse’s finder](https://github.com/moKshagna-p/pulse/blob/a5dac653be5ff1212d3284c565d5969c079d69c0/examples/finder/search.blood) rejects unlikely candidates before scoring them and rewards matches at path boundaries. Our [`file_search` dispatcher](../pkg/mcp/dispatch.blood) already ranks exact filenames before prefixes, substrings and directory matches. But [the scanner](../pkg/fs/search.blood) still collects every matching path per root. Moving the bounded ranking into the scan could save allocations on broad queries. Keep counting every hit, preserve walk order within each tier, and let an exact match in the last root beat an early substring.
+- [bdiff’s bounded search](https://github.com/smrdotgg/bdiff/blob/a35ba6411176fdb8971d5417601c2a290fe88832/src/direct.blood) looks for unchanged runs that can anchor a diff. Our [`apply_edits` preview](../pkg/fs/edit.blood) trims the common prefix and suffix, then renders one hunk. Edit lines 10 and 10,000 and it prints the unchanged middle twice. Splitting at reliable anchors could shrink the response and reduce formatting work. Fall back to one hunk when repeated lines make the anchors ambiguous.
+
+Compare release builds on a broad multi-root query and on both nearby and widely separated edits. Record end-to-end time, peak memory and response bytes. Check search order and counts, then apply each patch and compare the resulting bytes, including CRLF and missing final newlines.
 
 ## Hidden copies
 
