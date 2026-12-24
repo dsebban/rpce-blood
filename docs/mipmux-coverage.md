@@ -4,7 +4,7 @@ Of 190 upstream test files, 101 have a partial match in Blood and 89 have no equ
 
 This compares [mipmux](https://github.com/w-winter/mipmux/tree/2587b858e48b48b4ff9baa78074e15d43f705a40) against `dsebban/rpce-blood` at `39b97a4`, before the search and Git fixes.
 
-**Git scope:** Explicit repository paths can select a checkout outside the declared roots. An unfiltered diff from a subdirectory can include the rest of its checkout. The tests verify explicit path filtering; they do not establish workspace isolation.
+- **Git scope:** Explicit repository paths and selectors are confined to declared workspace roots and their owning checkouts (`resolve_repo_root`), while `git_top_level` / `git_common_dir` resolve standard checkouts and linked worktrees directly via `std.sys.Fs`. Unfiltered operations on a declared subroot still operate at the owning checkout root unless explicit path filters are passed.
 
 Status legend: **partial** = named Blood production API covers a subset of the file; **none** = no production Blood equivalent exists. Node/TypeScript harness differences that do not change the tested semantics are not repeated in every row; nonportable runtime/contract differences are named.
 

@@ -187,30 +187,179 @@ pub fn parse_worktree_porcelain(raw: str) -> Vec<WorktreeEntry> {
     entries
 }
 
+priv fn read_worktree_head_info(gdir: str, common_dir: str) -> Option<(str, str, bool)> needs { std.sys.Fs } {
+    let head_raw = read_small_git_text(std.path.join(gdir, "HEAD"))?
+    let head_trimmed = head_raw.trim()
+    if head_trimmed.is_empty() { return .None }
+    let sym_target_opt: Option<str> = try {
+        let rest = std.text.strip_prefix(head_trimmed, "ref:")?
+        .Some(rest.trim())
+    } catch {
+        NotFound => .None
+    }
+    if sym_target_opt is .Some(sym_ref) {
+        let branch = try {
+            std.text.strip_prefix(sym_ref, "refs/heads/")?
+        } catch {
+            NotFound => sym_ref.clone()
+        }
+        // Require resolving the symbolic ref's OID so commit-prefix selectors work reliably;
+        // if packed-refs > 64 KiB or reftable is used, return `.None` to fall back to `list_worktrees`!
+        let oid = resolve_ref_oid_fast(common_dir, sym_ref)?
+        return .Some((oid, branch, false))
+    }
+    .Some((head_trimmed, "", true))
+}
+
+priv fn resolve_ref_oid_fast(common_dir: str, ref_name: str) -> Option<str> needs { std.sys.Fs } {
+    if read_small_git_text(std.path.join(common_dir, ref_name)) is .Some(loose) {
+        let oid = loose.trim()
+        if !oid.is_empty() && !oid.starts_with("ref:") {
+            return .Some(oid)
+        }
+    }
+    let packed = read_small_git_text(std.path.join(common_dir, "packed-refs"))?
+    let lines = packed.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("#") || ln.starts_with("^") { continue }
+        let sp_opt: Option<u64> = try { .Some(ln.find(" ")?) } catch { NotFound => .None }
+        if sp_opt is .Some(sp) {
+            let r_v: view str = ln[sp + 1..]
+            if r_v.trim() == ref_name {
+                let o_v: view str = ln[0..sp]
+                return .Some(o_v.trim())
+            }
+        }
+    }
+    .None
+}
+
+priv fn build_fast_linked_entry(common_dir: str, wt_meta_dir: str) -> Option<WorktreeEntry> needs { std.sys.Fs } {
+    let gitdir_raw = read_small_git_text(std.path.join(wt_meta_dir, "gitdir"))?
+    let gitdir_target = gitdir_raw.trim()
+    if gitdir_target.is_empty() { return .None }
+    let abs_gitfile = if std.path.is_abs_in(std.path.host_flavor(), gitdir_target) {
+        gitdir_target
+    } else {
+        std.path.join(wt_meta_dir, gitdir_target)
+    }
+    let wt_parent = std.path.parent_view_in(std.path.host_flavor(), abs_gitfile)?
+    let wt_path = canon_path(wt_parent.to_owned())
+    if !path_exists_quiet(wt_path) { return .None }
+    let (head, branch, detached) = read_worktree_head_info(wt_meta_dir, common_dir)?
+    let locked_path = std.path.join(wt_meta_dir, "locked")
+    let locked = path_exists_quiet(locked_path)
+    let lock_reason = if locked {
+        match read_small_git_text(locked_path) {
+            .Some(lr) => lr.trim()
+            .None => ""
+        }
+    } else {
+        ""
+    }
+    .Some(WorktreeEntry {
+        path: wt_path,
+        head: head,
+        branch: branch,
+        bare: false,
+        detached: detached,
+        locked: locked,
+        lock_reason: lock_reason,
+        prunable: false,
+        prunable_reason: "",
+        is_main: false,
+    })
+}
+
+/// Fast pure-`Fs` worktree listing for standard checkouts (`<main>/.git` dir + optional linked
+/// worktrees under `<common_dir>/worktrees/*`). Returns `.None` for `--separate-git-dir`, bare
+/// repos, or missing/prunable worktree metadata so callers fall back to `list_worktrees`.
+priv fn try_list_worktrees_fast(repo_dir: str) -> Option<Vec<WorktreeEntry>> needs { std.sys.Fs } {
+    let (_, _, common_dir) = try_fast_git_dirs(repo_dir)?
+    let main_parent = std.path.parent_view_in(std.path.host_flavor(), common_dir)?
+    let leaf = std.path.file_name_view_in(std.path.host_flavor(), common_dir)?
+    if leaf.to_owned() != ".git" {
+        return .None
+    }
+    let main_path = canon_path(main_parent.to_owned())
+    let (m_head, m_branch, m_detached) = read_worktree_head_info(common_dir, common_dir)?
+    let out: Vec<WorktreeEntry> = []
+    out.push(WorktreeEntry {
+        path: main_path,
+        head: m_head,
+        branch: m_branch,
+        bare: false,
+        detached: m_detached,
+        locked: false,
+        lock_reason: "",
+        prunable: false,
+        prunable_reason: "",
+        is_main: true,
+    })
+    let wts_dir = std.path.join(common_dir, "worktrees")
+    let dir_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(wts_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Some(out)
+    }
+    for i in 0..dir_entries.len() {
+        let de = dir_entries[i]
+        let meta_dir = std.path.join(wts_dir, de.name)
+        let is_dir = de.kind == std.sys.FileKind.Dir
+        if !is_dir { continue }
+        let linked = build_fast_linked_entry(common_dir, meta_dir)?
+        out.push(move linked)
+    }
+    .Some(out)
+}
+
+priv fn list_worktrees_for_binding(repo_dir: str) -> Vec<WorktreeEntry> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if try_list_worktrees_fast(repo_dir) is .Some(fast) {
+        return fast
+    }
+    list_worktrees(repo_dir)?
+}
+
+priv fn resolve_separate_git_dir_main_override(
+    repo_dir: str,
+    first_raw_path: str,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let first_canon = canon_path(first_raw_path)
+    if path_exists_quiet(std.path.join(first_canon, ".git")) {
+        return ""
+    }
+    let common_dir = git_common_dir(repo_dir)?
+    if first_canon != common_dir {
+        return ""
+    }
+    let cfg_file = std.path.join(common_dir, "config")
+    let cw_out = run_git(repo_dir, ["config", "--file", cfg_file, "--get", "core.worktree"], 5)?
+    if !cw_out.ok() {
+        return ""
+    }
+    let cw = cw_out.stdout.trim()
+    if cw.is_empty() {
+        return ""
+    }
+    let abs = if std.path.is_abs_in(std.path.host_flavor(), cw) {
+        cw
+    } else {
+        std.path.join(common_dir, cw)
+    }
+    canon_path(abs)
+}
+
 /// List all worktrees of `repo_dir` with canonicalized paths.
 pub fn list_worktrees(repo_dir: str) -> Vec<WorktreeEntry> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
     let out = run_git_checked(repo_dir, ["worktree", "list", "--porcelain"], 10)?
     let parsed = parse_worktree_porcelain(out.stdout)
-    let common_dir = git_common_dir(repo_dir)?
     // With `--separate-git-dir`, Git's porcelain reports the shared git dir itself as the main
-    // worktree path. Resolve the declared `core.worktree` to the actual checkout root.
-    let main_override = if parsed.len() > 0 && canon_path(parsed[0].path) == common_dir {
-        let cw_out = run_git(repo_dir, ["config", "--get", "core.worktree"], 5)?
-        if cw_out.ok() {
-            let cw = cw_out.stdout.trim()
-            if !cw.is_empty() {
-                let abs = if std.path.is_abs_in(std.path.host_flavor(), cw) {
-                    cw.clone()
-                } else {
-                    std.path.join(common_dir.clone(), cw.clone())
-                }
-                canon_path(abs)
-            } else {
-                ""
-            }
-        } else {
-            ""
-        }
+    // worktree path. Only inspect `common_dir/config`'s `core.worktree` when `parsed[0].path`
+    // lacks `.git` (so standard checkouts spawn zero extra subprocesses and linked-worktree
+    // `extensions.worktreeConfig` never shadows the main worktree's `core.worktree`).
+    let main_override = if parsed.len() > 0 && !parsed[0].bare {
+        resolve_separate_git_dir_main_override(repo_dir, parsed[0].path)?
     } else {
         ""
     }
@@ -653,7 +802,7 @@ priv fn resolve_worktree_from_args(
         ?? rp_core.arg_opt_str(args, "branch")
         ?? (fail rp_core.RpError.invalid_params("${op_name} requires 'worktree', 'path', or 'branch'"))
 
-    let entries = list_worktrees(repo_root)?
+    let entries = list_worktrees_for_binding(repo_root)?
     match find_worktree_entry(entries.view_of(), selector) {
         .Some(e) => e
         .None => fail rp_core.RpError.not_found("worktree not found: ${selector}")
@@ -738,7 +887,7 @@ priv fn wt_op_unbind(
             ?? rp_core.arg_opt_str(args, "path")
             ?? rp_core.arg_opt_str(args, "branch")
             ?? (fail rp_core.RpError.invalid_params("unbind requires 'worktree'/'path'/'branch' or 'all=true'"))
-        let entries = list_worktrees(repo_root)?
+        let entries = list_worktrees_for_binding(repo_root)?
         let target_path = match find_worktree_entry(entries.view_of(), selector) {
             .Some(e) => e.path
             .None => canon_path(selector)
@@ -1256,7 +1405,7 @@ pub fn handle_manage_worktree(
     args: std.json.Value,
 ) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
     let op = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "list")
-    let repo_arg = rp_core.arg_opt_str(args, "repo")
+    let repo_arg = extract_repo_arg(args)
     let repo_root = resolve_repo_root(roots, repo_arg)?
 
     if op == "list" {

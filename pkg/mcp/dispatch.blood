@@ -502,37 +502,77 @@ priv fn canonicalize_abs_path(p: str) -> str needs { std.sys.Fs } {
     v.to_owned()
 }
 
+priv fn root_matches_alias(r: rp_fs.WorkspaceRoot, alias: str) -> bool {
+    if r.alias == alias {
+        return true
+    }
+    match (try std.path.file_name(r.path)).ok() {
+        .Some(base) => base == alias
+        .None => false
+    }
+}
+
+priv fn is_qualified_for_any_root(roots: [rp_fs.WorkspaceRoot], norm: str) -> bool {
+    for candidate in roots {
+        if root_matches_alias(candidate, norm) || norm.starts_with("${candidate.alias}/") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn classify_root_scope_entry(
+    root: rp_fs.WorkspaceRoot,
+    roots: [rp_fs.WorkspaceRoot],
+    sp: str,
+) -> (u64, str) {
+    if sp == root.path || sp == "." || sp == "./" {
+        return (1u64, "")
+    }
+    if std.path.is_abs(sp) {
+        if !rp_fs.is_path_within_root(root.path, sp) {
+            return (0u64, "")
+        }
+        let rel = std.path.relative(root.path, sp)
+        return if rel.is_empty() || rel == "." { (1u64, "") } else { (2u64, rel) }
+    }
+    if rp_fs.split_root_alias_prefix(sp) is .Some((alias, raw_rest)) {
+        if !root_matches_alias(root, alias) {
+            return (0u64, "")
+        }
+        let sub_rel = normalize_rel_prefix(raw_rest)
+        return if sub_rel.is_empty() { (1u64, "") } else { (2u64, sub_rel) }
+    }
+    let norm = normalize_rel_prefix(sp)
+    if root_matches_alias(root, norm) {
+        return (1u64, "")
+    }
+    if norm.starts_with("${root.alias}/") {
+        let sub: view str = norm[(root.alias.len() + 1)..]
+        return (2u64, sub.to_owned())
+    }
+    if is_qualified_for_any_root(roots, norm) {
+        return (0u64, "")
+    }
+    (2u64, norm)
+}
+
 // No applicable clause skips this root. An empty filter selects the whole root.
 priv fn search_scope_for_root(
     root: rp_fs.WorkspaceRoot,
     roots: [rp_fs.WorkspaceRoot],
     scope_paths: [str],
 ) -> Option<Vec<str>> {
-    let paths: Vec<str> = []
     if scope_paths.len() == 0 { return .Some([]) }
+    let paths: Vec<str> = []
     for sp in scope_paths {
-        if sp == root.path || sp == "." || sp == "./" { return .Some([]) }
-        if std.path.is_abs(sp) {
-            if rp_fs.is_path_within_root(root.path, sp) {
-                paths.push(std.path.relative(root.path, sp))
-            }
-            continue
+        let (kind, sub_path) = classify_root_scope_entry(root, roots, sp)
+        if kind == 1u64 {
+            return .Some([])
         }
-        let norm = normalize_rel_prefix(sp)
-        if norm == root.alias { return .Some([]) }
-        if norm.starts_with("${root.alias}/") {
-            let sub: view str = norm[(root.alias.len() + 1)..]
-            paths.push(sub.to_owned())
-            continue
+        if kind == 2u64 {
+            paths.push(move sub_path)
         }
-        let qualified = false
-        for candidate in roots {
-            if norm == candidate.alias || norm.starts_with("${candidate.alias}/") {
-                qualified = true
-                break
-            }
-        }
-        if !qualified { paths.push(move norm) }
     }
     if paths.is_empty() { .None } else { .Some(paths) }
 }
@@ -599,38 +639,162 @@ priv fn append_merged_content_match(
     true
 }
 
-priv fn filename_query(pattern: str, fold: bool) -> str {
-    let query = pattern.trim()
-    if query.contains("/") || query.contains("*") || query.contains("?") || query.contains("[") {
-        return ""
+priv struct RootSearchTaskSpec {
+    pub search_dir: str
+    pub rel_prefix: str
+    pub root_alias: str
+    pub opts: rp_fs.SearchOptions
+}
+
+priv fn push_normalized_scope_path(mut scope_paths: Vec<str>, raw_p: str) needs { std.sys.Fs } {
+    let t = raw_p.trim()
+    if t.is_empty() { return }
+    let norm_p = if std.path.is_abs(t) { canonicalize_abs_path(t) } else { t }
+    if !scope_paths.contains(norm_p) {
+        scope_paths.push(move norm_p)
     }
-    if fold { std.text.ascii_lower_str(query) } else { query }
 }
 
-// Pulse finder rewards matches at path boundaries. Keep the existing walk
-// order within each tier, including all glob and explicit path results.
-priv fn search_path_tier(rel: str, query: str, fold: bool) -> u64 {
-    if query.is_empty() { return 0 }
-    let name = (try std.path.file_name(rel)).ok() ?? rel.clone()
-    if fold { name = std.text.ascii_lower_str(name) }
-    if name == query { return 0 }
-    if name.starts_with(query) { return 1 }
-    if name.contains(query) { return 2 }
-    3
-}
-
-priv fn merge_path_tiers(tiers: Vec<Vec<str>>, limit: u64, mut truncated: bool) -> Vec<str> {
-    let paths: Vec<str> = []
-    for tier in tiers {
-        for path in tier {
-            if paths.len() == limit {
-                truncated = true
-                return paths
-            }
-            paths.push(path.clone())
+priv fn parse_search_filter_object(
+    fv: std.json.Value,
+    mut scope_paths: Vec<str>,
+    mut extensions: Vec<str>,
+    mut excludes: Vec<str>,
+) needs { std.sys.Fs } {
+    if fv.get_view("paths") is .Some(pv) {
+        let ps = rp_core.json_value_as_str_vec(pv.clone())
+        for i in 0..ps.len() {
+            push_normalized_scope_path(mut scope_paths, ps[i])
         }
     }
-    paths
+    if fv.get_view("extensions") is .Some(ev) {
+        let es = rp_core.json_value_as_str_vec(ev.clone())
+        for i in 0..es.len() {
+            let norm = normalize_extension(es[i])
+            if !norm.is_empty() && !extensions.contains(norm) {
+                extensions.push(move norm)
+            }
+        }
+    }
+    if fv.get_view("exclude") is .Some(xv) {
+        let xs = rp_core.json_value_as_str_vec(xv.clone())
+        for i in 0..xs.len() {
+            let t = xs[i].trim()
+            if !t.is_empty() {
+                excludes.push(move t)
+            }
+        }
+    }
+}
+
+priv fn parse_search_filter_args(
+    args: std.json.Value,
+) -> (Vec<str>, Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let scope_paths: Vec<str> = []
+    let extensions: Vec<str> = []
+    let excludes: Vec<str> = []
+
+    if rp_core.arg_opt_str(args, "path") is .Some(single_p) {
+        push_normalized_scope_path(mut scope_paths, single_p)
+    }
+
+    if args.get_view("filter") is .Some(fv) && fv.is_object() {
+        parse_search_filter_object(fv.clone(), mut scope_paths, mut extensions, mut excludes)
+    }
+    (scope_paths, extensions, excludes)
+}
+
+priv fn parse_search_mode_arg(args: std.json.Value) -> rp_fs.SearchMode fails { rp_core.RpError } {
+    let mode_raw = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "mode") ?? "auto")
+    if mode_raw == "auto" { return rp_fs.SearchMode.Auto }
+    if mode_raw == "path" { return rp_fs.SearchMode.Path }
+    if mode_raw == "content" { return rp_fs.SearchMode.Content }
+    if mode_raw == "both" { return rp_fs.SearchMode.Both }
+    fail rp_core.RpError.invalid_params("file_search 'mode' must be auto|path|content|both (got '$mode_raw')")
+}
+
+priv fn build_root_search_specs(
+    ws_roots: [rp_fs.WorkspaceRoot],
+    scope_paths: [str],
+    effective_mode: rp_fs.SearchMode,
+    base_opts: rp_fs.SearchOptions,
+) -> Vec<RootSearchTaskSpec> needs { std.sys.Fs } {
+    let multi_root = ws_roots.len() > 1
+    let specs: Vec<RootSearchTaskSpec> = []
+    for r in 0..ws_roots.len() {
+        let root = ws_roots[r]
+        let canon_root = canonicalize_abs_path(root.path)
+        let .Some(rel_filter_paths) = search_scope_for_root(root, ws_roots, scope_paths) else { continue }
+        let sub_scope: Option<(str, str)> = if effective_mode == .Content && base_opts.exclude.is_empty() {
+            resolve_single_subdir_scope(canon_root, rel_filter_paths.view_of())
+        } else { .None }
+        let (search_dir, rel_prefix): (str, str) = match sub_scope {
+            .Some((sub_full, sub_rel)) => (sub_full, sub_rel)
+            .None => (canon_root, "")
+        }
+        let disp_prefix = if multi_root {
+            if rel_prefix.is_empty() { "${root.alias}/" } else { "${root.alias}/${rel_prefix}/" }
+        } else {
+            if rel_prefix.is_empty() { "" } else { "${rel_prefix}/" }
+        }
+        let opts = rp_fs.SearchOptions {
+            pattern: base_opts.pattern.clone(),
+            mode: base_opts.mode,
+            filter_glob: .None,
+            extensions: base_opts.extensions.clone(),
+            exclude: base_opts.exclude.clone(),
+            filter_paths: if rel_prefix.is_empty() { rel_filter_paths } else { [] },
+            case_insensitive: base_opts.case_insensitive,
+            use_regex: base_opts.use_regex,
+            whole_word: base_opts.whole_word,
+            context_lines: base_opts.context_lines,
+            max_results: base_opts.max_results,
+            count_only: base_opts.count_only,
+            ignore: base_opts.ignore,
+            display_root_prefix: move disp_prefix,
+        }
+        specs.push(RootSearchTaskSpec {
+            search_dir: move search_dir,
+            rel_prefix: move rel_prefix,
+            root_alias: root.alias.clone(),
+            opts: move opts,
+        })
+    }
+    specs
+}
+
+priv fn execute_root_searches(
+    specs: [RootSearchTaskSpec],
+    effective_mode: rp_fs.SearchMode,
+) -> Vec<rp_fs.SearchResult> needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+    if specs.len() > 1 && effective_mode == .Path {
+        let total = specs.len()
+        let workers = if total < 8u64 { total } else { 8u64 }
+        let chunks = std.tasks.run_workers(workers, |w: u64| -> Vec<Result<rp_fs.SearchResult, rp_core.RpError>> {
+            let lo = (total * w) / workers
+            let hi = (total * (w + 1u64)) / workers
+            let local: Vec<Result<rp_fs.SearchResult, rp_core.RpError>> = Vec.with_capacity(hi - lo)
+            for idx in lo..hi {
+                local.push(try rp_fs.search_workspace_par(specs[idx].search_dir, specs[idx].opts))
+            }
+            local
+        })
+        let results: Vec<rp_fs.SearchResult> = Vec.with_capacity(total)
+        for w in 0..chunks.len() {
+            for k in 0..chunks[w].len() {
+                match chunks[w][k] {
+                    .Ok(res) => results.push(res.clone())
+                    .Err(err) => fail rp_core.RpError.new(err.code, err.message)
+                }
+            }
+        }
+        return results
+    }
+    let out: Vec<rp_fs.SearchResult> = Vec.with_capacity(specs.len())
+    for i in 0..specs.len() {
+        out.push(rp_fs.search_workspace_par(specs[i].search_dir, specs[i].opts)?)
+    }
+    out
 }
 
 priv fn dispatch_file_search(
@@ -643,20 +807,7 @@ priv fn dispatch_file_search(
     if pattern.is_empty() {
         fail rp_core.RpError.invalid_params("file_search 'pattern' cannot be empty")
     }
-
-    let mode_raw = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "mode") ?? "auto")
-    let mode = if mode_raw == "auto" {
-        rp_fs.SearchMode.Auto
-    } else if mode_raw == "path" {
-        rp_fs.SearchMode.Path
-    } else if mode_raw == "content" {
-        rp_fs.SearchMode.Content
-    } else if mode_raw == "both" {
-        rp_fs.SearchMode.Both
-    } else {
-        fail rp_core.RpError.invalid_params("file_search 'mode' must be auto|path|content|both (got '$mode_raw')")
-    }
-
+    let mode = parse_search_mode_arg(args)?
     let use_regex = rp_core.arg_opt_bool(args, "regex") ?? true
     let whole_word = rp_core.arg_opt_bool(args, "whole_word") ?? false
     let count_only = rp_core.arg_opt_bool(args, "count_only") ?? false
@@ -664,62 +815,17 @@ priv fn dispatch_file_search(
 
     let max_results: u64 = match rp_core.arg_opt_i64(args, "max_results") {
         .Some(n) => {
-            if n < 1 {
-                fail rp_core.RpError.invalid_params("file_search 'max_results' must be >= 1")
-            }
+            if n < 1 { fail rp_core.RpError.invalid_params("file_search 'max_results' must be >= 1") }
             n.to_u64()
         }
-        .None => 50
+        .None => 50u64
     }
-
     let context_lines: u64 = match rp_core.arg_opt_u64(args, "context_lines") {
         .Some(n) => n
-        .None => rp_core.arg_opt_u64(args, "-C") ?? 0
+        .None => rp_core.arg_opt_u64(args, "-C") ?? 0u64
     }
 
-    // Parse filter.{paths, extensions, exclude} and top-level `path` alias
-    let scope_paths: Vec<str> = []
-    let extensions: Vec<str> = []
-    let excludes: Vec<str> = []
-
-    if rp_core.arg_opt_str(args, "path") is .Some(single_p) {
-        let norm_p = if std.path.is_abs(single_p) { canonicalize_abs_path(single_p) } else { single_p }
-        scope_paths.push(move norm_p)
-    }
-
-    if args.get_view("filter") is .Some(fv) && fv.is_object() {
-        if fv.get_view("paths") is .Some(pv) {
-            let ps = rp_core.json_value_as_str_vec(pv.clone())
-            for i in 0..ps.len() {
-                let t = ps[i].trim()
-                if !t.is_empty() {
-                    let norm_p = if std.path.is_abs(t) { canonicalize_abs_path(t) } else { t }
-                    if !scope_paths.contains(norm_p) {
-                        scope_paths.push(move norm_p)
-                    }
-                }
-            }
-        }
-        if fv.get_view("extensions") is .Some(ev) {
-            let es = rp_core.json_value_as_str_vec(ev.clone())
-            for i in 0..es.len() {
-                let norm = normalize_extension(es[i])
-                if !norm.is_empty() && !extensions.contains(norm) {
-                    extensions.push(move norm)
-                }
-            }
-        }
-        if fv.get_view("exclude") is .Some(xv) {
-            let xs = rp_core.json_value_as_str_vec(xv.clone())
-            for i in 0..xs.len() {
-                let t = xs[i].trim()
-                if !t.is_empty() {
-                    excludes.push(move t)
-                }
-            }
-        }
-    }
-
+    let (scope_paths, extensions, excludes) = parse_search_filter_args(args)
     let raw_roots = resolve_active_roots(ctx)?
     let ws_roots = rp_context.build_workspace_roots(raw_roots.view_of())
     if ws_roots.is_empty() {
@@ -727,92 +833,77 @@ priv fn dispatch_file_search(
     }
     let settings = load_settings_safe(ctx.settings_path)
     let ignore = rp_context.ignore_settings_from_doc(settings)
-
-    let query = filename_query(pattern, case_insensitive)
-    let tiers: Vec<Vec<str>> = [[], [], [], []]
-    let path_count: u64 = 0
-    let merged_matches: Vec<rp_fs.ContentMatch> = []
-    let total_matches: u64 = 0
-    let files_matched: u64 = 0
-    let files_scanned: u64 = 0
-    let truncated = false
     let effective_mode = rp_fs.infer_search_mode(pattern, mode)
+    let base_opts = rp_fs.SearchOptions {
+        pattern: pattern.clone(),
+        mode: mode,
+        filter_glob: .None,
+        extensions: extensions,
+        exclude: excludes,
+        filter_paths: [],
+        case_insensitive: case_insensitive,
+        use_regex: use_regex,
+        whole_word: whole_word,
+        context_lines: context_lines,
+        max_results: max_results,
+        count_only: count_only,
+        ignore: ignore,
+    }
+
+    let specs = build_root_search_specs(ws_roots.view_of(), scope_paths.view_of(), effective_mode, base_opts)
+    let root_results = execute_root_searches(specs.view_of(), effective_mode)?
+
+    let path_limit = if count_only { 0u64 } else { max_results }
+    let merged_buckets = rp_fs.PathTierBuckets.new(path_limit)
+    let merged_matches: Vec<rp_fs.ContentMatch> = []
+    let total_matches: u64 = 0u64
+    let files_matched: u64 = 0u64
+    let files_scanned: u64 = 0u64
+    let truncated = false
     let effective_pattern = pattern.clone()
     let corrected_overescape = false
     let multi_root = ws_roots.len() > 1
 
-    for r in 0..ws_roots.len() {
-        let root = ws_roots[r]
-        let canon_root = canonicalize_abs_path(root.path)
-
-        let .Some(rel_filter_paths) = search_scope_for_root(root, ws_roots.view_of(), scope_paths.view_of()) else { continue }
-        // A subtree walk strips the prefix needed by path queries and exclusions.
-        let sub_scope: Option<(str, str)> = if effective_mode == .Content && excludes.is_empty() {
-            resolve_single_subdir_scope(canon_root, rel_filter_paths.view_of())
-        } else { .None }
-        let (search_dir, rel_prefix): (str, str) = match sub_scope {
-            .Some((sub_full, sub_rel)) => (sub_full, sub_rel)
-            .None => (canon_root.clone(), "")
-        }
-
-        let opts = rp_fs.SearchOptions {
-            pattern: pattern.clone(),
-            mode: mode,
-            filter_glob: .None,
-            extensions: extensions.clone(),
-            exclude: excludes.clone(),
-            filter_paths: if rel_prefix.is_empty() { rel_filter_paths } else { [] },
-            case_insensitive: case_insensitive,
-            use_regex: use_regex,
-            whole_word: whole_word,
-            context_lines: context_lines,
-            max_results: max_results,
-            count_only: count_only,
-            ignore: ignore,
-        }
-        let res = rp_fs.search_workspace_par(search_dir, opts)?
+    for i in 0..root_results.len() {
+        let res = root_results[i].clone()
+        let spec = specs[i]
         effective_mode = res.effective_mode
         effective_pattern = res.effective_pattern
-        if res.corrected_overescape {
-            corrected_overescape = true
-        }
+        if res.corrected_overescape { corrected_overescape = true }
         files_scanned += res.files_scanned
         total_matches += res.total_matches
         files_matched += res.files_matched
-        path_count += res.path_matches.len()
+
+        let root_b = rp_fs.PathTierBuckets {
+            tiers: res.path_tiers,
+            total_matches: res.total_path_matches,
+            limit: path_limit,
+            stored_in_or_above: [0u64; 4],
+        }
+        merged_buckets.merge_from(root_b)
+
         if count_only { continue }
-        if res.truncated {
+        if res.truncated && effective_mode != .Path {
             truncated = true
         }
-
-        for i in 0..res.path_matches.len() {
-            let rel = res.path_matches[i]
-            let tier = search_path_tier(rel, query, case_insensitive)
-            if tiers[tier].len() < max_results {
-                let disp = if multi_root { "${root.alias}/${rel}" } else { rel.clone() }
-                tiers[tier].push(move disp)
-            } else {
-                truncated = true
-            }
-        }
-
         for m in res.content_matches {
-            let rel = if rel_prefix.is_empty() { m.rel_path.clone() } else { "${rel_prefix}/${m.rel_path}" }
-            if !append_merged_content_match(mut merged_matches, m, rel, root.alias, multi_root, max_results) {
+            let rel = if spec.rel_prefix.is_empty() { m.rel_path.clone() } else { "${spec.rel_prefix}/${m.rel_path}" }
+            if !append_merged_content_match(mut merged_matches, m, rel, spec.root_alias, multi_root, max_results) {
                 truncated = true
             }
         }
     }
 
-    if count_only && effective_mode == .Path { return "Path matches: ${path_count}\n" }
-    let merged_paths = merge_path_tiers(tiers, max_results, mut truncated)
+    let (merged_paths, total_path_matches, path_trunc) = merged_buckets.into_ranked()
+    if path_trunc { truncated = true }
     let combined = rp_fs.SearchResult {
         pattern: pattern,
         effective_pattern: effective_pattern,
         effective_mode: effective_mode,
         corrected_overescape: corrected_overescape,
-        path_matches: merged_paths,
-        content_matches: merged_matches,
+        path_matches: move merged_paths,
+        total_path_matches: total_path_matches,
+        content_matches: move merged_matches,
         total_matches: total_matches,
         files_matched: files_matched,
         files_scanned: files_scanned,

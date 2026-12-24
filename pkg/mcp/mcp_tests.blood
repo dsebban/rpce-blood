@@ -1088,3 +1088,100 @@ test "mcp dispatch regressions: corrupt workspace store fails instead of falling
         assert t_fail.contains("\"status\":\"failed\"")
     }
 }
+
+priv fn assert_git_apply_roundtrip(
+    repo_dir: str,
+    rel_file: str,
+    before: str,
+    after: str,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let full_file = std.path.join(repo_dir, rel_file)
+    let patch_file = std.path.join(repo_dir, "preview.patch")
+    rp_vcs.write_text_atomic(full_file.clone(), before.clone())?
+    let patch = rp_fs.build_unified_diff(rel_file, before, after)
+    rp_vcs.write_text_atomic(patch_file.clone(), patch.clone())?
+    let _ = rp_vcs.run_git_checked(repo_dir, ["apply", "--unidiff-zero", "--whitespace=nowarn", patch_file.clone()], 15)?
+    let applied_bytes = try { std.sys.Fs.read(full_file.clone())? } catch { std.sys.IoError { .. } => fail rp_core.RpError.io("read failed") }
+    let expected_after: [u8] = after
+    assert std.bytes.eq(applied_bytes.view_of(), expected_after)
+
+    let _ = rp_vcs.run_git_checked(repo_dir, ["apply", "-R", "--unidiff-zero", "--whitespace=nowarn", patch_file], 15)?
+    let reverted_bytes = try { std.sys.Fs.read(full_file)? } catch { std.sys.IoError { .. } => fail rp_core.RpError.io("read failed") }
+    let expected_before: [u8] = before
+    assert std.bytes.eq(reverted_bytes.view_of(), expected_before)
+    patch
+}
+
+test "build_unified_diff: real git apply forward & reverse on 10k-line far edits, nearby edits, CRLF, and no-EOL" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-diff-git-apply")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo_dir = std.path.join(base, "repo")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["init", "-b", "main"], 10)?
+
+        // 1. Far edits at line 10 and line 10,000 -> 2 compact hunks (< 2 KiB instead of > 1 MiB)
+        let b_far = std.bytes.Bytes.with_capacity(320_000)
+        let a_far = std.bytes.Bytes.with_capacity(320_000)
+        for i in 1..=10_010u64 {
+            let orig = "pub fn handler_${i}(ctx: Context) -> Result<u64, Error> { Ok(${i}) }\n"
+            b_far.push_str(orig)
+            if i == 10u64 || i == 10_000u64 {
+                a_far.push_str("pub fn handler_${i}(ctx: Context) -> Result<u64, Error> { Ok(${i} + 1) }\n")
+            } else {
+                a_far.push_str(orig)
+            }
+        }
+        let patch_far = assert_git_apply_roundtrip(repo_dir, "far.blood", b_far.into_str_lossy(), a_far.into_str_lossy())?
+        assert patch_far.len() < 2048u64
+        assert std.text.count(patch_far, "\n@@ -") == 2u64
+
+        // 2. Nearby edits (line 5,000 and line 5,005, gap = 4 <= 6) -> 1 merged hunk (< 2 KiB)
+        let b_near = std.bytes.Bytes.with_capacity(200_000)
+        let a_near = std.bytes.Bytes.with_capacity(200_000)
+        for i in 1..=6_000u64 {
+            let orig = "let metric_${i}: u64 = ${i};\n"
+            b_near.push_str(orig)
+            if i == 5_000u64 || i == 5_005u64 {
+                a_near.push_str("let metric_${i}: u64 = ${i} * 2;\n")
+            } else {
+                a_near.push_str(orig)
+            }
+        }
+        let patch_near = assert_git_apply_roundtrip(repo_dir, "near.blood", b_near.into_str_lossy(), a_near.into_str_lossy())?
+        assert patch_near.len() < 2048u64
+        assert std.text.count(patch_near, "\n@@ -") == 1u64
+
+        // 3. CRLF multi-hunk round-trip
+        let b_crlf = std.bytes.Bytes.new()
+        let a_crlf = std.bytes.Bytes.new()
+        for i in 1..=40u64 {
+            b_crlf.push_str("row_${i} = ${i}\r\n")
+            if i == 3u64 || i == 37u64 {
+                a_crlf.push_str("row_${i} = updated_${i}\r\n")
+            } else {
+                a_crlf.push_str("row_${i} = ${i}\r\n")
+            }
+        }
+        let patch_crlf = assert_git_apply_roundtrip(repo_dir, "win.ini", b_crlf.into_str_lossy(), a_crlf.into_str_lossy())?
+        assert std.text.count(patch_crlf, "\n@@ -") == 2u64
+
+        // 4. Missing trailing newline at EOF (both sides & flipped)
+        let b_noeol = std.bytes.Bytes.new()
+        let a_noeol = std.bytes.Bytes.new()
+        for i in 1..=30u64 {
+            let term = if i == 30u64 { "" } else { "\n" }
+            b_noeol.push_str("entry_${i}${term}")
+            if i == 2u64 {
+                a_noeol.push_str("entry_2_edited\n")
+            } else if i == 30u64 {
+                a_noeol.push_str("entry_30_no_nl")
+            } else {
+                a_noeol.push_str("entry_${i}${term}")
+            }
+        }
+        let patch_noeol = assert_git_apply_roundtrip(repo_dir, "noeol.txt", b_noeol.into_str_lossy(), a_noeol.into_str_lossy())?
+        assert patch_noeol.contains("\\ No newline at end of file")
+    }
+}

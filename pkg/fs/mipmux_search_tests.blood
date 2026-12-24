@@ -214,3 +214,141 @@ test "mipmux search-response-cap: full lines share a character budget across fil
         assert !format_search_output(both, true).contains(".swift")
     }
 }
+
+priv fn ref_path_tier(rel: str, pattern: str, fold: bool) -> Option<u64> {
+    let p = pattern.trim()
+    if p.is_empty() { return .Some(0u64) }
+    let base = (try std.path.file_name(rel)).ok() ?? rel.clone()
+    if p.contains("*") || p.contains("?") || p.contains("[") {
+        let tb: [u8] = rel
+        let bb: [u8] = base
+        let opts = walk.GlobOptions { case_insensitive: fold, cross_separator: false }
+        if walk.glob_at_bytes_with(p, tb, opts) { return .Some(0u64) }
+        if !p.contains("/") && walk.glob_at_bytes_with(p, bb, opts) { return .Some(0u64) }
+        return .None
+    }
+    let hay_rel = if fold { std.text.ascii_lower_str(rel) } else { rel.clone() }
+    let hay_base = if fold { std.text.ascii_lower_str(base) } else { base }
+    let needle = if fold { std.text.ascii_lower_str(p) } else { p.clone() }
+    if !hay_rel.contains(needle) {
+        return .None
+    }
+    if p.contains("/") {
+        return .Some(0u64)
+    }
+    if hay_base == needle { return .Some(0u64) }
+    if hay_base.starts_with(needle) { return .Some(1u64) }
+    if hay_base.contains(needle) { return .Some(2u64) }
+    .Some(3u64)
+}
+
+priv fn ref_collect_ranked_paths(
+    roots: [(str, Vec<str>)],
+    pattern: str,
+    fold: bool,
+    limit: u64,
+    count_only: bool,
+) -> (Vec<str>, u64, bool) {
+    let tiers: [Vec<str>; 4] = [[], [], [], []]
+    let total: u64 = 0u64
+    for r in 0..roots.len() {
+        let (prefix, paths) = roots[r]
+        for i in 0..paths.len() {
+            let rel = paths[i]
+            if ref_path_tier(rel, pattern, fold) is .Some(t) {
+                total += 1u64
+                if !count_only {
+                    let disp = if prefix.is_empty() { rel.clone() } else { "${prefix}${rel}" }
+                    tiers[t].push(move disp)
+                }
+            }
+        }
+    }
+    if count_only || limit == 0u64 {
+        return ([], total, false)
+    }
+    let out: Vec<str> = []
+    for t in 0..4u64 {
+        for i in 0..tiers[t].len() {
+            if out.len() >= limit { break }
+            out.push(tiers[t][i].clone())
+        }
+    }
+    let trunc = total > out.len()
+    (out, total, trunc)
+}
+
+priv fn fast_collect_ranked_paths(
+    roots: [(str, Vec<str>)],
+    pattern: str,
+    fold: bool,
+    limit: u64,
+    count_only: bool,
+) -> (Vec<str>, u64, bool) {
+    let eff_limit = if count_only { 0u64 } else { limit }
+    let q = CompiledPathQuery.compile(pattern, fold)
+    let merged = PathTierBuckets.new(eff_limit)
+    for r in 0..roots.len() {
+        let (prefix, paths) = roots[r]
+        let local = PathTierBuckets.new(eff_limit)
+        for i in 0..paths.len() {
+            let rel = paths[i]
+            if classify_path_match(rel, q) is .Some(tier) {
+                local.record(tier, prefix, rel)
+            }
+        }
+        merged.merge_from(local)
+    }
+    merged.into_ranked()
+}
+
+@derive(std.Show)
+priv struct PathRankCase {
+    roots: Vec<(str, Vec<str>)>
+    pattern: str
+    fold: bool
+    limit: u64
+    count_only: bool
+}
+
+priv fn gen_path_rank_case(mut t: std.Tape) -> PathRankCase {
+    let root_names = ["Alpha/", "Beta/", "Gamma/", "Delta/"]
+    let dirs = ["", "src/", "pkg/File.swift/", "tests/app/", "docs/File/"]
+    let stems = ["File.swift", "File.swift.more", "MyFile.swift", "file.SWIFT", "other.rs", "config.json", "é.swift"]
+    let patterns = ["File.swift", "file", "*.swift", "src/File", "File.swift.more", "config", "é"]
+    let n_roots = t.uint_span(1u64, 4u64)
+    let multi = n_roots > 1u64
+    let roots: Vec<(str, Vec<str>)> = []
+    for r in 0..n_roots {
+        let n_files = t.uint_span(5u64, 35u64)
+        let paths: Vec<str> = []
+        for _ in 0..n_files {
+            let d = dirs[t.pick(dirs.len())]
+            let s = stems[t.pick(stems.len())]
+            paths.push("${d}${s}")
+        }
+        paths.sort()
+        let pfx = if multi { root_names[r].clone() } else { "" }
+        roots.push((pfx, move paths))
+    }
+    PathRankCase {
+        roots: move roots,
+        pattern: patterns[t.pick(patterns.len())].clone(),
+        fold: t.pick(2u64) == 1u64,
+        limit: t.uint_span(1u64, 15u64),
+        count_only: t.pick(4u64) == 0u64,
+    }
+}
+
+test "verify.compare: PathTierBuckets + classify_path_match equals collect-all reference oracle across multi-root scans" {
+    verify.compare(
+        .{ name: "path_tier_buckets_vs_reference", seed: 7209u64, trials: 300u64 },
+        |mut t| -> PathRankCase { gen_path_rank_case(mut t) },
+        |c: PathRankCase| -> (Vec<str>, u64, bool) {
+            fast_collect_ranked_paths(c.roots.view_of(), c.pattern, c.fold, c.limit, c.count_only)
+        },
+        |c: PathRankCase| -> (Vec<str>, u64, bool) {
+            ref_collect_ranked_paths(c.roots.view_of(), c.pattern, c.fold, c.limit, c.count_only)
+        },
+    )
+}

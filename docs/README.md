@@ -11,6 +11,7 @@ These documents record what we learned rewriting RepoPrompt CE (Swift, macOS) as
 | [tear.md](tear.md) | Testing the built binary for races and protocol errors |
 | [ci-cd.md](ci-cd.md) | Setting up or changing CI, releases and Docker images |
 | [performance.md](performance.md) | Profiling, cutting memory, and benchmarking against the original |
+| [mipmux-coverage.md](mipmux-coverage.md) | Mapping upstream `w-winter/mipmux` tests and contracts to `rpce-blood` |
 | [known-gaps.md](known-gaps.md) | Looking for what is still wrong or unproven in this repo |
 
 ## The ten lessons that matter most

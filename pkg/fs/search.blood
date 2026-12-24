@@ -44,6 +44,9 @@ pub struct SearchOptions {
     pub count_only: bool = false
     /// Ignore settings used when walking the workspace.
     pub ignore: IgnoreSettings = IgnoreSettings {}
+    /// Optional display prefix (e.g. `"Alpha/"` in multi-root mode) prepended ONLY when storing a
+    /// path into `PathTierBuckets`.
+    pub display_root_prefix: str = ""
 }
 
 pub fn SearchOptions.new(pattern: str) -> SearchOptions {
@@ -80,8 +83,12 @@ pub struct SearchResult {
     pub effective_mode: SearchMode
     /// Whether over-escaped auto-correction fallback was applied.
     pub corrected_overescape: bool
-    /// Workspace-relative paths matching in path mode.
+    /// Workspace-relative paths matching in path mode (ranked and capped at `max_results`).
     pub path_matches: Vec<str>
+    /// Uncapped total path matches across the entire scan.
+    pub total_path_matches: u64 = 0
+    /// Raw per-tier path buckets (`0=exact`, `1=prefix`, `2=substring`, `3=dir/other`) for multi-root merge.
+    pub path_tiers: [Vec<str>; 4] = [[], [], [], []]
     /// Content matches across files.
     pub content_matches: Vec<ContentMatch>
     /// Total number of matching lines found across scanned files (may exceed `content_matches.len()` when capped).
@@ -184,34 +191,458 @@ pub fn looks_binary(data: [u8]) -> bool {
     std.bytes.find_byte(data, 0u64, limit, 0u8) < limit
 }
 
-/// Check whether `rel` matches glob `pat` using Blood's zero-alloc `walk.glob_at_bytes_with`.
-priv fn glob_matches_path(pat: str, text: str, case_insensitive: bool) -> bool {
-    let tb: [u8] = text
-    walk.glob_at_bytes_with(pat, tb, walk.GlobOptions {
+/// Precompiled path query eliminating per-file lowercasing, trimming, and basename allocations.
+pub struct CompiledPathQuery {
+    pub raw_trimmed: str
+    pub needle_folded: str
+    pub is_empty: bool
+    pub is_glob: bool
+    pub has_slash: bool
+    pub rank_filename: bool
+    pub case_insensitive: bool
+    pub byte_mask: [u64; 4]
+}
+
+pub fn CompiledPathQuery.compile(pattern: str, case_insensitive: bool) -> CompiledPathQuery {
+    let trimmed_v: view str = pattern.trim()
+    let raw_trimmed = trimmed_v.to_owned()
+    let is_empty = raw_trimmed.is_empty()
+    let has_slash = raw_trimmed.contains("/")
+    let is_glob = raw_trimmed.contains("*") || raw_trimmed.contains("?") || raw_trimmed.contains("[")
+    let rank_filename = !is_empty && !has_slash && !is_glob
+    let needle_folded = if case_insensitive && !is_glob {
+        std.text.ascii_lower_str(raw_trimmed)
+    } else {
+        raw_trimmed.clone()
+    }
+    let mask: [u64; 4] = [0u64; 4]
+    let nb: [u8] = needle_folded
+    for i in 0..nb.len() {
+        let b = nb[i]
+        mask[(b >> 6).to_u64()] |= 1u64 << (b & 63u8)
+        if case_insensitive {
+            let up = std.text.ascii_upper(b)
+            mask[(up >> 6).to_u64()] |= 1u64 << (up & 63u8)
+            let lo = std.text.ascii_lower(b)
+            mask[(lo >> 6).to_u64()] |= 1u64 << (lo & 63u8)
+        }
+    }
+    CompiledPathQuery {
+        raw_trimmed: raw_trimmed,
+        needle_folded: needle_folded,
+        is_empty: is_empty,
+        is_glob: is_glob,
+        has_slash: has_slash,
+        rank_filename: rank_filename,
         case_insensitive: case_insensitive,
+        byte_mask: mask,
+    }
+}
+
+/// Bounded 4-tier path accumulator preserving exact walk order within each tier:
+/// - Tier 0: exact basename (`File.swift`)
+/// - Tier 1: basename prefix (`File.swift.more`)
+/// - Tier 2: basename substring (`MyFile.swift`)
+/// - Tier 3: directory / full-rel-path match
+@derive(std.Eq, std.Show)
+pub struct PathTierBuckets {
+    pub tiers: [Vec<str>; 4]
+    pub total_matches: u64
+    pub limit: u64
+    pub stored_in_or_above: [u64; 4]
+}
+
+pub fn PathTierBuckets.new(limit: u64) -> PathTierBuckets {
+    PathTierBuckets {
+        tiers: [[], [], [], []],
+        total_matches: 0u64,
+        limit: limit,
+        stored_in_or_above: [0u64; 4],
+    }
+}
+
+priv fn evict_dominated_tiers(mut b: PathTierBuckets, inserted_tier: u64) {
+    let k: u64 = 3u64
+    while k > inserted_tier && b.stored_in_or_above[3] > b.limit {
+        if !b.tiers[k].is_empty() {
+            b.tiers[k].truncate(b.tiers[k].len() - 1u64)
+            for u in k..4u64 {
+                b.stored_in_or_above[u] -= 1u64
+            }
+        } else {
+            k -= 1u64
+        }
+    }
+}
+
+pub fn PathTierBuckets.record(
+    mut b: PathTierBuckets,
+    tier: u64,
+    root_prefix: view str,
+    rel_path: view str,
+) {
+    b.total_matches += 1u64
+    if b.limit == 0u64 || b.stored_in_or_above[tier] >= b.limit {
+        return
+    }
+    let formatted = if root_prefix.is_empty() {
+        rel_path.to_owned()
+    } else {
+        let out = std.bytes.Bytes.with_capacity(root_prefix.len() + rel_path.len())
+        out.push_str(root_prefix)
+        out.push_str(rel_path)
+        out.into_str_lossy()
+    }
+    b.tiers[tier].push(move formatted)
+    for t in tier..4u64 {
+        b.stored_in_or_above[t] += 1u64
+    }
+    evict_dominated_tiers(mut b, tier)
+}
+
+pub fn PathTierBuckets.merge_from(mut dst: PathTierBuckets, src: PathTierBuckets) {
+    dst.total_matches += src.total_matches
+    if dst.limit == 0u64 {
+        return
+    }
+    for t in 0..4u64 {
+        for i in 0..src.tiers[t].len() {
+            if dst.stored_in_or_above[t] >= dst.limit {
+                break
+            }
+            dst.tiers[t].push(src.tiers[t][i].clone())
+            for u in t..4u64 {
+                dst.stored_in_or_above[u] += 1u64
+            }
+        }
+    }
+    let kept: u64 = 0u64
+    for t in 0..4u64 {
+        let allow = if kept < dst.limit { dst.limit - kept } else { 0u64 }
+        if dst.tiers[t].len() > allow {
+            dst.tiers[t].truncate(allow)
+        }
+        kept += dst.tiers[t].len()
+        dst.stored_in_or_above[t] = kept
+    }
+}
+
+pub fn PathTierBuckets.into_ranked(b: PathTierBuckets) -> (Vec<str>, u64, bool) {
+    let total = b.total_matches
+    if b.limit == 0u64 {
+        return ([], total, false)
+    }
+    let out = Vec.with_capacity<str>(std.num.min(total, b.limit))
+    for t in 0..4u64 {
+        for i in 0..b.tiers[t].len() {
+            if out.len() >= b.limit {
+                break
+            }
+            out.push(b.tiers[t][i].clone())
+        }
+    }
+    let truncated = total > out.len()
+    (out, total, truncated)
+}
+
+@inline
+priv fn basename_offset_bytes(rel: [u8]) -> u64 {
+    match std.bytes.rfind_byte(rel, '/') {
+        .Some(slash) => slash + 1u64
+        .None => 0u64
+    }
+}
+
+priv fn mask_contains_byte(mask: [u64; 4], b: u8) -> bool {
+    (mask[(b >> 6).to_u64()] & (1u64 << (b & 63u8))) != 0u64
+}
+
+/// Horspool-inspired rare/anchor byte precheck: every byte at stride `m` in `hay` must
+/// include at least one byte from `needle` (guaranteed if `needle` occurs as a contiguous
+/// substring of length `m` inside `hay`!). Zero false negatives in O(|hay| / m).
+priv fn slice_passes_mask(hay: [u8], m: u64, mask: [u64; 4]) -> bool {
+    let idx = m - 1u64
+    while idx < hay.len() {
+        if mask_contains_byte(mask, hay[idx]) {
+            return true
+        }
+        idx += m
+    }
+    false
+}
+
+priv fn find_needle_in_slice(hay: [u8], end: u64, needle: [u8], case_insensitive: bool, mask: [u64; 4]) -> u64 {
+    let m = needle.len()
+    if end < m { return end }
+    if !slice_passes_mask(hay[0..end], m, mask) {
+        return end
+    }
+    if case_insensitive {
+        find_bytes_ascii_fold(hay, 0u64, end, needle)
+    } else {
+        std.bytes.find(hay, 0u64, end, needle)
+    }
+}
+
+/// Single-pass zero-allocation path match + tier classification.
+/// Returns `.Some(tier)` (`0..=3`) if `rel_path` matches `q`, or `.None` on miss.
+pub fn classify_path_match(rel_path: view str, q: CompiledPathQuery) -> Option<u64> {
+    if q.is_empty {
+        return .Some(0u64)
+    }
+    let rel: [u8] = rel_path
+    let base_off = basename_offset_bytes(rel)
+    let base: [u8] = rel[base_off..rel.len()]
+
+    if q.is_glob {
+        let opts = walk.GlobOptions {
+            case_insensitive: q.case_insensitive,
+            cross_separator: false,
+        }
+        if walk.glob_at_bytes_with(q.raw_trimmed, rel, opts) {
+            return .Some(0u64)
+        }
+        if !q.has_slash && walk.glob_at_bytes_with(q.raw_trimmed, base, opts) {
+            return .Some(0u64)
+        }
+        return .None
+    }
+
+    let needle: [u8] = q.needle_folded
+    let m = needle.len()
+    if rel.len() < m {
+        return .None
+    }
+
+    if q.rank_filename && base.len() >= m {
+        let pos_in_base = find_needle_in_slice(base, base.len(), needle, q.case_insensitive, q.byte_mask)
+        if pos_in_base < base.len() {
+            if pos_in_base == 0u64 {
+                return .Some(if base.len() == m { 0u64 } else { 1u64 })
+            }
+            return .Some(2u64)
+        }
+        if base_off < m {
+            return .None
+        }
+        let dir_scan_end = std.num.min(rel.len(), base_off + m - 1u64)
+        let pos_in_dir = find_needle_in_slice(rel, dir_scan_end, needle, q.case_insensitive, q.byte_mask)
+        return if pos_in_dir < dir_scan_end { .Some(3u64) } else { .None }
+    }
+
+    let pos = find_needle_in_slice(rel, rel.len(), needle, q.case_insensitive, q.byte_mask)
+    if pos >= rel.len() {
+        return .None
+    }
+    .Some(if q.rank_filename { 3u64 } else { 0u64 })
+}
+
+priv struct CompiledSearchFilters {
+    pub filter_glob: Option<(str, bool)>
+    pub extensions: Vec<str>
+    pub glob_excludes: Vec<(str, bool)>
+    pub seg_excludes: Vec<str>
+    pub match_all_paths: bool
+    pub has_filter_paths: bool
+    pub has_abs_filter_paths: bool
+    pub glob_scopes: Vec<(str, bool)>
+    pub abs_scopes: Vec<str>
+    pub rel_scopes: Vec<str>
+}
+
+priv fn compile_excludes(excludes: [str]) -> (Vec<(str, bool)>, Vec<str>) {
+    let g_exc: Vec<(str, bool)> = []
+    let s_exc: Vec<str> = []
+    for i in 0..excludes.len() {
+        let pat = excludes[i].trim()
+        if pat.is_empty() { continue }
+        if pat.contains("*") || pat.contains("?") || pat.contains("[") {
+            let hs = pat.contains("/")
+            g_exc.push((move pat, hs))
+        } else {
+            let norm = normalize_search_rel_prefix(pat)
+            if !norm.is_empty() { s_exc.push(move norm) }
+        }
+    }
+    (g_exc, s_exc)
+}
+
+priv fn compile_filter_scopes(filter_paths: [str]) -> (bool, bool, Vec<(str, bool)>, Vec<str>, Vec<str>) {
+    let match_all = false
+    let has_abs = false
+    let g_sc: Vec<(str, bool)> = []
+    let a_sc: Vec<str> = []
+    let r_sc: Vec<str> = []
+    for i in 0..filter_paths.len() {
+        let sp = filter_paths[i].trim()
+        if sp.is_empty() { continue }
+        if sp == "." || sp == "./" {
+            match_all = true
+            continue
+        }
+        if sp.contains("*") || sp.contains("?") || sp.contains("[") {
+            let hs = sp.contains("/")
+            g_sc.push((move sp, hs))
+        } else if sp.starts_with("/") {
+            has_abs = true
+            a_sc.push(std.path.normalize(sp))
+        } else {
+            let norm = normalize_search_rel_prefix(sp)
+            if norm.is_empty() { match_all = true } else { r_sc.push(move norm) }
+        }
+    }
+    (match_all, has_abs, g_sc, a_sc, r_sc)
+}
+
+priv fn compile_search_filters(options: SearchOptions) -> CompiledSearchFilters {
+    let fg_opt: Option<(str, bool)> = match options.filter_glob {
+        .Some(g) => {
+            let gt = g.trim()
+            if gt.is_empty() { .None } else { .Some((gt.clone(), gt.contains("/"))) }
+        }
+        .None => .None
+    }
+    let exts: Vec<str> = []
+    for i in 0..options.extensions.len() {
+        let norm = normalize_search_extension(options.extensions[i])
+        if !norm.is_empty() && !exts.contains(norm) {
+            exts.push(move norm)
+        }
+    }
+    let (g_exc, s_exc) = compile_excludes(options.exclude.view_of())
+    let (match_all, has_abs, g_sc, a_sc, r_sc) = compile_filter_scopes(options.filter_paths.view_of())
+    CompiledSearchFilters {
+        filter_glob: fg_opt,
+        extensions: exts,
+        glob_excludes: g_exc,
+        seg_excludes: s_exc,
+        match_all_paths: match_all,
+        has_filter_paths: !options.filter_paths.is_empty(),
+        has_abs_filter_paths: has_abs,
+        glob_scopes: g_sc,
+        abs_scopes: a_sc,
+        rel_scopes: r_sc,
+    }
+}
+
+priv fn glob_matches_bytes(pat: str, bytes: [u8]) -> bool {
+    walk.glob_at_bytes_with(pat, bytes, walk.GlobOptions {
+        case_insensitive: false,
         cross_separator: false,
     })
 }
 
-/// Check if a workspace-relative path satisfies `filter_glob` (if present).
-priv fn matches_filter_glob(rel_path: str, filter_glob: Option<str>) -> bool {
-    let glob = match filter_glob {
-        .Some(g) => g
-        .None => return true
+priv fn ext_slice_bytes(rel: [u8], base_off: u64) -> [u8] {
+    let i = rel.len()
+    while i > base_off {
+        i -= 1u64
+        if rel[i] == '.' {
+            if i == base_off || i + 1u64 >= rel.len() { return rel[0..0] }
+            return rel[(i + 1u64)..rel.len()]
+        }
     }
-    let g = glob.trim()
-    if g.is_empty() { return true }
-    if glob_matches_path(g, rel_path, false) {
+    rel[0..0]
+}
+
+priv fn has_rel_segment_match(rel: [u8], base: [u8], seg: str) -> bool {
+    let sb: [u8] = seg
+    let slen = sb.len()
+    if base.len() == slen && std.bytes.eq(base, sb) {
         return true
     }
-    // If glob has no slash (e.g. `"*.blood"`), also match basename.
-    if !g.contains("/") {
-        let base = path_basename(rel_path)
-        if glob_matches_path(g, base, false) {
+    if rel.len() < slen {
+        return false
+    }
+    if std.bytes.starts_with(rel, sb) && (rel.len() == slen || rel[slen] == '/') {
+        return true
+    }
+    let pos: u64 = 0u64
+    while pos + slen < rel.len() {
+        let slash = std.bytes.find_byte(rel, pos, rel.len() - slen, '/')
+        if slash >= rel.len() - slen { break }
+        let start = slash + 1u64
+        let end = start + slen
+        if std.bytes.eq(rel[start..end], sb) && (end == rel.len() || rel[end] == '/') {
+            return true
+        }
+        pos = start
+    }
+    false
+}
+
+priv fn has_prefix_segment_bytes(path_bytes: [u8], prefix: str) -> bool {
+    let pb: [u8] = prefix
+    if path_bytes.len() < pb.len() || !std.bytes.starts_with(path_bytes, pb) {
+        return false
+    }
+    path_bytes.len() == pb.len() || path_bytes[pb.len()] == '/'
+}
+
+priv fn matches_compiled_ext(fext: [u8], exts: [str]) -> bool {
+    if exts.len() == 0 { return true }
+    if fext.len() == 0 { return false }
+    for i in 0..exts.len() {
+        if std.bytes.eq_ignore_ascii_case(fext, 0u64, fext.len(), exts[i]) {
             return true
         }
     }
     false
+}
+
+priv fn matches_compiled_excludes(rel: [u8], base: [u8], cf: CompiledSearchFilters) -> bool {
+    for i in 0..cf.glob_excludes.len() {
+        let (gp, gp_slash) = cf.glob_excludes[i]
+        if glob_matches_bytes(gp, rel) || (!gp_slash && glob_matches_bytes(gp, base)) {
+            return true
+        }
+    }
+    for i in 0..cf.seg_excludes.len() {
+        if has_rel_segment_match(rel, base, cf.seg_excludes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn matches_compiled_scopes(rel: [u8], base: [u8], full_path: view str, cf: CompiledSearchFilters) -> bool {
+    if !cf.has_filter_paths || cf.match_all_paths {
+        return true
+    }
+    for i in 0..cf.rel_scopes.len() {
+        if has_prefix_segment_bytes(rel, cf.rel_scopes[i]) { return true }
+    }
+    for i in 0..cf.glob_scopes.len() {
+        let (sp, sp_slash) = cf.glob_scopes[i]
+        if glob_matches_bytes(sp, rel) || (!sp_slash && glob_matches_bytes(sp, base)) {
+            return true
+        }
+    }
+    if !cf.abs_scopes.is_empty() {
+        let fb: [u8] = full_path
+        for i in 0..cf.abs_scopes.len() {
+            if has_prefix_segment_bytes(fb, cf.abs_scopes[i]) { return true }
+        }
+    }
+    false
+}
+
+priv fn passes_compiled_filters(rel_path: view str, full_path: view str, cf: CompiledSearchFilters) -> bool {
+    let rel: [u8] = rel_path
+    let base_off = basename_offset_bytes(rel)
+    let base: [u8] = rel[base_off..rel.len()]
+
+    if cf.filter_glob is .Some((fg, fg_slash)) {
+        if !(glob_matches_bytes(fg, rel) || (!fg_slash && glob_matches_bytes(fg, base))) {
+            return false
+        }
+    }
+    if !matches_compiled_ext(ext_slice_bytes(rel, base_off), cf.extensions.view_of()) {
+        return false
+    }
+    if matches_compiled_excludes(rel, base, cf) {
+        return false
+    }
+    matches_compiled_scopes(rel, base, full_path, cf)
 }
 
 priv fn normalize_search_rel_prefix(raw: str) -> str {
@@ -239,124 +670,6 @@ priv fn normalize_search_extension(ext: str) -> str {
         return v.to_owned()
     }
     s
-}
-
-/// Check if `rel_path` matches at least one extension in `extensions` (when non-empty).
-priv fn matches_extensions_filter(rel_path: str, extensions: [str]) -> bool {
-    if extensions.len() == 0 {
-        return true
-    }
-    let file_ext = extract_extension(rel_path)
-    for i in 0..extensions.len() {
-        let norm = normalize_search_extension(extensions[i])
-        if !norm.is_empty() && file_ext == norm {
-            return true
-        }
-    }
-    false
-}
-
-/// Return `true` if `rel_path` should be excluded by any pattern/prefix in `excludes`.
-priv fn matches_exclude_filter(rel_path: str, excludes: [str]) -> bool {
-    if excludes.len() == 0 {
-        return false
-    }
-    let base = path_basename(rel_path)
-    for i in 0..excludes.len() {
-        let pat = excludes[i].trim()
-        if pat.is_empty() { continue }
-        if pat.contains("*") || pat.contains("?") || pat.contains("[") {
-            if glob_matches_path(pat, rel_path, false) {
-                return true
-            }
-            if !pat.contains("/") && glob_matches_path(pat, base, false) {
-                return true
-            }
-        } else {
-            let norm = normalize_search_rel_prefix(pat)
-            if !norm.is_empty() {
-                if rel_path == norm
-                    || rel_path.starts_with("${norm}/")
-                    || rel_path.contains("/${norm}/")
-                    || rel_path.ends_with("/${norm}")
-                    || base == norm {
-                    return true
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Check if `entry` (`rel_path` / `full_path`) falls under at least one scope entry in `filter_paths` (when non-empty).
-priv fn matches_filter_paths(rel_path: str, full_path: str, filter_paths: [str]) -> bool {
-    if filter_paths.len() == 0 {
-        return true
-    }
-    for i in 0..filter_paths.len() {
-        let sp = filter_paths[i].trim()
-        if sp.is_empty() { continue }
-        if sp == "." || sp == "./" {
-            return true
-        }
-        if sp.contains("*") || sp.contains("?") || sp.contains("[") {
-            if glob_matches_path(sp, rel_path, false) {
-                return true
-            }
-            if !sp.contains("/") && glob_matches_path(sp, path_basename(rel_path), false) {
-                return true
-            }
-            continue
-        }
-        if sp.starts_with("/") {
-            let norm_abs = std.path.normalize(sp)
-            if full_path == norm_abs || full_path.starts_with("${norm_abs}/") {
-                return true
-            }
-            continue
-        }
-        let norm = normalize_search_rel_prefix(sp)
-        if norm.is_empty() {
-            return true
-        }
-        if rel_path == norm || rel_path.starts_with("${norm}/") {
-            return true
-        }
-    }
-    false
-}
-
-priv fn path_basename(rel_path: str) -> str {
-    let i = rel_path.len()
-    while i > 0 {
-        i -= 1
-        if rel_path.byte(i) == '/' {
-            let v: view str = rel_path[(i + 1)..rel_path.len()]
-            return v.to_owned()
-        }
-    }
-    rel_path.clone()
-}
-
-/// Test whether a path matches a query in `Path` / `Both` mode.
-priv fn matches_path_query(rel_path: str, pattern: str, case_insensitive: bool) -> bool {
-    let p = pattern.trim()
-    if p.is_empty() { return true }
-    if p.contains("*") || p.contains("?") || p.contains("[") {
-        if glob_matches_path(p, rel_path, case_insensitive) {
-            return true
-        }
-        if !p.contains("/") {
-            return glob_matches_path(p, path_basename(rel_path), case_insensitive)
-        }
-        return false
-    }
-    if case_insensitive {
-        let lower_path = std.text.ascii_lower_str(rel_path)
-        let lower_pat = std.text.ascii_lower_str(p)
-        return lower_path.contains(lower_pat)
-    }
-    rel_path.contains(p)
 }
 
 /// Compile a regex pattern with case-insensitivity and whole-word options.
@@ -689,7 +1002,48 @@ priv struct PreparedSearch {
     pub matcher: Option<regex.Matcher>
     pub max_results: u64
     pub files: Vec<FileEntry>
-    pub path_matches: Vec<str>
+    pub path_buckets: PathTierBuckets
+}
+
+priv fn collect_prepared_candidates(
+    root: str,
+    options: SearchOptions,
+    eff_mode: SearchMode,
+    search_content: bool,
+    cf: CompiledSearchFilters,
+    path_query: CompiledPathQuery,
+    mut buckets: PathTierBuckets,
+) -> Vec<FileEntry> needs { std.sys.Fs } fails { rp_core.RpError } {
+    if !search_content && !cf.has_abs_filter_paths {
+        let rel_paths = walk_rel_paths(root, options.ignore)?
+        for i in 0..rel_paths.len() {
+            let rp = rel_paths[i]
+            if passes_compiled_filters(rp, "", cf) {
+                if classify_path_match(rp, path_query) is .Some(tier) {
+                    buckets.record(tier, options.display_root_prefix, rp)
+                }
+            }
+        }
+        return []
+    }
+
+    let walked = walk_files(root, options.ignore)?
+    let filtered: Vec<FileEntry> = []
+    for i in 0..walked.len() {
+        let entry = walked[i]
+        if !passes_compiled_filters(entry.rel_path, entry.full_path, cf) {
+            continue
+        }
+        if eff_mode != SearchMode.Content {
+            if classify_path_match(entry.rel_path, path_query) is .Some(tier) {
+                buckets.record(tier, options.display_root_prefix, entry.rel_path)
+            }
+        }
+        if search_content {
+            filtered.push(entry.clone())
+        }
+    }
+    filtered
 }
 
 priv fn prepare_search(root: str, options: SearchOptions) -> PreparedSearch needs { std.sys.Fs } fails { rp_core.RpError } {
@@ -697,42 +1051,28 @@ priv fn prepare_search(root: str, options: SearchOptions) -> PreparedSearch need
         fail rp_core.RpError.invalid_params("search pattern cannot be empty")
     }
     let eff_mode = infer_search_mode(options.pattern, options.mode)
-    let max_res = if options.count_only { 0u64 } else if options.max_results == 0 { 50 } else { options.max_results }
+    let max_res = if options.count_only { 0u64 } else if options.max_results == 0 { 50u64 } else { options.max_results }
 
     let search_content = eff_mode != SearchMode.Path
     let use_literal = !options.use_regex || is_plain_literal(options.pattern)
     let compiled_matcher: Option<regex.Matcher> = if search_content && !use_literal {
-        // Compile regex ONCE up-front so workers reuse the compiled DFA/Teddy matcher without recompiling per file!
         .Some(compile_search_regex(options.pattern, options.case_insensitive, options.whole_word)?)
     } else {
         .None
     }
 
-    let walked = walk_files(root, options.ignore)?
-    let filtered: Vec<FileEntry> = []
-    let path_matches: Vec<str> = []
-
-    for i in 0..walked.len() {
-        let entry = walked[i]
-        if !matches_filter_glob(entry.rel_path, options.filter_glob) {
-            continue
-        }
-        if !matches_extensions_filter(entry.rel_path, options.extensions.view_of()) {
-            continue
-        }
-        if matches_exclude_filter(entry.rel_path, options.exclude.view_of()) {
-            continue
-        }
-        if !matches_filter_paths(entry.rel_path, entry.full_path, options.filter_paths.view_of()) {
-            continue
-        }
-        if eff_mode != SearchMode.Content && matches_path_query(entry.rel_path, options.pattern, options.case_insensitive) {
-            path_matches.push(entry.rel_path.clone())
-        }
-        if search_content {
-            filtered.push(entry.clone())
-        }
-    }
+    let cf = compile_search_filters(options)
+    let path_query = CompiledPathQuery.compile(options.pattern, options.case_insensitive)
+    let buckets = PathTierBuckets.new(max_res)
+    let filtered = collect_prepared_candidates(
+        root,
+        options,
+        eff_mode,
+        search_content,
+        cf,
+        path_query,
+        mut buckets,
+    )?
 
     PreparedSearch {
         effective_mode: eff_mode,
@@ -741,7 +1081,7 @@ priv fn prepare_search(root: str, options: SearchOptions) -> PreparedSearch need
         matcher: compiled_matcher,
         max_results: max_res,
         files: filtered,
-        path_matches: path_matches,
+        path_buckets: move buckets,
     }
 }
 
@@ -793,34 +1133,42 @@ priv fn SearchAccumulator.into_result(
     effective_pattern: str,
     effective_mode: SearchMode,
     corrected_overescape: bool,
-    path_matches: Vec<str>,
+    buckets: PathTierBuckets,
 ) -> SearchResult {
+    let raw_tiers = buckets.tiers.clone()
+    let (ranked_paths, total_paths, path_trunc) = buckets.into_ranked()
     SearchResult {
         pattern: pattern.clone(),
         effective_pattern: effective_pattern.clone(),
         effective_mode: effective_mode,
         corrected_overescape: corrected_overescape,
-        path_matches: path_matches.clone(),
+        path_matches: move ranked_paths,
+        total_path_matches: total_paths,
+        path_tiers: move raw_tiers,
         content_matches: acc.content_matches,
         total_matches: acc.total_matches,
         files_matched: acc.files_matched,
         files_scanned: acc.files_scanned,
-        truncated: acc.truncated,
+        truncated: acc.truncated || path_trunc,
     }
 }
 
-priv fn path_only_search_result(pattern: str, prep: PreparedSearch) -> SearchResult {
+priv fn path_only_search_result(pattern: str, move prep: PreparedSearch) -> SearchResult {
+    let raw_tiers = prep.path_buckets.tiers.clone()
+    let (ranked_paths, total_paths, path_trunc) = prep.path_buckets.into_ranked()
     SearchResult {
         pattern: pattern.clone(),
-        effective_pattern: prep.effective_pattern.clone(),
+        effective_pattern: prep.effective_pattern,
         effective_mode: prep.effective_mode,
         corrected_overescape: false,
-        path_matches: prep.path_matches.clone(),
+        path_matches: move ranked_paths,
+        total_path_matches: total_paths,
+        path_tiers: move raw_tiers,
         content_matches: [],
         total_matches: 0,
         files_matched: 0,
         files_scanned: 0,
-        truncated: false,
+        truncated: path_trunc,
     }
 }
 
@@ -850,7 +1198,7 @@ priv fn overescape_fallback_compiled(options: SearchOptions) -> Option<(str, boo
 priv fn search_workspace(root: str, options: SearchOptions) -> SearchResult needs { std.sys.Fs } fails { rp_core.RpError } {
     let prep = prepare_search(root, options)?
     if prep.effective_mode == SearchMode.Path {
-        return path_only_search_result(options.pattern, prep)
+        return path_only_search_result(options.pattern, move prep)
     }
 
     let acc = scan_files_seq_into(
@@ -868,7 +1216,7 @@ priv fn search_workspace(root: str, options: SearchOptions) -> SearchResult need
         prep.effective_pattern,
         prep.effective_mode,
         false,
-        prep.path_matches,
+        prep.path_buckets,
     )
 
     // Over-escaped auto-correction fallback: if regex search found 0 content matches and
@@ -890,7 +1238,7 @@ priv fn search_workspace(root: str, options: SearchOptions) -> SearchResult need
                 fixed,
                 prep.effective_mode,
                 true,
-                prep.path_matches,
+                prep.path_buckets,
             )
             if retry_res.total_matches > 0 {
                 return retry_res
@@ -1008,7 +1356,7 @@ pub fn search_workspace_par(
 ) -> SearchResult needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
     let prep = prepare_search(root, options)?
     if prep.effective_mode == SearchMode.Path {
-        return path_only_search_result(options.pattern, prep)
+        return path_only_search_result(options.pattern, move prep)
     }
 
     let acc = scan_files_par_chunked(
@@ -1027,7 +1375,7 @@ pub fn search_workspace_par(
         prep.effective_pattern,
         prep.effective_mode,
         false,
-        prep.path_matches,
+        prep.path_buckets,
     )
 
     if res.total_matches == 0 {
@@ -1047,7 +1395,7 @@ pub fn search_workspace_par(
                 fixed,
                 prep.effective_mode,
                 true,
-                prep.path_matches,
+                prep.path_buckets,
             )
             if retry_res.total_matches > 0 {
                 return retry_res
@@ -1116,6 +1464,14 @@ priv fn compact_search_output(result: SearchResult, hits: u64, paths: u64) -> st
     let trailer = "[truncated]\n"
     let remaining = MAX_SEARCH_OUTPUT_CHARS - trailer.len()
     let out = std.bytes.Bytes.new()
+    if result.corrected_overescape {
+        let note = "Note: Auto-corrected over-escaped pattern `${result.pattern}` -> `${result.effective_pattern}`.\n"
+        let note_cost = std.text.grapheme_count(note)
+        if note_cost <= remaining {
+            out.push_str(note)
+            remaining -= note_cost
+        }
+    }
     for i in 0..hits {
         let hit = result.content_matches[i]
         let record = "${hit.rel_path}:${hit.line_number}: ${hit.line}\n"
@@ -1136,6 +1492,41 @@ priv fn compact_search_output(result: SearchResult, hits: u64, paths: u64) -> st
     out.into_str_lossy()
 }
 
+priv fn effective_path_match_count(result: SearchResult) -> u64 {
+    if result.total_path_matches > 0 || result.path_matches.is_empty() {
+        result.total_path_matches
+    } else {
+        result.path_matches.len()
+    }
+}
+
+priv fn push_content_search_section(mut out: std.bytes.Bytes, result: SearchResult, hits: u64, count_only: bool) {
+    if count_only {
+        out.push_str("Content matches: ")
+        out.push_u64(result.total_matches)
+        out.push_str(" matches across ")
+        out.push_u64(result.files_matched)
+        out.push_str(" files (")
+        out.push_u64(result.files_scanned)
+        out.push_str(" scanned).\n")
+    } else if !result.content_matches.is_empty() {
+        out.push_str("Content matches (showing ")
+        out.push_u64(hits)
+        out.push_str(" of ")
+        out.push_u64(result.total_matches)
+        out.push_str(" across ")
+        out.push_u64(result.files_matched)
+        out.push_str(" files):\n")
+        push_search_hits(mut out, result.content_matches.view_of()[0..hits])
+    } else if result.path_matches.is_empty() {
+        out.push_str("No matches found for `")
+        out.push_str(result.pattern)
+        out.push_str("` (")
+        out.push_u64(result.files_scanned)
+        out.push_str(" files scanned).\n")
+    }
+}
+
 /// Format `SearchResult` for human/LLM consumption, enforcing the 48,000-char output cap.
 pub fn format_search_output(result: SearchResult, count_only: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
@@ -1150,7 +1541,7 @@ pub fn format_search_output(result: SearchResult, count_only: bool) -> str {
     }
 
     if count_only && result.effective_mode == .Path {
-        out.push_str("Path matches: ${result.path_matches.len()}\n")
+        out.push_str("Path matches: ${effective_path_match_count(result)}\n")
     } else if paths > 0 {
         out.push_str("Path matches (")
         out.push_u64(paths)
@@ -1163,31 +1554,7 @@ pub fn format_search_output(result: SearchResult, count_only: bool) -> str {
     }
 
     if result.effective_mode == SearchMode.Content || result.effective_mode == SearchMode.Both {
-        if count_only {
-            out.push_str("Content matches: ")
-            out.push_u64(result.total_matches)
-            out.push_str(" matches across ")
-            out.push_u64(result.files_matched)
-            out.push_str(" files (")
-            out.push_u64(result.files_scanned)
-            out.push_str(" scanned).\n")
-        } else if !result.content_matches.is_empty() {
-            out.push_str("Content matches (showing ")
-            out.push_u64(hits)
-            out.push_str(" of ")
-            out.push_u64(result.total_matches)
-            out.push_str(" across ")
-            out.push_u64(result.files_matched)
-            out.push_str(" files):\n")
-
-            push_search_hits(mut out, result.content_matches.view_of()[0..hits])
-        } else if result.path_matches.is_empty() {
-            out.push_str("No matches found for `")
-            out.push_str(result.pattern)
-            out.push_str("` (")
-            out.push_u64(result.files_scanned)
-            out.push_str(" files scanned).\n")
-        }
+        push_content_search_section(mut out, result, hits, count_only)
     } else if !count_only && result.path_matches.is_empty() {
         out.push_str("No path matches found for `")
         out.push_str(result.pattern)

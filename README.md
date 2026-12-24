@@ -195,7 +195,7 @@ The workspace is structured as a strict 12-package acyclic DAG enforced by `band
 
 ## CI/CD & Releases
 
-- **CI (`.github/workflows/ci.yml`)**: fast Linux-native matrix (`ubuntu-24.04` `linux-x86_64` + `ubuntu-24.04-arm` `linux-arm64`). Verifies pinned Blood `0.0.22` SHA-256 digests, runs `blood check`, `blood lint`, `blood test` (237 tests including all `pkg/verify` formal proofs), `bandage` + PR delta `bandage audit --fail-on warn`, optimized release builds, `tools/ci/smoke.sh`, 32-tool standalone `verify_parity.py`, `@anomaly/tear` black-box suites (`bun run test:all` + `--plant-bug`), and native container smoke tests.
+- **CI (`.github/workflows/ci.yml`)**: fast Linux-native matrix (`ubuntu-24.04` `linux-x86_64` + `ubuntu-24.04-arm` `linux-arm64`). Verifies pinned Blood `0.0.22` SHA-256 digests, runs `blood check`, `blood lint`, `blood test` (395 tests including all `pkg/verify` formal proofs and `mipmux` reference/property suites), `bandage` + PR delta `bandage audit --fail-on warn`, optimized release builds, `tools/ci/smoke.sh`, 32-tool standalone `verify_parity.py`, `@anomaly/tear` black-box suites (`bun run test:all` + `--plant-bug`), and native container smoke tests.
 - **Releases (`.github/workflows/release.yml`)**: triggered by `v*` tags or `workflow_dispatch`. Builds, tests, and smoke-tests Linux `x86_64` + `arm64` release tarballs with `SHA256SUMS.txt` and publishes multi-arch `ghcr.io/dsebban/rpce-blood` images with zero QEMU emulation.
 
 ## License

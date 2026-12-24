@@ -39,3 +39,248 @@ test "bdiff reconstruction: preview preserves both sides including line terminat
     assert build_unified_diff("sample", "", "a\n").contains("@@ -0,0 +1,1 @@")
     assert build_unified_diff("sample", "a\n", "").contains("@@ -1,1 +0,0 @@")
 }
+
+priv fn parse_hunk_pair(spec: str) -> Option<(u64, u64)> {
+    let comma = try { spec.find(",")? } catch { NotFound => return .None }
+    let s_v: view str = spec[0..comma]
+    let c_v: view str = spec[comma + 1..]
+    let s = try { std.text.parse_u64(s_v.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let c = try { std.text.parse_u64(c_v.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some((s, c))
+}
+
+priv fn parse_hunk_header(line: str) -> Option<(u64, u64, u64, u64)> {
+    if !line.starts_with("@@ -") || !line.ends_with(" @@") {
+        return .None
+    }
+    let body_v: view str = line[4..(line.len() - 3)]
+    let body = body_v.to_owned()
+    let sp = try { body.find(" +")? } catch { NotFound => return .None }
+    let old_v: view str = body[0..sp]
+    let new_v: view str = body[(sp + 2)..body.len()]
+    let (os, oc) = parse_hunk_pair(old_v.to_owned())?
+    let (ns, nc) = parse_hunk_pair(new_v.to_owned())?
+    .Some((os, oc, ns, nc))
+}
+
+priv fn split_exact_lines(text: str) -> Vec<str> {
+    let spans = compute_line_spans(text)
+    let out: Vec<str> = Vec.with_capacity(spans.len())
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        let v: view str = text[sp.start..sp.full_end]
+        out.push(v.to_owned())
+    }
+    out
+}
+
+/// Strict unified-diff reconstruction oracle supporting 0..N hunks, CRLF, and `\ No newline at end of file`.
+priv fn rebuild_from_unified_diff(before: str, patch: str) -> Option<str> {
+    if patch.is_empty() {
+        return .Some(before.clone())
+    }
+    let old_lines = split_exact_lines(before)
+    let raw_lines = split_exact_lines(patch)
+    if raw_lines.len() < 3 || !raw_lines[0].starts_with("--- a/") || !raw_lines[1].starts_with("+++ b/") {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(before.len() + patch.len())
+    let old_cursor: u64 = 0u64
+    let idx: u64 = 2u64
+
+    while idx < raw_lines.len() {
+        let hdr_raw = raw_lines[idx]
+        let hdr_trim_v: view str = if hdr_raw.ends_with("\n") { hdr_raw[0..(hdr_raw.len() - 1)] } else { hdr_raw[0..hdr_raw.len()] }
+        let (old_start_1, old_count, _, new_count) = parse_hunk_header(hdr_trim_v.to_owned())?
+        idx += 1u64
+
+        let target_old = if old_count == 0u64 { old_start_1 } else { old_start_1 - 1u64 }
+        if target_old < old_cursor || target_old > old_lines.len() {
+            return .None
+        }
+        for k in old_cursor..target_old {
+            out.push_str(old_lines[k])
+        }
+        old_cursor = target_old
+
+        let rem_old = old_count
+        let rem_new = new_count
+        while rem_old > 0u64 || rem_new > 0u64 {
+            if idx >= raw_lines.len() { return .None }
+            let pline = raw_lines[idx]
+            idx += 1u64
+            if pline.is_empty() { return .None }
+            let tag = pline.byte(0)
+            let payload_v: view str = pline[1..pline.len()]
+            let payload = payload_v.to_owned()
+            let has_no_nl_marker = idx < raw_lines.len() && raw_lines[idx] == "\\ No newline at end of file\n"
+            if has_no_nl_marker {
+                idx += 1u64
+                if !payload.ends_with("\n") { return .None }
+                let stripped_v: view str = payload[0..(payload.len() - 1)]
+                payload = stripped_v.to_owned()
+            }
+            if tag == ' ' {
+                if rem_old == 0u64 || rem_new == 0u64 || old_cursor >= old_lines.len() { return .None }
+                if old_lines[old_cursor] != payload { return .None }
+                out.push_str(payload)
+                old_cursor += 1u64
+                rem_old -= 1u64
+                rem_new -= 1u64
+            } else if tag == '-' {
+                if rem_old == 0u64 || old_cursor >= old_lines.len() { return .None }
+                if old_lines[old_cursor] != payload { return .None }
+                old_cursor += 1u64
+                rem_old -= 1u64
+            } else if tag == '+' {
+                if rem_new == 0u64 { return .None }
+                out.push_str(payload)
+                rem_new -= 1u64
+            } else {
+                return .None
+            }
+        }
+    }
+
+    for k in old_cursor..old_lines.len() {
+        out.push_str(old_lines[k])
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn count_hunk_headers(patch: str) -> u64 {
+    let lines = patch.split("\n")
+    let count: u64 = 0u64
+    for i in 2..lines.len() {
+        if lines[i].starts_with("@@ -") && lines[i].ends_with(" @@") {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn gen_multihunk_pair(mut t: std.Tape) -> (str, str) {
+    let total = t.uint_span(20u64, 140u64)
+    let use_crlf = t.pick(3u64) == 0u64
+    let missing_eof_nl = t.pick(3u64) == 0u64
+    let periodic_mode = t.pick(4u64) == 0u64
+    let eol = if use_crlf { "\r\n" } else { "\n" }
+
+    let base_lines: Vec<str> = Vec.with_capacity(total)
+    for i in 0..total {
+        let body = if periodic_mode {
+            if i % 2u64 == 0u64 { "    return ok" } else { "}" }
+        } else {
+            let specials = ["fn item_${i}() {", "    let v_${i} = ${i}", "-dash_${i}", "+plus_${i}", "@@ marker ${i}", "\\bslash_${i}"]
+            specials[i % specials.len()].clone()
+        }
+        let is_last = i + 1u64 == total
+        let term = if is_last && missing_eof_nl { "" } else { eol }
+        base_lines.push("${body}${term}")
+    }
+
+    let after_lines = base_lines.clone()
+    let mode = t.pick(4u64)
+    if mode == 0u64 {
+        // Far edits: near top and near bottom -> multi-hunk when non-periodic
+        let p1 = t.uint_span(0u64, 3u64)
+        let p2 = total - 1u64 - t.uint_span(0u64, 3u64)
+        after_lines[p1] = "edited_top_${p1}${eol}"
+        let last_term = if p2 + 1u64 == total && (t.pick(2u64) == 0u64) { "" } else { eol }
+        after_lines[p2] = "edited_bot_${p2}${last_term}"
+    } else if mode == 1u64 {
+        // Nearby edits: gap <= 6 -> merged hunk
+        let p1 = t.uint_span(2u64, total / 2u64)
+        let gap = t.uint_span(1u64, 6u64)
+        let p2 = std.num.min(total - 2u64, p1 + gap + 1u64)
+        after_lines[p1] = "near_a_${p1}${eol}"
+        after_lines[p2] = "near_b_${p2}${eol}"
+    } else if mode == 2u64 {
+        // Insertion + deletion + EOF newline flip
+        let p1 = t.uint_span(1u64, total / 3u64)
+        after_lines[p1] = "ins_1${eol}ins_2${eol}"
+        let p2 = t.uint_span((total * 2u64) / 3u64, total - 2u64)
+        after_lines[p2] = ""
+        let last_idx = total - 1u64
+        after_lines[last_idx] = if missing_eof_nl { "tail_with_nl${eol}" } else { "tail_no_nl" }
+    } else {
+        // Three scattered edits across file
+        let p1 = 2u64
+        let p2 = total / 2u64
+        let p3 = total - 3u64
+        after_lines[p1] = "mid_1${eol}"
+        after_lines[p2] = "mid_2${eol}"
+        after_lines[p3] = "mid_3${eol}"
+    }
+
+    let b_buf = std.bytes.Bytes.new()
+    for i in 0..base_lines.len() { b_buf.push_str(base_lines[i]) }
+    let a_buf = std.bytes.Bytes.new()
+    for i in 0..after_lines.len() { a_buf.push_str(after_lines[i]) }
+    (b_buf.into_str_lossy(), a_buf.into_str_lossy())
+}
+
+test "verify.property: multi-hunk unified diff reconstructs exact bytes across far, nearby, periodic, CRLF, and no-EOL edits" {
+    verify.property(.{ name: "multihunk_diff_round_trip", seed: 7211u64, trials: 180u64 }) { mut t =>
+        let (before, after) = gen_multihunk_pair(mut t)
+        let patch = build_unified_diff("pkg/sample.blood", before, after)
+        if before == after {
+            patch.is_empty()
+        } else {
+            match rebuild_from_unified_diff(before, patch) {
+                .Some(rebuilt) => rebuilt == after
+                .None => false
+            }
+        }
+    }
+
+    // Exact gap boundary check (`gap == 6` merges into 1 hunk; `gap == 7` splits into 2 hunks)
+    let b6 = std.bytes.Bytes.new()
+    let a6 = std.bytes.Bytes.new()
+    for i in 1..=20u64 {
+        b6.push_str("unique_line_${i}\n")
+        if i == 2u64 || i == 9u64 {
+            a6.push_str("changed_line_${i}\n")
+        } else {
+            a6.push_str("unique_line_${i}\n")
+        }
+    }
+    let b6_s = b6.into_str_lossy()
+    let a6_s = a6.into_str_lossy()
+    let patch_gap6 = build_unified_diff("gap6.txt", b6_s.clone(), a6_s.clone())
+    assert count_hunk_headers(patch_gap6) == 1u64
+    assert rebuild_from_unified_diff(b6_s, patch_gap6) == .Some(a6_s)
+
+    let b7 = std.bytes.Bytes.new()
+    let a7 = std.bytes.Bytes.new()
+    for i in 1..=20u64 {
+        b7.push_str("unique_line_${i}\n")
+        if i == 2u64 || i == 10u64 {
+            a7.push_str("changed_line_${i}\n")
+        } else {
+            a7.push_str("unique_line_${i}\n")
+        }
+    }
+    let b7_s = b7.into_str_lossy()
+    let a7_s = a7.into_str_lossy()
+    let patch_gap7 = build_unified_diff("gap7.txt", b7_s.clone(), a7_s.clone())
+    assert count_hunk_headers(patch_gap7) == 2u64
+    assert rebuild_from_unified_diff(b7_s, patch_gap7) == .Some(a7_s)
+
+    // Ambiguous periodic middle falls back cleanly to 1 hunk and still reconstructs byte-for-byte
+    let bp = std.bytes.Bytes.new()
+    let ap = std.bytes.Bytes.new()
+    for i in 1..=100u64 {
+        bp.push_str("    repeated_line\r\n")
+        if i == 3u64 || i == 98u64 {
+            ap.push_str("    edited_${i}\r\n")
+        } else {
+            ap.push_str("    repeated_line\r\n")
+        }
+    }
+    let bp_s = bp.into_str_lossy()
+    let ap_s = ap.into_str_lossy()
+    let patch_periodic = build_unified_diff("periodic.txt", bp_s.clone(), ap_s.clone())
+    assert count_hunk_headers(patch_periodic) == 1u64
+    assert rebuild_from_unified_diff(bp_s, patch_periodic) == .Some(ap_s)
+}

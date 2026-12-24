@@ -432,6 +432,88 @@ priv fn apply_single_edit(
     fail rp_core.RpError.not_found("edit #${edit_idx + 1} search block not found in file")
 }
 
+/// Default unified diff context radius (`-U3`).
+pub const DIFF_CONTEXT_LINES: u64 = 3
+
+/// Minimum unchanged run length that splits two hunks (`2 * DIFF_CONTEXT_LINES + 1 == 7`).
+priv const DIFF_SPLIT_GAP: u64 = 7
+
+/// Maximum sub-gap side length solved by exact alignment (`<= 64` lines).
+priv const DIFF_EXACT_SUBGAP_MAX: u64 = 64
+
+/// Sentinel marking a run hash that appeared more than once on one side.
+priv const HASH_MANY: u32 = 0xFFFF_FFFFu32
+
+/// One atomic diff edit (`before[old_start..old_end]` replaced by `after[new_start..new_end]`).
+@derive(Copy, std.Eq, std.Show)
+priv struct DiffEdit {
+    pub old_start: u64
+    pub old_end: u64
+    pub new_start: u64
+    pub new_end: u64
+}
+
+/// One grouped unified diff hunk containing `1..K` nearby `DiffEdit`s.
+@derive(std.Eq, std.Show)
+priv struct DiffHunk {
+    pub old_start: u64
+    pub old_end: u64
+    pub new_start: u64
+    pub new_end: u64
+    pub edits: Vec<DiffEdit>
+}
+
+@derive(Copy)
+priv struct AnchorSlot {
+    pub hash: u64
+    pub old_pos: u32
+    pub new_pos: u32
+}
+
+@derive(Copy)
+priv struct AnchorMatch {
+    pub old_idx: u64
+    pub new_idx: u64
+    pub len: u64
+}
+
+priv struct DiffContext {
+    pub before: str
+    pub old_lines: Vec<LineSpan>
+    pub old_hashes: Vec<u64>
+    pub after: str
+    pub new_lines: Vec<LineSpan>
+    pub new_hashes: Vec<u64>
+}
+
+@overflow(wrap)
+priv fn hash_line_bytes(raw: [u8], span: LineSpan) -> u64 {
+    let s = raw[span.start..span.full_end]
+    let h: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ s.len()
+    let i: u64 = 0u64
+    while i + 8u64 <= s.len() {
+        let w = std.bytes.load_u64_le(s, i)
+        h = (h ^ w) * 0xA076_1D64_78BD_642Fu64
+        h ^= h >> 32
+        i += 8u64
+    }
+    while i < s.len() {
+        h = (h ^ s[i].to_u64()) * 0xE703_7ED1_A0B4_28DBu64
+        i += 1u64
+    }
+    let mixed = h ^ (h >> 29)
+    if mixed == 0u64 { 1u64 } else { mixed }
+}
+
+priv fn compute_line_hashes(text: str, spans: [LineSpan]) -> Vec<u64> {
+    let raw: [u8] = text
+    let out: Vec<u64> = Vec.with_capacity(spans.len())
+    for i in 0..spans.len() {
+        out.push(hash_line_bytes(raw, spans[i]))
+    }
+    out
+}
+
 priv fn push_diff_line(mut out: std.bytes.Bytes, marker: u8, text: str, span: LineSpan) {
     out.push_byte(marker)
     out.push_str(text[span.start..span.full_end])
@@ -444,21 +526,476 @@ priv fn same_diff_line(a: str, x: LineSpan, b: str, y: LineSpan) -> bool {
     a[x.start..x.full_end] == b[y.start..y.full_end]
 }
 
-/// Produce a concise unified diff preview between `before` and `after` for `path`.
+priv fn ctx_lines_equal(dc: DiffContext, oi: u64, ni: u64) -> bool {
+    dc.old_hashes[oi] == dc.new_hashes[ni]
+        && same_diff_line(dc.before, dc.old_lines[oi], dc.after, dc.new_lines[ni])
+}
+
+priv fn build_subgap_lcs_table(dc: DiffContext, x0: u64, n: u64, y0: u64, m: u64) -> Vec<u16> {
+    let stride = m + 1u64
+    let dp: Vec<u16> = Vec.with_capacity((n + 1u64) * stride)
+    for _ in 0..((n + 1u64) * stride) {
+        dp.push(0u16)
+    }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let j = m
+        while j > 0u64 {
+            j -= 1u64
+            let cell = if ctx_lines_equal(dc, x0 + i, y0 + j) {
+                dp[(i + 1u64) * stride + j + 1u64] + 1u16
+            } else {
+                std.num.max(dp[(i + 1u64) * stride + j], dp[i * stride + j + 1u64])
+            }
+            dp[i * stride + j] = cell
+        }
+    }
+    dp
+}
+
+/// Exact LCS alignment for small sub-gaps (`n <= 64`, `m <= 128`).
+priv fn solve_small_subgap(
+    dc: DiffContext,
+    x0: u64,
+    x1: u64,
+    y0: u64,
+    y1: u64,
+    mut out: Vec<DiffEdit>,
+) {
+    let n = x1 - x0
+    let m = y1 - y0
+    let stride = m + 1u64
+    let dp = build_subgap_lcs_table(dc, x0, n, y0, m)
+    let ci: u64 = 0u64
+    let cj: u64 = 0u64
+    let edit_os = x0
+    let edit_ns = y0
+    let in_edit = false
+    while ci < n && cj < m {
+        if ctx_lines_equal(dc, x0 + ci, y0 + cj) {
+            if in_edit {
+                out.push(DiffEdit { old_start: edit_os, old_end: x0 + ci, new_start: edit_ns, new_end: y0 + cj })
+                in_edit = false
+            }
+            ci += 1u64
+            cj += 1u64
+        } else {
+            if !in_edit {
+                edit_os = x0 + ci
+                edit_ns = y0 + cj
+                in_edit = true
+            }
+            if dp[(ci + 1u64) * stride + cj] >= dp[ci * stride + cj + 1u64] {
+                ci += 1u64
+            } else {
+                cj += 1u64
+            }
+        }
+    }
+    if ci < n || cj < m {
+        let final_os = if in_edit { edit_os } else { x0 + ci }
+        let final_ns = if in_edit { edit_ns } else { y0 + cj }
+        out.push(DiffEdit { old_start: final_os, old_end: x1, new_start: final_ns, new_end: y1 })
+    } else if in_edit {
+        out.push(DiffEdit { old_start: edit_os, old_end: x0 + ci, new_start: edit_ns, new_end: y0 + cj })
+    }
+}
+
+priv fn is_periodic_run(hashes: [u64], start: u64, len: u64) -> bool {
+    if len < 4u64 { return false }
+    let max_p = std.num.min(4u64, len / 2u64)
+    for period in 1..=max_p {
+        let all_repeat = for k in period..len {
+            if hashes[start + k] != hashes[start + k - period] { break false }
+        } else {
+            true
+        }
+        if all_repeat { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn roll_power(run_len: u64) -> u64 {
+    let base: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let p: u64 = 1u64
+    for _ in 1..run_len {
+        p = p * base
+    }
+    p
+}
+
+@overflow(wrap)
+priv fn normalize_roll_hash(h: u64) -> u64 {
+    let mixed = h ^ (h >> 31)
+    if mixed == 0u64 { 1u64 } else { mixed }
+}
+
+priv fn next_pow2_cap(need: u64) -> u64 {
+    let cap: u64 = 64u64
+    while cap < need {
+        cap = cap * 2u64
+    }
+    cap
+}
+
+@overflow(wrap)
+priv fn insert_old_run_slot(mut table: Vec<AnchorSlot>, mask: u64, h: u64, pos1: u32) {
+    let idx = h & mask
+    loop {
+        let slot = table[idx]
+        if slot.hash == 0u64 {
+            table[idx] = AnchorSlot { hash: h, old_pos: pos1, new_pos: 0u32 }
+            return
+        }
+        if slot.hash == h {
+            table[idx] = AnchorSlot { hash: h, old_pos: HASH_MANY, new_pos: slot.new_pos }
+            return
+        }
+        idx = (idx + 1u64) & mask
+    }
+}
+
+@overflow(wrap)
+priv fn record_new_run_slot(mut table: Vec<AnchorSlot>, mask: u64, h: u64, pos1: u32) {
+    let idx = h & mask
+    loop {
+        let slot = table[idx]
+        if slot.hash == 0u64 {
+            return
+        }
+        if slot.hash == h {
+            if slot.old_pos != 0u32 && slot.old_pos != HASH_MANY {
+                let next_new = if slot.new_pos == 0u32 { pos1 } else { HASH_MANY }
+                table[idx] = AnchorSlot { hash: h, old_pos: slot.old_pos, new_pos: next_new }
+            }
+            return
+        }
+        idx = (idx + 1u64) & mask
+    }
+}
+
+@overflow(wrap)
+priv fn build_anchor_table(
+    old_hashes: [u64],
+    x0: u64,
+    x1: u64,
+    new_hashes: [u64],
+    y0: u64,
+    y1: u64,
+    run_len: u64,
+) -> Vec<AnchorSlot> {
+    let old_win = x1 - x0 - run_len + 1u64
+    let cap = next_pow2_cap(old_win * 2u64 + 16u64)
+    let mask = cap - 1u64
+    let table: Vec<AnchorSlot> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        table.push(AnchorSlot { hash: 0u64, old_pos: 0u32, new_pos: 0u32 })
+    }
+    let base: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let lead_pow = roll_power(run_len)
+
+    let h_old: u64 = 0u64
+    for i in 0..run_len {
+        h_old = h_old * base + old_hashes[x0 + i]
+    }
+    insert_old_run_slot(mut table, mask, normalize_roll_hash(h_old), 1u32)
+    for k in 1..old_win {
+        let drop_v = old_hashes[x0 + k - 1u64] * lead_pow
+        h_old = (h_old - drop_v) * base + old_hashes[x0 + k + run_len - 1u64]
+        insert_old_run_slot(mut table, mask, normalize_roll_hash(h_old), (k + 1u64).to_u32())
+    }
+
+    let new_win = y1 - y0 - run_len + 1u64
+    let h_new: u64 = 0u64
+    for i in 0..run_len {
+        h_new = h_new * base + new_hashes[y0 + i]
+    }
+    record_new_run_slot(mut table, mask, normalize_roll_hash(h_new), 1u32)
+    for k in 1..new_win {
+        let drop_v = new_hashes[y0 + k - 1u64] * lead_pow
+        h_new = (h_new - drop_v) * base + new_hashes[y0 + k + run_len - 1u64]
+        record_new_run_slot(mut table, mask, normalize_roll_hash(h_new), (k + 1u64).to_u32())
+    }
+    table
+}
+
+priv fn verify_run_equal(dc: DiffContext, ox: u64, ny: u64, run_len: u64) -> bool {
+    for k in 0..run_len {
+        if !ctx_lines_equal(dc, ox + k, ny + k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmp_anchor_match(a: AnchorMatch, b: AnchorMatch) -> Ordering {
+    if a.old_idx != b.old_idx {
+        return if a.old_idx < b.old_idx { Ordering.Less } else { Ordering.Greater }
+    }
+    if a.new_idx < b.new_idx { Ordering.Less } else if a.new_idx > b.new_idx { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn coalesce_sorted_anchors(cands: [AnchorMatch]) -> Vec<AnchorMatch> {
+    let merged: Vec<AnchorMatch> = []
+    let cur = cands[0]
+    for i in 1..cands.len() {
+        let nxt = cands[i]
+        let old_diff = nxt.old_idx - cur.old_idx
+        if nxt.new_idx >= cur.new_idx && (nxt.new_idx - cur.new_idx) == old_diff && old_diff <= cur.len {
+            let new_len = std.num.max(cur.len, old_diff + nxt.len)
+            cur = AnchorMatch { old_idx: cur.old_idx, new_idx: cur.new_idx, len: new_len }
+        } else {
+            merged.push(cur)
+            cur = nxt
+        }
+    }
+    merged.push(cur)
+    merged
+}
+
+priv fn greedy_anchor_chain(merged: [AnchorMatch]) -> Vec<AnchorMatch> {
+    let greedy: Vec<AnchorMatch> = []
+    let end_o: u64 = 0u64
+    let end_n: u64 = 0u64
+    for i in 0..merged.len() {
+        let a = merged[i]
+        if a.old_idx >= end_o && a.new_idx >= end_n {
+            greedy.push(a)
+            end_o = a.old_idx + a.len
+            end_n = a.new_idx + a.len
+        }
+    }
+    greedy
+}
+
+/// Non-overlapping monotonic anchor chain ordered by `old_idx`.
+priv fn chain_anchor_candidates(mut cands: Vec<AnchorMatch>) -> Vec<AnchorMatch> {
+    if cands.is_empty() { return [] }
+    cands.sort_by { a, b => cmp_anchor_match(a, b) }
+    let merged = coalesce_sorted_anchors(cands.view_of())
+    let k_len = merged.len()
+    if k_len > 2048u64 {
+        return greedy_anchor_chain(merged.view_of())
+    }
+
+    let best_score: Vec<u64> = Vec.with_capacity(k_len)
+    let prev_idx: Vec<u64> = Vec.with_capacity(k_len)
+    let best_top: u64 = 0u64
+    let best_at: u64 = 0u64
+    for i in 0..k_len {
+        let ai = merged[i]
+        let sc = ai.len
+        let pv = k_len
+        for j in 0..i {
+            let aj = merged[j]
+            if aj.old_idx + aj.len <= ai.old_idx && aj.new_idx + aj.len <= ai.new_idx && best_score[j] + ai.len > sc {
+                sc = best_score[j] + ai.len
+                pv = j
+            }
+        }
+        best_score.push(sc)
+        prev_idx.push(pv)
+        if sc > best_top {
+            best_top = sc
+            best_at = i
+        }
+    }
+    let rev: Vec<AnchorMatch> = []
+    let walk_i = best_at
+    while walk_i < k_len {
+        rev.push(merged[walk_i])
+        walk_i = prev_idx[walk_i]
+    }
+    let chain: Vec<AnchorMatch> = Vec.with_capacity(rev.len())
+    let ri = rev.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        chain.push(rev[ri])
+    }
+    chain
+}
+
+priv fn find_unique_anchor_chain_for_len(
+    dc: DiffContext,
+    x0: u64,
+    x1: u64,
+    y0: u64,
+    y1: u64,
+    run_len: u64,
+) -> Vec<AnchorMatch> {
+    if x1 - x0 < run_len || y1 - y0 < run_len {
+        return []
+    }
+    if x1 - x0 > 200_000u64 || y1 - y0 > 200_000u64 {
+        return []
+    }
+    let table = build_anchor_table(dc.old_hashes.view_of(), x0, x1, dc.new_hashes.view_of(), y0, y1, run_len)
+    let cands: Vec<AnchorMatch> = []
+    for i in 0..table.len() {
+        let s = table[i]
+        if s.old_pos != 0u32 && s.old_pos != HASH_MANY && s.new_pos != 0u32 && s.new_pos != HASH_MANY {
+            let ox = x0 + s.old_pos.to_u64() - 1u64
+            let ny = y0 + s.new_pos.to_u64() - 1u64
+            if !is_periodic_run(dc.old_hashes.view_of(), ox, run_len) && verify_run_equal(dc, ox, ny, run_len) {
+                cands.push(AnchorMatch { old_idx: ox, new_idx: ny, len: run_len })
+            }
+        }
+    }
+    chain_anchor_candidates(mut cands)
+}
+
+priv fn find_unique_anchor_chain(dc: DiffContext, x0: u64, x1: u64, y0: u64, y1: u64) -> Vec<AnchorMatch> {
+    let primary = find_unique_anchor_chain_for_len(dc, x0, x1, y0, y1, DIFF_SPLIT_GAP)
+    if !primary.is_empty() {
+        return primary
+    }
+    find_unique_anchor_chain_for_len(dc, x0, x1, y0, y1, 16u64)
+}
+
+priv fn collect_diff_edits(
+    dc: DiffContext,
+    in_x0: u64,
+    in_x1: u64,
+    in_y0: u64,
+    in_y1: u64,
+    depth: u64,
+    mut out: Vec<DiffEdit>,
+) {
+    let x0 = in_x0
+    let x1 = in_x1
+    let y0 = in_y0
+    let y1 = in_y1
+    while x0 < x1 && y0 < y1 && ctx_lines_equal(dc, x0, y0) {
+        x0 += 1u64
+        y0 += 1u64
+    }
+    while x1 > x0 && y1 > y0 && ctx_lines_equal(dc, x1 - 1u64, y1 - 1u64) {
+        x1 -= 1u64
+        y1 -= 1u64
+    }
+    if x0 == x1 && y0 == y1 {
+        return
+    }
+    if x0 == x1 || y0 == y1 {
+        out.push(DiffEdit { old_start: x0, old_end: x1, new_start: y0, new_end: y1 })
+        return
+    }
+    if (x1 - x0) <= DIFF_EXACT_SUBGAP_MAX && (y1 - y0) <= DIFF_EXACT_SUBGAP_MAX * 2u64 {
+        solve_small_subgap(dc, x0, x1, y0, y1, mut out)
+        return
+    }
+    if depth < 8u64 {
+        let anchors = find_unique_anchor_chain(dc, x0, x1, y0, y1)
+        if !anchors.is_empty() {
+            let cur_x = x0
+            let cur_y = y0
+            for i in 0..anchors.len() {
+                let a = anchors[i]
+                collect_diff_edits(dc, cur_x, a.old_idx, cur_y, a.new_idx, depth + 1u64, mut out)
+                cur_x = a.old_idx + a.len
+                cur_y = a.new_idx + a.len
+            }
+            collect_diff_edits(dc, cur_x, x1, cur_y, y1, depth + 1u64, mut out)
+            return
+        }
+    }
+    out.push(DiffEdit { old_start: x0, old_end: x1, new_start: y0, new_end: y1 })
+}
+
+priv fn group_diff_hunks(edits: [DiffEdit], old_len: u64, new_len: u64, ctx: u64) -> Vec<DiffHunk> {
+    let hunks: Vec<DiffHunk> = []
+    let idx: u64 = 0u64
+    while idx < edits.len() {
+        let first = edits[idx]
+        let group: Vec<DiffEdit> = [first]
+        let last = first
+        idx += 1u64
+        while idx < edits.len() {
+            let nxt = edits[idx]
+            if nxt.old_start - last.old_end <= ctx * 2u64 {
+                group.push(nxt)
+                last = nxt
+                idx += 1u64
+            } else {
+                break
+            }
+        }
+        let hunk_old_start = if first.old_start > ctx { first.old_start - ctx } else { 0u64 }
+        let pre_ctx = first.old_start - hunk_old_start
+        let hunk_new_start = first.new_start - pre_ctx
+        let rem_old = old_len - last.old_end
+        let rem_new = new_len - last.new_end
+        let max_post = std.num.min(rem_old, rem_new)
+        let post_ctx = std.num.min(ctx, max_post)
+        hunks.push(DiffHunk {
+            old_start: hunk_old_start,
+            old_end: last.old_end + post_ctx,
+            new_start: hunk_new_start,
+            new_end: last.new_end + post_ctx,
+            edits: move group,
+        })
+    }
+    hunks
+}
+
+priv fn render_diff_hunk(
+    mut out: std.bytes.Bytes,
+    h: DiffHunk,
+    before: str,
+    old_lines: [LineSpan],
+    after: str,
+    new_lines: [LineSpan],
+) {
+    let old_count = h.old_end - h.old_start
+    let new_count = h.new_end - h.new_start
+    out.push_str("@@ -")
+    out.push_u64(if old_count == 0u64 { h.old_start } else { h.old_start + 1u64 })
+    out.push_byte(',')
+    out.push_u64(old_count)
+    out.push_str(" +")
+    out.push_u64(if new_count == 0u64 { h.new_start } else { h.new_start + 1u64 })
+    out.push_byte(',')
+    out.push_u64(new_count)
+    out.push_str(" @@\n")
+
+    let cur_old = h.old_start
+    for k in 0..h.edits.len() {
+        let e = h.edits[k]
+        for i in cur_old..e.old_start {
+            push_diff_line(mut out, ' ', before, old_lines[i])
+        }
+        for i in e.old_start..e.old_end {
+            push_diff_line(mut out, '-', before, old_lines[i])
+        }
+        for j in e.new_start..e.new_end {
+            push_diff_line(mut out, '+', after, new_lines[j])
+        }
+        cur_old = e.old_end
+    }
+    for i in cur_old..h.old_end {
+        push_diff_line(mut out, ' ', before, old_lines[i])
+    }
+}
+
+/// Produce a concise multi-hunk unified diff preview between `before` and `after` for `path`.
 pub fn build_unified_diff(path: str, before: str, after: str) -> str {
+    if before == after {
+        return ""
+    }
     let old_lines = compute_line_spans(before)
     let new_lines = compute_line_spans(after)
 
-    // Find common prefix and suffix to isolate changed window
-    let prefix: u64 = 0
+    let prefix: u64 = 0u64
     while prefix < old_lines.len() && prefix < new_lines.len() && same_diff_line(before, old_lines[prefix], after, new_lines[prefix]) {
-        prefix += 1
+        prefix += 1u64
     }
-    let suffix: u64 = 0
+    let suffix: u64 = 0u64
     while suffix < (old_lines.len() - prefix) &&
           suffix < (new_lines.len() - prefix) &&
-          same_diff_line(before, old_lines[old_lines.len() - 1 - suffix], after, new_lines[new_lines.len() - 1 - suffix]) {
-        suffix += 1
+          same_diff_line(before, old_lines[old_lines.len() - 1u64 - suffix], after, new_lines[new_lines.len() - 1u64 - suffix]) {
+        suffix += 1u64
     }
 
     let old_change_end = old_lines.len() - suffix
@@ -467,43 +1004,37 @@ pub fn build_unified_diff(path: str, before: str, after: str) -> str {
         return ""
     }
 
-    let ctx: u64 = 3
-    let hunk_old_start = if prefix > ctx { prefix - ctx } else { 0 }
-    let hunk_new_start = hunk_old_start
-    let hunk_old_end = if old_change_end + ctx < old_lines.len() { old_change_end + ctx } else { old_lines.len() }
-    let hunk_new_end = if new_change_end + ctx < new_lines.len() { new_change_end + ctx } else { new_lines.len() }
+    let edits: Vec<DiffEdit> = []
+    if prefix == old_change_end || prefix == new_change_end {
+        edits.push(DiffEdit { old_start: prefix, old_end: old_change_end, new_start: prefix, new_end: new_change_end })
+    } else {
+        let old_hashes = compute_line_hashes(before, old_lines.view_of())
+        let new_hashes = compute_line_hashes(after, new_lines.view_of())
+        let dc = DiffContext {
+            before: before.clone(),
+            old_lines: old_lines.clone(),
+            old_hashes: move old_hashes,
+            after: after.clone(),
+            new_lines: new_lines.clone(),
+            new_hashes: move new_hashes,
+        }
+        collect_diff_edits(dc, prefix, old_change_end, prefix, new_change_end, 0u64, mut edits)
+    }
 
-    let old_count = hunk_old_end - hunk_old_start
-    let new_count = hunk_new_end - hunk_new_start
+    let hunks = group_diff_hunks(edits.view_of(), old_lines.len(), new_lines.len(), DIFF_CONTEXT_LINES)
+    if hunks.is_empty() {
+        return ""
+    }
 
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("--- a/")
     out.push_str(path)
     out.push_str("\n+++ b/")
     out.push_str(path)
-    out.push_str("\n@@ -")
-    out.push_u64(if old_count == 0 { 0 } else { hunk_old_start + 1 })
-    out.push_byte(',')
-    out.push_u64(old_count)
-    out.push_str(" +")
-    out.push_u64(if new_count == 0 { 0 } else { hunk_new_start + 1 })
-    out.push_byte(',')
-    out.push_u64(new_count)
-    out.push_str(" @@\n")
-
-    for i in hunk_old_start..prefix {
-        push_diff_line(mut out, ' ', before, old_lines[i])
+    out.push_byte('\n')
+    for i in 0..hunks.len() {
+        render_diff_hunk(mut out, hunks[i], before, old_lines.view_of(), after, new_lines.view_of())
     }
-    for i in prefix..old_change_end {
-        push_diff_line(mut out, '-', before, old_lines[i])
-    }
-    for i in prefix..new_change_end {
-        push_diff_line(mut out, '+', after, new_lines[i])
-    }
-    for i in old_change_end..hunk_old_end {
-        push_diff_line(mut out, ' ', before, old_lines[i])
-    }
-
     out.into_str_lossy()
 }
 

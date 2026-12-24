@@ -52,9 +52,15 @@ priv fn init_fixture_repo(repo_dir: str) needs { std.sys.Process, std.sys.Fs } f
         std.sys.IoError { kind, path } => fail rp_core.RpError.io("mkdir ${path}: ${std.text.show(kind)}")
     }
     let _ = run_git_checked(repo_dir, ["init", "-b", "main"], 20)?
-    let _ = run_git_checked(repo_dir, ["config", "user.name", "Fixture"], 10)?
-    let _ = run_git_checked(repo_dir, ["config", "user.email", "fixture@example.invalid"], 10)?
-    let _ = run_git_checked(repo_dir, ["config", "commit.gpgsign", "false"], 10)?
+    let cfg_path = std.path.join(repo_dir, ".git/config")
+    let existing = try {
+        std.sys.Fs.read_text(cfg_path)?
+    } catch {
+        std.sys.IoError { .. } => "# empty\n"
+        std.Malformed { .. } => "# malformed\n"
+    }
+    let updated = "${existing}\n[user]\n\tname = Fixture\n\temail = fixture@example.invalid\n[commit]\n\tgpgsign = false\n"
+    write_text_atomic(cfg_path, updated)?
 }
 
 priv fn git_stdout(repo_dir: str, args: [str]) -> str needs { std.sys.Process } fails { rp_core.RpError } {
@@ -997,8 +1003,32 @@ test "mipmux fixture: rpce-git-diff comparison cases resolve through real rp_vcs
         git_do(repo, ["add", "--all"])?
         git_do(repo, ["commit", "--no-gpg-sign", "-m", "c2"])?
         let head = git_stdout(repo, ["rev-parse", "HEAD"])?.trim().clone()
-        git_do(repo, ["branch", "MAIN", c1.clone()])?
         git_do(repo, ["update-ref", "refs/remotes/origin/main", c0.clone()])?
+        git_do(repo, ["pack-refs", "--all", "--prune"])?
+        let packed_path = std.path.join(repo, ".git/packed-refs")
+        let packed_raw = read_text_file(packed_path)?
+        let packed_lines = packed_raw.lines()
+        let rebuilt = std.bytes.Bytes.with_capacity(packed_raw.len() + 64u64)
+        let inserted_upper = false
+        for i in 0..packed_lines.len() {
+            let ln = packed_lines[i]
+            if !inserted_upper && !ln.starts_with("#") && !ln.starts_with("^") {
+                let sp_opt: Option<u64> = try { .Some(ln.find(" ")?) } catch { NotFound => .None }
+                if sp_opt is .Some(sp) {
+                    let r_v: view str = ln[sp + 1..]
+                    if std.text.cmp("refs/heads/MAIN", r_v.to_owned()) == Ordering.Less {
+                        rebuilt.push_str("${c1} refs/heads/MAIN\n")
+                        inserted_upper = true
+                    }
+                }
+            }
+            rebuilt.push_str(ln)
+            rebuilt.push_byte('\n')
+        }
+        if !inserted_upper {
+            rebuilt.push_str("${c1} refs/heads/MAIN\n")
+        }
+        put_text(packed_path, rebuilt.into_str_lossy())?
 
         // Fixture comparison-0..3: null/empty/whitespace and case-insensitive prefix.
         for raw in ["", " \n\t ", "UNCOMMITTED"] {
@@ -1028,6 +1058,12 @@ test "mipmux fixture: rpce-git-diff comparison cases resolve through real rp_vcs
         assert s7.label == "mergebase:main"
         assert s7.mode == "mergebase"
         assert s7.base_ref == head
+
+        // Trailing-colon `uncommitted:` / `staged:` fall back to default uncommitted / staged.
+        let s_ucolon = resolve_compare_spec(repo, "uncommitted: ")?
+        assert s_ucolon.label == "uncommitted" && s_ucolon.mode == "uncommitted" && s_ucolon.base_ref == "HEAD"
+        let s_scolon = resolve_compare_spec(repo, "staged:\u{00A0}")?
+        assert s_scolon.label == "staged" && s_scolon.mode == "staged" && s_scolon.args.len() == 1u64 && s_scolon.args[0] == "--cached"
 
         // Fixture comparison-9..11: staged / staged:<ref>.
         let s9 = resolve_compare_spec(repo, "staged")?
@@ -1088,11 +1124,23 @@ test "mipmux fixture: rpce-git-diff comparison cases resolve through real rp_vcs
         assert compare_spec_err_code(repo, "uncommitted:--output=${injected}") == "invalid_params"
         assert !std.sys.Fs.exists(injected)?
 
-        // Reference trimming: "  HEAD  " is accepted for show/log/blame.
+        // Reference trimming: "  HEAD  " is accepted for show/log/blame, plus NBSP & additional compare aliases.
         let show_trim = parse_test_json(git_tool(repo, state_dir, "{\"op\":\"show\",\"ref\":\"  HEAD  \",\"detail\":\"summary\"}")?)?
         assert jstr(show_trim, "hash") == head
         let log_trim = parse_test_json(git_tool(repo, state_dir, "{\"op\":\"log\",\"ref\":\"  HEAD  \",\"count\":1}")?)?
         assert log_trim.get_view("commits") is .Some(cs) && cs.len() == 1u64
+
+        let s_nbsp = resolve_compare_spec(repo, "\u{00A0}uncommitted-mergebase: feature\u{00A0}")?
+        assert s_nbsp.label == "uncommitted-mergebase:feature"
+        assert s_nbsp.mode == "uncommitted_ref"
+        assert s_nbsp.base_ref == c1
+        assert s_nbsp.args.len() == 1u64 && s_nbsp.args[0] == c1
+
+        let s_smb = resolve_compare_spec(repo, "staged-mergebase: HEAD~2")?
+        assert s_smb.label == "staged-mergebase:HEAD~2"
+        assert s_smb.mode == "staged_ref"
+        assert s_smb.base_ref == c0
+        assert s_smb.args.len() == 2u64 && s_smb.args[0] == "--cached" && s_smb.args[1] == c0
     }
 }
 
@@ -2148,12 +2196,40 @@ test "mipmux vcs: runner metadata helpers, main-branch detection and explicit re
         assert raw_log_b.contains("B-COMMIT")
         let raw_log_a = handle_git_tool(roots, state_dir, parse_test_json("{\"op\":\"log\",\"repo\":\"${repo_a}\",\"count\":1}")?)?
         assert raw_log_a.contains("A-COMMIT")
-        let raw_status_b = handle_git_tool(roots, state_dir, parse_test_json("{\"op\":\"status\",\"repo\":\"repo-b\"}")?)?
+        // Absolute path to the SECOND root (`repo_b`) must also resolve cleanly (not fail in root 0's relative join!).
+        let raw_log_b_abs = handle_git_tool(roots, state_dir, parse_test_json("{\"op\":\"log\",\"repo\":\"${repo_b}\",\"count\":1}")?)?
+        assert raw_log_b_abs.contains("B-COMMIT")
+        // Linked worktrees belonging to a declared root's `common_dir` (e.g. created outside the root by `manage_worktree create`)
+        // must also be accepted by `repo` selector confinement!
+        let ext_wt = std.path.join(base, "external-linked-wt")
+        git_do(repo_b, ["worktree", "add", "-q", "-b", "wt-branch", ext_wt.clone()])?
+        let raw_wt_status = handle_git_tool(roots, state_dir, parse_test_json("{\"op\":\"status\",\"repo\":\"${ext_wt}\"}")?)?
+        assert jstr(parse_test_json(raw_wt_status)?, "branch") == "wt-branch"
+        // Commit-prefix selector on `manage_worktree select` resolves via HEAD OID!
+        let b_head = git_stdout(repo_b, ["rev-parse", "HEAD"])?.trim().clone()
+        let b_prefix: view str = b_head[0..8]
+        let sel_by_oid = handle_manage_worktree([repo_b.clone()], state_dir, parse_test_json("{\"op\":\"select\",\"worktree\":\"${b_prefix}\"}")?)?
+        assert sel_by_oid.contains("\"op\":\"select\"")
+        let raw_status_b = handle_git_tool(roots, state_dir, parse_test_json("{\"op\":\"status\",\"repo_root\":\"repo-b\"}")?)?
         let status_b = parse_test_json(raw_status_b)?
         assert jbool(status_b, "clean") == true
         match (try handle_git_tool(roots, state_dir, parse_test_json("{\"op\":\"log\",\"repo\":\"missing-repo\"}")?)) {
             .Ok(_) => assert false
             .Err(err) => assert err.code == "not_found"
+        }
+        // Reject out-of-workspace repository escapes when `roots` is non-empty.
+        let outside_repo = std.path.join(base, "outside-repo")
+        init_fixture_repo(outside_repo)?
+        put_text(std.path.join(outside_repo, "x.txt"), "x\n")?
+        git_do(outside_repo, ["add", "--all"])?
+        git_do(outside_repo, ["commit", "--no-gpg-sign", "-m", "OUTSIDE"])?
+        match (try handle_git_tool(roots, state_dir, parse_test_json("{\"op\":\"status\",\"repo\":\"${outside_repo}\"}")?)) {
+            .Ok(_) => assert false
+            .Err(err) => assert err.code == "invalid_params"
+        }
+        match (try handle_git_tool(roots, state_dir, parse_test_json("{\"op\":\"status\",\"repo\":\"../outside-repo\"}")?)) {
+            .Ok(_) => assert false
+            .Err(err) => assert err.code == "invalid_params"
         }
     }
 }

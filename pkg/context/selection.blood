@@ -126,13 +126,14 @@ pub fn subtract_ranges(existing: [LineRange], to_remove: [LineRange]) -> Vec<Lin
     cur
 }
 
-/// Parse a comma-separated line range spec like `"10-20,40,55-60"` or `"L10-L20,L40"`.
+/// Parse a comma- or semicolon-separated line range spec like `"10-20,40,55-60"`, `"10-20;30-40"`, or `"L10-L20,L40"`.
 pub fn parse_range_list(spec: str) -> Vec<LineRange> fails { rp_core.RpError } {
     let trimmed = spec.trim()
     if trimmed.is_empty() {
         fail rp_core.RpError.invalid_params("empty line range specification")
     }
-    let parts = trimmed.split(",")
+    let norm_sep = trimmed.replace(";", ",")
+    let parts = norm_sep.split(",")
     let out: Vec<LineRange> = []
     for i in 0..parts.len() {
         let tok = parts[i].trim()
@@ -191,7 +192,7 @@ pub fn parse_range_list(spec: str) -> Vec<LineRange> fails { rp_core.RpError } {
     normalize_and_merge_ranges(out.view_of(), 0)
 }
 
-/// Check if `s` looks like a line-range suffix (`digits`, `-`, `,`, `L`, `l`, spaces; at least one digit).
+/// Check if `s` looks like a line-range suffix (`digits`, `-`, `,`, `;`, `L`, `l`, spaces; at least one digit).
 priv fn looks_like_range_suffix(s: str) -> bool {
     let b: [u8] = s
     if b.len() == 0 { return false }
@@ -200,7 +201,7 @@ priv fn looks_like_range_suffix(s: str) -> bool {
         let c = b[i]
         if c >= '0' && c <= '9' {
             has_digit = true
-        } else if c == '-' || c == ',' || c == 'L' || c == 'l' || c == ' ' {
+        } else if c == '-' || c == ',' || c == ';' || c == 'L' || c == 'l' || c == ' ' {
             // allowed
         } else {
             return false
@@ -841,6 +842,33 @@ pub fn manage_selection_at(
 /// - `codemap_auto_enabled`: optional `bool` toggle
 /// - `paths` / `path`: inline specs (`a.rs`, `dir/`, `a.rs#L10-20,40`, `a.rs:10-20`, `_git_data/...`)
 /// - `slices`: JSON array or object of explicit path line ranges
+priv fn preview_selection(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    ignore: rp_fs.IgnoreSettings,
+    mode: str,
+    strict: bool,
+    specs: [ParsedPathSpec],
+    sel: StoredSelection,
+    view_opt: Option<str>,
+    path_display: str,
+    move warnings: Vec<str>,
+) -> ManageSelectionResult needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+    let eff_view = std.text.ascii_lower_str(view_opt ?? "content")
+    let scratch = sel.clone()
+    if !specs.is_empty() {
+        let _ = apply_add_specs(roots, state_dir, ignore, mode, strict, specs, mut scratch, mut warnings)?
+    }
+    let rendered = render_selection_view(roots, state_dir, ignore, scratch, eff_view, path_display, warnings.view_of())?
+    ManageSelectionResult {
+        op: "preview",
+        selection: sel.clone(),
+        changed: false,
+        warnings: move warnings,
+        output: move rendered,
+    }
+}
+
 pub fn manage_selection(
     roots_raw: [str],
     state_dir: str,
@@ -896,15 +924,18 @@ pub fn manage_selection(
     }
 
     if op == "preview" {
-        let eff_view = std.text.ascii_lower_str(view_opt ?? "content")
-        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
-        return ManageSelectionResult {
-            op: "preview",
-            selection: sel.clone(),
-            changed: false,
-            warnings: move warnings,
-            output: move rendered,
-        }
+        return preview_selection(
+            roots.view_of(),
+            state_dir,
+            ignore,
+            mode,
+            strict,
+            specs.view_of(),
+            sel,
+            view_opt,
+            path_display,
+            move warnings,
+        )?
     }
 
     if op == "clear" {
@@ -957,7 +988,7 @@ pub fn manage_selection(
     }
 
     if op == "remove" {
-        let removed_any = apply_remove_specs(roots.view_of(), state_dir, ignore, strict, specs.view_of(), mut sel, mut warnings)?
+        let removed_any = apply_remove_specs(roots.view_of(), state_dir, ignore, mode, strict, specs.view_of(), mut sel, mut warnings)?
         if removed_any { changed = true }
         let eff_view = std.text.ascii_lower_str(view_opt ?? "summary")
         let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
@@ -1100,10 +1131,39 @@ priv fn apply_add_specs(
     changed
 }
 
+priv fn remove_single_resolved_target(
+    p: str,
+    mode: str,
+    sp: ParsedPathSpec,
+    mut sel: StoredSelection,
+) -> bool {
+    if mode == "codemap_only" && !sp.has_ranges {
+        return remove_str(mut sel.manual_codemap_paths, p)
+    }
+    if sp.has_ranges {
+        if sel.slices.lookup(p) is .Some(existing_ranges) && !existing_ranges.is_empty() {
+            let remaining = subtract_ranges(existing_ranges.view_of(), sp.ranges.view_of())
+            let changed = remaining != existing_ranges
+            if remaining.is_empty() {
+                let _ = sel.slices.remove(p)
+                if remove_str(mut sel.selected_paths, p) { changed = true }
+            } else {
+                sel.slices.insert(p.clone(), move remaining)
+            }
+            return changed
+        }
+    }
+    let c1 = remove_str(mut sel.selected_paths, p)
+    let c2 = remove_str(mut sel.manual_codemap_paths, p)
+    let c3 = sel.slices.remove(p).is_some()
+    c1 || c2 || c3
+}
+
 priv fn apply_remove_specs(
     roots: [rp_fs.WorkspaceRoot],
     state_dir: str,
     ignore: rp_fs.IgnoreSettings,
+    mode: str,
     strict: bool,
     specs: [ParsedPathSpec],
     mut sel: StoredSelection,
@@ -1150,28 +1210,8 @@ priv fn apply_remove_specs(
         }
 
         for k in 0..targets.len() {
-            let p = targets[k]
-            if sp.has_ranges {
-                if sel.slices.lookup(p) is .Some(existing_ranges) && !existing_ranges.is_empty() {
-                    let remaining = subtract_ranges(existing_ranges.view_of(), sp.ranges.view_of())
-                    if remaining != existing_ranges {
-                        changed = true
-                    }
-                    if remaining.is_empty() {
-                        let _ = sel.slices.remove(p)
-                        if remove_str(mut sel.selected_paths, p) { changed = true }
-                    } else {
-                        sel.slices.insert(p.clone(), move remaining)
-                    }
-                } else {
-                    if remove_str(mut sel.selected_paths, p) { changed = true }
-                    if remove_str(mut sel.manual_codemap_paths, p) { changed = true }
-                    if sel.slices.remove(p).is_some() { changed = true }
-                }
-            } else {
-                if remove_str(mut sel.selected_paths, p) { changed = true }
-                if remove_str(mut sel.manual_codemap_paths, p) { changed = true }
-                if sel.slices.remove(p).is_some() { changed = true }
+            if remove_single_resolved_target(targets[k], mode, sp, mut sel) {
+                changed = true
             }
         }
     }

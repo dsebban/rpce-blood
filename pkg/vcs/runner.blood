@@ -17,14 +17,15 @@ pub fn GitOutput.ok(o: GitOutput) -> bool {
 }
 
 /// Run `git` in `repo_dir` with canonical safety/formatting flags:
-/// `-c color.ui=false -c diff.external= -c core.quotepath=false`.
-/// Uses `std.sys.Process.run_status` with `timeout_ns = timeout_sec * 1_000_000_000`.
+/// `--no-optional-locks -c color.ui=false -c diff.external= -c core.quotepath=false -c core.fsmonitor=false`.
+/// Uses `"git"` from `PATH` directly with `timeout_ns = timeout_sec * 1_000_000_000`.
 pub fn run_git(
     repo_dir: str,
     args: [str],
     timeout_sec: u64,
 ) -> GitOutput needs { std.sys.Process } fails { rp_core.RpError } {
-    let full_args: Vec<str> = Vec.with_capacity(args.len() + 8)
+    let full_args: Vec<str> = Vec.with_capacity(args.len() + 9)
+    full_args.push("--no-optional-locks")
     full_args.push("-c")
     full_args.push("color.ui=false")
     full_args.push("-c")
@@ -91,8 +92,136 @@ pub fn run_git_checked(
     out
 }
 
+priv fn read_small_git_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, 65_536u64)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    try {
+        .Some(bytes.into_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn config_overrides_worktree_or_bare(cfg_text: str) -> bool {
+    let lines = cfg_text.lines()
+    for i in 0..lines.len() {
+        let l = std.text.ascii_lower_str(lines[i].trim())
+        if l.starts_with("#") || l.starts_with(";") { continue }
+        if l.starts_with("worktree") {
+            let rest: view str = l[8..]
+            if rest.trim().starts_with("=") { return true }
+        }
+        if l.starts_with("bare") {
+            let rest: view str = l[4..]
+            let rtrim = rest.trim()
+            if rtrim.starts_with("=") {
+                let val_v: view str = rtrim[1..]
+                let val = val_v.trim()
+                if val == "true" || val == "1" || val == "yes" { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn resolve_rel_path_fast(base_dir: str, target: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = target.trim()
+    if trimmed.is_empty() { return .None }
+    let abs = if std.path.is_abs_in(std.path.host_flavor(), trimmed) {
+        trimmed
+    } else {
+        std.path.join(base_dir, trimmed)
+    }
+    try {
+        .Some(std.sys.Fs.resolve(abs)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Fast pure-`Fs` discovery of `(top_level, git_dir, common_dir)` for standard checkouts and
+/// linked worktrees. Returns `.None` when `dir` is a bare repo, `--separate-git-dir` metadata
+/// directory, or has a `core.worktree` override so callers fall back to `git rev-parse`.
+pub fn try_fast_git_dirs(dir: str) -> Option<(str, str, str)> needs { std.sys.Fs } {
+    let cur = try {
+        std.sys.Fs.resolve(dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if cur.is_empty() { return .None }
+    loop (steps: u64 = 0u64) {
+        if steps > 128u64 { return .None }
+        let dot_git = std.path.join(cur, ".git")
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(dot_git)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if st_opt is .Some(st) {
+            if st.kind == std.sys.FileKind.Dir {
+                return inspect_dot_git_dir(cur, dot_git)
+            }
+            if st.kind == std.sys.FileKind.File {
+                return inspect_dot_git_file(cur, dot_git)
+            }
+            return .None
+        }
+        let parent_opt = std.path.parent_view_in(std.path.host_flavor(), cur)
+        let .Some(pv) = parent_opt else { return .None }
+        let parent = pv.to_owned()
+        if parent.is_empty() || parent == cur { return .None }
+        cur = parent
+        continue(steps + 1u64)
+    }
+}
+
+priv fn inspect_dot_git_dir(cur: str, dot_git: str) -> Option<(str, str, str)> needs { std.sys.Fs } {
+    let head_exists = try {
+        std.sys.Fs.exists(std.path.join(dot_git, "HEAD"))?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !head_exists { return .None }
+    if read_small_git_text(std.path.join(dot_git, "config")) is .Some(cfg) {
+        if config_overrides_worktree_or_bare(cfg) { return .None }
+    }
+    .Some((cur.clone(), dot_git.clone(), dot_git.clone()))
+}
+
+priv fn inspect_dot_git_file(cur: str, dot_git: str) -> Option<(str, str, str)> needs { std.sys.Fs } {
+    let .Some(raw) = read_small_git_text(dot_git) else { return .None }
+    let trimmed = raw.trim()
+    let target = try {
+        std.text.strip_prefix(trimmed, "gitdir:")?
+    } catch {
+        NotFound => return .None
+    }
+    let .Some(gdir) = resolve_rel_path_fast(cur, target) else { return .None }
+    if read_small_git_text(std.path.join(gdir, "config")) is .Some(cfg) {
+        if config_overrides_worktree_or_bare(cfg) { return .None }
+    }
+    let common_dir = if read_small_git_text(std.path.join(gdir, "commondir")) is .Some(cd_raw) {
+        match resolve_rel_path_fast(gdir, cd_raw) {
+            .Some(cd) => cd
+            .None => return .None
+        }
+    } else {
+        gdir.clone()
+    }
+    if read_small_git_text(std.path.join(common_dir, "config")) is .Some(ccfg) {
+        if config_overrides_worktree_or_bare(ccfg) { return .None }
+    }
+    .Some((cur.clone(), gdir, common_dir))
+}
+
 /// Return true if `dir` is inside a git work tree.
-pub fn is_git_repo(dir: str) -> bool needs { std.sys.Process } {
+pub fn is_git_repo(dir: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if try_fast_git_dirs(dir).is_some() {
+        return true
+    }
     let out = try {
         run_git(dir, ["rev-parse", "--is-inside-work-tree"], 5)?
     } catch {
@@ -103,6 +232,9 @@ pub fn is_git_repo(dir: str) -> bool needs { std.sys.Process } {
 
 /// Return the canonical top-level worktree root for `dir`.
 pub fn git_top_level(dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if try_fast_git_dirs(dir) is .Some((top, _, _)) {
+        return top
+    }
     let out = run_git_checked(dir, ["rev-parse", "--show-toplevel"], 5)?
     let raw = out.stdout.trim()
     if raw.is_empty() {
@@ -161,11 +293,17 @@ priv fn run_git_lines_quiet(
 
 /// Return the canonical git common dir (`.git` shared across worktrees) for `dir`.
 pub fn git_common_dir(dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if try_fast_git_dirs(dir) is .Some((_, _, common)) {
+        return common
+    }
     resolve_git_rev_parse_dir(dir, "--git-common-dir", "git common dir")?
 }
 
 /// Return the canonical per-worktree git dir (`--git-dir`) for `dir`.
 pub fn git_dir(dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if try_fast_git_dirs(dir) is .Some((_, gdir, _)) {
+        return gdir
+    }
     resolve_git_rev_parse_dir(dir, "--git-dir", "git dir")?
 }
 
@@ -254,21 +392,106 @@ priv fn direct_checkout_root(trimmed: str) -> Option<str> needs { std.sys.Proces
     }
 }
 
+priv fn canon_or_norm(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => std.path.normalize(path)
+    }
+}
+
+priv fn is_same_or_under_dir(cand: str, base: str) -> bool {
+    let flavor = std.path.host_flavor()
+    let nc = std.path.normalize(cand)
+    let nb = std.path.normalize(base)
+    nc == nb || std.path.is_under_in(flavor, nc, nb)
+}
+
+priv fn repo_lists_worktree_path(repo_top: str, checkout_top: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let .Some(wts) = (try list_worktrees(repo_top)).ok() else { return false }
+    for k in 0..wts.len() {
+        if wts[k].path == checkout_top {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_registered_linked_worktree_of(
+    r_top: str,
+    checkout_top: str,
+    cand_common: str,
+) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if cand_common.is_empty() {
+        return false
+    }
+    let .Some(rc) = (try git_common_dir(r_top)).ok() else { return false }
+    rc == cand_common && repo_lists_worktree_path(r_top, checkout_top)
+}
+
+priv fn is_selector_allowed_for_roots(
+    roots: [str],
+    resolved_target: str,
+    checkout_top: str,
+) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if roots.len() == 0 {
+        return true
+    }
+    let cand_common = (try git_common_dir(checkout_top)).ok() ?? ""
+    for i in 0..roots.len() {
+        let cr = canon_or_norm(roots[i])
+        if is_same_or_under_dir(resolved_target, cr) {
+            return true
+        }
+        if try_checkout_root(cr) is .Some(r_top) {
+            if r_top == checkout_top || is_registered_linked_worktree_of(r_top, checkout_top, cand_common) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_escape_dotdot_segment(raw: str) -> bool {
+    let norm = raw.replace("\\", "/")
+    let segs = norm.split("/")
+    let depth: i64 = 0
+    for i in 0..segs.len() {
+        let s = segs[i]
+        if s.is_empty() || s == "." { continue }
+        if s == ".." {
+            if depth == 0 { return true }
+            depth -= 1
+        } else {
+            depth += 1
+        }
+    }
+    false
+}
+
 priv fn checkout_root_by_selector(
     roots: [str],
     trimmed: str,
-) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+) -> Option<str> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let is_abs = std.path.is_abs_in(std.path.host_flavor(), trimmed)
+    if !is_abs && has_escape_dotdot_segment(trimmed) {
+        fail rp_core.RpError.invalid_params("repo selector escapes workspace root: ${trimmed}")
+    }
     for i in 0..roots.len() {
-        let norm = std.path.normalize(roots[i])
+        let norm = canon_or_norm(roots[i])
+        let raw_norm = std.path.normalize(roots[i])
         let leaf_opt = std.path.file_name_view_in(std.path.host_flavor(), norm)
         let leaf_match = match leaf_opt {
             .Some(lv) => lv.to_owned() == trimmed
             .None => false
         }
-        if norm == trimmed || leaf_match {
+        if norm == trimmed || raw_norm == trimmed || leaf_match {
             if try_checkout_root(norm) is .Some(top) {
                 return .Some(top)
             }
+        }
+        if is_abs {
+            continue
         }
         let joined = std.path.join(norm, trimmed)
         let exists = try {
@@ -277,7 +500,11 @@ priv fn checkout_root_by_selector(
             std.sys.IoError { .. } => false
         }
         if exists {
-            if try_checkout_root(joined) is .Some(top) {
+            let resolved_j = canon_or_norm(joined)
+            if !is_same_or_under_dir(resolved_j, norm) {
+                fail rp_core.RpError.invalid_params("repo selector escapes workspace root: ${trimmed}")
+            }
+            if try_checkout_root(resolved_j) is .Some(top) {
                 return .Some(top)
             }
         }
@@ -294,7 +521,16 @@ priv fn first_checkout_root(roots: [str]) -> Option<str> needs { std.sys.Process
     .None
 }
 
+/// Extract optional `"repo"` or `"repo_root"` selector from JSON args.
+pub fn extract_repo_arg(args: std.json.Value) -> Option<str> {
+    match rp_core.arg_opt_str(args, "repo") {
+        .Some(r) => .Some(r)
+        .None => rp_core.arg_opt_str(args, "repo_root")
+    }
+}
+
 /// Resolve a git repository root from candidate `roots` and optional explicit `repo` argument.
+/// Enforces workspace-root confinement when `roots` is non-empty.
 pub fn resolve_repo_root(
     roots: [str],
     repo_arg: Option<str>,
@@ -302,11 +538,17 @@ pub fn resolve_repo_root(
     if repo_arg is .Some(raw) {
         let trimmed = raw.trim()
         if !trimmed.is_empty() {
-            if direct_checkout_root(trimmed) is .Some(top) {
+            if checkout_root_by_selector(roots, trimmed)? is .Some(top) {
                 return top
             }
-            if checkout_root_by_selector(roots, trimmed) is .Some(top) {
-                return top
+            if std.path.is_abs_in(std.path.host_flavor(), trimmed) || roots.len() == 0 {
+                if direct_checkout_root(trimmed) is .Some(top) {
+                    let resolved_in = canon_or_norm(trimmed)
+                    if is_selector_allowed_for_roots(roots, resolved_in, top) {
+                        return top
+                    }
+                    fail rp_core.RpError.invalid_params("repository '${trimmed}' is outside declared workspace roots")
+                }
             }
             fail rp_core.RpError.not_found("git repository not found for: ${trimmed}")
         }
