@@ -27,7 +27,7 @@ printf 'smoke: testing %s (state=%s)\n' "$BIN" "$TMPSTATE"
 
 # 1. --version and --help
 ver_out="$("$BIN" --version)"
-printf '%s' "$ver_out" | grep -q 'repoprompt-blood' || fail "--version missing repoprompt-blood: $ver_out"
+printf '%s' "$ver_out" | grep -q 'repoprompt-blood 0.3.0-blood' || fail "--version missing repoprompt-blood 0.3.0-blood: $ver_out"
 help_out="$("$BIN" --help)"
 printf '%s' "$help_out" | grep -q -- '--backend headless' || fail "--help missing --backend headless"
 pass "--version and --help"

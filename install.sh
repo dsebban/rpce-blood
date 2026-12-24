@@ -14,7 +14,7 @@ set -euo pipefail
 #   curl -fsSL https://raw.githubusercontent.com/dsebban/rpce-blood/main/install.sh | bash -s -- --with-skills
 #
 # Flags / Env:
-#   --version <vX.Y.Z>   Release tag to install (default: latest release, fallback v0.2.0)
+#   --version <vX.Y.Z>   Release tag to install (default: latest release, fallback v0.3.0)
 #   --bin-dir <dir>      Target install directory (default: writable dir already on PATH, else ~/.local/bin)
 #   --no-cli-symlink     Skip creating `rpce-cli -> rpce-blood` drop-in symlink
 #   --with-skills        Also run `rpce-blood skills install --global --mcp --target agents`
@@ -45,7 +45,7 @@ info() {
 while [ $# -gt 0 ]; do
     case "$1" in
         --version)
-            [ $# -ge 2 ] || die "--version requires a tag (e.g. v0.2.0)"
+            [ $# -ge 2 ] || die "--version requires a tag (e.g. v0.3.0)"
             VERSION="$2"
             shift 2
             ;;
@@ -124,7 +124,7 @@ resolve_latest_tag() {
     tag="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null \
         | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
     if [ -z "$tag" ]; then
-        tag="v0.2.0"
+        tag="v0.3.0"
     fi
     printf '%s\n' "$tag"
 }
