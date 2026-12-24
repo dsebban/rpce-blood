@@ -9,6 +9,12 @@ pub const RESPONSE_TOKEN_BUDGET: u64 = 120_000
 /// Canonical headroom reserved from the Context Builder budget for prompt/framing overhead.
 pub const BUILDER_BUDGET_HEADROOM: u64 = 1_500
 
+/// Most files Context Builder includes in full; 1-hop auto-codemaps cover the rest.
+pub const MAX_DISCOVERY_FULL_FILES: u64 = 40
+
+/// Time limit for the `context_builder.model` discovery agent.
+pub const AGENT_DISCOVERY_TIMEOUT_SEC: u64 = 600
+
 /// Maximum content bytes read per candidate file during keyword/symbol relevance scoring.
 pub const MAX_DISCOVERY_SCAN_BYTES: u64 = 65_536
 
@@ -823,38 +829,15 @@ pub struct ContextDiscoveryResult {
     pub scanned_files: u64
 }
 
-/// Execute autonomous file discovery across `roots`, returning top-scored files within
-/// `budget_tokens` plus 1-hop auto-codemap dependencies (parallelized via `std.tasks.par_map`).
-priv fn run_autonomous_discovery(
+/// Score every walked file for discovery, best first, returning the candidates and how many files were scanned.
+/// Hints come from raw instructions (including `<discovery_agent-guidelines>` leads).
+priv fn scan_discovery_candidates(
     roots_raw: [str],
     raw_instructions: str,
-    sanitized_instructions: str,
-    response_type: ContextBuilderResponseType,
-    ignore: rp_fs.IgnoreSettings,
-) -> ContextDiscoveryResult needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
-    run_autonomous_discovery_with_git(
-        roots_raw,
-        raw_instructions,
-        sanitized_instructions,
-        response_type,
-        ignore,
-        [],
-    )?
-}
-
-/// Execute autonomous file discovery across `roots` with optional pre-collected repo-relative
-/// git-changed file paths (boosted by `+95` when `response_type == .Review`).
-pub fn run_autonomous_discovery_with_git(
-    roots_raw: [str],
-    raw_instructions: str,
-    sanitized_instructions: str,
     response_type: ContextBuilderResponseType,
     ignore: rp_fs.IgnoreSettings,
     git_changed_rel_paths: [str],
-) -> ContextDiscoveryResult needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
-    let budget = context_builder_effective_budget(response_type)
-    // Extract hints from raw instructions (including `<discovery_agent-guidelines>` leads!),
-    // while keeping `sanitized_instructions` for the clarified prompt and follow-up Oracle.
+) -> (Vec<ScoredCandidate>, u64) needs { std.sys.Fs, std.tasks.Tasks } {
     let hints = extract_discovery_hints(raw_instructions)
     let is_review = response_type == .Review
     let git_changed_low: Set<str> = Set.new()
@@ -902,17 +885,19 @@ pub fn run_autonomous_discovery_with_git(
         start = end
     }
     all_candidates.sort_by { a, b => compare_scored_candidates(a, b) }
+    (all_candidates, scanned)
+}
 
-    // Select top relevant files within the effective token budget.
-    // Allow up to 40 full files within `budget` (`min_rel_score = (top_score * 20) / 100` when `top_score >= 40`, else `2`)
-    // while 1-hop auto-codemaps supply compact dependency signatures!
+/// Select top relevant files within `budget`: up to 40 full files, stopping below
+/// `min_rel_score = (top_score * 20) / 100` when `top_score >= 40` (else `2`), while 1-hop
+/// auto-codemaps supply compact dependency signatures. Returns `(full_paths, rel_paths, tokens)`.
+priv fn pick_heuristic_candidates(all_candidates: [ScoredCandidate], budget: u64) -> (Vec<str>, Vec<str>, u64) {
     let selected_paths: Vec<str> = []
     let selected_rels: Vec<str> = []
     let used_tokens: u64 = 0
     let top_score = if !all_candidates.is_empty() { all_candidates[0].score } else { 0u64 }
     let has_strong_hits = top_score > 1
     let min_rel_score: u64 = if top_score >= 40 { (top_score * 20) / 100 } else { 2u64 }
-    let max_full_files: u64 = 40
 
     for i in 0..all_candidates.len() {
         let cand = all_candidates[i]
@@ -922,7 +907,7 @@ pub fn run_autonomous_discovery_with_git(
         if has_strong_hits && cand.score < min_rel_score {
             break
         }
-        if selected_paths.len() >= max_full_files {
+        if selected_paths.len() >= MAX_DISCOVERY_FULL_FILES {
             break
         }
         if used_tokens + cand.est_tokens > budget {
@@ -932,7 +917,21 @@ pub fn run_autonomous_discovery_with_git(
         selected_rels.push(cand.rel_path.clone())
         used_tokens += cand.est_tokens
     }
+    (selected_paths, selected_rels, used_tokens)
+}
 
+/// Build the discovery result for a chosen selection: auto-codemaps, file tree preview and clarified prompt.
+priv fn finish_discovery(
+    roots_raw: [str],
+    move selected_paths: Vec<str>,
+    selected_rels: Vec<str>,
+    used_tokens: u64,
+    budget: u64,
+    scanned: u64,
+    sanitized_instructions: str,
+    response_type: ContextBuilderResponseType,
+    ignore: rp_fs.IgnoreSettings,
+) -> ContextDiscoveryResult needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
     let sel = rp_context.StoredSelection {
         selected_paths: selected_paths.clone(),
         manual_codemap_paths: [],
@@ -972,6 +971,169 @@ pub fn run_autonomous_discovery_with_git(
     }
 }
 
+/// CLI agent that runs Context Builder discovery, from `context_builder.model` when it names one
+/// (`<agent>:<model>[:<effort>]`, e.g. `claudeCode:claude-sonnet-5-6:low`). `.None` keeps the
+/// built-in heuristic: no model set, `context_builder.agent = "builtin"`, or a non-agent model.
+pub fn context_builder_agent_target(settings: rp_settings.SettingsDocument) -> Option<rp_providers.ModelSelectionId> {
+    if settings.get_str("context_builder.agent", "auto") == "builtin" {
+        return .None
+    }
+    let .Some(raw) = settings.get_opt_str("context_builder.model") else { return .None }
+    let sel = try { rp_providers.parse_model_selection_id(raw)? } catch { rp_core.RpError { .. } => return .None }
+    if !rp_providers.is_canonical_agent_kind(sel.agent) {
+        return .None
+    }
+    .Some(sel)
+}
+
+/// Prompt for the discovery agent: the task, changed files, the heuristic's ranked candidates,
+/// the token budget, and the `<selected_files>` answer format.
+pub fn build_agent_discovery_prompt(
+    sanitized_instructions: str,
+    response_type: ContextBuilderResponseType,
+    git_changed_rel_paths: [str],
+    candidates: [ScoredCandidate],
+    budget: u64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("Pick the files another model must read in full to ${response_type.as_str()} the task below. It sees only the files you pick, plus signatures of the files they use.\n\n<task>\n")
+    out.push_str(sanitized_instructions.trim())
+    out.push_str("\n</task>\n\n")
+    if !git_changed_rel_paths.is_empty() {
+        out.push_str("<changed_files>\n")
+        for p in git_changed_rel_paths {
+            out.push_str(p)
+            out.push_byte('\n')
+        }
+        out.push_str("</changed_files>\n\n")
+    }
+    out.push_str("<keyword_ranked_candidates note=\"path ~tokens, best first\">\n")
+    let shown: u64 = 0
+    for c in candidates {
+        if c.score == 0 || shown >= 60 { break }
+        out.push_str("${c.rel_path} ~${c.est_tokens}\n")
+        shown += 1
+    }
+    out.push_str("</keyword_ranked_candidates>\n\n")
+    out.push_str("Read, grep and glob the repository as much as you need; the ranking above is only a hint. Keep the files you pick under $budget tokens in total and at most $MAX_DISCOVERY_FULL_FILES files. Include the changed files that matter, the code they call or are called by, and their tests.\n\nReply with only this block, one workspace-relative path per line:\n<selected_files>\npath/to/file\n</selected_files>\n")
+    out.into_str_lossy()
+}
+
+/// Workspace-relative paths from the agent's `<selected_files>` block (bullets, backticks and `./` removed).
+pub fn parse_agent_selected_files(text: str) -> Vec<str> {
+    let open_tag = "<selected_files>"
+    let .Some(open_at) = (try text.find(open_tag)).ok() else { return [] }
+    let body_start = open_at + open_tag.len()
+    let body_end = (try text.find_from("</selected_files>", body_start)).ok() ?? text.len()
+    let out: Vec<str> = []
+    for raw_line in text[body_start..body_end].lines() {
+        let line = clean_selected_file_line(raw_line)
+        if !line.is_empty() && !out.contains(line) {
+            out.push(move line)
+        }
+    }
+    out
+}
+
+priv fn clean_selected_file_line(raw: str) -> str {
+    let t = raw.replace("`", "").trim()
+    let start: u64 = if t.starts_with("- ") || t.starts_with("* ") { 2 } else { 0 }
+    let rest = t[start..t.len()].trim()
+    if rest.starts_with("./") {
+        return rest[2..rest.len()].clone()
+    }
+    rest.clone()
+}
+
+/// Map the agent's picks onto scanned candidates (so only walked, non-ignored files count), in
+/// the agent's order, at most `MAX_DISCOVERY_FULL_FILES` files within `budget`. Changed files are
+/// not forced in: the agent sees them, and review mode attaches the diff separately.
+/// Returns `(full_paths, rel_paths, tokens, unknown_picks)`.
+pub fn select_agent_candidates(
+    picks: [str],
+    candidates: [ScoredCandidate],
+    budget: u64,
+) -> (Vec<str>, Vec<str>, u64, Vec<str>) {
+    let by_rel: Map<str, u64> = Map.new()
+    for i in 0..candidates.len() {
+        if !by_rel.contains(candidates[i].rel_path) {
+            by_rel.insert(candidates[i].rel_path.clone(), i)
+        }
+    }
+    let wanted: Vec<str> = []
+    let unknown: Vec<str> = []
+    for p in picks {
+        if !by_rel.contains(p) {
+            unknown.push(p.clone())
+        } else if !wanted.contains(p) {
+            wanted.push(p.clone())
+        }
+    }
+    let paths: Vec<str> = []
+    let rels: Vec<str> = []
+    let used: u64 = 0
+    for rel in wanted {
+        if paths.len() >= MAX_DISCOVERY_FULL_FILES { break }
+        let .Some(idx) = by_rel.lookup(rel) else { continue }
+        let c = candidates[idx]
+        if used + c.est_tokens > budget { continue }
+        paths.push(c.full_path.clone())
+        rels.push(c.rel_path.clone())
+        used += c.est_tokens
+    }
+    (paths, rels, used, unknown)
+}
+
+/// Discovery for `context_builder`: the keyword heuristic, then the `context_builder.model` agent
+/// when one is configured, falling back to the heuristic selection when the agent fails or picks
+/// nothing usable. Returns the result and its `discovery_mode` (`heuristic` or `agent`).
+priv fn discover_builder_context(
+    roots_raw: [str],
+    raw_instructions: str,
+    sanitized_instructions: str,
+    response_type: ContextBuilderResponseType,
+    ignore: rp_fs.IgnoreSettings,
+    git_changed_rel_paths: [str],
+    settings: rp_settings.SettingsDocument,
+) -> (ContextDiscoveryResult, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { rp_core.RpError } {
+    let budget = context_builder_effective_budget(response_type)
+    let scan_timer = std.time.Timer.start()
+    let (cands, scanned) = scan_discovery_candidates(roots_raw, raw_instructions, response_type, ignore, git_changed_rel_paths)
+    let (h_paths, h_rels, h_used) = pick_heuristic_candidates(cands.view_of(), budget)
+    rp_providers.debug_log("builder.heuristic", "ms=${scan_timer.elapsed_ms()} scanned=$scanned candidates=${cands.len()} selected=${h_rels.len()} tokens=$h_used budget=$budget top=${rp_providers.debug_snippet(std.text.join(h_rels.clone(), ","), 300)}")
+
+    let .Some(target) = context_builder_agent_target(settings) else {
+        return (finish_discovery(roots_raw, move h_paths, h_rels, h_used, budget, scanned, sanitized_instructions, response_type, ignore)?, "heuristic")
+    }
+    let agent_timer = std.time.Timer.start()
+    let req = rp_providers.CliRunRequest {
+        agent: target.agent.clone(),
+        model: target.model.clone(),
+        prompt: build_agent_discovery_prompt(sanitized_instructions, response_type, git_changed_rel_paths, cands.view_of(), budget),
+        system_prompt: "You are RepoPrompt's context discovery agent. Explore the repository with read-only tools and answer only with the requested <selected_files> block.",
+        cwd: if roots_raw.is_empty() { "." } else { roots_raw[0].clone() },
+        sandbox: "read-only",
+        reasoning_effort: "",
+        mcp_config_path: "",
+        resume_session_id: "",
+        timeout_sec: AGENT_DISCOVERY_TIMEOUT_SEC,
+    }
+    let run = try rp_providers.run_cli_agent(req)
+    let picks: Vec<str> = match run {
+        .Ok { value } => parse_agent_selected_files(value.text),
+        .Err { error } => {
+            rp_providers.debug_log("builder.agent.fallback", "ms=${agent_timer.elapsed_ms()} reason=${rp_providers.debug_snippet(error.message, 300)}")
+            []
+        },
+    }
+    let (a_paths, a_rels, a_used, unknown) = select_agent_candidates(picks.view_of(), cands.view_of(), budget)
+    rp_providers.debug_log("builder.agent", "ms=${agent_timer.elapsed_ms()} model=${target.agent}:${target.model} picked=${picks.len()} accepted=${a_rels.len()} unknown=${rp_providers.debug_snippet(std.text.join(unknown.clone(), ","), 200)} tokens=$a_used files=${rp_providers.debug_snippet(std.text.join(a_rels.clone(), ","), 300)}")
+    if picks.is_empty() || a_rels.is_empty() {
+        return (finish_discovery(roots_raw, move h_paths, h_rels, h_used, budget, scanned, sanitized_instructions, response_type, ignore)?, "heuristic")
+    }
+    (finish_discovery(roots_raw, move a_paths, a_rels, a_used, budget, scanned, sanitized_instructions, response_type, ignore)?, "agent")
+}
+
 /// Extract `instructions` or aliases (`task`, `prompt`, `query`) from `args`.
 priv fn resolve_builder_instructions_arg(args: std.json.Value) -> str {
     if rp_core.arg_opt_str(args, "instructions") is .Some(s) { return s }
@@ -997,7 +1159,7 @@ pub fn handle_context_builder_at(
     store_path: str,
     settings_path: str,
     oracle_dir: str,
-) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+) -> str needs { std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     // Reject app-only `oracle_preset` in direct headless mode.
     if rp_core.arg_opt_str(args, "oracle_preset").is_some() {
         fail rp_core.RpError.unsupported("oracle_preset is only supported in the app-backed backend; use 'model' in direct headless mode")
@@ -1041,6 +1203,7 @@ pub fn handle_context_builder_at(
         .None => .None,
     }
     let discovery_mode = if frozen_pack_opt.is_some() { "frozen_pack" } else { "heuristic" }
+    rp_providers.debug_log("builder.start", "response_type=${response_type.as_str()} discovery_agent=${settings.get_opt_str("context_builder.model") ?? "none"} instructions_chars=${raw_instructions.len()} compare=${compare_override ?? "default"}")
 
     let packaged_pack_body_opt: Option<str> = .None
     let created_tab_id_opt: Option<str> = .None
@@ -1051,6 +1214,7 @@ pub fn handle_context_builder_at(
         }
         let target_ws_id = store.workspaces[ws_idx].id.clone()
         let roots = store.workspaces[ws_idx].folders.clone()
+        let git_timer = std.time.Timer.start()
         let git_changed: Vec<str> = if response_type == .Review || compare_override.is_some() {
             let acc: Vec<str> = []
             for ri in 0..roots.len() {
@@ -1065,14 +1229,17 @@ pub fn handle_context_builder_at(
         } else {
             []
         }
-        let disc = run_autonomous_discovery_with_git(
+        rp_providers.debug_log("builder.git_changed", "ms=${git_timer.elapsed_ms()} compare=${compare_override ?? "default"} files=${git_changed.len()} paths=${rp_providers.debug_snippet(std.text.join(git_changed.clone(), ","), 300)}")
+        let (disc, mode_used) = discover_builder_context(
             roots.view_of(),
             raw_instructions,
             sanitized_instructions,
             response_type,
             ignore,
             git_changed.view_of(),
+            settings,
         )?
+        discovery_mode = mode_used
 
         let pack_roots = roots.clone()
         let pack_tab_opt: Option<rp_context.ComposeTab> = .None
@@ -1169,6 +1336,7 @@ pub fn handle_context_builder_at(
         prefix_tab.selection.selected_paths.sort()
         prefix_tab.selection.manual_codemap_paths.sort()
         prefix_tab.prompt_text = ""
+        let pack_timer = std.time.Timer.start()
         let packaged = rp_context.package_context(
             pack_roots.view_of(),
             state_dir,
@@ -1177,6 +1345,7 @@ pub fn handle_context_builder_at(
             ignore,
             cm_disabled,
         )?
+        rp_providers.debug_log("builder.package", "ms=${pack_timer.elapsed_ms()} chars=${packaged.content.len()} est_tokens=${rp_core.estimate_tokens_str(packaged.content)} files=${prefix_tab.selection.selected_paths.len()}")
         packaged_pack_body_opt = .Some(packaged.content)
         .Some(disc)
     } else {

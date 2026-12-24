@@ -849,18 +849,20 @@ priv fn prepare_lane(
         }
     }
 
+    // `<model>:<effort>` (e.g. `gpt-6.3-astra:medium`) becomes the request's reasoning effort.
+    let (http_model, effort) = rp_providers.split_model_effort(model_name)
     let comp_req = rp_providers.CompletionRequest {
         provider: provider_id.clone(),
-        model: model_name.clone(),
+        model: http_model.clone(),
         system_prompt: system_prompt.clone(),
         messages: messages.clone(),
         temperature: temperature,
         max_tokens: .None,
-        reasoning_effort: "",
+        reasoning_effort: effort,
         base_url_override: "",
         api_key_override: "",
         timeout_ms: eff_timeout_ms,
-        stream: default_stream_for_oracle(provider_id, model_name),
+        stream: default_stream_for_oracle(provider_id, http_model),
     }
     let built = try rp_providers.build_http_client_request(comp_req, provider_cfg)
     match built {
@@ -896,6 +898,38 @@ priv fn prepare_lane(
     }
 }
 
+/// Run HTTP lanes concurrently via `std.tasks.par_map`, returning results and elapsed milliseconds.
+priv fn run_http_lanes(prepared_http: [PreparedLane]) -> (Vec<OracleGroupLaneResult>, u64) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    let results: Vec<OracleGroupLaneResult> = if !prepared_http.is_empty() {
+        std.tasks.par_map(prepared_http, |lane: PreparedLane| -> OracleGroupLaneResult {
+            execute_prepared_lane(lane)
+        })
+    } else {
+        []
+    }
+    (results, timer.elapsed_ms())
+}
+
+/// Run CLI lanes one after another (each spawns its agent process and reads `Env`).
+priv fn run_cli_lanes(prepared_cli: [PreparedLane]) -> Vec<OracleGroupLaneResult> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let cli_results: Vec<OracleGroupLaneResult> = []
+    for i in 0..prepared_cli.len() {
+        let lane = prepared_cli[i]
+        let .Some(creq) = lane.cli_req else { continue }
+        let res = try rp_providers.run_cli_agent(creq)
+        cli_results.push(match res {
+            .Ok { value } => if value.exit_code != 0 && value.text.is_empty() {
+                lane_result_from_prepared(lane, "failed", "", "CLI exited ${value.exit_code}: ${value.stderr}", 0, 0, 0, 0)
+            } else {
+                lane_result_from_prepared(lane, "completed", value.text, "", 0, 0, 0, 0)
+            },
+            .Err { error } => lane_result_from_prepared(lane, "failed", "", error.message, 0, 0, 0, 0),
+        })
+    }
+    cli_results
+}
+
 /// Run a multi-lane Oracle group concurrently across `2..=5` lanes with an explicit `timeout_ms`.
 priv fn run_multi_oracle_lanes_with_timeout(
     oracle_group_id: str,
@@ -905,7 +939,7 @@ priv fn run_multi_oracle_lanes_with_timeout(
     temperature: Option<f64>,
     cwd: str,
     timeout_ms: u64,
-) -> OracleGroupResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+) -> OracleGroupResult needs { std.sys.Clock, std.sys.Stdio, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let provider_cfg = rp_providers.load_provider_config()
     let prepared_http: Vec<PreparedLane> = []
     let prepared_cli: Vec<PreparedLane> = []
@@ -937,63 +971,19 @@ priv fn run_multi_oracle_lanes_with_timeout(
         }
     }
 
-    // Dispatch all HTTP lanes concurrently via `std.tasks.par_map`.
-    let http_results: Vec<OracleGroupLaneResult> = if !prepared_http.is_empty() {
-        std.tasks.par_map(prepared_http.view_of(), |lane: PreparedLane| -> OracleGroupLaneResult {
-            execute_prepared_lane(lane)
-        })
-    } else {
-        []
+    rp_providers.debug_log("oracle.group.start", "group=$oracle_group_id lanes=${lanes.len()} http=${prepared_http.len()} cli=${prepared_cli.len()} timeout_ms=$timeout_ms")
+    // HTTP lanes run in parallel workers in a forked task while CLI lanes, which need the
+    // non-shareable `Env`, run one after another on this task, so both kinds overlap.
+    let group_timer = std.time.Timer.start()
+    let (http_results, http_ms, cli_results, cli_ms) = scope {
+        let http_task = fork { run_http_lanes(prepared_http.view_of()) }
+        let cli_timer = std.time.Timer.start()
+        let cli = run_cli_lanes(prepared_cli.view_of())
+        let cli_elapsed = cli_timer.elapsed_ms()
+        let (http, http_elapsed) = std.tasks.Task.join_ok(move http_task)
+        (http, http_elapsed, cli, cli_elapsed)
     }
-
-    // Execute any CLI lanes (which require non-shareable `Env`) sequentially.
-    let cli_results: Vec<OracleGroupLaneResult> = []
-    for i in 0..prepared_cli.len() {
-        let lane = prepared_cli[i]
-        if lane.cli_req is .Some(creq) {
-            let res = try rp_providers.run_cli_agent(creq)
-            match res {
-                .Ok { value } => {
-                    if value.exit_code != 0 && value.text.is_empty() {
-                        cli_results.push(OracleGroupLaneResult {
-                            lane_index: lane.lane_index,
-                            role: lane.role,
-                            chat_id: lane.chat_id,
-                            model_id: lane.model_id,
-                            provider_id: lane.provider_id,
-                            status: "failed",
-                            response: "",
-                            error: "CLI exited ${value.exit_code}: ${value.stderr}",
-                        })
-                    } else {
-                        cli_results.push(OracleGroupLaneResult {
-                            lane_index: lane.lane_index,
-                            role: lane.role,
-                            chat_id: lane.chat_id,
-                            model_id: lane.model_id,
-                            provider_id: lane.provider_id,
-                            status: "completed",
-                            response: value.text,
-                            error: "",
-                        })
-                    }
-                },
-                .Err { error } => {
-                    cli_results.push(OracleGroupLaneResult {
-                        lane_index: lane.lane_index,
-                        role: lane.role,
-                        chat_id: lane.chat_id,
-                        model_id: lane.model_id,
-                        provider_id: lane.provider_id,
-                        status: "failed",
-                        response: "",
-                        error: error.message,
-                    })
-                },
-            }
-        }
-    }
-
+    let group_ms = group_timer.elapsed_ms()
     // Merge results back in original lane order (`lane_index` ascending).
     let merged: Vec<OracleGroupLaneResult> = Vec.with_capacity(lanes.len())
     let h_idx: u64 = 0
@@ -1025,6 +1015,11 @@ priv fn run_multi_oracle_lanes_with_timeout(
     } else {
         "completed"
     }
+    for i in 0..merged.len() {
+        let r = merged[i]
+        rp_providers.debug_log("oracle.lane", "group=$oracle_group_id lane=${r.lane_index} role=${r.role} model=${r.model_id} transport=${if lane_is_cli[i] { "cli" } else { "http" }} status=${r.status} response_chars=${r.response.len()} error=${rp_providers.debug_snippet(r.error, 300)}")
+    }
+    rp_providers.debug_log("oracle.group.done", "group=$oracle_group_id status=$status http_phase_ms=$http_ms cli_phase_ms=$cli_ms total_ms=$group_ms")
 
     OracleGroupResult {
         oracle_group_id: oracle_group_id.clone(),
@@ -1131,7 +1126,7 @@ pub fn execute_oracle_turn_at(
     oracle_dir: str,
     when_missing_chat_id: MissingChatIdPolicy,
     context_pack_override: Option<str>,
-) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+) -> str needs { std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     // Reject `attachments` in direct headless mode.
     if args.get_view("attachments") is .Some(av) && !av.is_null() {
         if !av.is_array() || av.len() > 0 {
@@ -1771,7 +1766,7 @@ pub fn handle_ask_oracle_at(
     store_path: str,
     settings_path: str,
     oracle_dir: str,
-) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+) -> str needs { std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     execute_oracle_turn_at(args, store_path, settings_path, oracle_dir, .StartNew, .None)?
 }
 
@@ -1781,6 +1776,6 @@ pub fn handle_oracle_send_at(
     store_path: str,
     settings_path: str,
     oracle_dir: str,
-) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+) -> str needs { std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     execute_oracle_turn_at(args, store_path, settings_path, oracle_dir, .ContinueCurrent, .None)?
 }

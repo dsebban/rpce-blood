@@ -112,7 +112,7 @@ rpce-blood-debug --version --raw-json
 make debug-cli-status
 ```
 
-When invoked via `rpce-blood-debug` (or `REPOPROMPT_BLOOD_FLAVOR=debug`), `rpce-blood` automatically isolates its default state directory under `~/.local/share/repoprompt-ce-debug` (or `$XDG_DATA_HOME/repoprompt-ce-debug`) so local dogfooding and testing never touch production `~/.local/share/repoprompt-ce` workspaces, settings, or sessions.
+When invoked via `rpce-blood-debug` (or `REPOPROMPT_BLOOD_FLAVOR=debug`), `rpce-blood` automatically isolates its default state directory under `~/.local/share/repoprompt-ce-debug` (or `$XDG_DATA_HOME/repoprompt-ce-debug`) so local dogfooding and testing never touch production `~/.local/share/repoprompt-ce` workspaces, settings, or sessions. Debug flavor also prints `[rpce-debug <time>] <event> key=value ...` lines on stderr: each tool call with its latency, `context_builder` phases, every model call, each Claude Code process with its own tool calls and their latencies, and each oracle lane.
 
 ---
 
@@ -255,10 +255,12 @@ rpce-blood -c app_settings -j '{"op":"set","key":"models.temperature","value":0.
 rpce-blood -c app_settings -j '{"op":"get","group":"models"}'
 ```
 
+Append `:<effort>` (`low`, `medium`, `high`, `xhigh`, `max`) to any model to set its reasoning effort, as in `claudeCode:claude-sonnet-5-6:high` or `openai/gpt-6.3-astra:medium`. Claude Code gets it as `CLAUDE_CODE_EFFORT_LEVEL`, and HTTP providers as their reasoning effort.
+
 Useful related keys in `app_settings`:
 - `models.preferred_compose_model` — fallback model when `models.planning_model` is `null`
 - `models.custom_planning_prompt` — extra system prompt appended in `plan` mode
-- `context_builder.agent` (`auto` | `codex` | `claude` | `gemini` | `builtin`) and `context_builder.model`
+- `context_builder.agent` (`auto` | `codex` | `claude` | `gemini` | `builtin`) and `context_builder.model`: a CLI agent model such as `claudeCode:claude-sonnet-5-6:low` makes that agent pick the files after the keyword heuristic, falling back to the heuristic if it fails; `builtin` or no agent model keeps the heuristic alone
 
 ### Step 5: CLI Provider Binary Overrides
 
