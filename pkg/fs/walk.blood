@@ -1,0 +1,585 @@
+namespace rp_fs
+
+/// One entry discovered during workspace traversal.
+@derive(std.Eq, std.Show)
+pub struct FileEntry {
+    /// Workspace-relative POSIX path (`"src/main.blood"`).
+    pub rel_path: str
+    /// Absolute canonical path on disk.
+    pub full_path: str
+    /// Basename (`"main.blood"`).
+    pub name: str
+    /// Whether this entry is a directory.
+    pub is_dir: bool
+    /// File size in bytes (`0` for directories).
+    pub size: u64
+    /// Lowercase extension without leading dot (`"blood"`), or `""` if none.
+    pub ext: str
+}
+
+/// Extract lowercase file extension without leading dot (`"foo.Blood"` -> `"blood"`, `".gitignore"` -> `""`).
+pub fn extract_extension(name: str) -> str {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        let c = name.byte(i)
+        if c == '/' { return "" }
+        if c == '.' {
+            if i == 0 { return "" }
+            if i + 1 >= name.len() { return "" }
+            let v: view str = name[(i + 1)..name.len()]
+            return std.text.ascii_lower_str(v.to_owned())
+        }
+    }
+    ""
+}
+
+/// Resolve a symlink target safely; returns `.Some((is_dir, size))` or `.None` if broken/cyclic/special.
+priv fn stat_symlink_target(
+    child_full: str,
+    visited: Set<str>,
+) -> Option<(bool, u64)> needs { std.sys.Fs } {
+    let target_path = try {
+        std.sys.Fs.resolve(child_full)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let target_stat = try {
+        std.sys.Fs.stat(target_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if target_stat.kind == std.sys.FileKind.Dir {
+        if visited.contains(target_path) {
+            return .None
+        }
+        return .Some((true, 0u64))
+    }
+    if target_stat.kind == std.sys.FileKind.File {
+        return .Some((false, target_stat.len))
+    }
+    .None
+}
+
+/// Walk `root` respecting `settings` (hierarchical ignore files, `.git` always ignored, symlink-safe via `Fs.stat`).
+/// Directories are emitted before files within each folder, sorted lexicographically by name.
+/// When `settings.show_empty_folders` is `false`, directories with zero visible descendants are omitted.
+pub fn walk_workspace(root: str, settings: IgnoreSettings) -> Vec<FileEntry> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let resolved_root = try {
+        std.sys.Fs.resolve(root)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.not_found("root directory not found: $root")
+    }
+    let root_stat = try {
+        std.sys.Fs.stat(resolved_root)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.not_found("cannot stat root directory: $root")
+    }
+    if root_stat.kind != std.sys.FileKind.Dir {
+        fail rp_core.RpError.invalid_params("walk root is not a directory: $root")
+    }
+
+    let matcher = IgnoreMatcher.new(settings)
+    matcher.load_dir_ignores(resolved_root, "")
+
+    let visited: Set<str> = Set.new()
+    visited.insert(resolved_root.clone())
+
+    let out: Vec<FileEntry> = []
+    let _ = walk_dir_recursive(resolved_root, "", matcher, mut visited, mut out)
+    out
+}
+
+priv fn walk_dir_recursive(
+    dir_full: str,
+    rel_dir: str,
+    matcher: IgnoreMatcher,
+    mut visited: Set<str>,
+    mut out: Vec<FileEntry>,
+) -> bool needs { std.sys.Fs } {
+    let listing = try {
+        std.sys.Fs.list(dir_full)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+
+    let dir_entries: Vec<FileEntry> = []
+    let dir_is_symlink: Vec<bool> = []
+    let file_entries: Vec<FileEntry> = []
+
+    for i in 0..listing.len() {
+        let de = listing[i]
+        let name = de.name
+        if name == "." || name == ".." || name == ".git" {
+            continue
+        }
+        let child_full = std.path.join(dir_full, name)
+        let child_rel = if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
+
+        // Fast path: use `DirEntry.kind` returned by `readdir` (`d_type`) to avoid redundant `lstat`
+        // syscalls on ignored entries and non-symlink directories! Only `stat` when needed.
+        let is_symlink = de.kind == std.sys.FileKind.Symlink
+        if is_symlink && matcher.settings.skip_symlinks {
+            continue
+        }
+
+        let is_dir = false
+        let size: u64 = 0
+
+        if de.kind == std.sys.FileKind.Dir {
+            is_dir = true
+            if matcher.is_ignored(child_rel, true) {
+                continue
+            }
+        } else if de.kind == std.sys.FileKind.File {
+            if matcher.is_ignored(child_rel, false) {
+                continue
+            }
+            let lstat = try {
+                std.sys.Fs.stat(child_full)?
+            } catch {
+                std.sys.IoError { .. } => continue
+            }
+            size = lstat.len
+        } else if is_symlink {
+            // Safely resolve target via Fs.resolve; broken or cyclic symlinks fail and are skipped.
+            if stat_symlink_target(child_full, visited) is .Some((sym_dir, sym_size)) {
+                is_dir = sym_dir
+                size = sym_size
+            } else {
+                continue
+            }
+            if matcher.is_ignored(child_rel, is_dir) {
+                continue
+            }
+        } else {
+            // Unknown d_type (e.g. filesystems without d_type): fall back to lstat.
+            let lstat = try {
+                std.sys.Fs.stat(child_full)?
+            } catch {
+                std.sys.IoError { .. } => continue
+            }
+            if lstat.kind == std.sys.FileKind.Symlink {
+                if matcher.settings.skip_symlinks { continue }
+                if stat_symlink_target(child_full, visited) is .Some((sym_dir, sym_size)) {
+                    is_dir = sym_dir
+                    size = sym_size
+                    if sym_dir { is_symlink = true }
+                } else {
+                    continue
+                }
+            } else if lstat.kind == std.sys.FileKind.Dir {
+                is_dir = true
+            } else if lstat.kind == std.sys.FileKind.File {
+                is_dir = false
+                size = lstat.len
+            } else {
+                continue
+            }
+            if matcher.is_ignored(child_rel, is_dir) {
+                continue
+            }
+        }
+
+        let entry = FileEntry {
+            rel_path: child_rel,
+            full_path: child_full,
+            name: name.clone(),
+            is_dir: is_dir,
+            size: size,
+            ext: if is_dir { "" } else { extract_extension(name) },
+        }
+        if is_dir {
+            dir_entries.push(move entry)
+            dir_is_symlink.push(is_symlink)
+        } else {
+            file_entries.push(move entry)
+        }
+    }
+
+    // Track symlinked directories in a set so we only call `Fs.resolve` on symlinks (regular subdirs
+    // under an already-canonical parent `dir_full` are already canonical!).
+    let symlink_dirs: Set<str> = Set.new()
+    for i in 0..dir_entries.len() {
+        if dir_is_symlink[i] {
+            symlink_dirs.insert(dir_entries[i].full_path.clone())
+        }
+    }
+
+    dir_entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    file_entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+
+    let has_visible = false
+
+    // Emit folders first (each followed by its subtree), then files.
+    for i in 0..dir_entries.len() {
+        let d = dir_entries[i].clone()
+        let canon_dir = if symlink_dirs.contains(d.full_path) {
+            try {
+                std.sys.Fs.resolve(d.full_path)?
+            } catch {
+                std.sys.IoError { .. } => continue
+            }
+        } else {
+            d.full_path.clone()
+        }
+        if visited.contains(canon_dir) {
+            continue
+        }
+        visited.insert(canon_dir.clone())
+
+        let child_matcher = matcher.fork()
+        if child_matcher.settings.enable_hierarchical_ignores {
+            child_matcher.load_dir_ignores(d.full_path, d.rel_path)
+        }
+
+        if matcher.settings.show_empty_folders {
+            out.push(d.clone())
+            let _ = walk_dir_recursive(d.full_path, d.rel_path, child_matcher, mut visited, mut out)
+            has_visible = true
+        } else {
+            let sub_out: Vec<FileEntry> = []
+            let sub_has = walk_dir_recursive(d.full_path, d.rel_path, child_matcher, mut visited, mut sub_out)
+            if sub_has {
+                out.push(d.clone())
+                for k in 0..sub_out.len() {
+                    out.push(sub_out[k].clone())
+                }
+                has_visible = true
+            }
+        }
+    }
+
+    for i in 0..file_entries.len() {
+        out.push(file_entries[i].clone())
+        has_visible = true
+    }
+
+    has_visible
+}
+
+/// Walk `root` and return only non-directory file entries.
+pub fn walk_files(root: str, settings: IgnoreSettings) -> Vec<FileEntry> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let all = walk_workspace(root, settings)?
+    let out: Vec<FileEntry> = []
+    for i in 0..all.len() {
+        if !all[i].is_dir {
+            out.push(all[i].clone())
+        }
+    }
+    out
+}
+
+/// A named workspace root (`alias` defaults to the folder basename when not specified).
+@derive(std.Eq, std.Show)
+pub struct WorkspaceRoot {
+    pub alias: str
+    pub path: str
+}
+
+/// Result of resolving a user-supplied path against one or more confined roots.
+@derive(std.Eq, std.Show)
+pub struct ResolvedPath {
+    /// Canonical root directory that owns this path.
+    pub root_path: str
+    /// Alias of the owning root (basename or configured alias).
+    pub root_alias: str
+    /// Canonical absolute path on disk (confined within `root_path`).
+    pub full_path: str
+    /// Slash-separated path relative to `root_path` (`""` when pointing to the root itself).
+    pub rel_path: str
+}
+
+/// Check whether `candidate` is strictly equal to `root` or beneath `root/` (path-component aware).
+pub fn is_path_within_root(root: str, candidate: str) -> bool {
+    let norm_root = strip_trailing_slashes(std.path.normalize(root))
+    let norm_cand = strip_trailing_slashes(std.path.normalize(candidate))
+    if norm_cand == norm_root {
+        return true
+    }
+    if norm_root == "/" {
+        return norm_cand.starts_with("/")
+    }
+    if norm_cand.starts_with(norm_root) && norm_cand.len() > norm_root.len() {
+        return norm_cand.byte(norm_root.len()) == '/'
+    }
+    false
+}
+
+priv fn strip_trailing_slashes(p: str) -> str {
+    if p.is_empty() || p == "/" { return p.clone() }
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == '/' { end -= 1 }
+    let v: view str = p[0..end]
+    v.to_owned()
+}
+
+/// Resolve an absolute or relative path without requiring the final leaf (or trailing non-existent segments)
+/// to exist yet, while resolving symlinks on the longest existing ancestor prefix.
+priv fn resolve_path_allowing_missing(candidate: str) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    // Fast path: Fs.resolve handles existing paths and missing trailing components if no `..` crosses missing segments.
+    if (try std.sys.Fs.resolve(candidate)).ok() is .Some(direct) {
+        return direct
+    }
+
+    // Walk up ancestors until one resolves, then re-join and normalize remaining tail segments.
+    let norm = std.path.normalize(candidate)
+    let tail: Vec<str> = []
+    let cur = norm.clone()
+    loop (steps: u64 = 0) {
+        if steps > 256 {
+            fail rp_core.RpError.invalid_params("path resolution exceeded depth limit: $candidate")
+        }
+        if (try std.sys.Fs.resolve(cur)).ok() is .Some(resolved) {
+            let acc = resolved
+            let idx = tail.len()
+            while idx > 0 {
+                idx -= 1
+                acc = std.path.join(acc, tail[idx])
+            }
+            break std.path.normalize(acc)
+        }
+        let leaf = try {
+            std.path.file_name(cur)?
+        } catch {
+            NotFound { .. } => fail rp_core.RpError.invalid_params("cannot resolve path: $candidate")
+        }
+        let parent = try {
+            std.path.parent(cur)?
+        } catch {
+            NotFound { .. } => fail rp_core.RpError.invalid_params("cannot resolve path: $candidate")
+        }
+        if parent == cur {
+            fail rp_core.RpError.invalid_params("cannot resolve path: $candidate")
+        }
+        tail.push(move leaf)
+        cur = parent
+        continue(steps + 1)
+    }
+}
+
+/// Resolve `input` confined strictly within `root` (rejects `..` escapes and symlink escapes outside `root`).
+/// Accepts relative paths (resolved against `root`) or absolute paths (must resolve inside `root`).
+/// Works for both existing files/dirs and not-yet-created target paths (resolving existing ancestors).
+pub fn resolve_confined_path(root: str, input: str) -> ResolvedPath needs { std.sys.Fs } fails { rp_core.RpError } {
+    if root.is_empty() {
+        fail rp_core.RpError.invalid_params("workspace root cannot be empty")
+    }
+    let canon_root = try {
+        strip_trailing_slashes(std.sys.Fs.resolve(root)?)
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.not_found("workspace root not found: $root")
+    }
+    let alias = try {
+        std.path.file_name(canon_root)?
+    } catch {
+        NotFound { .. } => canon_root.clone()
+    }
+
+    let trimmed = input.trim()
+    if trimmed.is_empty() || trimmed == "." {
+        return ResolvedPath {
+            root_path: canon_root.clone(),
+            root_alias: alias,
+            full_path: canon_root,
+            rel_path: "",
+        }
+    }
+
+    // Reject NUL bytes
+    let raw: [u8] = trimmed
+    for i in 0..raw.len() {
+        if raw[i] == 0u8 {
+            fail rp_core.RpError.invalid_params("path contains NUL byte")
+        }
+    }
+
+    let joined = if std.path.is_abs(trimmed) {
+        std.path.normalize(trimmed)
+    } else {
+        std.path.normalize(std.path.join(canon_root, trimmed))
+    }
+
+    // For relative paths, check lexical confinement before touching disk.
+    // For absolute paths, resolve OS top-level aliases (e.g. /tmp -> /private/tmp) first,
+    // then strictly verify canonical confinement under `canon_root`.
+    if !std.path.is_abs(trimmed) && !is_path_within_root(canon_root, joined) {
+        fail rp_core.RpError.denied("path escapes workspace root: $input")
+    }
+
+    // Canonical resolution (follows symlinks on existing ancestors) + confinement check
+    let canon_target = strip_trailing_slashes(resolve_path_allowing_missing(joined)?)
+    if !is_path_within_root(canon_root, canon_target) {
+        fail rp_core.RpError.denied("resolved path escapes workspace root: $input")
+    }
+
+    let rel = if canon_target == canon_root {
+        ""
+    } else if canon_root == "/" {
+        let v: view str = canon_target[1..canon_target.len()]
+        v.to_owned()
+    } else {
+        let v: view str = canon_target[(canon_root.len() + 1)..canon_target.len()]
+        v.to_owned()
+    }
+
+    ResolvedPath {
+        root_path: canon_root,
+        root_alias: alias,
+        full_path: canon_target,
+        rel_path: rel,
+    }
+}
+
+/// Split an optional `<root-alias>//<rel-path>` prefix.
+priv fn split_root_alias_prefix(input: str) -> Option<(str, str)> {
+    let pos = try {
+        input.find("//")?
+    } catch {
+        NotFound { .. } => return .None
+    }
+    if pos == 0 {
+        return .None
+    }
+    let alias_v: view str = input[0..pos]
+    let rest_v: view str = input[(pos + 2)..input.len()]
+    let alias = alias_v.to_owned()
+    // Do not confuse URL schemes or paths containing slashes before `//` with root aliases.
+    if alias.contains("/") || alias.contains(":") {
+        return .None
+    }
+    .Some((alias, rest_v.to_owned()))
+}
+
+priv fn try_resolve_in_root(r: WorkspaceRoot, candidate: str) -> Option<ResolvedPath> needs { std.sys.Fs } {
+    try {
+        let res = resolve_confined_path(r.path, candidate)?
+        .Some(ResolvedPath {
+            root_path: res.root_path,
+            root_alias: if r.alias.is_empty() { res.root_alias } else { r.alias.clone() },
+            full_path: res.full_path,
+            rel_path: res.rel_path,
+        })
+    } catch {
+        rp_core.RpError { .. } => .None
+    }
+}
+
+/// Resolve `input` across multiple workspace `roots`, supporting:
+/// 1. Explicit `<root-alias>//<rel-path>` addressing (matched against root alias or root basename).
+/// 2. Absolute paths falling inside one of `roots`.
+/// 3. Relative paths: if single root, resolved against it; if multiple roots, prefers a unique existing match
+///    or falls back to the first root if none exist yet (e.g. creating a new file), failing on ambiguity.
+pub fn resolve_in_roots(roots: [WorkspaceRoot], input: str) -> ResolvedPath needs { std.sys.Fs } fails { rp_core.RpError } {
+    if roots.len() == 0 {
+        fail rp_core.RpError.invalid_params("no workspace roots configured")
+    }
+    let trimmed = input.trim()
+
+    // 1. `<root-alias>//<rel-path>` syntax
+    if split_root_alias_prefix(trimmed) is .Some((alias, rel_part)) {
+        for i in 0..roots.len() {
+            let r = roots[i]
+            let r_base = try {
+                std.path.file_name(strip_trailing_slashes(r.path))?
+            } catch {
+                NotFound { .. } => r.path.clone()
+            }
+            if r.alias == alias || r_base == alias {
+                let res = resolve_confined_path(r.path, rel_part)?
+                return ResolvedPath {
+                    root_path: res.root_path,
+                    root_alias: if r.alias.is_empty() { res.root_alias } else { r.alias.clone() },
+                    full_path: res.full_path,
+                    rel_path: res.rel_path,
+                }
+            }
+        }
+        fail rp_core.RpError.not_found("unknown workspace root alias: $alias")
+    }
+
+    // 2. Absolute path: match the root that contains it
+    if std.path.is_abs(trimmed) {
+        for i in 0..roots.len() {
+            if try_resolve_in_root(roots[i], trimmed) is .Some(found) {
+                return found
+            }
+        }
+        fail rp_core.RpError.denied("absolute path is outside all configured workspace roots: $input")
+    }
+
+    // 3. Single root fast path
+    if roots.len() == 1 {
+        let r = roots[0]
+        let res = resolve_confined_path(r.path, trimmed)?
+        return ResolvedPath {
+            root_path: res.root_path,
+            root_alias: if r.alias.is_empty() { res.root_alias } else { r.alias.clone() },
+            full_path: res.full_path,
+            rel_path: res.rel_path,
+        }
+    }
+
+    // 4. Multi-root relative path: check for `<alias>/<rel>` prefix first, then existing file matches
+    for i in 0..roots.len() {
+        let r = roots[i]
+        let prefix = if r.alias.is_empty() {
+            (try std.path.file_name(strip_trailing_slashes(r.path))).ok() ?? ""
+        } else {
+            r.alias.clone()
+        }
+        if !prefix.is_empty() {
+            if trimmed == prefix {
+                let res = resolve_confined_path(r.path, "")?
+                return ResolvedPath {
+                    root_path: res.root_path,
+                    root_alias: prefix,
+                    full_path: res.full_path,
+                    rel_path: res.rel_path,
+                }
+            }
+            let slash_prefix = "${prefix}/"
+            if trimmed.starts_with(slash_prefix) {
+                let rest_v: view str = trimmed[slash_prefix.len()..trimmed.len()]
+                let res = resolve_confined_path(r.path, rest_v.to_owned())?
+                return ResolvedPath {
+                    root_path: res.root_path,
+                    root_alias: prefix,
+                    full_path: res.full_path,
+                    rel_path: res.rel_path,
+                }
+            }
+        }
+    }
+
+    let matches: Vec<ResolvedPath> = []
+    for i in 0..roots.len() {
+        if try_resolve_in_root(roots[i], trimmed) is .Some(cand) {
+            let exists = try {
+                std.sys.Fs.exists(cand.full_path)?
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if exists {
+                matches.push(move cand)
+            }
+        }
+    }
+
+    if matches.len() == 1 {
+        return matches[0].clone()
+    }
+    if matches.len() > 1 {
+        fail rp_core.RpError.conflict("ambiguous relative path across multiple roots (use <root-alias>//<path>): $input")
+    }
+
+    // No existing match across roots -> resolve against primary root (first entry)
+    let primary = roots[0]
+    let res = resolve_confined_path(primary.path, trimmed)?
+    ResolvedPath {
+        root_path: res.root_path,
+        root_alias: if primary.alias.is_empty() { res.root_alias } else { primary.alias.clone() },
+        full_path: res.full_path,
+        rel_path: res.rel_path,
+    }
+}

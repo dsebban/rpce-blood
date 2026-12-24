@@ -1,0 +1,257 @@
+namespace rp_fs
+
+/// Maximum file size permitted for bounded file reads (10 MB).
+pub const MAX_READ_FILE_BYTES: u64 = 10_000_000
+
+/// Result of reading a full file or line slice.
+@derive(std.Eq, std.Show)
+pub struct ReadFileResult {
+    /// Original or display path.
+    pub path: str
+    /// Total number of lines in the file (0 for an empty file).
+    pub total_lines: u64
+    /// 1-based start line of the returned slice (`0` when slice is empty).
+    pub start_line: u64
+    /// 1-based inclusive end line of the returned slice (`0` when slice is empty).
+    pub end_line: u64
+    /// Returned lines (without trailing `\n` or `\r\n`).
+    pub lines: Vec<str>
+    /// Optional informational message (e.g. when `start_line > total_lines` or file is empty).
+    pub message: Option<str>
+    /// Byte length of the file on disk.
+    pub byte_len: u64
+}
+
+/// Split UTF-8 text into lines without trailing `\n` or `\r\n`, stripping a leading UTF-8 BOM
+/// (`\u{FEFF}`, bytes `0xEF 0xBB 0xBF`) at line 0 if present.
+/// An empty string returns an empty `Vec<str>`.
+pub fn split_lines_strip_bom(text: str) -> Vec<str> {
+    let raw: [u8] = text
+    let start: u64 = 0
+    if raw.len() >= 3 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+        start = 3
+    }
+    if start >= raw.len() {
+        return []
+    }
+    let out: Vec<str> = []
+    let line_start = start
+    let i = start
+    while i < raw.len() {
+        if raw[i] == '\n' {
+            let line_end = if i > line_start && raw[i - 1] == '\r' { i - 1 } else { i }
+            let v: view str = text[line_start..line_end]
+            out.push(v.to_owned())
+            line_start = i + 1
+        }
+        i += 1
+    }
+    if line_start < raw.len() {
+        let line_end = if raw[raw.len() - 1] == '\r' { raw.len() - 1 } else { raw.len() }
+        let v: view str = text[line_start..line_end]
+        out.push(v.to_owned())
+    }
+    out
+}
+
+/// Read a UTF-8 regular file (bounded by `MAX_READ_FILE_BYTES`) and slice its lines with exact `rpce-cli` semantics:
+/// - `start_line == Some(0)` -> `invalid_params` error (line numbers are 1-based; use negative for tail).
+/// - `start_line < 0` with `limit.is_some()` -> `invalid_params` error (cannot combine negative tail with limit).
+/// - `start_line < 0` (tail): returns the last `abs(start_line)` lines (clamped to `total_lines`).
+/// - `start_line > total_lines` (or empty file when requesting positive start): returns empty `lines` with informative `message`.
+/// - `start_line >= 1`: 1-based inclusive slice; if `limit` is `.Some(lim)`, returns at most `lim` lines (`lim == 0` -> empty).
+/// - `start_line == None` and `limit == Some(lim)`: starts at line 1 and returns at most `lim` lines.
+/// - `start_line == None` and `limit == None`: returns the entire file.
+pub fn read_file_slice(
+    path: str,
+    start_line: Option<i64>,
+    limit: Option<u64>,
+) -> ReadFileResult needs { std.sys.Fs } fails { rp_core.RpError } {
+    // Validate slice parameters before touching disk
+    if start_line is .Some(s) {
+        if s == 0i64 {
+            fail rp_core.RpError.invalid_params("start_line must be non-zero (1-based for head or negative for tail)")
+        }
+        if s < 0i64 && limit.is_some() {
+            fail rp_core.RpError.invalid_params("cannot combine negative start_line with limit")
+        }
+    }
+
+    let raw_bytes = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_READ_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            match kind {
+                std.sys.IoKind.NotFound => fail rp_core.RpError.not_found("file not found: $path")
+                std.sys.IoKind.IsDir => fail rp_core.RpError.invalid_params("path is a directory, not a file: $path")
+                std.sys.IoKind.Denied => fail rp_core.RpError.denied("permission denied reading file: $path")
+                std.sys.IoKind.Invalid => fail rp_core.RpError.invalid_params("file exceeds ${MAX_READ_FILE_BYTES} bytes or is not a regular file: $path")
+                _ => fail rp_core.RpError.io("failed to read file: $path")
+            }
+        }
+    }
+
+    let byte_len = raw_bytes.len()
+    let text = try {
+        raw_bytes.into_str()?
+    } catch {
+        std.Malformed { .. } => fail rp_core.RpError.invalid_params("file is not valid UTF-8: $path")
+    }
+
+    slice_file_text(path, text, byte_len, start_line, limit)?
+}
+
+/// Pure slicing helper operating on already-loaded UTF-8 text (useful for testing and callers).
+pub fn slice_file_text(
+    path: str,
+    text: str,
+    byte_len: u64,
+    start_line: Option<i64>,
+    limit: Option<u64>,
+) -> ReadFileResult fails { rp_core.RpError } {
+    if start_line is .Some(s) {
+        if s == 0i64 {
+            fail rp_core.RpError.invalid_params("start_line must be non-zero (1-based for head or negative for tail)")
+        }
+        if s < 0i64 && limit.is_some() {
+            fail rp_core.RpError.invalid_params("cannot combine negative start_line with limit")
+        }
+    }
+
+    let all_lines = split_lines_strip_bom(text)
+    let total = all_lines.len()
+
+    if total == 0 {
+        let msg: Option<str> = if start_line is .Some(s) && s > 0i64 {
+            .Some("File has 0 lines (requested start_line=$s).")
+        } else {
+            .Some("File is empty (0 lines).")
+        }
+        return ReadFileResult {
+            path: path.clone(),
+            total_lines: 0,
+            start_line: 0,
+            end_line: 0,
+            lines: [],
+            message: msg,
+            byte_len: byte_len,
+        }
+    }
+
+    // Negative tail mode
+    if start_line is .Some(s) && s < 0i64 {
+        let tail_count: u64 = if s == std.i64.MIN { total } else { (-s).to_u64() }
+        let take = if tail_count > total { total } else { tail_count }
+        let from_idx = total - take
+        let slice_lines: Vec<str> = Vec.with_capacity(take)
+        for i in from_idx..total {
+            slice_lines.push(all_lines[i].clone())
+        }
+        return ReadFileResult {
+            path: path.clone(),
+            total_lines: total,
+            start_line: from_idx + 1,
+            end_line: total,
+            lines: slice_lines,
+            message: .None,
+            byte_len: byte_len,
+        }
+    }
+
+    // Positive 1-based start (defaults to 1)
+    let start_1: u64 = match start_line {
+        .Some(s) => s.to_u64()
+        .None => 1
+    }
+
+    if start_1 > total {
+        return ReadFileResult {
+            path: path.clone(),
+            total_lines: total,
+            start_line: 0,
+            end_line: 0,
+            lines: [],
+            message: .Some("Requested start_line=$start_1 exceeds file length ($total lines)."),
+            byte_len: byte_len,
+        }
+    }
+
+    let from_idx = start_1 - 1
+    let to_idx = match limit {
+        .Some(lim) => {
+            if lim == 0 {
+                return ReadFileResult {
+                    path: path.clone(),
+                    total_lines: total,
+                    start_line: 0,
+                    end_line: 0,
+                    lines: [],
+                    message: .Some("Limit is 0; no lines returned (file has $total lines)."),
+                    byte_len: byte_len,
+                }
+            }
+            let avail = total - from_idx
+            if lim < avail { from_idx + lim } else { total }
+        }
+        .None => total
+    }
+
+    let slice_lines: Vec<str> = Vec.with_capacity(to_idx - from_idx)
+    for i in from_idx..to_idx {
+        slice_lines.push(all_lines[i].clone())
+    }
+
+    ReadFileResult {
+        path: path.clone(),
+        total_lines: total,
+        start_line: start_1,
+        end_line: to_idx,
+        lines: slice_lines,
+        message: .None,
+        byte_len: byte_len,
+    }
+}
+
+/// Format `ReadFileResult` with a header and right-aligned 1-based line numbers (`"  1 | ..."`).
+pub fn format_read_file_output(result: ReadFileResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    if result.lines.is_empty() {
+        out.push_str("File: ")
+        out.push_str(result.path)
+        out.push_str(" (")
+        out.push_u64(result.total_lines)
+        out.push_str(" lines)\n")
+        if result.message is .Some(msg) {
+            out.push_str(msg)
+            out.push_byte('\n')
+        }
+        return out.into_str_lossy()
+    }
+
+    out.push_str("File: ")
+    out.push_str(result.path)
+    out.push_str(" (lines ")
+    out.push_u64(result.start_line)
+    out.push_byte('-')
+    out.push_u64(result.end_line)
+    out.push_str(" of ")
+    out.push_u64(result.total_lines)
+    out.push_str(")\n")
+
+    let width = std.text.decimal_len(result.end_line)
+    let min_width = if width < 4 { 4 } else { width }
+    for i in 0..result.lines.len() {
+        let line_no = result.start_line + i
+        let digits = std.text.decimal_len(line_no)
+        if digits < min_width {
+            for _p in 0..(min_width - digits) {
+                out.push_byte(' ')
+            }
+        }
+        out.push_u64(line_no)
+        out.push_str(" | ")
+        out.push_str(result.lines[i])
+        out.push_byte('\n')
+    }
+    out.into_str_lossy()
+}

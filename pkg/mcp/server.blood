@@ -1,0 +1,748 @@
+namespace rp_mcp
+
+/// Maximum accepted JSON-RPC stdio line size (16 MiB).
+pub const MAX_STDIO_FRAME_BYTES: u64 = 16_777_216
+
+/// Default legacy MCP protocol version advertised when client omits or requests an unknown legacy version.
+pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+
+/// Modern MCP protocol version supported via `server/discover` and per-request `_meta`.
+pub const MCP_MODERN_PROTOCOL_VERSION: str = "2026-07-28"
+
+/// JSON-RPC error code for unsupported MCP protocol version in modern `_meta` negotiation.
+pub const MCP_ERR_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022
+
+/// `_meta` key carrying the modern MCP protocol version.
+pub const MCP_META_PROTOCOL_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+
+/// `_meta` key carrying the modern MCP client capabilities object.
+pub const MCP_META_CLIENT_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
+
+/// `_meta` key carrying the modern MCP serverInfo object in responses.
+pub const MCP_META_SERVER_INFO: str = "io.modelcontextprotocol/serverInfo"
+
+/// Server name advertised in `serverInfo`.
+pub const MCP_SERVER_NAME: str = "repoprompt-blood"
+
+/// Server version advertised in `serverInfo`.
+pub const MCP_SERVER_VERSION: str = RP_MCP_VERSION
+
+/// Check if `ver` is one of the supported legacy `initialize` MCP protocol versions.
+pub fn is_supported_legacy_protocol_version(ver: str) -> bool {
+    ver == "2025-11-25" || ver == "2025-06-18" || ver == "2024-11-05"
+}
+
+/// Check if `ver` is a supported modern per-request `_meta` MCP protocol version.
+pub fn is_supported_modern_protocol_version(ver: str) -> bool {
+    ver == MCP_MODERN_PROTOCOL_VERSION
+}
+
+/// Strict JSON-RPC 2.0 / MCP request ID validation:
+/// accepts only string or integer JSON numbers (rejects null, bool, float/exponent, array, object).
+priv fn is_valid_jsonrpc_id(id: std.json.Value) -> bool {
+    match id {
+        .Str { .. } => true
+        .Number { value } => {
+            let txt = value.text
+            if txt.is_empty() {
+                return false
+            }
+            let bytes: [u8] = txt
+            let start: u64 = 0
+            if bytes[0] == '-' {
+                if bytes.len() == 1 { return false }
+                start = 1
+            }
+            for i in start..bytes.len() {
+                let c = bytes[i]
+                if c < '0' || c > '9' {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 response builders
+// ---------------------------------------------------------------------------
+
+priv fn push_jsonrpc_id(mut out: std.bytes.Bytes, id: std.json.Value) {
+    match id {
+        .Str { value } => out.push_str(std.json.encode(value))
+        .Number { value } => {
+            if is_valid_jsonrpc_id(id) {
+                out.push_str(value.text)
+            } else {
+                out.push_str("null")
+            }
+        }
+        _ => out.push_str("null")
+    }
+}
+
+priv fn push_server_info_json(mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "name", MCP_SERVER_NAME, true)
+    rp_core.json_push_str_field(mut out, "version", MCP_SERVER_VERSION, false)
+    out.push_byte('}')
+}
+
+/// Inject modern `2026-07-28` response fields (`"resultType":"complete"` and
+/// `"_meta":{"io.modelcontextprotocol/serverInfo":...}`) into a JSON object result string.
+priv fn enrich_modern_result_json(result_json: str) -> str {
+    let trimmed = result_json.trim()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        return result_json.clone()
+    }
+    let inner_v: view str = trimmed[1..(trimmed.len() - 1)]
+    let inner = inner_v.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 160)
+    out.push_byte('{')
+    if !inner.is_empty() {
+        out.push_str(inner)
+        out.push_byte(',')
+    }
+    rp_core.json_push_str_field(mut out, "resultType", "complete", true)
+    rp_core.json_push_key(mut out, "_meta", false)
+    out.push_byte('{')
+    rp_core.json_push_key(mut out, MCP_META_SERVER_INFO, true)
+    push_server_info_json(mut out)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+priv fn make_jsonrpc_result(id: std.json.Value, result_json: str, modern_era: bool) -> str {
+    let effective = if modern_era { enrich_modern_result_json(result_json) } else { result_json.clone() }
+    let out = std.bytes.Bytes.with_capacity(effective.len() + 64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_jsonrpc_id(mut out, id)
+    out.push_str(",\"result\":")
+    out.push_str(effective)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn make_jsonrpc_error(id: std.json.Value, code: i64, message: str, data_code: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_jsonrpc_id(mut out, id)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    out.push_str(std.json.encode(message))
+    if data_code is .Some(dc) {
+        out.push_str(",\"data\":{\"code\":")
+        out.push_str(std.json.encode(dc))
+        out.push_byte('}')
+    }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+priv fn empty_json_object() -> std.json.Value {
+    try {
+        std.json.Value.parse("{}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+}
+
+priv fn is_lsp_content_length_frame(trimmed: str) -> bool {
+    let low = std.text.ascii_lower_str(trimmed)
+    low.starts_with("content-length:") || low.starts_with("content-type:")
+}
+
+// ---------------------------------------------------------------------------
+// MCP method handlers & Dual-Era (Legacy + 2026-07-28) negotiation
+// ---------------------------------------------------------------------------
+
+/// Validate optional per-request `params._meta` modern MCP 2026-07-28 negotiation fields.
+/// Returns:
+/// - `.Ok(true)` if valid modern `_meta` (`io.modelcontextprotocol/protocolVersion` + `io.modelcontextprotocol/clientCapabilities`) is present
+/// - `.Ok(false)` if neither modern `_meta` field is present (legacy request)
+/// - `.Err((code, message))` on invalid `_meta` shape, partial modern headers (`-32602`), or unsupported version (`-32022`).
+priv fn validate_modern_meta(params: std.json.Value) -> Result<bool, (i64, str)> {
+    let .Some(meta_v) = params.get_view("_meta") else {
+        return .Ok(false)
+    }
+    if meta_v.is_null() {
+        return .Ok(false)
+    }
+    if !meta_v.is_object() {
+        return .Err((jsonrpc.ERR_INVALID_PARAMS.to_i64(), "Invalid params: '_meta' must be a JSON object"))
+    }
+
+    let ver_opt = meta_v.get_view(MCP_META_PROTOCOL_VERSION)
+    let caps_opt = meta_v.get_view(MCP_META_CLIENT_CAPABILITIES)
+    let has_ver = ver_opt.is_some()
+    let has_caps = caps_opt.is_some()
+
+    if !has_ver && !has_caps {
+        return .Ok(false)
+    }
+
+    // Both keys must be supplied together for modern 2026-07-28 per-request negotiation.
+    if has_ver != has_caps {
+        return .Err((
+            jsonrpc.ERR_INVALID_PARAMS.to_i64(),
+            "Invalid params: '_meta' must include both '${MCP_META_PROTOCOL_VERSION}' and '${MCP_META_CLIENT_CAPABILITIES}'",
+        ))
+    }
+
+    let ver_str = match ver_opt {
+        .Some(vv) => match vv.as_str() {
+            .Some(s) if !s.trim().is_empty() => s.trim()
+            _ => return .Err((
+                jsonrpc.ERR_INVALID_PARAMS.to_i64(),
+                "Invalid params: '_meta[\"${MCP_META_PROTOCOL_VERSION}\"]' must be a non-empty string",
+            ))
+        }
+        .None => return .Err((jsonrpc.ERR_INVALID_PARAMS.to_i64(), "Invalid params: missing protocolVersion in _meta"))
+    }
+
+    let caps_ok = match caps_opt {
+        .Some(cv) => cv.is_object()
+        .None => false
+    }
+    if !caps_ok {
+        return .Err((
+            jsonrpc.ERR_INVALID_PARAMS.to_i64(),
+            "Invalid params: '_meta[\"${MCP_META_CLIENT_CAPABILITIES}\"]' must be a JSON object",
+        ))
+    }
+
+    if !is_supported_modern_protocol_version(ver_str) {
+        return .Err((
+            MCP_ERR_UNSUPPORTED_PROTOCOL_VERSION,
+            "Unsupported protocol version '$ver_str'; supported modern version: '${MCP_MODERN_PROTOCOL_VERSION}'",
+        ))
+    }
+
+    .Ok(true)
+}
+
+priv fn negotiate_legacy_initialize_version(params: std.json.Value) -> str {
+    if params.get_view("protocolVersion") is .Some(pv) {
+        if pv.as_str() is .Some(s) {
+            let trimmed = s.trim()
+            if is_supported_legacy_protocol_version(trimmed) {
+                return trimmed
+            }
+        }
+    }
+    MCP_PROTOCOL_VERSION
+}
+
+priv fn build_initialize_result(negotiated_version: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "protocolVersion", negotiated_version, true)
+    rp_core.json_push_key(mut out, "capabilities", false)
+    out.push_str("{\"tools\":{\"listChanged\":false},\"prompts\":{\"listChanged\":false}}")
+    rp_core.json_push_key(mut out, "serverInfo", false)
+    push_server_info_json(mut out)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn build_server_discover_result() -> str {
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_byte('{')
+    rp_core.json_push_key(mut out, "supportedProtocolVersions", true)
+    out.push_str("[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2024-11-05\"]")
+    rp_core.json_push_key(mut out, "capabilities", false)
+    out.push_str("{\"tools\":{\"listChanged\":false},\"prompts\":{\"listChanged\":false}}")
+    rp_core.json_push_key(mut out, "serverInfo", false)
+    push_server_info_json(mut out)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn build_prompts_list_result() -> str {
+    let wfs = rp_workflows.all_workflows()
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"prompts\":[")
+    for i in 0..wfs.len() {
+        if i > 0 { out.push_byte(',') }
+        let wf = wfs[i]
+        out.push_byte('{')
+        rp_core.json_push_str_field(mut out, "name", wf.skill_name, true)
+        rp_core.json_push_str_field(mut out, "description", wf.description, false)
+        rp_core.json_push_key(mut out, "arguments", false)
+        out.push_str("[{\"name\":\"arguments\",\"description\":\"Optional task instructions or context substituted into $$ARGUMENTS\",\"required\":false}]")
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn extract_prompt_arguments_text(params: std.json.Value) -> str {
+    let .Some(args_v) = params.get_view("arguments") else {
+        return ""
+    }
+    if args_v.is_null() {
+        return ""
+    }
+    if args_v.as_str() is .Some(s) {
+        return s
+    }
+    if args_v.is_object() {
+        if args_v.get_view("arguments") is .Some(av) && av.as_str() is .Some(s) {
+            return s
+        }
+        if args_v.get_view("task") is .Some(tv) && tv.as_str() is .Some(s) {
+            return s
+        }
+        if args_v.get_view("input") is .Some(iv) && iv.as_str() is .Some(s) {
+            return s
+        }
+        if args_v.get_view("prompt") is .Some(pv) && pv.as_str() is .Some(s) {
+            return s
+        }
+        if args_v.get_view("text") is .Some(xv) && xv.as_str() is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn build_prompts_get_result(params: std.json.Value) -> Result<str, (i64, str)> {
+    let name_opt: Option<str> = if params.get_view("name") is .Some(nv) {
+        if nv.as_str() is .Some(s) {
+            let trimmed = s.trim()
+            if !trimmed.is_empty() { .Some(trimmed) } else { .None }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(name) = name_opt else {
+        return .Err((jsonrpc.ERR_INVALID_PARAMS.to_i64(), "prompts/get requires non-empty string 'name'"))
+    }
+
+    let meta_opt: Option<rp_workflows.WorkflowMetadata> = try {
+        rp_workflows.resolve_workflow(.Some(name.clone()), .None)?
+    } catch {
+        rp_workflows.WorkflowResolutionError.ConflictingReferences => .None
+        rp_workflows.WorkflowResolutionError.UnknownReference { .. } => .None
+    }
+    let .Some(meta) = meta_opt else {
+        return .Err((jsonrpc.ERR_INVALID_PARAMS.to_i64(), "Unknown prompt: '$name'"))
+    }
+
+    let user_text = extract_prompt_arguments_text(params)
+    let rendered = rp_workflows.render_workflow_default(meta.id, .Mcp)
+    let body = rp_workflows.wrap_user_text(rendered, user_text)
+
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "description", meta.description, true)
+    rp_core.json_push_key(mut out, "messages", false)
+    out.push_str("[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":")
+    out.push_str(std.json.encode(body))
+    out.push_str("}}]}")
+    .Ok(out.into_str_lossy())
+}
+
+priv fn build_tool_call_result_json(outcome: ToolCallOutcome) -> str {
+    let out = std.bytes.Bytes.with_capacity(outcome.text.len() + 96)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    out.push_str(std.json.encode(outcome.text))
+    out.push_str("}],\"isError\":")
+    out.push_str(if outcome.is_error { "true" } else { "false" })
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Single-line JSON-RPC 2.0 protocol dispatcher
+// ---------------------------------------------------------------------------
+
+/// Handle a single newline-delimited JSON-RPC 2.0 MCP request or notification line.
+/// Returns `.Some(response_json)` for requests/errors, or `.None` for blank lines and notifications.
+pub fn handle_jsonrpc_line(
+    ctx: RuntimeContext,
+    line: str,
+) -> Option<str> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    // Validate UTF-8 before parsing in case callers pass raw bytes cast or decoded lossily.
+    let line_bytes: [u8] = line
+    let utf8_ok = try {
+        std.bytes.validate_utf8(line_bytes)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if !utf8_ok {
+        return .Some(make_jsonrpc_error(
+            std.json.Value.Null,
+            jsonrpc.ERR_PARSE_ERROR.to_i64(),
+            "Parse error: invalid UTF-8 input",
+            .None,
+        ))
+    }
+
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    // Reject LSP Content-Length framing headers cleanly
+    if is_lsp_content_length_frame(trimmed) {
+        return .Some(make_jsonrpc_error(
+            std.json.Value.Null,
+            jsonrpc.ERR_INVALID_REQUEST.to_i64(),
+            "Unsupported stdio framing: expected newline-delimited JSON-RPC 2.0 messages, not LSP Content-Length headers",
+            .Some("unsupported_stdio_framing"),
+        ))
+    }
+
+    // Parse JSON payload
+    let root = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => {
+            return .Some(make_jsonrpc_error(
+                std.json.Value.Null,
+                jsonrpc.ERR_PARSE_ERROR.to_i64(),
+                "Parse error: invalid JSON",
+                .None,
+            ))
+        }
+    }
+
+    // Reject JSON-RPC batch arrays and any non-object root with -32600 Invalid Request
+    if root.is_array() {
+        return .Some(make_jsonrpc_error(
+            std.json.Value.Null,
+            jsonrpc.ERR_INVALID_REQUEST.to_i64(),
+            "Invalid Request: JSON-RPC batch arrays are not supported",
+            .None,
+        ))
+    }
+    if !root.is_object() {
+        return .Some(make_jsonrpc_error(
+            std.json.Value.Null,
+            jsonrpc.ERR_INVALID_REQUEST.to_i64(),
+            "Invalid Request: JSON-RPC message must be a JSON object",
+            .None,
+        ))
+    }
+
+    // Strict request `id` validation: string or integer only (null/bool/float/array/object -> -32600)
+    let has_id = root.get_view("id").is_some()
+    let id_val: std.json.Value = std.json.Value.Null
+    if root.get_view("id") is .Some(iv) {
+        id_val = iv.to_owned()
+    }
+
+    if has_id {
+        if id_val.is_null() {
+            return .Some(make_jsonrpc_error(
+                std.json.Value.Null,
+                jsonrpc.ERR_INVALID_REQUEST.to_i64(),
+                "Invalid Request: 'id' must not be null",
+                .None,
+            ))
+        }
+        if !is_valid_jsonrpc_id(id_val) {
+            return .Some(make_jsonrpc_error(
+                std.json.Value.Null,
+                jsonrpc.ERR_INVALID_REQUEST.to_i64(),
+                "Invalid Request: 'id' must be a string or integer",
+                .None,
+            ))
+        }
+    }
+
+    // Validate jsonrpc == "2.0"
+    let ver_ok = if root.get_view("jsonrpc") is .Some(vv) {
+        vv.as_str() == .Some("2.0")
+    } else {
+        false
+    }
+    if !ver_ok {
+        return .Some(make_jsonrpc_error(
+            if has_id { id_val } else { std.json.Value.Null },
+            jsonrpc.ERR_INVALID_REQUEST.to_i64(),
+            "Invalid Request: 'jsonrpc' must be \"2.0\"",
+            .None,
+        ))
+    }
+
+    // Validate method is a non-empty string
+    let method_opt: Option<str> = if root.get_view("method") is .Some(mv) {
+        if mv.as_str() is .Some(s) && !s.is_empty() {
+            .Some(s)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(method) = method_opt else {
+        return .Some(make_jsonrpc_error(
+            if has_id { id_val } else { std.json.Value.Null },
+            jsonrpc.ERR_INVALID_REQUEST.to_i64(),
+            "Invalid Request: 'method' must be a non-empty string",
+            .None,
+        ))
+    }
+
+    // Extract optional params (default empty object if absent or null)
+    let params = empty_json_object()
+    if root.get_view("params") is .Some(pv) && !pv.is_null() {
+        if !pv.is_object() {
+            if !has_id {
+                return .None
+            }
+            return .Some(make_jsonrpc_error(
+                id_val,
+                jsonrpc.ERR_INVALID_PARAMS.to_i64(),
+                "Invalid params: expected JSON object",
+                .None,
+            ))
+        }
+        params = pv.to_owned()
+    }
+
+    // Notifications (no `id`): handle silently and never emit a response
+    if !has_id {
+        if method == "notifications/initialized"
+            || method == "notifications/cancelled"
+            || method.starts_with("notifications/") {
+            return .None
+        }
+        return .None
+    }
+
+    // Explicit notification methods sent even with an id
+    if method == "notifications/initialized" || method == "notifications/cancelled" {
+        return .None
+    }
+
+    // Validate per-request modern MCP 2026-07-28 `_meta` negotiation (if present)
+    let modern_era = match validate_modern_meta(params) {
+        .Ok(is_modern) => is_modern
+        .Err((code, msg)) => {
+            return .Some(make_jsonrpc_error(id_val, code, msg, .None))
+        }
+    }
+
+    // 0. server/discover (MCP 2026-07-28 stateless capability discovery)
+    if method == "server/discover" {
+        return .Some(make_jsonrpc_result(id_val, build_server_discover_result(), true))
+    }
+
+    // 1. initialize (legacy MCP 2024-11-05 / 2025-06-18 / 2025-11-25 handshake)
+    if method == "initialize" {
+        let negotiated = negotiate_legacy_initialize_version(params)
+        return .Some(make_jsonrpc_result(id_val, build_initialize_result(negotiated), modern_era))
+    }
+
+    // 2. ping
+    if method == "ping" {
+        return .Some(make_jsonrpc_result(id_val, "{}", modern_era))
+    }
+
+    // 3. tools/list
+    if method == "tools/list" {
+        let tools_json = try {
+            render_tools_schema_json(.None)?
+        } catch {
+            rp_core.RpError { message, .. } => {
+                return .Some(make_jsonrpc_error(
+                    id_val,
+                    jsonrpc.ERR_INTERNAL_ERROR.to_i64(),
+                    message,
+                    .None,
+                ))
+            }
+        }
+        return .Some(make_jsonrpc_result(id_val, tools_json, modern_era))
+    }
+
+    // 4. tools/call
+    if method == "tools/call" {
+        let tool_name_opt: Option<str> = if params.get_view("name") is .Some(nv) {
+            if nv.as_str() is .Some(s) {
+                let t = s.trim()
+                if !t.is_empty() { .Some(t) } else { .None }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        let .Some(tool_name) = tool_name_opt else {
+            return .Some(make_jsonrpc_error(
+                id_val,
+                jsonrpc.ERR_INVALID_PARAMS.to_i64(),
+                "tools/call requires non-empty string 'name'",
+                .None,
+            ))
+        }
+
+        let tool_args = empty_json_object()
+        if params.get_view("arguments") is .Some(av) && !av.is_null() {
+            if !av.is_object() {
+                return .Some(make_jsonrpc_error(
+                    id_val,
+                    jsonrpc.ERR_INVALID_PARAMS.to_i64(),
+                    "tools/call 'arguments' must be a JSON object",
+                    .None,
+                ))
+            }
+            tool_args = av.to_owned()
+        }
+
+        let outcome = dispatch_tool_call(ctx, tool_name, tool_args)
+        return .Some(make_jsonrpc_result(id_val, build_tool_call_result_json(outcome), modern_era))
+    }
+
+    // 5. prompts/list
+    if method == "prompts/list" {
+        return .Some(make_jsonrpc_result(id_val, build_prompts_list_result(), modern_era))
+    }
+
+    // 6. prompts/get
+    if method == "prompts/get" {
+        match build_prompts_get_result(params) {
+            .Ok(res_json) => return .Some(make_jsonrpc_result(id_val, res_json, modern_era))
+            .Err((code, msg)) => return .Some(make_jsonrpc_error(id_val, code, msg, .None))
+        }
+    }
+
+    // Unknown method -> -32601 Method not found
+    .Some(make_jsonrpc_error(
+        id_val,
+        jsonrpc.ERR_METHOD_NOT_FOUND.to_i64(),
+        "Method not found: '$method'",
+        .None,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Newline-delimited stdio server loop
+// ---------------------------------------------------------------------------
+
+priv fn write_response_line(resp: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(resp.len() + 1)
+    out.push_str(resp)
+    out.push_byte('\n')
+    std.sys.Stdio.write_out_or_broken_pipe(out.view_of())?
+}
+
+priv fn process_frame_bytes(
+    ctx: RuntimeContext,
+    frame_bytes: [u8],
+) -> bool needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    // Strip trailing '\r' if CRLF
+    let end = if frame_bytes.len() > 0 && frame_bytes[frame_bytes.len() - 1] == '\r' {
+        frame_bytes.len() - 1
+    } else {
+        frame_bytes.len()
+    }
+    if end == 0 {
+        return true
+    }
+
+    let line_str = try {
+        std.text.from_utf8_slice(frame_bytes[0..end])?
+    } catch {
+        std.Malformed { .. } => {
+            let err_resp = make_jsonrpc_error(
+                std.json.Value.Null,
+                jsonrpc.ERR_PARSE_ERROR.to_i64(),
+                "Parse error: invalid UTF-8 frame",
+                .None,
+            )
+            return write_response_line(err_resp)?
+        }
+    }
+
+    if handle_jsonrpc_line(ctx, line_str) is .Some(resp) {
+        return write_response_line(resp)?
+    }
+    true
+}
+
+/// Run the newline-delimited JSON-RPC 2.0 MCP stdio server loop.
+/// Reads bounded chunks from `std.sys.Stdio.read_in`, enforces a 16 MiB maximum line frame size,
+/// dispatches each complete line through `handle_jsonrpc_line`, writes newline-terminated responses
+/// to stdout, and exits cleanly on EOF or `BrokenPipe`.
+pub fn run_stdio_server(
+    ctx: RuntimeContext,
+) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let line_buf = std.bytes.Bytes.with_capacity(4096)
+    let oversized = false
+
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 {
+            // EOF: flush any trailing non-empty final line
+            if oversized {
+                let err_resp = make_jsonrpc_error(
+                    std.json.Value.Null,
+                    jsonrpc.ERR_INVALID_REQUEST.to_i64(),
+                    "Invalid Request: frame exceeds maximum allowed size of 16 MiB",
+                    .Some("frame_too_large"),
+                )
+                let _ = write_response_line(err_resp)?
+            } else if !line_buf.is_empty() {
+                let _ = process_frame_bytes(ctx, line_buf.view_of())?
+            }
+            return
+        }
+
+        let data = chunk.view_of()
+        let start: u64 = 0
+        for i in 0..data.len() {
+            if data[i] == '\n' {
+                let seg_len = i - start
+                if !oversized && line_buf.len() + seg_len > MAX_STDIO_FRAME_BYTES {
+                    oversized = true
+                    line_buf.clear()
+                }
+                if oversized {
+                    let err_resp = make_jsonrpc_error(
+                        std.json.Value.Null,
+                        jsonrpc.ERR_INVALID_REQUEST.to_i64(),
+                        "Invalid Request: frame exceeds maximum allowed size of 16 MiB",
+                        .Some("frame_too_large"),
+                    )
+                    let ok = write_response_line(err_resp)?
+                    if !ok { return }
+                    oversized = false
+                    line_buf.clear()
+                } else {
+                    if seg_len > 0 {
+                        line_buf.push_bytes(data[start..i])
+                    }
+                    let ok = process_frame_bytes(ctx, line_buf.view_of())?
+                    line_buf.clear()
+                    if !ok { return }
+                }
+                start = i + 1
+            }
+        }
+
+        // Buffer trailing partial line bytes
+        if start < data.len() {
+            let rem = data.len() - start
+            if !oversized {
+                if line_buf.len() + rem > MAX_STDIO_FRAME_BYTES {
+                    oversized = true
+                    line_buf.clear()
+                } else {
+                    line_buf.push_bytes(data[start..data.len()])
+                }
+            }
+        }
+    }
+}

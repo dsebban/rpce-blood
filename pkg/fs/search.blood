@@ -1,0 +1,932 @@
+namespace rp_fs
+
+/// Maximum output character cap for formatted search output.
+pub const MAX_SEARCH_OUTPUT_CHARS: u64 = 48_000
+
+/// Maximum file size scanned during content search (uses `MAX_READ_FILE_BYTES`).
+pub const MAX_SEARCH_FILE_BYTES: u64 = 10_000_000
+
+/// Search mode controlling whether paths, contents, or both are searched.
+@derive(std.Eq, std.Show, Copy)
+pub enum SearchMode {
+    Auto
+    Path
+    Content
+    Both
+}
+
+/// Options for workspace search (`search_workspace` / `search_workspace_par`).
+@derive(std.Eq, std.Show)
+pub struct SearchOptions {
+    /// Query pattern (regex by default unless `regex` is false or mode is `Path`).
+    pub pattern: str
+    /// Search mode (`Auto`, `Path`, `Content`, `Both`).
+    pub mode: SearchMode = SearchMode.Auto
+    /// Optional path/glob filter (e.g. `"*.blood"`, `"src/**/*.ts"`).
+    pub filter_glob: Option<str> = .None
+    /// Optional extension filter list (e.g. `["blood", "rs"]` or `[".ts"]`); applied pre-cap.
+    pub extensions: Vec<str> = []
+    /// Optional exclude patterns or path prefixes (e.g. `["*.lock", "vendor", "src/gen"]`); applied pre-cap.
+    pub exclude: Vec<str> = []
+    /// Optional path scope prefixes / globs (e.g. `["src", "pkg/fs"]`); applied pre-cap.
+    pub filter_paths: Vec<str> = []
+    /// Case-insensitive matching.
+    pub case_insensitive: bool = false
+    /// Treat `pattern` as regex when `true`, literal substring when `false`.
+    pub use_regex: bool = true
+    /// Match whole words only.
+    pub whole_word: bool = false
+    /// Number of context lines to include before and after each content match.
+    pub context_lines: u64 = 0
+    /// Maximum number of content matches to return (0 = default 50).
+    pub max_results: u64 = 50
+    /// Count-only mode (suppresses line excerpts in formatted output).
+    pub count_only: bool = false
+    /// Ignore settings used when walking the workspace.
+    pub ignore: IgnoreSettings = IgnoreSettings {}
+}
+
+pub fn SearchOptions.new(pattern: str) -> SearchOptions {
+    SearchOptions { pattern: pattern.clone() }
+}
+
+/// A single matching line (with optional context) inside a file.
+@derive(std.Eq, std.Show)
+pub struct ContentMatch {
+    /// Workspace-relative POSIX path of the matched file.
+    pub rel_path: str
+    /// Absolute path of the matched file.
+    pub full_path: str
+    /// 1-based line number of the match.
+    pub line_number: u64
+    /// 1-based column (byte offset + 1) of the match within the line.
+    pub column: u64
+    /// The matched line text (without trailing newline).
+    pub line: str
+    /// Preceding context lines `(line_number, text)`.
+    pub context_before: Vec<(u64, str)>
+    /// Following context lines `(line_number, text)`.
+    pub context_after: Vec<(u64, str)>
+}
+
+/// Aggregated result of searching a workspace.
+@derive(std.Eq, std.Show)
+pub struct SearchResult {
+    /// Original query pattern.
+    pub pattern: str
+    /// Effective pattern actually executed (may differ when over-escaped auto-correction fired).
+    pub effective_pattern: str
+    /// Effective mode after `infer_search_mode`.
+    pub effective_mode: SearchMode
+    /// Whether over-escaped auto-correction fallback was applied.
+    pub corrected_overescape: bool
+    /// Workspace-relative paths matching in path mode.
+    pub path_matches: Vec<str>
+    /// Content matches across files.
+    pub content_matches: Vec<ContentMatch>
+    /// Total number of matching lines found across scanned files (may exceed `content_matches.len()` when capped).
+    pub total_matches: u64
+    /// Total number of distinct files containing at least one match.
+    pub files_matched: u64
+    /// Total number of files scanned.
+    pub files_scanned: u64
+    /// Whether results were truncated due to `max_results`.
+    pub truncated: bool
+}
+
+/// Infer concrete search mode (`Path`, `Content`, or `Both`) when `options.mode == SearchMode.Auto`.
+/// - Explicit `Path`/`Content`/`Both` are returned unchanged.
+/// - Patterns that look like globs or file paths (containing `*` with `.`, `/`, or leading `*.`) infer `Path`
+///   unless they contain obvious regex/code syntax (`\b`, `\d`, `\w`, `\s`, `(`, `)`, `{`, `}`, `|`, `^`, `$`, `+`, `=`).
+/// - Patterns with regex metacharacters or whitespace infer `Content`.
+/// - Plain identifier/filename tokens infer `Both`.
+pub fn infer_search_mode(pattern: str, mode: SearchMode) -> SearchMode {
+    if mode != SearchMode.Auto {
+        return mode
+    }
+    let p = pattern.trim()
+    if p.is_empty() {
+        return SearchMode.Path
+    }
+    let has_slash = p.contains("/")
+    let has_star = p.contains("*")
+    let has_dot = p.contains(".")
+    let has_regex_or_code =
+        p.contains("(") || p.contains(")") || p.contains("{") || p.contains("}") ||
+        p.contains("|") || p.contains("^") || p.contains("$") || p.contains("+") ||
+        p.contains("\\") || p.contains(" ") || p.contains("\t") || p.contains("=") ||
+        p.contains(":") || p.contains(";") || p.contains("<") || p.contains(">")
+
+    if has_regex_or_code {
+        return SearchMode.Content
+    }
+    if has_star || has_slash {
+        return SearchMode.Path
+    }
+    if has_dot && !p.starts_with(".") {
+        // e.g. `foo.blood` or `README.md` looks like a filename, search both path and content
+        return SearchMode.Both
+    }
+    SearchMode.Both
+}
+
+/// Detect whether `pattern` contains zero regex metacharacters and can use the fast literal byte scan.
+pub fn is_plain_literal(pattern: str) -> bool {
+    let b: [u8] = pattern
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '.' || c == '*' || c == '+' || c == '?' || c == '(' || c == ')' ||
+           c == '[' || c == ']' || c == '{' || c == '}' || c == '^' || c == '$' ||
+           c == '|' || c == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+/// Unescape common double-escaped regex sequences (e.g. `\\b` -> `\b`, `\\d` -> `\d`, `\\w` -> `\w`,
+/// `\\s` -> `\s`, `\\(` -> `\(`, `\\.` -> `\.`, `\\+` -> `\+`, `\\[` -> `\[`, `\\|` -> `\|`).
+/// Returns `.Some(corrected)` only if at least one over-escaped sequence was simplified.
+pub fn fix_overescaped_pattern(pattern: str) -> Option<str> {
+    let b: [u8] = pattern
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let changed = false
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 2 < b.len() && b[i + 1] == '\\' {
+            let third = b[i + 2]
+            if third == 'b' || third == 'B' || third == 'd' || third == 'D' ||
+               third == 'w' || third == 'W' || third == 's' || third == 'S' ||
+               third == 'n' || third == 't' || third == 'r' ||
+               third == '(' || third == ')' || third == '[' || third == ']' ||
+               third == '{' || third == '}' || third == '.' || third == '+' ||
+               third == '*' || third == '?' || third == '|' || third == '^' ||
+               third == '$' {
+                out.push_byte('\\')
+                out.push_byte(third)
+                changed = true
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    if !changed {
+        return .None
+    }
+    .Some(out.into_str_lossy())
+}
+
+/// Fast binary-file heuristic: returns `true` if a NUL byte appears in the first 8192 bytes.
+pub fn looks_binary(data: [u8]) -> bool {
+    let limit = if data.len() < 8192 { data.len() } else { 8192 }
+    for i in 0..limit {
+        if data[i] == 0u8 { return true }
+    }
+    false
+}
+
+/// Check if a workspace-relative path satisfies `filter_glob` (if present).
+priv fn matches_filter_glob(rel_path: str, filter_glob: Option<str>) -> bool {
+    let glob = match filter_glob {
+        .Some(g) => g
+        .None => return true
+    }
+    let g = glob.trim()
+    if g.is_empty() { return true }
+    if rp_core.wildmatch(g, rel_path, false) {
+        return true
+    }
+    // If glob has no slash (e.g. `"*.blood"`), also match basename.
+    if !g.contains("/") {
+        let base = path_basename(rel_path)
+        if rp_core.wildmatch(g, base, false) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn normalize_search_rel_prefix(raw: str) -> str {
+    let s = raw.trim().replace("\\", "/")
+    while s.starts_with("./") {
+        let v: view str = s[2..]
+        s = v.to_owned()
+    }
+    while s.starts_with("/") {
+        let v: view str = s[1..]
+        s = v.to_owned()
+    }
+    while s.ends_with("/") && s.len() > 1 {
+        let v: view str = s[0..(s.len() - 1)]
+        s = v.to_owned()
+    }
+    if s == "." || s == "/" { return "" }
+    s
+}
+
+priv fn normalize_search_extension(ext: str) -> str {
+    let s = std.text.ascii_lower_str(ext.trim())
+    if s.starts_with(".") {
+        let v: view str = s[1..]
+        return v.to_owned()
+    }
+    s
+}
+
+/// Check if `rel_path` matches at least one extension in `extensions` (when non-empty).
+priv fn matches_extensions_filter(rel_path: str, extensions: [str]) -> bool {
+    if extensions.len() == 0 {
+        return true
+    }
+    let file_ext = extract_extension(rel_path)
+    for i in 0..extensions.len() {
+        let norm = normalize_search_extension(extensions[i])
+        if !norm.is_empty() && file_ext == norm {
+            return true
+        }
+    }
+    false
+}
+
+/// Return `true` if `rel_path` should be excluded by any pattern/prefix in `excludes`.
+priv fn matches_exclude_filter(rel_path: str, excludes: [str]) -> bool {
+    if excludes.len() == 0 {
+        return false
+    }
+    let base = path_basename(rel_path)
+    for i in 0..excludes.len() {
+        let pat = excludes[i].trim()
+        if pat.is_empty() { continue }
+        if pat.contains("*") || pat.contains("?") || pat.contains("[") {
+            if rp_core.wildmatch(pat, rel_path, false) {
+                return true
+            }
+            if !pat.contains("/") && rp_core.wildmatch(pat, base, false) {
+                return true
+            }
+        } else {
+            let norm = normalize_search_rel_prefix(pat)
+            if !norm.is_empty() {
+                if rel_path == norm
+                    || rel_path.starts_with("${norm}/")
+                    || rel_path.contains("/${norm}/")
+                    || rel_path.ends_with("/${norm}")
+                    || base == norm {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Check if `entry` (`rel_path` / `full_path`) falls under at least one scope entry in `filter_paths` (when non-empty).
+priv fn matches_filter_paths(rel_path: str, full_path: str, filter_paths: [str]) -> bool {
+    if filter_paths.len() == 0 {
+        return true
+    }
+    for i in 0..filter_paths.len() {
+        let sp = filter_paths[i].trim()
+        if sp.is_empty() { continue }
+        if sp == "." || sp == "./" {
+            return true
+        }
+        if sp.contains("*") || sp.contains("?") || sp.contains("[") {
+            if rp_core.wildmatch(sp, rel_path, false) {
+                return true
+            }
+            if !sp.contains("/") && rp_core.wildmatch(sp, path_basename(rel_path), false) {
+                return true
+            }
+            continue
+        }
+        if sp.starts_with("/") {
+            let norm_abs = std.path.normalize(sp)
+            if full_path == norm_abs || full_path.starts_with("${norm_abs}/") {
+                return true
+            }
+            continue
+        }
+        let norm = normalize_search_rel_prefix(sp)
+        if norm.is_empty() {
+            return true
+        }
+        if rel_path == norm || rel_path.starts_with("${norm}/") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn path_basename(rel_path: str) -> str {
+    let i = rel_path.len()
+    while i > 0 {
+        i -= 1
+        if rel_path.byte(i) == '/' {
+            let v: view str = rel_path[(i + 1)..rel_path.len()]
+            return v.to_owned()
+        }
+    }
+    rel_path.clone()
+}
+
+/// Test whether a path matches a query in `Path` / `Both` mode.
+priv fn matches_path_query(rel_path: str, pattern: str, case_insensitive: bool) -> bool {
+    let p = pattern.trim()
+    if p.is_empty() { return true }
+    if p.contains("*") || p.contains("?") || p.contains("[") {
+        if rp_core.wildmatch(p, rel_path, case_insensitive) {
+            return true
+        }
+        if !p.contains("/") {
+            return rp_core.wildmatch(p, path_basename(rel_path), case_insensitive)
+        }
+        return false
+    }
+    if case_insensitive {
+        let lower_path = std.text.ascii_lower_str(rel_path)
+        let lower_pat = std.text.ascii_lower_str(p)
+        return lower_path.contains(lower_pat)
+    }
+    rel_path.contains(p)
+}
+
+/// Compile a regex pattern with case-insensitivity and whole-word options.
+priv fn compile_search_regex(pattern: str, case_insensitive: bool, whole_word: bool) -> regex.Matcher fails { rp_core.RpError } {
+    let effective = if case_insensitive { "(?i)${pattern}" } else { pattern.clone() }
+    let opts = regex.CompileOptions {
+        unicode: true,
+        ucp: false,
+        word: whole_word,
+        budget: regex.BudgetMode.Runtime,
+        longest: false,
+        dialect: regex.Dialect.Default,
+    }
+    try {
+        regex.Matcher.compile(effective, opts)?
+    } catch {
+        regex.Refused { .. } => fail rp_core.RpError.invalid_params("invalid regex pattern: $pattern")
+    }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+/// Find first literal match of `needle` inside `line` starting at `from`, respecting `case_insensitive` and `whole_word`.
+priv fn find_literal_in_line(line: str, needle: str, case_insensitive: bool, whole_word: bool) -> Option<u64> {
+    if needle.is_empty() { return .Some(0) }
+    if needle.len() > line.len() { return .None }
+    let pos: u64 = 0
+    while pos + needle.len() <= line.len() {
+        let found: Option<u64> = if case_insensitive {
+            try {
+                .Some(std.text.find_fold_from(line, needle, pos)?)
+            } catch {
+                NotFound { .. } => .None
+            }
+        } else {
+            try {
+                .Some(line.find_from(needle, pos)?)
+            } catch {
+                NotFound { .. } => .None
+            }
+        }
+        let hit = match found {
+            .Some(idx) => idx
+            .None => return .None
+        }
+        if !whole_word {
+            return .Some(hit)
+        }
+        let left_ok = hit == 0 || !is_word_byte(line.byte(hit - 1))
+        let end = hit + needle.len()
+        let right_ok = end >= line.len() || !is_word_byte(line.byte(end))
+        if left_ok && right_ok {
+            return .Some(hit)
+        }
+        pos = hit + 1
+    }
+    .None
+}
+
+/// Per-file scan result produced by sequential or parallel workers.
+priv struct FileScanHit {
+    pub rel_path: str
+    pub matches: Vec<ContentMatch>
+    pub total_in_file: u64
+    pub scanned: bool
+}
+
+/// Scan a single file's content using either fast literal scanning or `regex.Matcher`.
+priv fn scan_single_file(
+    entry: FileEntry,
+    pattern: str,
+    use_literal: bool,
+    case_insensitive: bool,
+    whole_word: bool,
+    context_lines: u64,
+    per_file_cap: u64,
+) -> FileScanHit needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_regular_bounded(entry.full_path, MAX_SEARCH_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return FileScanHit { rel_path: entry.rel_path.clone(), matches: [], total_in_file: 0, scanned: false }
+        }
+    }
+
+    if looks_binary(raw.view_of()) {
+        return FileScanHit { rel_path: entry.rel_path.clone(), matches: [], total_in_file: 0, scanned: true }
+    }
+
+    let text = try {
+        raw.into_str()?
+    } catch {
+        std.Malformed { .. } => {
+            return FileScanHit { rel_path: entry.rel_path.clone(), matches: [], total_in_file: 0, scanned: true }
+        }
+    }
+
+    let matcher_opt: Option<regex.Matcher> = if use_literal {
+        .None
+    } else {
+        try {
+            .Some(compile_search_regex(pattern, case_insensitive, whole_word)?)
+        } catch {
+            rp_core.RpError { .. } => .None
+        }
+    }
+
+    // Whole-buffer quick rejection before splitting into lines
+    if use_literal {
+        let quick = if case_insensitive {
+            try { let _ = std.text.find_fold_from(text, pattern, 0)?; true } catch { NotFound { .. } => false }
+        } else {
+            text.contains(pattern)
+        }
+        if !quick {
+            return FileScanHit { rel_path: entry.rel_path.clone(), matches: [], total_in_file: 0, scanned: true }
+        }
+    } else if matcher_opt is .Some(m) {
+        let raw_text: [u8] = text
+        if !regex.is_match_bytes(m, raw_text) {
+            return FileScanHit { rel_path: entry.rel_path.clone(), matches: [], total_in_file: 0, scanned: true }
+        }
+    } else {
+        return FileScanHit { rel_path: entry.rel_path.clone(), matches: [], total_in_file: 0, scanned: true }
+    }
+
+    let lines = split_lines_strip_bom(text)
+    let matches: Vec<ContentMatch> = []
+    let total_in_file: u64 = 0
+
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let col_opt: Option<u64> = if use_literal {
+            find_literal_in_line(line, pattern, case_insensitive, whole_word)
+        } else if matcher_opt is .Some(m) {
+            let lb: [u8] = line
+            match regex.find_bytes(m, lb) {
+                .Some(span) => .Some(span.lo)
+                .None => .None
+            }
+        } else {
+            .None
+        }
+
+        if col_opt is .Some(col_0) {
+            total_in_file += 1
+            if matches.len() < per_file_cap {
+                let ctx_before: Vec<(u64, str)> = []
+                if context_lines > 0 && i > 0 {
+                    let start_ctx = if i > context_lines { i - context_lines } else { 0 }
+                    for b in start_ctx..i {
+                        ctx_before.push((b + 1, lines[b].clone()))
+                    }
+                }
+                let ctx_after: Vec<(u64, str)> = []
+                if context_lines > 0 && i + 1 < lines.len() {
+                    let end_ctx = if i + 1 + context_lines < lines.len() { i + 1 + context_lines } else { lines.len() }
+                    for a in (i + 1)..end_ctx {
+                        ctx_after.push((a + 1, lines[a].clone()))
+                    }
+                }
+                matches.push(ContentMatch {
+                    rel_path: entry.rel_path.clone(),
+                    full_path: entry.full_path.clone(),
+                    line_number: i + 1,
+                    column: col_0 + 1,
+                    line: line.clone(),
+                    context_before: ctx_before,
+                    context_after: ctx_after,
+                })
+            }
+        }
+    }
+
+    FileScanHit {
+        rel_path: entry.rel_path.clone(),
+        matches: matches,
+        total_in_file: total_in_file,
+        scanned: true,
+    }
+}
+
+/// Prepare candidate files and validate/compile the pattern (with over-escape fallback readiness).
+priv struct PreparedSearch {
+    pub effective_mode: SearchMode
+    pub effective_pattern: str
+    pub use_literal: bool
+    pub max_results: u64
+    pub files: Vec<FileEntry>
+    pub path_matches: Vec<str>
+}
+
+priv fn prepare_search(root: str, options: SearchOptions) -> PreparedSearch needs { std.sys.Fs } fails { rp_core.RpError } {
+    if options.pattern.is_empty() {
+        fail rp_core.RpError.invalid_params("search pattern cannot be empty")
+    }
+    let eff_mode = infer_search_mode(options.pattern, options.mode)
+    let max_res = if options.max_results == 0 { 50 } else { options.max_results }
+
+    let use_literal = !options.use_regex || is_plain_literal(options.pattern)
+    if (eff_mode == SearchMode.Content || eff_mode == SearchMode.Both) && !use_literal {
+        // Validate regex compiles up-front so invalid patterns fail cleanly
+        let _ = compile_search_regex(options.pattern, options.case_insensitive, options.whole_word)?
+    }
+
+    let walked = walk_files(root, options.ignore)?
+    let filtered: Vec<FileEntry> = []
+    let path_matches: Vec<str> = []
+
+    for i in 0..walked.len() {
+        let entry = walked[i]
+        if !matches_filter_glob(entry.rel_path, options.filter_glob) {
+            continue
+        }
+        if !matches_extensions_filter(entry.rel_path, options.extensions.view_of()) {
+            continue
+        }
+        if matches_exclude_filter(entry.rel_path, options.exclude.view_of()) {
+            continue
+        }
+        if !matches_filter_paths(entry.rel_path, entry.full_path, options.filter_paths.view_of()) {
+            continue
+        }
+        if eff_mode == SearchMode.Path || eff_mode == SearchMode.Both {
+            if matches_path_query(entry.rel_path, options.pattern, options.case_insensitive) {
+                path_matches.push(entry.rel_path.clone())
+            }
+        }
+        if eff_mode == SearchMode.Content || eff_mode == SearchMode.Both {
+            filtered.push(entry.clone())
+        }
+    }
+
+    PreparedSearch {
+        effective_mode: eff_mode,
+        effective_pattern: options.pattern.clone(),
+        use_literal: use_literal,
+        max_results: max_res,
+        files: filtered,
+        path_matches: path_matches,
+    }
+}
+
+priv fn collect_hits(
+    hits: [FileScanHit],
+    pattern: str,
+    effective_pattern: str,
+    effective_mode: SearchMode,
+    corrected_overescape: bool,
+    path_matches: Vec<str>,
+    max_results: u64,
+) -> SearchResult {
+    let content_matches: Vec<ContentMatch> = []
+    let total_matches: u64 = 0
+    let files_matched: u64 = 0
+    let files_scanned: u64 = 0
+    let truncated = false
+
+    for i in 0..hits.len() {
+        let h = hits[i]
+        if h.scanned {
+            files_scanned += 1
+        }
+        if h.total_in_file > 0 {
+            files_matched += 1
+            total_matches += h.total_in_file
+            for k in 0..h.matches.len() {
+                if content_matches.len() < max_results {
+                    content_matches.push(h.matches[k].clone())
+                } else {
+                    truncated = true
+                }
+            }
+            if h.total_in_file > h.matches.len() {
+                truncated = true
+            }
+        }
+    }
+
+    SearchResult {
+        pattern: pattern.clone(),
+        effective_pattern: effective_pattern.clone(),
+        effective_mode: effective_mode,
+        corrected_overescape: corrected_overescape,
+        path_matches: path_matches.clone(),
+        content_matches: content_matches,
+        total_matches: total_matches,
+        files_matched: files_matched,
+        files_scanned: files_scanned,
+        truncated: truncated,
+    }
+}
+
+priv fn path_only_search_result(pattern: str, prep: PreparedSearch) -> SearchResult {
+    SearchResult {
+        pattern: pattern.clone(),
+        effective_pattern: prep.effective_pattern.clone(),
+        effective_mode: prep.effective_mode,
+        corrected_overescape: false,
+        path_matches: prep.path_matches.clone(),
+        content_matches: [],
+        total_matches: 0,
+        files_matched: 0,
+        files_scanned: 0,
+        truncated: false,
+    }
+}
+
+priv fn overescape_fallback_pattern(options: SearchOptions) -> Option<str> {
+    if !options.use_regex {
+        return .None
+    }
+    if fix_overescaped_pattern(options.pattern) is .Some(fixed) {
+        let valid = try {
+            let _ = compile_search_regex(fixed, options.case_insensitive, options.whole_word)?
+            true
+        } catch {
+            rp_core.RpError { .. } => false
+        }
+        if valid {
+            return .Some(fixed)
+        }
+    }
+    .None
+}
+
+/// Sequential workspace search with fast literal scan, `regex.Matcher`, and automatic
+/// over-escaped pattern correction fallback when the initial regex matches 0 results.
+priv fn search_workspace(root: str, options: SearchOptions) -> SearchResult needs { std.sys.Fs } fails { rp_core.RpError } {
+    let prep = prepare_search(root, options)?
+    if prep.effective_mode == SearchMode.Path {
+        return path_only_search_result(options.pattern, prep)
+    }
+
+    let hits = scan_files_seq(
+        prep.files.view_of(),
+        prep.effective_pattern,
+        prep.use_literal,
+        options.case_insensitive,
+        options.whole_word,
+        options.context_lines,
+        prep.max_results,
+    )
+    let res = collect_hits(
+        hits.view_of(),
+        options.pattern,
+        prep.effective_pattern,
+        prep.effective_mode,
+        false,
+        prep.path_matches,
+        prep.max_results,
+    )
+
+    // Over-escaped auto-correction fallback: if regex search found 0 content matches and
+    // simplifying `\\b`/`\\d`/`\\(` etc. yields a valid regex, re-run with the fixed pattern.
+    if res.total_matches == 0 {
+        if overescape_fallback_pattern(options) is .Some(fixed) {
+            let retry_lit = is_plain_literal(fixed)
+            let retry_hits = scan_files_seq(
+                prep.files.view_of(),
+                fixed,
+                retry_lit,
+                options.case_insensitive,
+                options.whole_word,
+                options.context_lines,
+                prep.max_results,
+            )
+            let retry_res = collect_hits(
+                retry_hits.view_of(),
+                options.pattern,
+                fixed,
+                prep.effective_mode,
+                true,
+                prep.path_matches,
+                prep.max_results,
+            )
+            if retry_res.total_matches > 0 {
+                return retry_res
+            }
+        }
+    }
+
+    res
+}
+
+priv fn scan_files_seq(
+    files: [FileEntry],
+    pattern: str,
+    use_literal: bool,
+    case_insensitive: bool,
+    whole_word: bool,
+    context_lines: u64,
+    max_results: u64,
+) -> Vec<FileScanHit> needs { std.sys.Fs } {
+    let out: Vec<FileScanHit> = Vec.with_capacity(files.len())
+    for i in 0..files.len() {
+        out.push(scan_single_file(
+            files[i],
+            pattern,
+            use_literal,
+            case_insensitive,
+            whole_word,
+            context_lines,
+            max_results,
+        ))
+    }
+    out
+}
+
+/// Parallel workspace search using `std.tasks.par_map` across discovered files.
+/// Preserves deterministic file order (matching `walk_files`) and supports the same
+/// fast literal scan, `regex.Matcher`, and over-escaped auto-correction fallback as `search_workspace`.
+pub fn search_workspace_par(
+    root: str,
+    options: SearchOptions,
+) -> SearchResult needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+    let prep = prepare_search(root, options)?
+    if prep.effective_mode == SearchMode.Path {
+        return path_only_search_result(options.pattern, prep)
+    }
+
+    let pat = prep.effective_pattern
+    let use_lit = prep.use_literal
+    let icase = options.case_insensitive
+    let word = options.whole_word
+    let ctx = options.context_lines
+    let cap = prep.max_results
+
+    let hits = std.tasks.par_map(prep.files.view_of(), |entry: FileEntry| -> FileScanHit {
+        scan_single_file(entry, pat, use_lit, icase, word, ctx, cap)
+    })
+
+    let res = collect_hits(
+        hits.view_of(),
+        options.pattern,
+        prep.effective_pattern,
+        prep.effective_mode,
+        false,
+        prep.path_matches,
+        prep.max_results,
+    )
+
+    if res.total_matches == 0 {
+        if overescape_fallback_pattern(options) is .Some(fixed) {
+            let retry_lit = is_plain_literal(fixed)
+            let retry_hits = std.tasks.par_map(prep.files.view_of(), |entry: FileEntry| -> FileScanHit {
+                scan_single_file(entry, fixed, retry_lit, icase, word, ctx, cap)
+            })
+            let retry_res = collect_hits(
+                retry_hits.view_of(),
+                options.pattern,
+                fixed,
+                prep.effective_mode,
+                true,
+                prep.path_matches,
+                prep.max_results,
+            )
+            if retry_res.total_matches > 0 {
+                return retry_res
+            }
+        }
+    }
+
+    res
+}
+
+/// Format `SearchResult` for human/LLM consumption, enforcing the 48,000-char output cap.
+pub fn format_search_output(result: SearchResult, count_only: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+
+    if result.corrected_overescape {
+        out.push_str("Note: Auto-corrected over-escaped pattern `")
+        out.push_str(result.pattern)
+        out.push_str("` -> `")
+        out.push_str(result.effective_pattern)
+        out.push_str("`.\n")
+    }
+
+    if !result.path_matches.is_empty() {
+        out.push_str("Path matches (")
+        out.push_u64(result.path_matches.len())
+        out.push_str("):\n")
+        for i in 0..result.path_matches.len() {
+            out.push_str("  ")
+            out.push_str(result.path_matches[i])
+            out.push_byte('\n')
+        }
+    }
+
+    if result.effective_mode == SearchMode.Content || result.effective_mode == SearchMode.Both {
+        if count_only {
+            out.push_str("Content matches: ")
+            out.push_u64(result.total_matches)
+            out.push_str(" matches across ")
+            out.push_u64(result.files_matched)
+            out.push_str(" files (")
+            out.push_u64(result.files_scanned)
+            out.push_str(" scanned).\n")
+        } else if !result.content_matches.is_empty() {
+            out.push_str("Content matches (showing ")
+            out.push_u64(result.content_matches.len())
+            out.push_str(" of ")
+            out.push_u64(result.total_matches)
+            out.push_str(" across ")
+            out.push_u64(result.files_matched)
+            out.push_str(" files):\n")
+
+            let current_file = ""
+            for i in 0..result.content_matches.len() {
+                let m = result.content_matches[i]
+                if m.rel_path != current_file {
+                    current_file = m.rel_path.clone()
+                    out.push_str("\n")
+                    out.push_str(current_file)
+                    out.push_str(":\n")
+                }
+                for b in 0..m.context_before.len() {
+                    let (ln, txt) = m.context_before[b]
+                    out.push_str("  ")
+                    out.push_u64(ln)
+                    out.push_str(" - ")
+                    out.push_str(txt)
+                    out.push_byte('\n')
+                }
+                out.push_str("  ")
+                out.push_u64(m.line_number)
+                out.push_str(": ")
+                out.push_str(m.line)
+                out.push_byte('\n')
+                for a in 0..m.context_after.len() {
+                    let (ln, txt) = m.context_after[a]
+                    out.push_str("  ")
+                    out.push_u64(ln)
+                    out.push_str(" - ")
+                    out.push_str(txt)
+                    out.push_byte('\n')
+                }
+            }
+            if result.truncated {
+                out.push_str("\n[results truncated at max_results limit]\n")
+            }
+        } else if result.path_matches.is_empty() {
+            out.push_str("No matches found for `")
+            out.push_str(result.pattern)
+            out.push_str("` (")
+            out.push_u64(result.files_scanned)
+            out.push_str(" files scanned).\n")
+        }
+    } else if result.path_matches.is_empty() {
+        out.push_str("No path matches found for `")
+        out.push_str(result.pattern)
+        out.push_str("`.\n")
+    }
+
+    let rendered = out.into_str_lossy()
+    cap_search_output(rendered, MAX_SEARCH_OUTPUT_CHARS)
+}
+
+/// Enforce a hard UTF-8-safe character/byte cap on search output with a clear truncation trailer.
+pub fn cap_search_output(text: str, max_chars: u64) -> str {
+    if text.len() <= max_chars {
+        return text.clone()
+    }
+    let trailer = "\n\n... [output truncated at 48000 character cap] ...\n"
+    if max_chars <= trailer.len() {
+        let cut = text.floor_char_boundary(max_chars)
+        let v: view str = text[0..cut]
+        return v.to_owned()
+    }
+    let budget = max_chars - trailer.len()
+    let cut = text.floor_char_boundary(budget)
+    let out = std.bytes.Bytes.with_capacity(cut + trailer.len())
+    let raw: [u8] = text
+    out.push_bytes(raw[0..cut])
+    out.push_str(trailer)
+    out.into_str_lossy()
+}

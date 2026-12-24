@@ -1,0 +1,970 @@
+namespace rp_mcp
+
+/// Construct an isolated runtime context rooted at `state_dir` with explicit `cwd` (for tests).
+priv fn runtime_context_in_dir(state_dir: str, cwd: str) -> RuntimeContext {
+    let norm_state = std.path.normalize(state_dir)
+    let store_path = rp_context.workspace_store_path_in(norm_state)
+    let settings_path = std.path.join(std.path.join(norm_state, "settings"), "direct-settings.json")
+    let oracle_dir = std.path.join(norm_state, "oracle")
+    RuntimeContext {
+        state_dir: norm_state,
+        store_path: store_path,
+        settings_path: settings_path,
+        oracle_dir: oracle_dir,
+        cwd: std.path.normalize(cwd),
+        raw_json: false,
+    }
+}
+
+priv fn parse_json_t(raw: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(raw)?
+}
+
+priv fn write_mem_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)).ok() is .Some(dir) {
+        if !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
+    let raw: [u8] = content
+    std.sys.Fs.write_atomic(path, raw)?
+}
+
+priv fn extract_tool_result(resp_raw: str) -> (bool, str) fails { std.json.Bad } {
+    let doc = parse_json_t(resp_raw)?
+    let .Some(res) = doc.get_view("result") else {
+        return (true, "")
+    }
+    let is_err = match res.get_view("isError") {
+        .Some(ev) => ev.as_bool() ?? false
+        .None => false
+    }
+    let text = match res.get_view("content") {
+        .Some(cv) => match cv.at_view(0) {
+            .Some(item) => match item.get_view("text") {
+                .Some(tv) => tv.as_str() ?? ""
+                .None => ""
+            }
+            .None => ""
+        }
+        .None => ""
+    }
+    (is_err, text)
+}
+
+priv fn make_tool_call_line(id: u64, tool_name: str, args_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(args_json.len() + 96)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"tools/call\",\"params\":{\"name\":")
+    out.push_str(std.json.encode(tool_name))
+    out.push_str(",\"arguments\":")
+    out.push_str(args_json)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+priv fn call_mcp_tool(
+    ctx: RuntimeContext,
+    id: u64,
+    tool_name: str,
+    args_json: str,
+) -> (bool, str) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { std.json.Bad } {
+    let line = make_tool_call_line(id, tool_name, args_json)
+    let .Some(resp) = handle_jsonrpc_line(ctx, line) else {
+        return (true, "missing response")
+    }
+    extract_tool_result(resp)?
+}
+
+// ---------------------------------------------------------------------------
+// 1. JSON-RPC 2.0 protocol compliance & MCP handshake / guards / prompts / tools
+// ---------------------------------------------------------------------------
+
+test "mcp protocol: initialize, ping, notifications, id:null guard, Content-Length rejection, tools/list, prompts/list & get" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let ctx = runtime_context_in_dir("/state", "/repo")
+
+        // 1. initialize
+        let .Some(init_raw) = handle_jsonrpc_line(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
+        ) else { assert false; return }
+        let init_doc = parse_json_t(init_raw)?
+        assert init_doc.get_view("jsonrpc") is .Some(v) && v.as_str() == .Some("2.0")
+        assert init_doc.get_view("id") is .Some(v) && v.as_u64() == .Some(1)
+        let .Some(init_res) = init_doc.get_view("result") else { assert false; return }
+        assert init_res.get_view("protocolVersion") is .Some(v) && v.as_str() == .Some("2024-11-05")
+        let .Some(sinfo) = init_res.get_view("serverInfo") else { assert false; return }
+        assert sinfo.get_view("name") is .Some(v) && v.as_str() == .Some("repoprompt-blood")
+        assert sinfo.get_view("version") is .Some(v) && v.as_str() == .Some("0.1.0")
+        let .Some(caps) = init_res.get_view("capabilities") else { assert false; return }
+        assert caps.get_view("tools").is_some()
+        assert caps.get_view("prompts").is_some()
+
+        // 2. notifications/initialized & notifications/cancelled -> .None (no response)
+        assert handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").is_none()
+        assert handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}").is_none()
+        assert handle_jsonrpc_line(ctx, "   \t  ").is_none()
+
+        // 3. ping -> {}
+        let .Some(ping_raw) = handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"id\":\"ping-1\",\"method\":\"ping\"}") else {
+            assert false
+            return
+        }
+        let ping_doc = parse_json_t(ping_raw)?
+        assert ping_doc.get_view("id") is .Some(v) && v.as_str() == .Some("ping-1")
+        assert ping_doc.get_view("result") is .Some(v) && v.is_object() && v.len() == 0
+
+        // 4. explicit `"id": null` -> -32600 Invalid Request
+        let .Some(null_id_raw) = handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}") else {
+            assert false
+            return
+        }
+        let null_id_doc = parse_json_t(null_id_raw)?
+        let .Some(null_err) = null_id_doc.get_view("error") else { assert false; return }
+        assert null_err.get_view("code") is .Some(v) && v.as_i64() == .Some(-32600i64)
+
+        // 5. LSP Content-Length header rejection -> -32600 + unsupported_stdio_framing
+        let .Some(lsp_raw) = handle_jsonrpc_line(ctx, "Content-Length: 42") else {
+            assert false
+            return
+        }
+        let lsp_doc = parse_json_t(lsp_raw)?
+        let .Some(lsp_err) = lsp_doc.get_view("error") else { assert false; return }
+        assert lsp_err.get_view("code") is .Some(v) && v.as_i64() == .Some(-32600i64)
+        assert lsp_raw.contains("unsupported_stdio_framing")
+
+        // 6. Malformed JSON -> -32700 Parse error
+        let .Some(parse_raw) = handle_jsonrpc_line(ctx, "{not-valid-json") else {
+            assert false
+            return
+        }
+        let parse_doc = parse_json_t(parse_raw)?
+        let .Some(parse_err) = parse_doc.get_view("error") else { assert false; return }
+        assert parse_err.get_view("code") is .Some(v) && v.as_i64() == .Some(-32700i64)
+
+        // 7. Unknown method -> -32601 Method not found
+        let .Some(unk_raw) = handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"unknown/method\"}") else {
+            assert false
+            return
+        }
+        let unk_doc = parse_json_t(unk_raw)?
+        let .Some(unk_err) = unk_doc.get_view("error") else { assert false; return }
+        assert unk_err.get_view("code") is .Some(v) && v.as_i64() == .Some(-32601i64)
+
+        // 8. tools/list -> all 32 canonical tools
+        let .Some(tl_raw) = handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") else {
+            assert false
+            return
+        }
+        let tl_doc = parse_json_t(tl_raw)?
+        let .Some(tl_res) = tl_doc.get_view("result") else { assert false; return }
+        let .Some(tools_arr) = tl_res.get_view("tools") else { assert false; return }
+        assert tools_arr.is_array()
+        assert tools_arr.len() == 32
+
+        // 9. prompts/list -> all 9 workflows
+        let .Some(pl_raw) = handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/list\"}") else {
+            assert false
+            return
+        }
+        let pl_doc = parse_json_t(pl_raw)?
+        let .Some(pl_res) = pl_doc.get_view("result") else { assert false; return }
+        let .Some(prompts_arr) = pl_res.get_view("prompts") else { assert false; return }
+        assert prompts_arr.is_array()
+        assert prompts_arr.len() == 9
+        assert pl_raw.contains("rp-build")
+        assert pl_raw.contains("rp-investigate")
+        assert pl_raw.contains("rp-deep-plan")
+        assert pl_raw.contains("rp-reminder")
+        assert pl_raw.contains("rp-oracle-export")
+        assert pl_raw.contains("rp-review")
+        assert pl_raw.contains("rp-refactor")
+        assert pl_raw.contains("rp-orchestrate")
+        assert pl_raw.contains("rp-optimize")
+
+        // 10. prompts/get -> rp-build rendered with .Mcp variant & $ARGUMENTS substituted
+        let .Some(pg_raw) = handle_jsonrpc_line(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/get\",\"params\":{\"name\":\"rp-build\",\"arguments\":{\"arguments\":\"Add caching layer to auth service\"}}}",
+        ) else { assert false; return }
+        let pg_doc = parse_json_t(pg_raw)?
+        let .Some(pg_res) = pg_doc.get_view("result") else { assert false; return }
+        assert pg_res.get_view("messages") is .Some(mv) && mv.is_array() && mv.len() == 1
+        assert pg_raw.contains("Add caching layer to auth service")
+        assert !pg_raw.contains("$$ARGUMENTS")
+        assert pg_raw.contains("oracle_send")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. End-to-end tools/call across workspace, fs, codemap, selection, context, settings
+// ---------------------------------------------------------------------------
+
+test "mcp tools/call end-to-end: workspace lifecycle, tree, search, read, selection, codemap, context, prompt, edits, file_actions, settings" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let repo = "/repo"
+        write_mem_file(
+            "${repo}/src/auth.blood",
+            "namespace demo\n\npub struct Session {\n    pub token: str\n}\n\npub fn verify_token(s: Session) -> bool {\n    !s.token.is_empty()\n}\n",
+        )?
+        write_mem_file(
+            "${repo}/src/main.blood",
+            "namespace demo\n\npub fn run_app() -> bool {\n    let s = Session { token: \"abc\" }\n    verify_token(s)\n}\n",
+        )?
+        write_mem_file("${repo}/README.md", "# Demo Project\nLine two\nLine three\n")?
+
+        let ctx = runtime_context_in_dir("/state", repo)
+
+        // 1. manage_workspaces create + switch_to_created
+        let (e1, t1) = call_mcp_tool(
+            ctx,
+            10,
+            "manage_workspaces",
+            "{\"action\":\"create\",\"name\":\"DemoWS\",\"folder_path\":\"/repo\",\"switch_to_created\":true}",
+        )?
+        assert !e1
+        assert t1.contains("DemoWS")
+
+        // 2. bind_context status & list
+        let (e2, t2) = call_mcp_tool(ctx, 11, "bind_context", "{\"op\":\"status\"}")?
+        assert !e2
+        assert t2.contains("DemoWS")
+
+        let (e2b, t2b) = call_mcp_tool(ctx, 12, "bind_context", "{\"op\":\"list\"}")?
+        assert !e2b
+        assert t2b.contains("/repo")
+
+        // 3. get_file_tree
+        let (e3, t3) = call_mcp_tool(ctx, 13, "get_file_tree", "{\"mode\":\"full\"}")?
+        assert !e3
+        assert t3.contains("auth.blood")
+        assert t3.contains("main.blood")
+
+        // 4. file_search (content + filter.extensions)
+        let (e4, t4) = call_mcp_tool(
+            ctx,
+            14,
+            "file_search",
+            "{\"pattern\":\"verify_token\",\"mode\":\"content\",\"filter\":{\"extensions\":[\".blood\"]}}",
+        )?
+        assert !e4
+        assert t4.contains("src/auth.blood")
+        assert t4.contains("src/main.blood")
+
+        // 5. read_file (with offset alias & limit, plus raw_json mode)
+        let (e5, t5) = call_mcp_tool(
+            ctx,
+            15,
+            "read_file",
+            "{\"path\":\"src/auth.blood\",\"offset\":3,\"limit\":3}",
+        )?
+        assert !e5
+        assert t5.contains("pub struct Session")
+        assert !t5.contains("verify_token")
+
+        let raw_ctx = RuntimeContext {
+            state_dir: ctx.state_dir.clone(),
+            store_path: ctx.store_path.clone(),
+            settings_path: ctx.settings_path.clone(),
+            oracle_dir: ctx.oracle_dir.clone(),
+            cwd: ctx.cwd.clone(),
+            raw_json: true,
+        }
+        let rf_outcome = dispatch_tool_call(
+            raw_ctx,
+            "cat",
+            parse_json_t("{\"path\":\"README.md\",\"start_line\":-2}")?,
+        )
+        assert !rf_outcome.is_error
+        let rf_json = parse_json_t(rf_outcome.text)?
+        assert rf_json.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert rf_json.get_view("start_line") is .Some(v) && v.as_u64() == .Some(2)
+
+        // 6. manage_selection add -> persists to workspace store -> get sees it
+        let (e6a, t6a) = call_mcp_tool(
+            ctx,
+            16,
+            "manage_selection",
+            "{\"op\":\"add\",\"paths\":[\"src/auth.blood\"]}",
+        )?
+        assert !e6a
+        assert t6a.contains("auth.blood")
+
+        let (e6b, t6b) = call_mcp_tool(
+            ctx,
+            17,
+            "manage_selection",
+            "{\"op\":\"get\",\"view\":\"files\"}",
+        )?
+        assert !e6b
+        assert t6b.contains("src/auth.blood")
+
+        // 7. get_code_structure (uses persisted selection when paths omitted)
+        let (e7, t7) = call_mcp_tool(ctx, 18, "get_code_structure", "{}")?
+        assert !e7
+        assert t7.contains("verify_token")
+
+        // 8. prompt set & get
+        let (e8a, _) = call_mcp_tool(
+            ctx,
+            19,
+            "prompt",
+            "{\"op\":\"set\",\"text\":\"Review auth token handling\"}",
+        )?
+        assert !e8a
+        let (e8b, t8b) = call_mcp_tool(ctx, 20, "prompt", "{\"op\":\"get\"}")?
+        assert !e8b
+        assert t8b.contains("Review auth token handling")
+
+        // 9. workspace_context snapshot
+        let (e9, t9) = call_mcp_tool(
+            ctx,
+            21,
+            "workspace_context",
+            "{\"include\":[\"prompt\",\"selection\",\"tokens\"]}",
+        )?
+        assert !e9
+        assert t9.contains("Review auth token handling")
+        assert t9.contains("\"selected_count\":1")
+
+        // 10. apply_edits (single search/replace + verbose diff, and rewrite with on_missing=create)
+        let (e10a, t10a) = call_mcp_tool(
+            ctx,
+            22,
+            "apply_edits",
+            "{\"path\":\"README.md\",\"search\":\"Line two\",\"replace\":\"Line TWO\",\"verbose\":true,\"operation_id\":\"op-edit-1\"}",
+        )?
+        assert !e10a
+        assert t10a.contains("\"applied_edits\":1")
+        assert t10a.contains("\"operation_id\":\"op-edit-1\"")
+        assert t10a.contains("-Line two")
+        assert t10a.contains("+Line TWO")
+
+        let (e10b, t10b) = call_mcp_tool(
+            ctx,
+            23,
+            "apply_edits",
+            "{\"path\":\"docs/new_note.md\",\"rewrite\":\"Hello newly created\\n\",\"on_missing\":\"create\"}",
+        )?
+        assert !e10b
+        assert t10b.contains("\"created\":true")
+
+        // 11. file_actions (create -> move -> delete)
+        let (e11a, t11a) = call_mcp_tool(
+            ctx,
+            24,
+            "file_actions",
+            "{\"action\":\"create\",\"path\":\"/repo/tmp_a.txt\",\"content\":\"hello\",\"operation_id\":\"fa-1\"}",
+        )?
+        assert !e11a
+        assert t11a.contains("\"operation_id\":\"fa-1\"")
+
+        let (e11b, t11b) = call_mcp_tool(
+            ctx,
+            25,
+            "file_actions",
+            "{\"action\":\"move\",\"path\":\"/repo/tmp_a.txt\",\"new_path\":\"/repo/tmp_b.txt\"}",
+        )?
+        assert !e11b
+        assert t11b.contains("tmp_b.txt")
+
+        let (e11c, _) = call_mcp_tool(
+            ctx,
+            26,
+            "file_actions",
+            "{\"action\":\"delete\",\"path\":\"/repo/tmp_b.txt\"}",
+        )?
+        assert !e11c
+        assert !(std.sys.Fs.exists("/repo/tmp_b.txt")?)
+
+        // 12. app_settings (list, set, get, options)
+        let (e12a, t12a) = call_mcp_tool(
+            ctx,
+            27,
+            "app_settings",
+            "{\"op\":\"set\",\"key\":\"ui.show_tooltips\",\"value\":false}",
+        )?
+        assert !e12a
+        assert t12a.contains("\"ok\":true")
+
+        let (e12b, t12b) = call_mcp_tool(
+            ctx,
+            28,
+            "app_settings",
+            "{\"op\":\"get\",\"key\":\"ui.show_tooltips\"}",
+        )?
+        assert !e12b
+        assert t12b.contains("false")
+
+        // Invalid app_settings op marks isError=true
+        let (e12c, _) = call_mcp_tool(ctx, 29, "app_settings", "{\"op\":\"bogus\"}")?
+        assert e12c
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Oracle & Agent tools via tools/call (with http.Client.Stub)
+// ---------------------------------------------------------------------------
+
+test "mcp tools/call: oracle_utils, context_builder, ask_oracle, oracle_chat_log, agent_manage, set_status, share_thoughts, history" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-mcp-test-key")
+        let repo = "/repo"
+        write_mem_file(
+            "${repo}/src/engine.blood",
+            "namespace demo\n\npub fn compute_score(x: u64) -> u64 {\n    x * 2\n}\n",
+        )?
+        let ctx = runtime_context_in_dir("/state", repo)
+
+        // Create workspace & select file
+        let (ew, _) = call_mcp_tool(
+            ctx,
+            100,
+            "manage_workspaces",
+            "{\"action\":\"create\",\"name\":\"OracleWS\",\"folder_path\":\"/repo\",\"switch_to_created\":true}",
+        )?
+        assert !ew
+
+        // Configure primary model via app_settings
+        let (es, _) = call_mcp_tool(
+            ctx,
+            101,
+            "app_settings",
+            "{\"op\":\"set\",\"key\":\"models.planning_model\",\"value\":\"openai/gpt-5.2\"}",
+        )?
+        assert !es
+
+        // Stub OpenAI Responses API endpoint
+        http.ClientStubCtrl.on_post(
+            "/v1/responses",
+            200u16,
+            "{\"model\":\"gpt-5.2\",\"status\":\"completed\",\"output_text\":\"stubbed-oracle-plan-response\"}",
+        )
+
+        // 1. oracle_utils op=models
+        let (eo1, to1) = call_mcp_tool(ctx, 102, "oracle_utils", "{\"op\":\"models\"}")?
+        assert !eo1
+        assert to1.contains("openai/gpt-5.2")
+
+        // 2. context_builder (response_type=clarify)
+        let (ecb, tcb) = call_mcp_tool(
+            ctx,
+            103,
+            "context_builder",
+            "{\"instructions\":\"Inspect compute_score in engine\",\"response_type\":\"clarify\"}",
+        )?
+        assert !ecb
+        assert tcb.contains("engine.blood")
+
+        // 3. ask_oracle via stubbed HTTP client
+        let (eao, tao) = call_mcp_tool(
+            ctx,
+            104,
+            "ask_oracle",
+            "{\"mode\":\"plan\",\"message\":\"Review compute_score\"}",
+        )?
+        assert !eao
+        assert tao.contains("stubbed-oracle-plan-response")
+
+        // 4. oracle_chat_log reads back the recorded turn
+        let (ecl, tcl) = call_mcp_tool(ctx, 105, "oracle_chat_log", "{\"op\":\"read\"}")?
+        assert !ecl
+        assert tcl.contains("stubbed-oracle-plan-response")
+
+        // 5. agent_manage: create_session, list_sessions, list_workflows
+        let (eam1, tam1) = call_mcp_tool(
+            ctx,
+            106,
+            "agent_manage",
+            "{\"op\":\"create_session\",\"name\":\"MCP Worker\"}",
+        )?
+        assert !eam1
+        let am1_doc = parse_json_t(tam1)?
+        let sid = match am1_doc.get_view("session_id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        assert !sid.is_empty()
+
+        let (eam2, tam2) = call_mcp_tool(ctx, 107, "agent_manage", "{\"op\":\"list_workflows\"}")?
+        assert !eam2
+        assert tam2.contains("rp-build")
+
+        // 6. set_status
+        let (ess, tss) = call_mcp_tool(
+            ctx,
+            108,
+            "set_status",
+            "{\"caller_session_id\":\"${sid}\",\"session_name\":\"Renamed MCP Worker\"}",
+        )?
+        assert !ess
+        assert tss.contains("Renamed MCP Worker")
+
+        // 7. share_thoughts
+        let (est, tst) = call_mcp_tool(
+            ctx,
+            109,
+            "share_thoughts",
+            "{\"caller_session_id\":\"${sid}\",\"title\":\"Plan\",\"thoughts\":\"Verifying MCP wiring\"}",
+        )?
+        assert !est
+        assert tst.contains("\"ok\":true")
+
+        // 8. history op=list_sessions & op=search
+        let (eh1, th1) = call_mcp_tool(ctx, 110, "history", "{\"op\":\"list_sessions\"}")?
+        assert !eh1
+        assert th1.contains("Renamed MCP Worker")
+
+        let (eh2, th2) = call_mcp_tool(
+            ctx,
+            111,
+            "history",
+            "{\"op\":\"search\",\"query\":\"Verifying MCP wiring\"}",
+        )?
+        assert !eh2
+        assert th2.contains(sid)
+
+        // 9. ask_user, self_compact, self_configure_wake, wait_for_next_user_instruction, session_admin, agent_session_link, become_overseer, oracle_send
+        let (eau, tau) = call_mcp_tool(
+            ctx,
+            112,
+            "ask_user",
+            "{\"caller_session_id\":\"${sid}\",\"questions\":[{\"id\":\"q1\",\"question\":\"Proceed with rollout?\"}]}",
+        )?
+        assert !eau
+        assert tau.contains("\"ok\":true")
+
+        let (esc, tsc) = call_mcp_tool(
+            ctx,
+            113,
+            "self_compact",
+            "{\"caller_session_id\":\"${sid}\",\"op\":\"context\"}",
+        )?
+        assert !esc
+        assert tsc.contains("\"ok\":true")
+
+        let (esw, tsw) = call_mcp_tool(
+            ctx,
+            114,
+            "self_configure_wake",
+            "{\"caller_session_id\":\"${sid}\",\"auto_wake_on_updates\":true,\"routine_interval_seconds\":300}",
+        )?
+        assert !esw
+        assert tsw.contains("\"routine_interval_seconds\":300")
+
+        let (ewu, twu) = call_mcp_tool(
+            ctx,
+            115,
+            "wait_for_next_user_instruction",
+            "{\"caller_session_id\":\"${sid}\",\"prompt\":\"Ready for next step\",\"timeout_seconds\":0}",
+        )?
+        assert !ewu
+        assert twu.contains("waiting_for_input")
+
+        let (esa, tsa) = call_mcp_tool(ctx, 116, "session_admin", "{\"op\":\"inventory\"}")?
+        assert !esa
+        assert tsa.contains(sid)
+
+        let (esl, tsl) = call_mcp_tool(
+            ctx,
+            117,
+            "agent_session_link",
+            "{\"caller_session_id\":\"${sid}\",\"op\":\"list\"}",
+        )?
+        assert !esl
+        assert tsl.contains("\"ok\":true")
+
+        let (ebo, tbo) = call_mcp_tool(
+            ctx,
+            118,
+            "become_overseer",
+            "{\"caller_session_id\":\"${sid}\"}",
+        )?
+        assert !ebo
+        assert tbo.contains("\"ok\":true")
+
+        let (eos, tos) = call_mcp_tool(
+            ctx,
+            119,
+            "oracle_send",
+            "{\"message\":\"Follow-up question\"}",
+        )?
+        assert !eos
+        assert tos.contains("stubbed-oracle-plan-response")
+
+        // 10. Unknown tool call returns isError=true with structured error JSON
+        let (eunk, tunk) = call_mcp_tool(ctx, 120, "totally_nonexistent_tool", "{}")?
+        assert eunk
+        assert tunk.contains("not_found")
+    }
+}
+
+test "mcp stdio server exits cleanly on BrokenPipe and supports _git_data read_file" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let ctx = runtime_context_in_dir("/state", "/repo")
+        write_mem_file("/repo/a.txt", "alpha\n")?
+        write_mem_file("/state/_git_data/diff_snap/MAP.txt", "diff map header\nfile1.blood\n")?
+
+        let (e_gd, t_gd) = call_mcp_tool(ctx, 200, "read_file", "{\"path\":\"_git_data/diff_snap/MAP.txt\"}")?
+        assert !e_gd
+        assert t_gd.contains("diff map header")
+
+        // BrokenPipe on stdout exits cleanly without propagating IoError
+        provide { std.sys.Stdio.BrokenPipe } {
+            run_stdio_server(ctx)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Real git tool + stdio loop (Stdio.Capture) test
+// ---------------------------------------------------------------------------
+
+test "mcp tools/call git on real temp git repo and run_stdio_server newline loop" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        provide { std.sys.Stdio.Capture } {
+            let tmp = std.test.TempDir.with_prefix("rp-mcp-git")?
+            let base = tmp.path()
+            defer std.test.TempDir.close_quiet(move tmp)
+
+            let repo_dir = std.path.join(base, "repo")
+            let state_dir = std.path.join(base, "state")
+            std.sys.Fs.make_dir_all(repo_dir)?
+
+            // Initialize real git repo
+            let _ = rp_vcs.run_git_checked(repo_dir, ["init", "-b", "main"], 10)?
+            let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.name", "MCP Tester"], 5)?
+            let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.email", "mcp@example.com"], 5)?
+            let _ = rp_vcs.run_git_checked(repo_dir, ["config", "commit.gpgsign", "false"], 5)?
+            rp_vcs.write_text_atomic(std.path.join(repo_dir, "hello.txt"), "hello git\n")?
+            let _ = rp_vcs.run_git_checked(repo_dir, ["add", "."], 10)?
+            let _ = rp_vcs.run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "init"], 10)?
+
+            let canon_repo = std.sys.Fs.resolve(repo_dir)?
+            let ctx = runtime_context_in_dir(state_dir, canon_repo)
+
+            // Feed a multi-frame newline-delimited MCP session into Stdio.Capture:
+            // initialize -> notifications/initialized -> ping -> manage_workspaces create -> git status -> git log
+            let frames = std.bytes.Bytes.new()
+            frames.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n")
+            frames.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            frames.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+            frames.push_str(make_tool_call_line(
+                3,
+                "manage_workspaces",
+                "{\"action\":\"create\",\"name\":\"GitWS\",\"folder_path\":${std.json.encode(canon_repo)},\"switch_to_created\":true}",
+            ))
+            frames.push_byte('\n')
+            frames.push_str(make_tool_call_line(4, "git", "{\"op\":\"status\"}"))
+            frames.push_byte('\n')
+            frames.push_str(make_tool_call_line(5, "git", "{\"op\":\"log\",\"count\":1}"))
+            frames.push_byte('\n')
+
+            std.sys.Stdio.Capture.feed_text(frames.into_str_lossy())
+            run_stdio_server(ctx)?
+
+            let stdout = std.sys.Stdio.Capture.stdout_text()?
+            let lines = stdout.lines()
+            // 5 responses (notifications/initialized produces no line)
+            assert lines.len() == 5
+
+            let d0 = parse_json_t(lines[0])?
+            assert d0.get_view("id") is .Some(v) && v.as_u64() == .Some(1)
+            assert lines[0].contains("2024-11-05")
+
+            let d1 = parse_json_t(lines[1])?
+            assert d1.get_view("id") is .Some(v) && v.as_u64() == .Some(2)
+
+            let (eg_ws, _) = extract_tool_result(lines[2])?
+            assert !eg_ws
+
+            let (eg_st, tg_st) = extract_tool_result(lines[3])?
+            assert !eg_st
+            assert tg_st.contains("main")
+
+            let (eg_log, tg_log) = extract_tool_result(lines[4])?
+            assert !eg_log
+            assert tg_log.contains("init")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Dual-era MCP 2026-07-28 + legacy conformance & strict JSON-RPC validation
+// ---------------------------------------------------------------------------
+
+test "mcp dual-era conformance: legacy initialize versions, 2026-07-28 server/discover & _meta, strict id/batch/EOF/UTF-8" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let ctx = runtime_context_in_dir("/state", "/repo")
+
+        // 1. Legacy initialize supports 2025-11-25, 2025-06-18, and 2024-11-05
+        let legacy_vers: [str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"]
+        for i in 0..legacy_vers.len() {
+            let v_req = legacy_vers[i].clone()
+            let .Some(resp) = handle_jsonrpc_line(
+                ctx,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"${v_req}\"}}",
+            ) else { assert false; return }
+            let doc = parse_json_t(resp)?
+            let .Some(res) = doc.get_view("result") else { assert false; return }
+            assert res.get_view("protocolVersion") is .Some(pv) && pv.as_str() == .Some(v_req)
+            // Legacy initialize does not carry modern resultType unless modern _meta was supplied
+            assert res.get_view("resultType").is_none()
+        }
+
+        // 2. Modern 2026-07-28 `server/discover`
+        let .Some(disc_raw) = handle_jsonrpc_line(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":\"disc-1\",\"method\":\"server/discover\",\"params\":{}}",
+        ) else { assert false; return }
+        let disc_doc = parse_json_t(disc_raw)?
+        let .Some(disc_res) = disc_doc.get_view("result") else { assert false; return }
+        assert disc_res.get_view("resultType") is .Some(rt) && rt.as_str() == .Some("complete")
+        assert disc_raw.contains("2026-07-28")
+        assert disc_raw.contains("2025-11-25")
+        let .Some(disc_meta) = disc_res.get_view("_meta") else { assert false; return }
+        let .Some(si) = disc_meta.get_view("io.modelcontextprotocol/serverInfo") else { assert false; return }
+        assert si.get_view("name") is .Some(nv) && nv.as_str() == .Some("repoprompt-blood")
+
+        // 3. Modern 2026-07-28 per-request `_meta` -> returns resultType:"complete" + _meta.serverInfo
+        let .Some(mod_ping) = handle_jsonrpc_line(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
+        ) else { assert false; return }
+        let mod_doc = parse_json_t(mod_ping)?
+        let .Some(mod_res) = mod_doc.get_view("result") else { assert false; return }
+        assert mod_res.get_view("resultType") is .Some(rt) && rt.as_str() == .Some("complete")
+        assert mod_res.get_view("_meta") is .Some(mv) && mv.get_view("io.modelcontextprotocol/serverInfo").is_some()
+
+        // 4. Partial modern `_meta` (missing clientCapabilities or protocolVersion) -> -32602
+        let .Some(part1) = handle_jsonrpc_line(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}",
+        ) else { assert false; return }
+        assert parse_json_t(part1)?.get_view("error") is .Some(ev) && ev.get_view("code") is .Some(cv) && cv.as_i64() == .Some(-32602i64)
+
+        let .Some(part2) = handle_jsonrpc_line(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
+        ) else { assert false; return }
+        assert parse_json_t(part2)?.get_view("error") is .Some(ev) && ev.get_view("code") is .Some(cv) && cv.as_i64() == .Some(-32602i64)
+
+        // Invalid clientCapabilities type (non-object) -> -32602
+        let .Some(bad_caps) = handle_jsonrpc_line(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":[]}}}",
+        ) else { assert false; return }
+        assert parse_json_t(bad_caps)?.get_view("error") is .Some(ev) && ev.get_view("code") is .Some(cv) && cv.as_i64() == .Some(-32602i64)
+
+        // 5. Unsupported modern protocolVersion -> -32022
+        let .Some(unsup) = handle_jsonrpc_line(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
+        ) else { assert false; return }
+        assert parse_json_t(unsup)?.get_view("error") is .Some(ev) && ev.get_view("code") is .Some(cv) && cv.as_i64() == .Some(-32022i64)
+
+        // 6. Strict `id` validation: bool, float, exponent -> -32600; negative/positive int & string allowed
+        let bad_ids: [str; 4] = [
+            "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":false,\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1e3,\"method\":\"ping\"}",
+        ]
+        for i in 0..bad_ids.len() {
+            let .Some(r) = handle_jsonrpc_line(ctx, bad_ids[i]) else { assert false; return }
+            let d = parse_json_t(r)?
+            assert d.get_view("error") is .Some(ev) && ev.get_view("code") is .Some(cv) && cv.as_i64() == .Some(-32600i64)
+        }
+        // Negative integer id is valid
+        let .Some(neg_r) = handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"id\":-5,\"method\":\"ping\"}") else {
+            assert false
+            return
+        }
+        assert parse_json_t(neg_r)?.get_view("id") is .Some(iv) && iv.as_i64() == .Some(-5i64)
+
+        // 7. Batch arrays rejected with -32600
+        let .Some(batch_r) = handle_jsonrpc_line(
+            ctx,
+            "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]",
+        ) else { assert false; return }
+        assert parse_json_t(batch_r)?.get_view("error") is .Some(ev) && ev.get_view("code") is .Some(cv) && cv.as_i64() == .Some(-32600i64)
+
+        // 8. Missing/wrong `"jsonrpc"` -> -32600
+        let .Some(bad_ver) = handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}") else {
+            assert false
+            return
+        }
+        assert parse_json_t(bad_ver)?.get_view("error") is .Some(ev) && ev.get_view("code") is .Some(cv) && cv.as_i64() == .Some(-32600i64)
+
+        // 9. Trailing line without final '\n' on EOF and invalid UTF-8 frame in run_stdio_server
+        provide { std.sys.Stdio.Capture } {
+            let payload = std.bytes.Bytes.new()
+            // Invalid UTF-8 line followed by newline -> -32700 Parse error
+            payload.push_byte(0xffu8)
+            payload.push_byte(0xfeu8)
+            payload.push_byte('\n')
+            // Valid request WITHOUT trailing newline at EOF
+            payload.push_str("{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}")
+            std.sys.Stdio.Capture.feed(payload.view_of())
+            run_stdio_server(ctx)?
+
+            let out_lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert out_lines.len() == 2
+            let e0 = parse_json_t(out_lines[0])?
+            assert e0.get_view("error") is .Some(ev) && ev.get_view("code") is .Some(cv) && cv.as_i64() == .Some(-32700i64)
+            let ok1 = parse_json_t(out_lines[1])?
+            assert ok1.get_view("id") is .Some(iv) && iv.as_u64() == .Some(42)
+            assert ok1.get_view("result").is_some()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Dispatch regressions: corrupt store propagation, file_search pre-filter & truncation, is_error on failed oracle
+// ---------------------------------------------------------------------------
+
+test "mcp dispatch regressions: corrupt workspace store fails instead of falling back, file_search truncation & scope, is_error on failed oracle" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-stub")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-stub")
+
+        let repo = "/repo"
+        write_mem_file("${repo}/src/alpha.blood", "needle_token line1\nneedle_token line2\nneedle_token line3\n")?
+        write_mem_file("${repo}/src/beta.txt", "needle_token txt1\nneedle_token txt2\nneedle_token txt3\n")?
+        write_mem_file("${repo}/other/gamma.blood", "needle_token other1\nneedle_token other2\n")?
+
+        let ctx = runtime_context_in_dir("/state", repo)
+
+        // 1. Corrupt workspace store must return is_error=true (never silently retarget mutating tools to cwd)
+        write_mem_file(ctx.store_path, "{not valid workspace store json")?
+        let (ec_edit, tc_edit) = call_mcp_tool(
+            ctx,
+            300,
+            "file_actions",
+            "{\"action\":\"create\",\"path\":\"/repo/should_not_be_created.txt\",\"content\":\"x\"}",
+        )?
+        assert ec_edit
+        assert !(std.sys.Fs.exists("/repo/should_not_be_created.txt")?)
+        assert tc_edit.contains("error")
+
+        // Remove corrupt store and create a clean workspace
+        std.sys.Fs.remove(ctx.store_path)?
+        let (ec_ws, _) = call_mcp_tool(
+            ctx,
+            301,
+            "manage_workspaces",
+            "{\"action\":\"create\",\"name\":\"SearchWS\",\"folder_path\":\"/repo\",\"switch_to_created\":true}",
+        )?
+        assert !ec_ws
+
+        // 2. file_search with single extension + single subdir scope + max_results=2 propagates truncation truthfully
+        let (es1, ts1) = call_mcp_tool(
+            ctx,
+            302,
+            "file_search",
+            "{\"pattern\":\"needle_token\",\"mode\":\"content\",\"max_results\":2,\"filter\":{\"paths\":[\"src\"],\"extensions\":[\".blood\"]}}",
+        )?
+        assert !es1
+        assert ts1.contains("src/alpha.blood")
+        assert !ts1.contains("beta.txt")
+        assert !ts1.contains("gamma.blood")
+        assert ts1.contains("truncated")
+
+        // 3. file_search with exclude post-filter still propagates truncation when capped
+        let (es2, ts2) = call_mcp_tool(
+            ctx,
+            303,
+            "file_search",
+            "{\"pattern\":\"needle_token\",\"mode\":\"content\",\"max_results\":1,\"filter\":{\"exclude\":[\"*.txt\"]}}",
+        )?
+        assert !es2
+        assert !ts2.contains("beta.txt")
+        assert ts2.contains("truncated")
+
+        // 4. Multi-oracle primary failure (`ok: false`, `status: "failed"`) must set MCP `isError = true`
+        let (es_m, _) = call_mcp_tool(
+            ctx,
+            304,
+            "app_settings",
+            "{\"op\":\"set\",\"key\":\"models.planning_model\",\"value\":\"openai/gpt-5.2\"}",
+        )?
+        assert !es_m
+        let (es_a, _) = call_mcp_tool(
+            ctx,
+            305,
+            "app_settings",
+            "{\"op\":\"set\",\"key\":\"models.additional_oracle_models\",\"value\":[\"anthropic/claude-opus-4-6\"]}",
+        )?
+        assert !es_a
+
+        http.ClientStubCtrl.on_post("/v1/responses", 503u16, "{\"error\":{\"message\":\"primary down\"}}")
+        http.ClientStubCtrl.on_post(
+            "/v1/messages",
+            200u16,
+            "{\"model\":\"claude-opus-4-6\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"secondary ok\"}]}",
+        )
+
+        let (e_fail, t_fail) = call_mcp_tool(
+            ctx,
+            306,
+            "ask_oracle",
+            "{\"mode\":\"chat\",\"message\":\"Trigger primary failure\"}",
+        )?
+        assert e_fail
+        assert t_fail.contains("\"status\":\"failed\"")
+    }
+}

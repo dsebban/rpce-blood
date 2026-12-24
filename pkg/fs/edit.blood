@@ -1,0 +1,898 @@
+namespace rp_fs
+
+/// One search-and-replace operation inside `ApplyEditsRequest`.
+@derive(std.Eq, std.Show)
+pub struct EditSpec {
+    pub search: str
+    pub replace: str
+    pub all: bool = false
+}
+
+/// Request to apply edits (or full rewrite) to a file on disk.
+@derive(std.Eq, std.Show)
+pub struct ApplyEditsRequest {
+    pub path: str
+    pub edits: Vec<EditSpec> = []
+    /// Optional whole-file replacement content (mutually exclusive with `edits`).
+    pub rewrite: Option<str> = .None
+    /// When `true`, include a unified diff preview in `ApplyEditsResult.diff`.
+    pub verbose: bool = false
+}
+
+/// Result of `apply_edits`.
+@derive(std.Eq, std.Show)
+pub struct ApplyEditsResult {
+    pub path: str
+    pub applied_edits: u64
+    pub no_change: bool
+    pub bytes_before: u64
+    pub bytes_after: u64
+    pub diff: Option<str>
+    pub warnings: Vec<str>
+}
+
+/// Echo guard detecting corrupted LLM tool-call payloads echoed into edit arguments:
+/// rejects text containing `"to=functions"`, `"RepoPrompt__apply_edits"`, or >= 10 occurrences of `"apply_edits"`.
+pub fn check_echo_guard(text: str) -> Option<str> {
+    if text.contains("to=functions") {
+        return .Some("rejected edit payload by echo guard: contains `to=functions` tool-call artifact")
+    }
+    if text.contains("RepoPrompt__apply_edits") {
+        return .Some("rejected edit payload by echo guard: contains `RepoPrompt__apply_edits` artifact")
+    }
+    if std.text.count(text, "apply_edits") >= 10 {
+        return .Some("rejected edit payload by echo guard: contains >= 10 occurrences of `apply_edits`")
+    }
+    .None
+}
+
+/// Unescape literal `\n`, `\r`, `\t`, and `\\` sequences when an LLM double-escapes them.
+/// Handles `\\` pairs first so `\\n` becomes literal `\n` (not `\` + newline).
+/// Returns `.Some(unescaped)` only if at least one escape sequence was expanded.
+pub fn unescape_common_whitespace(text: str) -> Option<str> {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let changed = false
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 1 < b.len() {
+            let next = b[i + 1]
+            if next == '\\' {
+                out.push_byte('\\')
+                changed = true
+                i += 2
+                continue
+            }
+            if next == 'n' {
+                out.push_byte('\n')
+                changed = true
+                i += 2
+                continue
+            }
+            if next == 't' {
+                out.push_byte('\t')
+                changed = true
+                i += 2
+                continue
+            }
+            if next == 'r' {
+                out.push_byte('\r')
+                changed = true
+                i += 2
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    if !changed { return .None }
+    .Some(out.into_str_lossy())
+}
+
+/// Compute 1-based line number corresponding to byte offset `offset` in `text`.
+priv fn line_number_at_offset(text: str, offset: u64) -> u64 {
+    let bound = if offset > text.len() { text.len() } else { offset }
+    let raw: [u8] = text
+    1 + rp_core.count_newlines_simd(raw[0..bound])
+}
+
+/// Find all non-overlapping byte offsets where `needle` occurs in `haystack`.
+priv fn find_all_literal_offsets(haystack: str, needle: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return out
+    }
+    let pos: u64 = 0
+    while pos + needle.len() <= haystack.len() {
+        let hit = try {
+            haystack.find_from(needle, pos)?
+        } catch {
+            NotFound { .. } => break
+        }
+        out.push(hit)
+        pos = hit + needle.len()
+    }
+    out
+}
+
+/// Format a list of 1-based line numbers as `"3, 12, 27"` for ambiguity diagnostics.
+priv fn format_line_numbers(text: str, offsets: [u64]) -> str {
+    let out = std.bytes.Bytes.with_capacity(offsets.len() * 4)
+    let limit = if offsets.len() < 10 { offsets.len() } else { 10 }
+    for i in 0..limit {
+        if i > 0 { out.push_str(", ") }
+        out.push_u64(line_number_at_offset(text, offsets[i]))
+    }
+    if offsets.len() > limit {
+        out.push_str(", ...")
+    }
+    out.into_str_lossy()
+}
+
+/// Replace all literal spans at `offsets` (each of length `needle_len`) with `replacement`.
+priv fn replace_at_offsets(text: str, offsets: [u64], needle_len: u64, replacement: str) -> str {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(text.len() + replacement.len())
+    let cursor: u64 = 0
+    for i in 0..offsets.len() {
+        let at = offsets[i]
+        if at > cursor {
+            out.push_bytes(raw[cursor..at])
+        }
+        out.push_str(replacement)
+        cursor = at + needle_len
+    }
+    if cursor < raw.len() {
+        out.push_bytes(raw[cursor..raw.len()])
+    }
+    out.into_str_lossy()
+}
+
+/// Information about each line's byte span in `text` (preserving exact line endings).
+@derive(Copy)
+priv struct LineSpan {
+    pub start: u64
+    pub content_end: u64
+    pub full_end: u64
+}
+
+priv fn compute_line_spans(text: str) -> Vec<LineSpan> {
+    let spans: Vec<LineSpan> = []
+    let raw: [u8] = text
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '\n' {
+            let c_end = if i > line_start && raw[i - 1] == '\r' { i - 1 } else { i }
+            spans.push(LineSpan { start: line_start, content_end: c_end, full_end: i + 1 })
+            line_start = i + 1
+        }
+        i += 1
+    }
+    if line_start < raw.len() {
+        let c_end = if raw[raw.len() - 1] == '\r' { raw.len() - 1 } else { raw.len() }
+        spans.push(LineSpan { start: line_start, content_end: c_end, full_end: raw.len() })
+    }
+    spans
+}
+
+priv fn leading_indent_of(s: str) -> str {
+    let raw: [u8] = s
+    let i: u64 = 0
+    while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t') {
+        i += 1
+    }
+    let v: view str = s[0..i]
+    v.to_owned()
+}
+
+/// Count common leading bytes shared between `a` and `b`.
+priv fn common_prefix_len(a: str, b: str) -> u64 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let limit = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0
+    while i < limit && ab[i] == bb[i] {
+        i += 1
+    }
+    i
+}
+
+/// Re-indent `replacement` lines relative to the matched block's base indentation (`target_indent`)
+/// minus the search block's base indentation (`search_indent`), preserving nested indentation
+/// and using `line_ending` (`"\n"` or `"\r\n"`).
+priv fn reindent_replacement(
+    replacement: str,
+    search_first_line: str,
+    target_first_line: str,
+    line_ending: str,
+) -> str {
+    if replacement.is_empty() {
+        return ""
+    }
+    let search_indent = leading_indent_of(search_first_line)
+    let target_indent = leading_indent_of(target_first_line)
+    let lines = split_lines_strip_bom(replacement)
+    let trailing_nl = replacement.ends_with("\n")
+    if search_indent == target_indent && line_ending == "\n" {
+        return replacement.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(replacement.len() + lines.len() * (target_indent.len() + line_ending.len()))
+    for i in 0..lines.len() {
+        if i > 0 { out.push_str(line_ending) }
+        let ln = lines[i]
+        if ln.trim().is_empty() {
+            out.push_str(ln)
+        } else if search_indent == target_indent {
+            out.push_str(ln)
+        } else if search_indent.is_empty() {
+            out.push_str(target_indent)
+            out.push_str(ln)
+        } else if ln.starts_with(search_indent) {
+            out.push_str(target_indent)
+            let rest: view str = ln[search_indent.len()..ln.len()]
+            out.push_str(rest.to_owned())
+        } else {
+            let strip_len = common_prefix_len(ln, search_indent)
+            out.push_str(target_indent)
+            let rest: view str = ln[strip_len..ln.len()]
+            out.push_str(rest.to_owned())
+        }
+    }
+    if trailing_nl {
+        out.push_str(line_ending)
+    }
+    out.into_str_lossy()
+}
+
+/// Detect the file's dominant line ending (`"\r\n"` if CRLF appears, otherwise `"\n"`).
+priv fn detect_line_ending(text: str) -> str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+/// Normalize bare `\n` line endings in `replacement` to `\r\n` when editing a CRLF file,
+/// preserving any existing `\r\n` pairs without doubling `\r`.
+priv fn normalize_replacement_line_endings(current: str, replacement: str) -> str {
+    if detect_line_ending(current) != "\r\n" || !replacement.contains("\n") {
+        return replacement.clone()
+    }
+    let raw: [u8] = replacement
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    for i in 0..raw.len() {
+        if raw[i] == '\n' && (i == 0 || raw[i - 1] != '\r') {
+            out.push_byte('\r')
+        }
+        out.push_byte(raw[i])
+    }
+    out.into_str_lossy()
+}
+
+/// Try matching `search` by trimmed line content (ignoring leading/trailing whitespace differences).
+/// Returns `.Some(updated_text)` on unique match (or all matches when `edit.all`), or fails on ambiguity.
+priv fn try_trimmed_line_fallback(
+    text: str,
+    search: str,
+    replace: str,
+    replace_all: bool,
+) -> Option<str> fails { rp_core.RpError } {
+    let search_lines = split_lines_strip_bom(search)
+    if search_lines.is_empty() {
+        return .None
+    }
+    let file_spans = compute_line_spans(text)
+    if file_spans.len() < search_lines.len() {
+        return .None
+    }
+
+    let trimmed_search: Vec<str> = Vec.with_capacity(search_lines.len())
+    for k in 0..search_lines.len() {
+        trimmed_search.push(search_lines[k].trim())
+    }
+
+    let match_starts: Vec<u64> = []
+    let limit = file_spans.len() - search_lines.len() + 1
+    let i: u64 = 0
+    while i < limit {
+        let all_eq = for k in 0..search_lines.len() {
+            let sp = file_spans[i + k]
+            let line_v: view str = text[sp.start..sp.content_end]
+            if line_v.trim() != trimmed_search[k] {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_eq {
+            match_starts.push(i)
+            i += search_lines.len()
+        } else {
+            i += 1
+        }
+    }
+
+    if match_starts.is_empty() {
+        return .None
+    }
+    if !replace_all && match_starts.len() > 1 {
+        let ln_buf = std.bytes.Bytes.with_capacity(32)
+        for m in 0..match_starts.len() {
+            if m > 0 { ln_buf.push_str(", ") }
+            ln_buf.push_u64(match_starts[m] + 1)
+        }
+        let lines_str = ln_buf.into_str_lossy()
+        fail rp_core.RpError.conflict("ambiguous edit (trimmed-line fallback matched ${match_starts.len()} locations at lines ${lines_str}); provide more surrounding context or set all=true")
+    }
+
+    // Apply replacements from left to right on exact line spans
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(text.len() + replace.len())
+    let cursor: u64 = 0
+    let count = if replace_all { match_starts.len() } else { 1 }
+    let search_had_trailing_nl = search.ends_with("\n")
+    let file_eol = detect_line_ending(text)
+
+    for m in 0..count {
+        let start_idx = match_starts[m]
+        let end_idx = start_idx + search_lines.len() - 1
+        let span_start = file_spans[start_idx].start
+        let span_end = if search_had_trailing_nl {
+            file_spans[end_idx].full_end
+        } else {
+            file_spans[end_idx].content_end
+        }
+        if span_start > cursor {
+            out.push_bytes(raw[cursor..span_start])
+        }
+        if !replace.is_empty() {
+            let span_eol_v: view str = text[file_spans[end_idx].content_end..file_spans[end_idx].full_end]
+            let has_span_eol = !span_eol_v.is_empty()
+            let line_eol: str = if has_span_eol { span_eol_v.to_owned() } else { file_eol }
+            let first_file_line_v: view str = text[file_spans[start_idx].start..file_spans[start_idx].content_end]
+            let adjusted = reindent_replacement(replace, search_lines[0], first_file_line_v.to_owned(), line_eol)
+            out.push_str(adjusted)
+            // Preserve trailing line ending if search had one and non-empty replacement omitted it while file had one
+            if search_had_trailing_nl && !adjusted.ends_with("\n") && has_span_eol {
+                out.push_str(line_eol)
+            }
+        }
+        cursor = span_end
+    }
+    if cursor < raw.len() {
+        out.push_bytes(raw[cursor..raw.len()])
+    }
+    .Some(out.into_str_lossy())
+}
+
+/// Apply one `EditSpec` against `current` text:
+/// 1. Exact literal match (unique check unless `edit.all`, reporting 1-based line numbers on ambiguity).
+/// 2. `\n`/`\t`/`\r` escape fallback (only when `search` has no real newline; only unescapes `replace` when `replace` also has no real newline).
+/// 3. Trimmed-indentation line fallback (unique check unless `edit.all`).
+priv fn apply_single_edit(
+    current: str,
+    edit: EditSpec,
+    edit_idx: u64,
+    mut warnings: Vec<str>,
+) -> str fails { rp_core.RpError } {
+    if edit.search.is_empty() {
+        fail rp_core.RpError.invalid_params("edit #${edit_idx + 1} has an empty search string")
+    }
+
+    // 1. Exact literal search
+    let offsets = find_all_literal_offsets(current, edit.search)
+    if offsets.len() == 1 {
+        let norm_replace = normalize_replacement_line_endings(current, edit.replace)
+        return replace_at_offsets(current, offsets.view_of(), edit.search.len(), norm_replace)
+    }
+    if offsets.len() > 1 {
+        if edit.all {
+            let norm_replace = normalize_replacement_line_endings(current, edit.replace)
+            return replace_at_offsets(current, offsets.view_of(), edit.search.len(), norm_replace)
+        }
+        let line_list = format_line_numbers(current, offsets.view_of())
+        fail rp_core.RpError.conflict("edit #${edit_idx + 1} is ambiguous: matched ${offsets.len()} times at lines ${line_list}; include more context or set all=true")
+    }
+
+    // 2. `\n`/`\t`/`\r` escape fallback (only when search has no real newline)
+    if !edit.search.contains("\n") && !edit.search.contains("\r") {
+        if unescape_common_whitespace(edit.search) is .Some(unesc_search) {
+            let unesc_replace = if !edit.replace.contains("\n") && !edit.replace.contains("\r") {
+                unescape_common_whitespace(edit.replace) ?? edit.replace.clone()
+            } else {
+                edit.replace.clone()
+            }
+            let esc_offsets = find_all_literal_offsets(current, unesc_search)
+            if esc_offsets.len() == 1 {
+                warnings.push("edit #${edit_idx + 1}: applied via \\n/\\t escape fallback")
+                let norm_unesc_replace = normalize_replacement_line_endings(current, unesc_replace)
+                return replace_at_offsets(current, esc_offsets.view_of(), unesc_search.len(), norm_unesc_replace)
+            }
+            if esc_offsets.len() > 1 {
+                if edit.all {
+                    warnings.push("edit #${edit_idx + 1}: applied via \\n/\\t escape fallback (all=${esc_offsets.len()})")
+                    let norm_unesc_replace = normalize_replacement_line_endings(current, unesc_replace)
+                    return replace_at_offsets(current, esc_offsets.view_of(), unesc_search.len(), norm_unesc_replace)
+                }
+                let line_list = format_line_numbers(current, esc_offsets.view_of())
+                fail rp_core.RpError.conflict("edit #${edit_idx + 1} (escape fallback) is ambiguous: matched ${esc_offsets.len()} times at lines ${line_list}")
+            }
+            // Also try trimmed-line fallback on the unescaped text
+            if try_trimmed_line_fallback(current, unesc_search, unesc_replace, edit.all)? is .Some(updated) {
+                warnings.push("edit #${edit_idx + 1}: applied via escape + trimmed-indentation fallback")
+                return updated
+            }
+        }
+    }
+
+    // 3. Trimmed-indentation line fallback on original search
+    if try_trimmed_line_fallback(current, edit.search, edit.replace, edit.all)? is .Some(updated) {
+        warnings.push("edit #${edit_idx + 1}: applied via trimmed-indentation line fallback")
+        return updated
+    }
+
+    fail rp_core.RpError.not_found("edit #${edit_idx + 1} search block not found in file")
+}
+
+/// Produce a concise unified diff preview between `before` and `after` for `path`.
+pub fn build_unified_diff(path: str, before: str, after: str) -> str {
+    let old_lines = split_lines_strip_bom(before)
+    let new_lines = split_lines_strip_bom(after)
+
+    // Find common prefix and suffix to isolate changed window
+    let prefix: u64 = 0
+    while prefix < old_lines.len() && prefix < new_lines.len() && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1
+    }
+    let suffix: u64 = 0
+    while suffix < (old_lines.len() - prefix) &&
+          suffix < (new_lines.len() - prefix) &&
+          old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix] {
+        suffix += 1
+    }
+
+    let old_change_end = old_lines.len() - suffix
+    let new_change_end = new_lines.len() - suffix
+    if prefix == old_change_end && prefix == new_change_end {
+        return ""
+    }
+
+    let ctx: u64 = 3
+    let hunk_old_start = if prefix > ctx { prefix - ctx } else { 0 }
+    let hunk_new_start = hunk_old_start
+    let hunk_old_end = if old_change_end + ctx < old_lines.len() { old_change_end + ctx } else { old_lines.len() }
+    let hunk_new_end = if new_change_end + ctx < new_lines.len() { new_change_end + ctx } else { new_lines.len() }
+
+    let old_count = hunk_old_end - hunk_old_start
+    let new_count = hunk_new_end - hunk_new_start
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("--- a/")
+    out.push_str(path)
+    out.push_str("\n+++ b/")
+    out.push_str(path)
+    out.push_str("\n@@ -")
+    out.push_u64(hunk_old_start + 1)
+    out.push_byte(',')
+    out.push_u64(old_count)
+    out.push_str(" +")
+    out.push_u64(hunk_new_start + 1)
+    out.push_byte(',')
+    out.push_u64(new_count)
+    out.push_str(" @@\n")
+
+    for i in hunk_old_start..prefix {
+        out.push_byte(' ')
+        out.push_str(old_lines[i])
+        out.push_byte('\n')
+    }
+    for i in prefix..old_change_end {
+        out.push_byte('-')
+        out.push_str(old_lines[i])
+        out.push_byte('\n')
+    }
+    for i in prefix..new_change_end {
+        out.push_byte('+')
+        out.push_str(new_lines[i])
+        out.push_byte('\n')
+    }
+    let tail_start = old_change_end
+    for i in tail_start..hunk_old_end {
+        out.push_byte(' ')
+        out.push_str(old_lines[i])
+        out.push_byte('\n')
+    }
+
+    out.into_str_lossy()
+}
+
+/// Apply a batch of edits (or full rewrite) to `req.path`:
+/// - Echo guard checked on rewrite and every edit search/replace payload.
+/// - Reads existing file via `Fs.read_regular_bounded(path, MAX_READ_FILE_BYTES)`.
+/// - Progressive batch replay: each edit runs sequentially against the updated buffer; if any edit fails,
+///   nothing is written to disk.
+/// - No-op byte check: if final bytes equal original bytes, sets `no_change = true` and skips writing.
+/// - Writes atomically via `Fs.write_atomic`.
+/// - When `req.verbose` is `true`, populates `diff` with a unified diff preview.
+pub fn apply_edits(req: ApplyEditsRequest) -> ApplyEditsResult needs { std.sys.Fs } fails { rp_core.RpError } {
+    if req.path.is_empty() {
+        fail rp_core.RpError.invalid_params("apply_edits requires a non-empty path")
+    }
+    let has_rewrite = req.rewrite.is_some()
+    let has_edits = !req.edits.is_empty()
+    if !has_rewrite && !has_edits {
+        fail rp_core.RpError.invalid_params("apply_edits requires either `edits` or `rewrite`")
+    }
+    if has_rewrite && has_edits {
+        fail rp_core.RpError.invalid_params("apply_edits cannot combine `rewrite` with `edits`")
+    }
+
+    // Echo guard validation on all supplied payloads
+    if req.rewrite is .Some(rw) {
+        if check_echo_guard(rw) is .Some(reason) {
+            fail rp_core.RpError.invalid_params(reason)
+        }
+    }
+    for i in 0..req.edits.len() {
+        if check_echo_guard(req.edits[i].search) is .Some(reason) {
+            fail rp_core.RpError.invalid_params(reason)
+        }
+        if check_echo_guard(req.edits[i].replace) is .Some(reason) {
+            fail rp_core.RpError.invalid_params(reason)
+        }
+    }
+
+    let orig_bytes = try {
+        std.sys.Fs.read_regular_bounded(req.path, MAX_READ_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            match kind {
+                std.sys.IoKind.NotFound => fail rp_core.RpError.not_found("file not found: ${req.path}")
+                std.sys.IoKind.IsDir => fail rp_core.RpError.invalid_params("cannot edit directory: ${req.path}")
+                std.sys.IoKind.Denied => fail rp_core.RpError.denied("permission denied reading: ${req.path}")
+                _ => fail rp_core.RpError.io("failed to read file for edit: ${req.path}")
+            }
+        }
+    }
+
+    let bytes_before = orig_bytes.len()
+    let orig_text = try {
+        orig_bytes.into_str()?
+    } catch {
+        std.Malformed { .. } => fail rp_core.RpError.invalid_params("file is not valid UTF-8: ${req.path}")
+    }
+
+    let warnings: Vec<str> = []
+    let updated = orig_text.clone()
+    let applied_count: u64 = 0
+
+    if req.rewrite is .Some(rw) {
+        updated = rw.clone()
+        applied_count = 1
+    } else {
+        // Progressive batch replay across all edits in order
+        for i in 0..req.edits.len() {
+            updated = apply_single_edit(updated, req.edits[i], i, mut warnings)?
+            applied_count += 1
+        }
+    }
+
+    let bytes_after = updated.len()
+    if updated == orig_text {
+        return ApplyEditsResult {
+            path: req.path.clone(),
+            applied_edits: applied_count,
+            no_change: true,
+            bytes_before: bytes_before,
+            bytes_after: bytes_after,
+            diff: if req.verbose { .Some("") } else { .None },
+            warnings: warnings,
+        }
+    }
+
+    // Atomic write to disk
+    let out_raw: [u8] = updated
+    try {
+        std.sys.Fs.write_atomic(req.path, out_raw)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.io("failed to write edited file atomically: ${req.path}")
+    }
+
+    let diff_opt: Option<str> = if req.verbose {
+        .Some(build_unified_diff(req.path, orig_text, updated))
+    } else {
+        .None
+    }
+
+    ApplyEditsResult {
+        path: req.path.clone(),
+        applied_edits: applied_count,
+        no_change: false,
+        bytes_before: bytes_before,
+        bytes_after: bytes_after,
+        diff: diff_opt,
+        warnings: warnings,
+    }
+}
+
+/// Supported file actions for `execute_file_action`.
+@derive(std.Eq, std.Show, Copy)
+pub enum FileAction {
+    Create
+    Delete
+    Move
+    Rename
+}
+
+/// Conflict policy for `FileAction.Create`.
+@derive(std.Eq, std.Show, Copy)
+pub enum IfExistsPolicy {
+    Error
+    Overwrite
+}
+
+/// Request for `execute_file_action` (confined within `roots`).
+@derive(std.Eq, std.Show)
+pub struct FileActionRequest {
+    pub action: FileAction
+    pub path: str
+    /// Initial file contents for `Create` (defaults to `""`).
+    pub content: str = ""
+    /// Policy when `Create` target already exists (`Error` or `Overwrite`).
+    pub if_exists: IfExistsPolicy = IfExistsPolicy.Error
+    /// Destination path for `Move` or `Rename`.
+    pub new_path: Option<str> = .None
+    /// When `Delete`, attempt to move into XDG trash before falling back to `remove_tree`.
+    pub use_trash: bool = true
+}
+
+/// Result of `execute_file_action`.
+@derive(std.Eq, std.Show)
+pub struct FileActionResult {
+    pub action: FileAction
+    pub path: str
+    pub new_path: Option<str>
+    pub trashed_to: Option<str>
+    pub message: str
+}
+
+/// Resolve the XDG Trash directory (`$XDG_DATA_HOME/Trash` or `$HOME/.local/share/Trash`),
+/// or `.None` if neither env var is set.
+priv fn xdg_trash_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) && !xdg.is_empty() {
+        return .Some(std.path.normalize(std.path.join(xdg, "Trash")))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return .Some(std.path.normalize(std.path.join(home, ".local/share/Trash")))
+    }
+    .None
+}
+
+/// Try moving `full_path` into XDG Trash (`<trash>/files/<unique-name>` + `<trash>/info/<unique-name>.trashinfo`).
+/// Returns `.Some(trashed_path)` if moved cleanly, or `.None` if cross-device/unavailable so caller can fall back to `remove_tree`.
+priv fn try_move_to_xdg_trash(
+    full_path: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let trash_root = match xdg_trash_dir() {
+        .Some(d) => d
+        .None => return .None
+    }
+    let files_dir = std.path.join(trash_root, "files")
+    let info_dir = std.path.join(trash_root, "info")
+
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(files_dir)?
+        std.sys.Fs.make_dir_all(info_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok { return .None }
+
+    let base_name = try {
+        std.path.file_name(full_path)?
+    } catch {
+        NotFound { .. } => "item"
+    }
+    let raw_rand = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        std.os.Errno { .. } => Vec.new<u8>()
+    }
+    let suffix = rp_core.format_uuid_v4(raw_rand.view_of())
+    let unique_name = "${base_name}.${suffix}"
+    let dst_file = std.path.join(files_dir, unique_name)
+    let dst_info = std.path.join(info_dir, "${unique_name}.trashinfo")
+
+    // Move item into Trash/files
+    let moved = try {
+        std.sys.Fs.rename(full_path, dst_file)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !moved {
+        return .None
+    }
+
+    // Write FreeDesktop .trashinfo metadata (best-effort)
+    let stamp = rp_core.now_rfc3339()
+    let info_body = "[Trash Info]\nPath=${full_path}\nDeletionDate=${stamp}\n"
+    let info_raw: [u8] = info_body
+    let _ = (try std.sys.Fs.write_atomic(dst_info, info_raw)).is_ok()
+
+    .Some(dst_file)
+}
+
+/// Execute a confined file action (`create`, `delete`, `move`, `rename`) across `roots`.
+/// - `Create`: checks `if_exists` (`Error` fails with `conflict`; `Overwrite` replaces atomically); creates parent dirs.
+/// - `Delete`: refuses deleting a workspace root itself; moves to XDG Trash when `use_trash` is true, falling back to `Fs.remove_tree`.
+/// - `Move` / `Rename`: resolves both source and destination within `roots`, rejects cross-root moves and overwriting existing targets.
+pub fn execute_file_action(
+    roots: [WorkspaceRoot],
+    req: FileActionRequest,
+) -> FileActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    if req.path.is_empty() {
+        fail rp_core.RpError.invalid_params("file action requires a non-empty path")
+    }
+
+    let resolved = resolve_in_roots(roots, req.path)?
+
+    match req.action {
+        FileAction.Create => {
+            if check_echo_guard(req.content) is .Some(reason) {
+                fail rp_core.RpError.invalid_params(reason)
+            }
+            if resolved.rel_path.is_empty() {
+                fail rp_core.RpError.invalid_params("cannot create file at workspace root directory")
+            }
+            let exists = try {
+                std.sys.Fs.exists(resolved.full_path)?
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if exists && req.if_exists == IfExistsPolicy.Error {
+                fail rp_core.RpError.conflict("file already exists: ${req.path}")
+            }
+            if exists {
+                let st = try {
+                    std.sys.Fs.stat(resolved.full_path)?
+                } catch {
+                    std.sys.IoError { .. } => fail rp_core.RpError.io("cannot stat existing target: ${req.path}")
+                }
+                if st.kind == std.sys.FileKind.Dir {
+                    fail rp_core.RpError.conflict("cannot overwrite directory with file: ${req.path}")
+                }
+            }
+            if (try std.path.parent(resolved.full_path)).ok() is .Some(parent_dir) {
+                if !parent_dir.is_empty() {
+                    try {
+                        std.sys.Fs.make_dir_all(parent_dir)?
+                    } catch {
+                        std.sys.IoError { .. } => fail rp_core.RpError.io("failed to create parent directory: $parent_dir")
+                    }
+                }
+            }
+            let raw: [u8] = req.content
+            try {
+                std.sys.Fs.write_atomic(resolved.full_path, raw)?
+            } catch {
+                std.sys.IoError { .. } => fail rp_core.RpError.io("failed to create file: ${req.path}")
+            }
+            FileActionResult {
+                action: FileAction.Create,
+                path: resolved.full_path,
+                new_path: .None,
+                trashed_to: .None,
+                message: "Created file ${resolved.rel_path}",
+            }
+        }
+        FileAction.Delete => {
+            if resolved.rel_path.is_empty() {
+                fail rp_core.RpError.denied("refusing to delete workspace root directory: ${resolved.root_path}")
+            }
+            let exists = try {
+                std.sys.Fs.exists(resolved.full_path)?
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !exists {
+                fail rp_core.RpError.not_found("target to delete does not exist: ${req.path}")
+            }
+            if req.use_trash {
+                if try_move_to_xdg_trash(resolved.full_path) is .Some(trashed) {
+                    return FileActionResult {
+                        action: FileAction.Delete,
+                        path: resolved.full_path,
+                        new_path: .None,
+                        trashed_to: .Some(trashed),
+                        message: "Moved ${resolved.rel_path} to trash",
+                    }
+                }
+            }
+            try {
+                std.sys.Fs.remove_tree(resolved.full_path)?
+            } catch {
+                std.sys.IoError { .. } => fail rp_core.RpError.io("failed to remove target: ${req.path}")
+            }
+            FileActionResult {
+                action: FileAction.Delete,
+                path: resolved.full_path,
+                new_path: .None,
+                trashed_to: .None,
+                message: "Deleted ${resolved.rel_path}",
+            }
+        }
+        FileAction.Move | FileAction.Rename => {
+            if resolved.rel_path.is_empty() {
+                fail rp_core.RpError.denied("refusing to move/rename workspace root directory")
+            }
+            let dst_input = match req.new_path {
+                .Some(p) if !p.trim().is_empty() => p
+                _ => fail rp_core.RpError.invalid_params("move/rename requires a non-empty new_path")
+            }
+            let src_exists = try {
+                std.sys.Fs.exists(resolved.full_path)?
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !src_exists {
+                fail rp_core.RpError.not_found("source path does not exist: ${req.path}")
+            }
+
+            // For `Rename` with a bare filename (no `/` and no `//`), place beside source in same parent dir.
+            let dst_resolved = if req.action == FileAction.Rename && !dst_input.contains("/") && !dst_input.contains("//") {
+                let parent_rel = (try std.path.parent(resolved.rel_path)).ok() ?? ""
+                let sibling_rel = if parent_rel.is_empty() || parent_rel == "." {
+                    dst_input.trim()
+                } else {
+                    std.path.join(parent_rel, dst_input.trim())
+                }
+                resolve_confined_path(resolved.root_path, sibling_rel)?
+            } else {
+                resolve_in_roots(roots, dst_input)?
+            }
+
+            if dst_resolved.root_path != resolved.root_path {
+                fail rp_core.RpError.denied("cross-root move/rename is not allowed (${resolved.root_alias} -> ${dst_resolved.root_alias})")
+            }
+            if dst_resolved.rel_path.is_empty() {
+                fail rp_core.RpError.invalid_params("destination path cannot be the workspace root")
+            }
+            if dst_resolved.full_path == resolved.full_path {
+                fail rp_core.RpError.invalid_params("source and destination paths are identical")
+            }
+
+            let dst_exists = try {
+                std.sys.Fs.exists(dst_resolved.full_path)?
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if dst_exists {
+                fail rp_core.RpError.conflict("destination already exists (overwrite rejected): $dst_input")
+            }
+
+            if (try std.path.parent(dst_resolved.full_path)).ok() is .Some(dst_parent) {
+                if !dst_parent.is_empty() {
+                    try {
+                        std.sys.Fs.make_dir_all(dst_parent)?
+                    } catch {
+                        std.sys.IoError { .. } => fail rp_core.RpError.io("failed to create destination parent directory: $dst_parent")
+                    }
+                }
+            }
+
+            try {
+                std.sys.Fs.rename(resolved.full_path, dst_resolved.full_path)?
+            } catch {
+                std.sys.IoError { .. } => fail rp_core.RpError.io("failed to move ${req.path} -> $dst_input")
+            }
+
+            FileActionResult {
+                action: req.action,
+                path: resolved.full_path,
+                new_path: .Some(dst_resolved.full_path),
+                trashed_to: .None,
+                message: "Moved ${resolved.rel_path} -> ${dst_resolved.rel_path}",
+            }
+        }
+    }
+}

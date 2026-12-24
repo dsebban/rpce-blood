@@ -1,0 +1,354 @@
+namespace rp_vcs
+
+pub const DEFAULT_GIT_TIMEOUT_SEC: u64 = 15
+
+/// Result of running a `git` subprocess.
+@derive(std.Eq, std.Show)
+pub struct GitOutput {
+    pub exit_code: i32
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool
+    pub elapsed_ms: u64
+}
+
+pub fn GitOutput.ok(o: GitOutput) -> bool {
+    o.exit_code == 0 && !o.timed_out
+}
+
+/// Run `git` in `repo_dir` with canonical safety/formatting flags:
+/// `-c color.ui=false -c diff.external= -c core.quotepath=false`.
+/// Uses `std.sys.Process.run_status` with `timeout_ns = timeout_sec * 1_000_000_000`.
+pub fn run_git(
+    repo_dir: str,
+    args: [str],
+    timeout_sec: u64,
+) -> GitOutput needs { std.sys.Process } fails { rp_core.RpError } {
+    let full_args: Vec<str> = Vec.with_capacity(args.len() + 6)
+    full_args.push("-c")
+    full_args.push("color.ui=false")
+    full_args.push("-c")
+    full_args.push("diff.external=")
+    full_args.push("-c")
+    full_args.push("core.quotepath=false")
+    for i in 0..args.len() {
+        full_args.push(args[i].clone())
+    }
+    let cmd = std.sys.command("git")
+    cmd.args = move full_args
+    cmd.cwd = repo_dir.clone()
+    let eff_timeout = if timeout_sec == 0 { DEFAULT_GIT_TIMEOUT_SEC } else { timeout_sec }
+    cmd.timeout_ns = eff_timeout * 1_000_000_000u64
+
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is std.sys.IoKind.TimedOut {
+                return GitOutput {
+                    exit_code: -1,
+                    stdout: "",
+                    stderr: "git command timed out after ${eff_timeout}s",
+                    timed_out: true,
+                    elapsed_ms: eff_timeout * 1000u64,
+                }
+            }
+            fail rp_core.RpError.io("failed to execute git (${path}): ${std.text.show(kind)}")
+        }
+    }
+
+    let code: i32 = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -(number.to_i32())
+        .Unknown => -1
+    }
+    GitOutput {
+        exit_code: code,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        timed_out: out.timed_out,
+        elapsed_ms: out.elapsed_ms,
+    }
+}
+
+/// Run git and fail with `RpError` if exit code != 0 or timed out.
+pub fn run_git_checked(
+    repo_dir: str,
+    args: [str],
+    timeout_sec: u64,
+) -> GitOutput needs { std.sys.Process } fails { rp_core.RpError } {
+    let out = run_git(repo_dir, args, timeout_sec)?
+    if out.timed_out {
+        fail rp_core.RpError.io("git timed out: ${out.stderr}")
+    }
+    if out.exit_code != 0 {
+        let detail = out.stderr.trim()
+        let msg = if detail.is_empty() { out.stdout.trim() } else { detail }
+        fail rp_core.RpError.internal("git exited with ${out.exit_code}: ${msg}")
+    }
+    out
+}
+
+/// Return true if `dir` is inside a git work tree.
+pub fn is_git_repo(dir: str) -> bool needs { std.sys.Process } {
+    let out = try {
+        run_git(dir, ["rev-parse", "--is-inside-work-tree"], 5)?
+    } catch {
+        rp_core.RpError { .. } => return false
+    }
+    out.ok() && out.stdout.trim() == "true"
+}
+
+/// Return the canonical top-level worktree root for `dir`.
+pub fn git_top_level(dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let out = run_git_checked(dir, ["rev-parse", "--show-toplevel"], 5)?
+    let raw = out.stdout.trim()
+    if raw.is_empty() {
+        fail rp_core.RpError.not_found("not a git repository: ${dir}")
+    }
+    try {
+        std.sys.Fs.resolve(raw)?
+    } catch {
+        std.sys.IoError { .. } => std.path.normalize(raw)
+    }
+}
+
+/// Resolve a git directory via `git rev-parse <flag>` and canonicalize it relative to `dir`.
+priv fn resolve_git_rev_parse_dir(
+    dir: str,
+    flag: str,
+    label: str,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let out = run_git_checked(dir, ["rev-parse", flag.clone()], 5)?
+    let raw = out.stdout.trim()
+    if raw.is_empty() {
+        fail rp_core.RpError.not_found("could not locate ${label} for: ${dir}")
+    }
+    let abs = if std.path.is_abs_in(std.path.host_flavor(), raw) {
+        raw
+    } else {
+        std.path.join(dir, raw)
+    }
+    try {
+        std.sys.Fs.resolve(abs)?
+    } catch {
+        std.sys.IoError { .. } => std.path.normalize(abs)
+    }
+}
+
+/// Run a git command and return trimmed non-empty stdout lines (or empty list on error).
+priv fn run_git_lines_quiet(
+    repo_dir: str,
+    args: [str],
+    timeout_sec: u64,
+) -> Vec<str> needs { std.sys.Process } {
+    let out = try {
+        run_git(repo_dir, args, timeout_sec)?
+    } catch {
+        rp_core.RpError { .. } => return []
+    }
+    if !out.ok() { return [] }
+    let lines = out.stdout.lines()
+    let res: Vec<str> = []
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if !l.is_empty() { res.push(move l) }
+    }
+    res
+}
+
+/// Return the canonical git common dir (`.git` shared across worktrees) for `dir`.
+pub fn git_common_dir(dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    resolve_git_rev_parse_dir(dir, "--git-common-dir", "git common dir")?
+}
+
+/// Return the canonical per-worktree git dir (`--git-dir`) for `dir`.
+pub fn git_dir(dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    resolve_git_rev_parse_dir(dir, "--git-dir", "git dir")?
+}
+
+/// Check if a git ref exists in `repo_dir`.
+pub fn git_ref_exists(repo_dir: str, ref_name: str) -> bool needs { std.sys.Process } {
+    let out = try {
+        run_git(repo_dir, ["rev-parse", "--verify", "--quiet", "${ref_name}^{commit}"], 5)?
+    } catch {
+        rp_core.RpError { .. } => return false
+    }
+    out.ok()
+}
+
+/// Detect the repository's primary/main branch (checking `origin/HEAD`, then `main`, `master`,
+/// `trunk`, `develop`, `origin/main`, `origin/master`, and finally current branch / `HEAD`).
+pub fn detect_main_branch(repo_dir: str) -> str needs { std.sys.Process } {
+    // 1. origin/HEAD symbolic ref
+    let sym = try {
+        run_git(repo_dir, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], 5)?
+    } catch {
+        rp_core.RpError { .. } => GitOutput { exit_code: 1, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 }
+    }
+    if sym.ok() {
+        let name = sym.stdout.trim()
+        if !name.is_empty() {
+            // Prefer matching local branch if present (e.g. origin/main -> main)
+            let stripped: Option<str> = try {
+                .Some(std.text.strip_prefix(name, "origin/")?)
+            } catch {
+                NotFound => .None
+            }
+            if stripped is .Some(s) && !s.is_empty() && git_ref_exists(repo_dir, s) {
+                return s
+            }
+            if git_ref_exists(repo_dir, name) {
+                return name
+            }
+        }
+    }
+
+    // 2. Common local / remote defaults
+    let candidates: [str; 6] = ["main", "master", "trunk", "develop", "origin/main", "origin/master"]
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        if git_ref_exists(repo_dir, c) {
+            return c.clone()
+        }
+    }
+
+    // 3. Fallback to current branch name or HEAD
+    let cur = try {
+        run_git(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"], 5)?
+    } catch {
+        rp_core.RpError { .. } => GitOutput { exit_code: 1, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 }
+    }
+    if cur.ok() {
+        let b = cur.stdout.trim()
+        if !b.is_empty() && b != "HEAD" {
+            return b
+        }
+    }
+    "HEAD"
+}
+
+/// Resolve a git repository root from candidate `roots` and optional explicit `repo` argument.
+pub fn resolve_repo_root(
+    roots: [str],
+    repo_arg: Option<str>,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if repo_arg is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            // 1. Direct path if exists and is a git repo
+            let direct: Option<str> = try {
+                .Some(std.sys.Fs.resolve(trimmed)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if direct is .Some(d) && !d.is_empty() && is_git_repo(d) {
+                return git_top_level(d)?
+            }
+            // 2. Match against workspace roots by path, leaf name, or relative child
+            for i in 0..roots.len() {
+                let r = roots[i]
+                let norm = std.path.normalize(r)
+                let leaf_opt = std.path.file_name_view_in(std.path.host_flavor(), norm)
+                let leaf_match = match leaf_opt {
+                    .Some(lv) => lv.to_owned() == trimmed
+                    .None => false
+                }
+                if norm == trimmed || leaf_match {
+                    if is_git_repo(norm) {
+                        return git_top_level(norm)?
+                    }
+                }
+                let joined = std.path.join(norm, trimmed)
+                let exists = try {
+                    std.sys.Fs.exists(joined)?
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if exists && is_git_repo(joined) {
+                    return git_top_level(joined)?
+                }
+            }
+            fail rp_core.RpError.not_found("git repository not found for: ${trimmed}")
+        }
+    }
+
+    for i in 0..roots.len() {
+        let r = roots[i]
+        if is_git_repo(r) {
+            return git_top_level(r)?
+        }
+    }
+    fail rp_core.RpError.not_found("no git repository found in workspace roots")
+}
+
+/// Stable short key identifying a repository (leaf slug + 8-char sha256 prefix of canonical root).
+pub fn repo_key_for(repo_root: str) -> str {
+    let norm = std.path.normalize(repo_root)
+    let leaf = try {
+        std.path.file_name_in(std.path.host_flavor(), norm)?
+    } catch {
+        NotFound => "repo"
+    }
+    let slug = rp_core.slugify(leaf, 32)
+    let digest = rp_core.sha256_hex(norm)
+    let short_hash: view str = digest[0..8]
+    "${slug}-${short_hash}"
+}
+
+/// Safe unsigned integer parsing with fallback `0` (ignores Malformed/Overflow).
+pub fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try {
+        std.text.parse_u64(s.trim())?
+    } catch {
+        std.Malformed { .. } => fallback
+        std.Overflow { .. } => fallback
+    }
+}
+
+/// Safe signed integer parsing with fallback (ignores Malformed/Overflow).
+pub fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    try {
+        std.text.parse_i64(s.trim())?
+    } catch {
+        std.Malformed { .. } => fallback
+        std.Overflow { .. } => fallback
+    }
+}
+
+/// Generate a UUID v4 string without triggering `rp_core.new_uuid` if needed.
+pub fn vcs_new_uuid() -> str needs { std.sys.Random } {
+    let bytes = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        std.os.Errno { .. } => {
+            let z: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+            z
+        }
+    }
+    rp_core.format_uuid_v4(bytes.view_of())
+}
+
+/// Safely write UTF-8 text atomically, creating parent directories first.
+pub fn write_text_atomic(path: str, text: str) needs { std.sys.Fs } fails { rp_core.RpError } {
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(pv) {
+        let parent = pv.to_owned()
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    fail rp_core.RpError.io("failed to create directory ${ep}: ${std.text.show(kind)}")
+                }
+            }
+        }
+    }
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            fail rp_core.RpError.io("failed to write ${ep}: ${std.text.show(kind)}")
+        }
+    }
+}

@@ -1,0 +1,336 @@
+namespace rp_fs
+
+/// Settings controlling ignore rule discovery and directory traversal.
+@derive(std.Eq, std.Show, Copy)
+pub struct IgnoreSettings {
+    pub respect_gitignore: bool = true
+    pub respect_repo_ignore: bool = true
+    pub respect_cursorignore: bool = true
+    pub enable_hierarchical_ignores: bool = true
+    pub global_ignore_defaults: bool = true
+    pub skip_symlinks: bool = false
+    pub show_empty_folders: bool = true
+}
+
+pub fn IgnoreSettings.default() -> IgnoreSettings {
+    IgnoreSettings {}
+}
+
+/// A single parsed ignore rule (from `.gitignore`, `.repoignore`, `.cursorignore`, or defaults).
+@derive(std.Eq, std.Show)
+pub struct IgnoreRule {
+    /// Directory relative to workspace root where this rule file lives (`""` for workspace root).
+    pub base_dir: str
+    /// Normalized pattern string (without leading `!`, leading `/`, or trailing `/`).
+    pub pattern: str
+    /// Whether this rule is negated (`!pattern`).
+    pub negated: bool
+    /// Whether this rule applies only to directories (`pattern/`).
+    pub dir_only: bool
+    /// Whether this rule is anchored relative to `base_dir` (had leading `/` or internal `/`).
+    pub anchored: bool
+}
+
+/// Hierarchical collection of ignore rules evaluated in precedence order (last match wins).
+pub struct IgnoreMatcher {
+    pub settings: IgnoreSettings
+    pub rules: Vec<IgnoreRule>
+}
+
+pub fn IgnoreMatcher.new(settings: IgnoreSettings) -> IgnoreMatcher {
+    let rules: Vec<IgnoreRule> = []
+    if settings.global_ignore_defaults {
+        append_default_global_rules(mut rules)
+    }
+    IgnoreMatcher { settings: settings, rules: rules }
+}
+
+priv fn append_default_global_rules(mut rules: Vec<IgnoreRule>) {
+    let defaults: [str; 17] = [
+        ".DS_Store",
+        "Thumbs.db",
+        "node_modules/",
+        ".svn/",
+        ".hg/",
+        "__pycache__/",
+        "*.pyc",
+        ".pytest_cache/",
+        ".mypy_cache/",
+        ".ruff_cache/",
+        ".venv/",
+        "venv/",
+        "target/",
+        ".build/",
+        ".swiftpm/",
+        ".blood/",
+        "dist/",
+    ]
+    for i in 0..defaults.len() {
+        if parse_ignore_line("", defaults[i]) is .Some(rule) {
+            rules.push(move rule)
+        }
+    }
+}
+
+/// Normalize a directory prefix relative to workspace root (`""` for root, otherwise `"a/b"` with no leading/trailing `/`).
+pub fn normalize_rel_dir(dir: str) -> str {
+    let s = dir.trim()
+    if s.is_empty() || s == "." || s == "/" { return "" }
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && s.byte(start) == '/' { start += 1 }
+    if start + 1 < end && s.byte(start) == '.' && s.byte(start + 1) == '/' {
+        start += 2
+        while start < end && s.byte(start) == '/' { start += 1 }
+    }
+    while end > start && s.byte(end - 1) == '/' { end -= 1 }
+    if start >= end { return "" }
+    let v: view str = s[start..end]
+    v.to_owned()
+}
+
+/// Strip unescaped trailing spaces/tabs and trailing `\r` from a gitignore line.
+priv fn strip_ignore_line_end(raw: str) -> str {
+    let n = raw.len()
+    if n > 0 && raw.byte(n - 1) == '\r' {
+        n -= 1
+    }
+    // Trim trailing spaces unless escaped with `\`
+    while n > 0 && (raw.byte(n - 1) == ' ' || raw.byte(n - 1) == '\t') {
+        if n >= 2 && raw.byte(n - 2) == '\\' {
+            break
+        }
+        n -= 1
+    }
+    let v: view str = raw[0..n]
+    v.to_owned()
+}
+
+/// Unescape leading `\#` or `\!` and trailing `\ ` in an ignore pattern.
+priv fn unescape_ignore_pattern(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 1 < b.len() {
+            let next = b[i + 1]
+            if next == '#' || next == '!' || next == ' ' || next == '\t' {
+                out.push_byte(next)
+                i += 2
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Parse one line from an ignore file living in `base_dir` (workspace-relative dir, `""` for root).
+/// Returns `.None` for blank lines and comments.
+pub fn parse_ignore_line(base_dir: str, raw_line: str) -> Option<IgnoreRule> {
+    let trimmed = strip_ignore_line_end(raw_line)
+    if trimmed.is_empty() { return .None }
+    if trimmed.byte(0) == '#' { return .None }
+
+    let negated = false
+    let start: u64 = 0
+    if trimmed.byte(0) == '!' {
+        negated = true
+        start = 1
+    }
+    if start >= trimmed.len() { return .None }
+
+    let pat_view: view str = trimmed[start..trimmed.len()]
+    let pat = unescape_ignore_pattern(pat_view.to_owned())
+    if pat.is_empty() { return .None }
+
+    let dir_only = false
+    if pat.ends_with("/") {
+        dir_only = true
+        let end = pat.len()
+        while end > 0 && pat.byte(end - 1) == '/' { end -= 1 }
+        if end == 0 { return .None }
+        let pv: view str = pat[0..end]
+        pat = pv.to_owned()
+    }
+
+    let anchored = false
+    if pat.starts_with("/") {
+        anchored = true
+        let s: u64 = 0
+        while s < pat.len() && pat.byte(s) == '/' { s += 1 }
+        if s >= pat.len() { return .None }
+        let pv: view str = pat[s..pat.len()]
+        pat = pv.to_owned()
+    } else if pat.contains("/") {
+        anchored = true
+    }
+
+    // Strip leading `./` if present
+    if pat.starts_with("./") {
+        anchored = true
+        let pv: view str = pat[2..pat.len()]
+        pat = pv.to_owned()
+        if pat.is_empty() { return .None }
+    }
+
+    .Some(IgnoreRule {
+        base_dir: normalize_rel_dir(base_dir),
+        pattern: pat,
+        negated: negated,
+        dir_only: dir_only,
+        anchored: anchored,
+    })
+}
+
+/// Parse all rules from the text of an ignore file located at workspace-relative directory `base_dir`.
+pub fn parse_ignore_content(base_dir: str, content: str) -> Vec<IgnoreRule> {
+    let norm_base = normalize_rel_dir(base_dir)
+    let rules: Vec<IgnoreRule> = []
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        if parse_ignore_line(norm_base, lines[i]) is .Some(rule) {
+            rules.push(move rule)
+        }
+    }
+    rules
+}
+
+/// Append parsed rules from ignore file content into `matcher`.
+pub fn IgnoreMatcher.add_rules_from_content(mut matcher: IgnoreMatcher, base_dir: str, content: str) {
+    let parsed = parse_ignore_content(base_dir, content)
+    for i in 0..parsed.len() {
+        matcher.rules.push(parsed[i].clone())
+    }
+}
+
+/// Load ignore files (`.gitignore`, `.cursorignore`, `.repoignore`) directly inside `dir_full`
+/// (associated with workspace-relative directory `rel_dir`) according to `matcher.settings`.
+/// Precedence within a directory: `.gitignore` -> `.cursorignore` -> `.repoignore` (last match wins).
+pub fn IgnoreMatcher.load_dir_ignores(
+    mut matcher: IgnoreMatcher,
+    dir_full: str,
+    rel_dir: str,
+) needs { std.sys.Fs } {
+    let norm_rel = normalize_rel_dir(rel_dir)
+    if !norm_rel.is_empty() && !matcher.settings.enable_hierarchical_ignores {
+        return
+    }
+    if matcher.settings.respect_gitignore {
+        load_single_ignore_file(mut matcher, std.path.join(dir_full, ".gitignore"), norm_rel)
+    }
+    if matcher.settings.respect_cursorignore {
+        load_single_ignore_file(mut matcher, std.path.join(dir_full, ".cursorignore"), norm_rel)
+    }
+    if matcher.settings.respect_repo_ignore {
+        load_single_ignore_file(mut matcher, std.path.join(dir_full, ".repoignore"), norm_rel)
+    }
+}
+
+priv fn load_single_ignore_file(mut matcher: IgnoreMatcher, file_path: str, rel_dir: str) needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_regular_bounded(file_path, 1_048_576)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    let text = raw.into_str_lossy()
+    matcher.add_rules_from_content(rel_dir, text)
+}
+
+/// Return the slice of `rel_path` beneath `base_dir`, or `.None` if `rel_path` is not under `base_dir`.
+priv fn relative_to_base(rel_path: str, base_dir: str) -> Option<str> {
+    if base_dir.is_empty() {
+        return .Some(rel_path.clone())
+    }
+    if rel_path == base_dir {
+        return .None
+    }
+    if rel_path.starts_with(base_dir) && rel_path.len() > base_dir.len() && rel_path.byte(base_dir.len()) == '/' {
+        let v: view str = rel_path[(base_dir.len() + 1)..rel_path.len()]
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+/// Extract the final path component (basename) from a slash-separated relative path.
+priv fn rel_basename(rel_path: str) -> str {
+    let i = rel_path.len()
+    while i > 0 {
+        i -= 1
+        if rel_path.byte(i) == '/' {
+            let v: view str = rel_path[(i + 1)..rel_path.len()]
+            return v.to_owned()
+        }
+    }
+    rel_path.clone()
+}
+
+/// Test whether a single `IgnoreRule` matches `rel_path` (workspace-relative, `/`-separated, no leading `/`).
+pub fn rule_matches(rule: IgnoreRule, rel_path: str, is_dir: bool) -> bool {
+    if rule.dir_only && !is_dir {
+        return false
+    }
+    let sub = match relative_to_base(rel_path, rule.base_dir) {
+        .Some(s) => s
+        .None => return false
+    }
+    if sub.is_empty() { return false }
+
+    if rule.anchored {
+        if rp_core.wildmatch(rule.pattern, sub, false) {
+            return true
+        }
+        // Leading `**/` in an anchored pattern also matches zero leading directories (handled by wildmatch),
+        // and trailing `/**` matches everything inside.
+        return false
+    }
+
+    // Unanchored rule: matches basename or any suffix segment via `**/pattern`.
+    let base = rel_basename(sub)
+    if rp_core.wildmatch(rule.pattern, base, false) {
+        return true
+    }
+    if rp_core.wildmatch(rule.pattern, sub, false) {
+        return true
+    }
+    false
+}
+
+/// Always ignore `.git` directory or any path inside `.git/` regardless of settings.
+pub fn is_always_ignored_path(rel_path: str) -> bool {
+    let norm = normalize_rel_dir(rel_path)
+    if norm == ".git" { return true }
+    if norm.starts_with(".git/") { return true }
+    if norm.ends_with("/.git") { return true }
+    if norm.contains("/.git/") { return true }
+    false
+}
+
+/// Evaluate whether `rel_path` (workspace-relative, `/`-separated) is ignored by `matcher`.
+/// `.git` is always ignored. Otherwise, rules are evaluated in order and the last matching rule wins.
+pub fn IgnoreMatcher.is_ignored(matcher: IgnoreMatcher, rel_path: str, is_dir: bool) -> bool {
+    let norm = normalize_rel_dir(rel_path)
+    if norm.is_empty() { return false }
+    if is_always_ignored_path(norm) { return true }
+    let ignored = false
+    for i in 0..matcher.rules.len() {
+        if rule_matches(matcher.rules[i], norm, is_dir) {
+            ignored = !matcher.rules[i].negated
+        }
+    }
+    ignored
+}
+
+/// Create a snapshot clone of `matcher` so descending into a subdirectory can add local rules
+/// without leaking them to sibling directories.
+pub fn IgnoreMatcher.fork(matcher: IgnoreMatcher) -> IgnoreMatcher {
+    let rules_copy: Vec<IgnoreRule> = Vec.with_capacity(matcher.rules.len())
+    for i in 0..matcher.rules.len() {
+        rules_copy.push(matcher.rules[i].clone())
+    }
+    IgnoreMatcher {
+        settings: matcher.settings,
+        rules: rules_copy,
+    }
+}

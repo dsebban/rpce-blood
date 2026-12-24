@@ -1,0 +1,1484 @@
+namespace rp_context
+
+/// On-disk schema version for `<state_root>/workspaces/store.json`.
+pub const WORKSPACE_STORE_VERSION: u64 = 1
+
+/// Reusable copy/export preset controlling prompt packaging flags and format.
+@derive(std.Eq, std.Show)
+pub struct CopyPreset {
+    pub id: str
+    pub name: str
+    pub description: str
+    /// `"xml"` or `"markdown"`
+    pub format: str
+    pub include_file_tree: bool
+    /// `"auto"` | `"full"` | `"selected"` | `"folders"`
+    pub tree_mode: str
+    pub include_codemaps: bool
+    pub include_file_contents: bool
+    pub include_git_diff: bool
+    pub include_user_instructions: bool
+    pub is_builtin: bool
+}
+
+/// Built-in RepoPrompt copy presets (`standard`, `compact`, `full_with_tree`, `review`).
+pub fn builtin_copy_presets() -> Vec<CopyPreset> {
+    [
+        CopyPreset {
+            id: "standard",
+            name: "Standard",
+            description: "Balanced XML export with auto file tree, codemaps, selected file contents, and user instructions.",
+            format: "xml",
+            include_file_tree: true,
+            tree_mode: "auto",
+            include_codemaps: true,
+            include_file_contents: true,
+            include_git_diff: false,
+            include_user_instructions: true,
+            is_builtin: true,
+        },
+        CopyPreset {
+            id: "compact",
+            name: "Compact",
+            description: "Token-efficient XML export with selected-only tree, codemaps, file contents, and instructions.",
+            format: "xml",
+            include_file_tree: true,
+            tree_mode: "selected",
+            include_codemaps: true,
+            include_file_contents: true,
+            include_git_diff: false,
+            include_user_instructions: true,
+            is_builtin: true,
+        },
+        CopyPreset {
+            id: "full_with_tree",
+            name: "Full With Tree",
+            description: "Complete XML export with full workspace file tree, codemaps, file contents, and instructions.",
+            format: "xml",
+            include_file_tree: true,
+            tree_mode: "full",
+            include_codemaps: true,
+            include_file_contents: true,
+            include_git_diff: false,
+            include_user_instructions: true,
+            is_builtin: true,
+        },
+        CopyPreset {
+            id: "review",
+            name: "Review",
+            description: "Code review XML export including auto file tree, codemaps, selected files, git diff, and instructions.",
+            format: "xml",
+            include_file_tree: true,
+            tree_mode: "auto",
+            include_codemaps: true,
+            include_file_contents: true,
+            include_git_diff: true,
+            include_user_instructions: true,
+            is_builtin: true,
+        },
+    ]
+}
+
+/// Find a preset by id or case-insensitive name (checking built-ins first, then custom presets).
+pub fn find_copy_preset(id_or_name: str, custom_presets: [CopyPreset]) -> Option<CopyPreset> {
+    let needle = std.text.ascii_lower_str(id_or_name.trim())
+    if needle.is_empty() {
+        return .None
+    }
+    let builtins = builtin_copy_presets()
+    for i in 0..builtins.len() {
+        if std.text.ascii_lower_str(builtins[i].id) == needle || std.text.ascii_lower_str(builtins[i].name) == needle {
+            return .Some(builtins[i].clone())
+        }
+    }
+    for i in 0..custom_presets.len() {
+        if std.text.ascii_lower_str(custom_presets[i].id) == needle || std.text.ascii_lower_str(custom_presets[i].name) == needle {
+            return .Some(custom_presets[i].clone())
+        }
+    }
+    .None
+}
+
+/// Return the default `"standard"` built-in preset.
+pub fn default_copy_preset() -> CopyPreset {
+    let builtins = builtin_copy_presets()
+    builtins[0].clone()
+}
+
+/// Per-tab compose state inside a workspace.
+@derive(std.Eq, std.Show)
+pub struct ComposeTab {
+    pub id: str
+    pub name: str
+    pub selection: StoredSelection
+    pub prompt_text: str
+    pub meta_prompts: Vec<str>
+    pub preset_id: str
+    pub title: str
+    pub created_at: str
+    pub updated_at: str
+}
+
+pub fn ComposeTab.new(id: str, name: str, now: str) -> ComposeTab {
+    ComposeTab {
+        id: id.clone(),
+        name: name.clone(),
+        selection: StoredSelection.empty(),
+        prompt_text: "",
+        meta_prompts: [],
+        preset_id: "standard",
+        title: "",
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }
+}
+
+/// Persisted workspace record owning one or more root folders and compose tabs.
+@derive(std.Eq, std.Show)
+pub struct WorkspaceRecord {
+    pub id: str
+    pub name: str
+    pub folders: Vec<str>
+    pub tabs: Vec<ComposeTab>
+    pub active_tab_id: str
+    pub hidden: bool
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// Top-level workspace store persisted atomically at `<state_root>/workspaces/store.json`.
+@derive(std.Eq, std.Show)
+pub struct WorkspaceStore {
+    pub version: u64
+    pub active_workspace_id: Option<str>
+    pub workspaces: Vec<WorkspaceRecord>
+    pub custom_presets: Vec<CopyPreset>
+}
+
+pub fn WorkspaceStore.empty() -> WorkspaceStore {
+    WorkspaceStore {
+        version: WORKSPACE_STORE_VERSION,
+        active_workspace_id: .None,
+        workspaces: [],
+        custom_presets: [],
+    }
+}
+
+/// Canonical workspace store path: `<state_root>/workspaces/store.json`.
+pub fn workspace_store_path() -> str needs { std.sys.Env } {
+    workspace_store_path_in(rp_core.state_root_dir())
+}
+
+/// Explicit state-root helper: `<state_root>/workspaces/store.json`.
+pub fn workspace_store_path_in(state_root: str) -> str {
+    std.path.join(std.path.join(state_root, "workspaces"), "store.json")
+}
+
+/// Split `REPOPROMPT_MCP_WORKING_DIRS` (colon, semicolon, or newline separated) into normalized existing directories.
+pub fn parse_working_dirs_env(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let b: [u8] = raw
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == ':' || c == ';' || c == '\n' || c == '\r' {
+            let tok = cur.into_str_lossy().trim()
+            cur = std.bytes.Bytes.new()
+            if !tok.is_empty() && !out.contains(tok) {
+                out.push(move tok)
+            }
+        } else {
+            cur.push_byte(c)
+        }
+    }
+    let last = cur.into_str_lossy().trim()
+    if !last.is_empty() && !out.contains(last) {
+        out.push(move last)
+    }
+    out
+}
+
+/// Normalize a folder path (expands leading `~`, resolves canonical path on disk when possible).
+priv fn normalize_folder_path(raw: str) -> str needs { std.sys.Fs, std.sys.Env } fails { rp_core.RpError } {
+    let expanded = rp_core.expand_tilde(raw.trim())
+    if expanded.is_empty() {
+        fail rp_core.RpError.invalid_params("folder path cannot be empty")
+    }
+    let resolved = try {
+        std.sys.Fs.resolve(expanded)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.not_found("folder not found: $raw")
+    }
+    let st = try {
+        std.sys.Fs.stat(resolved)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.not_found("cannot stat folder: $raw")
+    }
+    if st.kind != std.sys.FileKind.Dir {
+        fail rp_core.RpError.invalid_params("path is not a directory: $raw")
+    }
+    resolved
+}
+
+/// Derive a readable default workspace name from its first folder.
+priv fn default_workspace_name(folders: [str]) -> str {
+    if folders.len() == 0 {
+        return "Workspace"
+    }
+    let base = (try std.path.file_name(folders[0])).ok() ?? folders[0].clone()
+    if base.is_empty() { "Workspace" } else { base }
+}
+
+/// Create a new `WorkspaceRecord` with an initial `"Main"` tab.
+pub fn create_workspace_record(
+    name: str,
+    folders: [str],
+) -> WorkspaceRecord needs { std.sys.Clock, std.sys.Random } {
+    let now = rp_core.now_rfc3339()
+    let ws_id = rp_core.new_uuid()
+    let tab_id = rp_core.new_uuid()
+    let eff_name = if name.trim().is_empty() {
+        default_workspace_name(folders)
+    } else {
+        name.trim()
+    }
+    let folder_list: Vec<str> = Vec.with_capacity(folders.len())
+    for i in 0..folders.len() {
+        if !folder_list.contains(folders[i]) {
+            folder_list.push(folders[i].clone())
+        }
+    }
+    let tab = ComposeTab.new(tab_id, "Main", now)
+    WorkspaceRecord {
+        id: move ws_id,
+        name: move eff_name,
+        folders: move folder_list,
+        tabs: [tab],
+        active_tab_id: move tab_id,
+        hidden: false,
+        created_at: now.clone(),
+        updated_at: now,
+    }
+}
+
+/// Look up index of a workspace by ID or exact/case-insensitive name.
+pub fn WorkspaceStore.find_workspace_index(store: WorkspaceStore, id_or_name: str) -> Option<u64> {
+    let needle = id_or_name.trim()
+    if needle.is_empty() { return .None }
+    for i in 0..store.workspaces.len() {
+        if store.workspaces[i].id == needle {
+            return .Some(i)
+        }
+    }
+    let low = std.text.ascii_lower_str(needle)
+    for i in 0..store.workspaces.len() {
+        if std.text.ascii_lower_str(store.workspaces[i].name) == low {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Find the index of the currently active workspace (falling back to the first non-hidden or first workspace).
+pub fn WorkspaceStore.active_workspace_index(store: WorkspaceStore) -> Option<u64> {
+    if store.active_workspace_id is .Some(aid) {
+        for i in 0..store.workspaces.len() {
+            if store.workspaces[i].id == aid {
+                return .Some(i)
+            }
+        }
+    }
+    for i in 0..store.workspaces.len() {
+        if !store.workspaces[i].hidden {
+            return .Some(i)
+        }
+    }
+    if !store.workspaces.is_empty() {
+        return .Some(0)
+    }
+    .None
+}
+
+/// Find active workspace record by clone.
+pub fn WorkspaceStore.active_workspace(store: WorkspaceStore) -> Option<WorkspaceRecord> {
+    if store.active_workspace_index() is .Some(idx) {
+        return .Some(store.workspaces[idx].clone())
+    }
+    .None
+}
+
+/// Find active tab index inside `ws`.
+pub fn WorkspaceRecord.active_tab_index(ws: WorkspaceRecord) -> Option<u64> {
+    for i in 0..ws.tabs.len() {
+        if ws.tabs[i].id == ws.active_tab_id {
+            return .Some(i)
+        }
+    }
+    if !ws.tabs.is_empty() {
+        return .Some(0)
+    }
+    .None
+}
+
+/// Find active tab inside `ws` by clone.
+pub fn WorkspaceRecord.active_tab(ws: WorkspaceRecord) -> Option<ComposeTab> {
+    if ws.active_tab_index() is .Some(idx) {
+        return .Some(ws.tabs[idx].clone())
+    }
+    .None
+}
+
+/// Find tab index inside `ws` by ID or case-insensitive name.
+pub fn WorkspaceRecord.find_tab_index(ws: WorkspaceRecord, id_or_name: str) -> Option<u64> {
+    let needle = id_or_name.trim()
+    if needle.is_empty() { return .None }
+    for i in 0..ws.tabs.len() {
+        if ws.tabs[i].id == needle {
+            return .Some(i)
+        }
+    }
+    let low = std.text.ascii_lower_str(needle)
+    for i in 0..ws.tabs.len() {
+        if std.text.ascii_lower_str(ws.tabs[i].name) == low {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Ensure the store has at least one workspace, auto-bootstrapping from `REPOPROMPT_MCP_WORKING_DIRS`
+/// or `cwd` when empty. Returns `true` if a workspace was bootstrapped.
+pub fn bootstrap_workspace_store_if_empty(
+    mut store: WorkspaceStore,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if !store.workspaces.is_empty() {
+        if store.active_workspace_id.is_none() {
+            if store.active_workspace_index() is .Some(idx) {
+                store.active_workspace_id = .Some(store.workspaces[idx].id.clone())
+            }
+        }
+        return false
+    }
+
+    let dirs: Vec<str> = []
+    if std.sys.Env.var("REPOPROMPT_MCP_WORKING_DIRS") is .Some(raw) && !raw.trim().is_empty() {
+        let parsed = parse_working_dirs_env(raw)
+        for i in 0..parsed.len() {
+            let norm_opt: Option<str> = try {
+                .Some(normalize_folder_path(parsed[i])?)
+            } catch {
+                rp_core.RpError { .. } => .None
+            }
+            if norm_opt is .Some(d) && !dirs.contains(d) {
+                dirs.push(move d)
+            }
+        }
+    }
+
+    if dirs.is_empty() {
+        let cwd_opt: Option<str> = try {
+            .Some(rp_core.current_dir()?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if cwd_opt is .Some(cwd) && !cwd.is_empty() {
+            dirs.push(move cwd)
+        }
+    }
+
+    let ws = create_workspace_record("", dirs.view_of())
+    let ws_id = ws.id.clone()
+    store.workspaces.push(move ws)
+    store.active_workspace_id = .Some(move ws_id)
+    true
+}
+
+// =============================================================================
+// JSON Serialization & Persistence (`<state_root>/workspaces/store.json`)
+// =============================================================================
+
+priv fn push_selection_json(mut out: std.bytes.Bytes, sel: StoredSelection) {
+    out.push_byte('{')
+    rp_core.json_push_key(mut out, "selected_paths", true)
+    rp_core.json_push_str_list(mut out, sel.selected_paths.view_of())
+    rp_core.json_push_key(mut out, "manual_codemap_paths", false)
+    rp_core.json_push_str_list(mut out, sel.manual_codemap_paths.view_of())
+    rp_core.json_push_bool_field(mut out, "codemap_auto_enabled", sel.codemap_auto_enabled, false)
+    rp_core.json_push_key(mut out, "slices", false)
+    out.push_byte('{')
+    let keys = sel.slices.keys()
+    keys.sort()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if sel.slices.lookup(k) is .Some(ranges) {
+            rp_core.json_push_key(mut out, k, i == 0)
+            out.push_byte('[')
+            for r in 0..ranges.len() {
+                if r > 0 { out.push_byte(',') }
+                out.push_byte('{')
+                rp_core.json_push_u64_field(mut out, "start_line", ranges[r].start_line, true)
+                rp_core.json_push_u64_field(mut out, "end_line", ranges[r].end_line, false)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        }
+    }
+    out.push_byte('}')
+    out.push_byte('}')
+}
+
+priv fn push_tab_json(mut out: std.bytes.Bytes, tab: ComposeTab) {
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "id", tab.id, true)
+    rp_core.json_push_str_field(mut out, "name", tab.name, false)
+    rp_core.json_push_key(mut out, "selection", false)
+    push_selection_json(mut out, tab.selection)
+    rp_core.json_push_str_field(mut out, "prompt_text", tab.prompt_text, false)
+    rp_core.json_push_key(mut out, "meta_prompts", false)
+    rp_core.json_push_str_list(mut out, tab.meta_prompts.view_of())
+    rp_core.json_push_str_field(mut out, "preset_id", tab.preset_id, false)
+    rp_core.json_push_str_field(mut out, "title", tab.title, false)
+    rp_core.json_push_str_field(mut out, "created_at", tab.created_at, false)
+    rp_core.json_push_str_field(mut out, "updated_at", tab.updated_at, false)
+    out.push_byte('}')
+}
+
+priv fn push_preset_json(mut out: std.bytes.Bytes, p: CopyPreset) {
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "id", p.id, true)
+    rp_core.json_push_str_field(mut out, "name", p.name, false)
+    rp_core.json_push_str_field(mut out, "description", p.description, false)
+    rp_core.json_push_str_field(mut out, "format", p.format, false)
+    rp_core.json_push_bool_field(mut out, "include_file_tree", p.include_file_tree, false)
+    rp_core.json_push_str_field(mut out, "tree_mode", p.tree_mode, false)
+    rp_core.json_push_bool_field(mut out, "include_codemaps", p.include_codemaps, false)
+    rp_core.json_push_bool_field(mut out, "include_file_contents", p.include_file_contents, false)
+    rp_core.json_push_bool_field(mut out, "include_git_diff", p.include_git_diff, false)
+    rp_core.json_push_bool_field(mut out, "include_user_instructions", p.include_user_instructions, false)
+    rp_core.json_push_bool_field(mut out, "is_builtin", p.is_builtin, false)
+    out.push_byte('}')
+}
+
+priv fn push_optional_str_field(mut out: std.bytes.Bytes, key: str, value: Option<str>) {
+    rp_core.json_push_key(mut out, key, false)
+    match value {
+        .Some(id) => std.json.push_str(mut out, id)
+        .None => out.push_str("null")
+    }
+}
+
+/// Serialize `WorkspaceStore` into pretty-printed JSON with trailing newline.
+pub fn serialize_workspace_store(store: WorkspaceStore) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_byte('{')
+    rp_core.json_push_u64_field(mut out, "version", store.version, true)
+    push_optional_str_field(mut out, "active_workspace_id", store.active_workspace_id)
+
+    rp_core.json_push_key(mut out, "workspaces", false)
+    out.push_byte('[')
+    for i in 0..store.workspaces.len() {
+        if i > 0 { out.push_byte(',') }
+        let ws = store.workspaces[i]
+        out.push_byte('{')
+        rp_core.json_push_str_field(mut out, "id", ws.id, true)
+        rp_core.json_push_str_field(mut out, "name", ws.name, false)
+        rp_core.json_push_key(mut out, "folders", false)
+        rp_core.json_push_str_list(mut out, ws.folders.view_of())
+        rp_core.json_push_key(mut out, "tabs", false)
+        out.push_byte('[')
+        for t in 0..ws.tabs.len() {
+            if t > 0 { out.push_byte(',') }
+            push_tab_json(mut out, ws.tabs[t])
+        }
+        out.push_byte(']')
+        rp_core.json_push_str_field(mut out, "active_tab_id", ws.active_tab_id, false)
+        rp_core.json_push_bool_field(mut out, "hidden", ws.hidden, false)
+        rp_core.json_push_str_field(mut out, "created_at", ws.created_at, false)
+        rp_core.json_push_str_field(mut out, "updated_at", ws.updated_at, false)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+
+    rp_core.json_push_key(mut out, "custom_presets", false)
+    out.push_byte('[')
+    for i in 0..store.custom_presets.len() {
+        if i > 0 { out.push_byte(',') }
+        push_preset_json(mut out, store.custom_presets[i])
+    }
+    out.push_byte(']')
+
+    out.push_byte('}')
+    let compact = out.into_str_lossy()
+    let pretty = (try std.json.format_pretty(compact)).ok() ?? compact
+    "${pretty}\n"
+}
+
+priv fn parse_selection_json(val: std.json.Value) -> StoredSelection {
+    let sel = StoredSelection.empty()
+    if !val.is_object() {
+        return sel
+    }
+    if val.get_view("selected_paths") is .Some(v) {
+        sel.selected_paths = rp_core.json_value_as_str_vec(v.clone())
+    }
+    if val.get_view("manual_codemap_paths") is .Some(v) {
+        sel.manual_codemap_paths = rp_core.json_value_as_str_vec(v.clone())
+    }
+    if val.get_view("codemap_auto_enabled") is .Some(v) {
+        sel.codemap_auto_enabled = rp_core.json_value_as_bool(v.clone()) ?? true
+    }
+    if val.get_view("slices") is .Some(sv) {
+        match sv.clone() {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let k = keys[i].clone()
+                    let parsed = try {
+                        parse_ranges_json_value(values[i].clone())?
+                    } catch {
+                        rp_core.RpError { .. } => []
+                    }
+                    if !parsed.is_empty() {
+                        sel.slices.insert(move k, move parsed)
+                    }
+                }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+        }
+    }
+    sel
+}
+
+priv fn json_required_id(val: std.json.Value) -> Option<str> {
+    if !val.is_object() { return .None }
+    let id = match val.get_view("id") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if id.is_empty() { return .None }
+    .Some(move id)
+}
+
+priv fn parse_tab_json(val: std.json.Value) -> Option<ComposeTab> {
+    let .Some(id) = json_required_id(val) else { return .None }
+    let name = match val.get_view("name") {
+        .Some(v) => v.as_str() ?? "Main"
+        .None => "Main"
+    }
+    let selection = match val.get_view("selection") {
+        .Some(v) => parse_selection_json(v.clone())
+        .None => StoredSelection.empty()
+    }
+    let prompt_text = match val.get_view("prompt_text") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let meta_prompts = match val.get_view("meta_prompts") {
+        .Some(v) => rp_core.json_value_as_str_vec(v.clone())
+        .None => []
+    }
+    let preset_id = match val.get_view("preset_id") {
+        .Some(v) => v.as_str() ?? "standard"
+        .None => "standard"
+    }
+    let title = match val.get_view("title") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let created_at = match val.get_view("created_at") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let updated_at = match val.get_view("updated_at") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    .Some(ComposeTab {
+        id: move id,
+        name: move name,
+        selection: move selection,
+        prompt_text: move prompt_text,
+        meta_prompts: move meta_prompts,
+        preset_id: move preset_id,
+        title: move title,
+        created_at: move created_at,
+        updated_at: move updated_at,
+    })
+}
+
+priv fn parse_preset_json(val: std.json.Value) -> Option<CopyPreset> {
+    let .Some(id) = json_required_id(val) else { return .None }
+    let name = match val.get_view("name") {
+        .Some(v) => v.as_str() ?? id.clone()
+        .None => id.clone()
+    }
+    let description = match val.get_view("description") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let format = match val.get_view("format") {
+        .Some(v) => v.as_str() ?? "xml"
+        .None => "xml"
+    }
+    let include_file_tree = match val.get_view("include_file_tree") {
+        .Some(v) => rp_core.json_value_as_bool(v.clone()) ?? true
+        .None => true
+    }
+    let tree_mode = match val.get_view("tree_mode") {
+        .Some(v) => v.as_str() ?? "auto"
+        .None => "auto"
+    }
+    let include_codemaps = match val.get_view("include_codemaps") {
+        .Some(v) => rp_core.json_value_as_bool(v.clone()) ?? true
+        .None => true
+    }
+    let include_file_contents = match val.get_view("include_file_contents") {
+        .Some(v) => rp_core.json_value_as_bool(v.clone()) ?? true
+        .None => true
+    }
+    let include_git_diff = match val.get_view("include_git_diff") {
+        .Some(v) => rp_core.json_value_as_bool(v.clone()) ?? false
+        .None => false
+    }
+    let include_user_instructions = match val.get_view("include_user_instructions") {
+        .Some(v) => rp_core.json_value_as_bool(v.clone()) ?? true
+        .None => true
+    }
+    .Some(CopyPreset {
+        id: move id,
+        name: move name,
+        description: move description,
+        format: move format,
+        include_file_tree: include_file_tree,
+        tree_mode: move tree_mode,
+        include_codemaps: include_codemaps,
+        include_file_contents: include_file_contents,
+        include_git_diff: include_git_diff,
+        include_user_instructions: include_user_instructions,
+        is_builtin: false,
+    })
+}
+
+/// Parse `WorkspaceStore` from JSON text.
+pub fn parse_workspace_store(raw: str) -> WorkspaceStore fails { rp_core.RpError } {
+    let root = try {
+        rp_core.parse_json_repaired(raw)?
+    } catch {
+        std.json.Bad { .. } => fail rp_core.RpError.invalid_params("malformed workspace store JSON")
+    }
+    if !root.is_object() {
+        fail rp_core.RpError.invalid_params("workspace store root must be a JSON object")
+    }
+
+    let store = WorkspaceStore.empty()
+    if root.get_view("version") is .Some(v) {
+        if rp_core.json_value_as_u64(v.clone()) is .Some(ver) && ver > 0 {
+            if ver > WORKSPACE_STORE_VERSION {
+                fail rp_core.RpError.unsupported("unsupported workspace store version ${ver}; maximum supported version is ${WORKSPACE_STORE_VERSION}")
+            }
+            store.version = ver
+        }
+    }
+    if root.get_view("active_workspace_id") is .Some(v) {
+        if !v.is_null() {
+            if v.as_str() is .Some(s) && !s.is_empty() {
+                store.active_workspace_id = .Some(move s)
+            }
+        }
+    }
+    if root.get_view("workspaces") is .Some(wv) && wv.is_array() {
+        for i in 0..wv.len() {
+            let .Some(item) = wv.at_view(i) else { continue }
+            if !item.is_object() { continue }
+            let id = match item.get_view("id") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            if id.is_empty() { continue }
+            let name = match item.get_view("name") {
+                .Some(v) => v.as_str() ?? "Workspace"
+                .None => "Workspace"
+            }
+            let folders = match item.get_view("folders") {
+                .Some(v) => rp_core.json_value_as_str_vec(v.clone())
+                .None => []
+            }
+            let tabs: Vec<ComposeTab> = []
+            if item.get_view("tabs") is .Some(tv) && tv.is_array() {
+                for t in 0..tv.len() {
+                    let .Some(te) = tv.at_view(t) else { continue }
+                    if parse_tab_json(te.clone()) is .Some(tab) {
+                        tabs.push(move tab)
+                    }
+                }
+            }
+            let active_tab_id = match item.get_view("active_tab_id") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            let hidden = match item.get_view("hidden") {
+                .Some(v) => rp_core.json_value_as_bool(v.clone()) ?? false
+                .None => false
+            }
+            let created_at = match item.get_view("created_at") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            let updated_at = match item.get_view("updated_at") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            if tabs.is_empty() {
+                let default_tab_id = if !active_tab_id.is_empty() {
+                    active_tab_id.clone()
+                } else {
+                    "${id}-main"
+                }
+                let ts = if !updated_at.is_empty() { updated_at.clone() } else { created_at.clone() }
+                tabs.push(ComposeTab.new(default_tab_id, "Main", ts))
+                active_tab_id = move default_tab_id
+            }
+            store.workspaces.push(WorkspaceRecord {
+                id: move id,
+                name: move name,
+                folders: move folders,
+                tabs: move tabs,
+                active_tab_id: move active_tab_id,
+                hidden: hidden,
+                created_at: move created_at,
+                updated_at: move updated_at,
+            })
+        }
+    }
+    if root.get_view("custom_presets") is .Some(pv) && pv.is_array() {
+        for i in 0..pv.len() {
+            let .Some(pe) = pv.at_view(i) else { continue }
+            if parse_preset_json(pe.clone()) is .Some(preset) {
+                store.custom_presets.push(move preset)
+            }
+        }
+    }
+    store
+}
+
+/// Load `WorkspaceStore` from an explicit file path (returns empty store if not found, then auto-bootstraps if `auto_bootstrap=true`).
+pub fn load_workspace_store_at(
+    path: str,
+    auto_bootstrap: bool,
+) -> WorkspaceStore needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                .None
+            } else {
+                fail rp_core.RpError.io("failed to read workspace store '$path'")
+            }
+        },
+        std.Malformed { .. } => fail rp_core.RpError.invalid_params("workspace store '$path' is not valid UTF-8"),
+    }
+    let store = match raw_opt {
+        .Some(raw) => parse_workspace_store(raw)?
+        .None => WorkspaceStore.empty()
+    }
+    if auto_bootstrap {
+        if bootstrap_workspace_store_if_empty(mut store) {
+            let _persisted = try {
+                save_workspace_store_at(path, store)?
+                true
+            } catch {
+                rp_core.RpError { .. } => false
+            }
+        }
+    }
+    store
+}
+
+/// Atomically persist `WorkspaceStore` to an explicit path.
+pub fn save_workspace_store_at(
+    path: str,
+    store: WorkspaceStore,
+) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent_dir) && !parent_dir.is_empty() && parent_dir != "." {
+        try {
+            std.sys.Fs.make_dir_all(parent_dir)?
+        } catch {
+            std.sys.IoError { .. } => fail rp_core.RpError.io("failed to create workspace store directory '$parent_dir'")
+        }
+    }
+    let encoded = serialize_workspace_store(store)
+    let raw_bytes: [u8] = encoded
+    try {
+        std.sys.Fs.write_atomic(path, raw_bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.io("failed to atomically save workspace store '$path'")
+    }
+}
+
+// =============================================================================
+// JSON Argument & Response Helpers for `bind_context` & `manage_workspaces`
+// =============================================================================
+
+priv fn start_ok_json(kind_key: str, kind_val: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, kind_key, kind_val, false)
+    out
+}
+
+priv fn ws_arg_str_any(args: std.json.Value, k1: str, k2: str, k3: str) -> Option<str> {
+    if rp_core.arg_opt_str(args, k1) is .Some(s) { return .Some(s) }
+    if !k2.is_empty() {
+        if rp_core.arg_opt_str(args, k2) is .Some(s) { return .Some(s) }
+    }
+    if !k3.is_empty() {
+        if rp_core.arg_opt_str(args, k3) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn ws_arg_bool(args: std.json.Value, key: str, fallback: bool) -> bool {
+    rp_core.arg_opt_bool(args, key) ?? fallback
+}
+
+priv fn ws_arg_str_list(args: std.json.Value, key: str) -> Vec<str> {
+    if args.get_view(key) is .Some(v) {
+        return rp_core.json_value_as_str_vec(v.clone())
+    }
+    []
+}
+
+priv fn is_active_ws_id(active_id: Option<str>, ws_id: str) -> bool {
+    match active_id {
+        .Some(aid) => aid == ws_id
+        .None => false
+    }
+}
+
+priv fn push_workspace_summary_json(mut out: std.bytes.Bytes, ws: WorkspaceRecord, is_active: bool) {
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "id", ws.id, true)
+    rp_core.json_push_str_field(mut out, "context_id", ws.id, false)
+    rp_core.json_push_str_field(mut out, "name", ws.name, false)
+    rp_core.json_push_bool_field(mut out, "active", is_active, false)
+    rp_core.json_push_bool_field(mut out, "hidden", ws.hidden, false)
+    rp_core.json_push_key(mut out, "folders", false)
+    rp_core.json_push_str_list(mut out, ws.folders.view_of())
+    rp_core.json_push_str_field(mut out, "active_tab_id", ws.active_tab_id, false)
+    rp_core.json_push_u64_field(mut out, "tab_count", ws.tabs.len(), false)
+    out.push_byte('}')
+}
+
+priv fn push_tab_summary_json(mut out: std.bytes.Bytes, tab: ComposeTab, is_active: bool) {
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "id", tab.id, true)
+    rp_core.json_push_str_field(mut out, "name", tab.name, false)
+    rp_core.json_push_bool_field(mut out, "active", is_active, false)
+    rp_core.json_push_str_field(mut out, "preset_id", tab.preset_id, false)
+    rp_core.json_push_u64_field(mut out, "selected_files", tab.selection.selected_paths.len(), false)
+    rp_core.json_push_u64_field(mut out, "manual_codemaps", tab.selection.manual_codemap_paths.len(), false)
+    rp_core.json_push_u64_field(mut out, "sliced_files", tab.selection.slices.len(), false)
+    rp_core.json_push_bool_field(mut out, "has_prompt", !tab.prompt_text.trim().is_empty(), false)
+    out.push_byte('}')
+}
+
+/// Check whether `candidate` falls under one of `removed_roots` and is not still covered by `remaining_roots`.
+priv fn path_belongs_to_removed_root(
+    candidate: str,
+    removed_roots: [str],
+    remaining_roots: [str],
+) -> bool {
+    let in_removed = for i in 0..removed_roots.len() {
+        if rp_fs.is_path_within_root(removed_roots[i], candidate) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !in_removed {
+        return false
+    }
+    for i in 0..remaining_roots.len() {
+        if rp_fs.is_path_within_root(remaining_roots[i], candidate) {
+            return false
+        }
+    }
+    true
+}
+
+/// Find a workspace whose folder set exactly matches `folders` (order-insensitive).
+priv fn find_workspace_by_folders(store: WorkspaceStore, folders: [str]) -> Option<u64> {
+    if folders.len() == 0 { return .None }
+    for i in 0..store.workspaces.len() {
+        let ws = store.workspaces[i]
+        if ws.folders.len() != folders.len() { continue }
+        let all_match = for k in 0..folders.len() {
+            if !ws.folders.contains(folders[k]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_match {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn render_workspace_list_json(
+    op_key: str,
+    active_key: str,
+    items_key: str,
+    store: WorkspaceStore,
+    include_hidden: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, op_key, "list", false)
+    push_optional_str_field(mut out, active_key, store.active_workspace_id)
+    rp_core.json_push_key(mut out, items_key, false)
+    out.push_byte('[')
+    let emitted: u64 = 0
+    for i in 0..store.workspaces.len() {
+        let ws = store.workspaces[i]
+        if ws.hidden && !include_hidden { continue }
+        if emitted > 0 { out.push_byte(',') }
+        let is_act = is_active_ws_id(store.active_workspace_id, ws.id)
+        push_workspace_summary_json(mut out, ws, is_act)
+        emitted += 1
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn resolve_target_workspace_index(
+    store: WorkspaceStore,
+    target: Option<str>,
+) -> u64 fails { rp_core.RpError } {
+    match target {
+        .Some(needle) => match store.find_workspace_index(needle) {
+            .Some(i) => i
+            .None => fail rp_core.RpError.not_found("workspace not found: $needle")
+        },
+        .None => match store.active_workspace_index() {
+            .Some(i) => i
+            .None => fail rp_core.RpError.not_found("no active workspace")
+        },
+    }
+}
+
+// =============================================================================
+// `bind_context` tool handler (`list | status | bind`)
+// =============================================================================
+
+/// Handle `bind_context` against an explicit store file path.
+/// Supported `op`:
+/// - `list`: list available workspaces/contexts (`include_hidden` optional)
+/// - `status` (default): show currently bound workspace, folders, and active tab
+/// - `bind`: bind by `context_id` / `workspace` (id or name) or by `working_dirs` (matches existing or creates new)
+pub fn bind_context_at(
+    store_path: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    if !args.is_object() {
+        fail rp_core.RpError.invalid_params("bind_context arguments must be a JSON object")
+    }
+    let op = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "status")
+    let include_hidden = ws_arg_bool(args, "include_hidden", false)
+
+    let store = load_workspace_store_at(store_path, true)?
+
+    if op == "list" {
+        return render_workspace_list_json("op", "active_context_id", "contexts", store, include_hidden)
+    }
+
+    if op == "status" {
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "status", false)
+        match store.active_workspace() {
+            .Some(ws) => {
+                rp_core.json_push_bool_field(mut out, "bound", true, false)
+                rp_core.json_push_str_field(mut out, "context_id", ws.id, false)
+                rp_core.json_push_key(mut out, "workspace", false)
+                push_workspace_summary_json(mut out, ws, true)
+                if ws.active_tab() is .Some(tab) {
+                    rp_core.json_push_key(mut out, "active_tab", false)
+                    push_tab_summary_json(mut out, tab, true)
+                }
+            },
+            .None => {
+                rp_core.json_push_bool_field(mut out, "bound", false, false)
+                rp_core.json_push_key(mut out, "context_id", false)
+                out.push_str("null")
+            },
+        }
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "bind" {
+        let ctx_id_opt = ws_arg_str_any(args, "context_id", "workspace", "id")
+        let raw_dirs = ws_arg_str_list(args, "working_dirs")
+
+        if ctx_id_opt is .Some(cid) {
+            let .Some(idx) = store.find_workspace_index(cid) else {
+                fail rp_core.RpError.not_found("workspace/context not found: $cid")
+            }
+            store.workspaces[idx].hidden = false
+            store.active_workspace_id = .Some(store.workspaces[idx].id.clone())
+            save_workspace_store_at(store_path, store)?
+
+            let ws = store.workspaces[idx].clone()
+            let out = std.bytes.Bytes.with_capacity(512)
+            out.push_byte('{')
+            rp_core.json_push_bool_field(mut out, "ok", true, true)
+            rp_core.json_push_str_field(mut out, "op", "bind", false)
+            rp_core.json_push_bool_field(mut out, "created", false, false)
+            rp_core.json_push_str_field(mut out, "context_id", ws.id, false)
+            rp_core.json_push_key(mut out, "workspace", false)
+            push_workspace_summary_json(mut out, ws, true)
+            out.push_byte('}')
+            return out.into_str_lossy()
+        }
+
+        if !raw_dirs.is_empty() {
+            let norm_dirs: Vec<str> = []
+            for i in 0..raw_dirs.len() {
+                let d = normalize_folder_path(raw_dirs[i])?
+                if !norm_dirs.contains(d) { norm_dirs.push(move d) }
+            }
+            let created = false
+            let target_idx: u64 = 0
+            match find_workspace_by_folders(store, norm_dirs.view_of()) {
+                .Some(idx) => {
+                    store.workspaces[idx].hidden = false
+                    target_idx = idx
+                },
+                .None => {
+                    let name = rp_core.arg_opt_str(args, "name") ?? ""
+                    let ws = create_workspace_record(name, norm_dirs.view_of())
+                    store.workspaces.push(move ws)
+                    target_idx = store.workspaces.len() - 1
+                    created = true
+                },
+            }
+            store.active_workspace_id = .Some(store.workspaces[target_idx].id.clone())
+            save_workspace_store_at(store_path, store)?
+
+            let ws = store.workspaces[target_idx].clone()
+            let out = std.bytes.Bytes.with_capacity(512)
+            out.push_byte('{')
+            rp_core.json_push_bool_field(mut out, "ok", true, true)
+            rp_core.json_push_str_field(mut out, "op", "bind", false)
+            rp_core.json_push_bool_field(mut out, "created", created, false)
+            rp_core.json_push_str_field(mut out, "context_id", ws.id, false)
+            rp_core.json_push_key(mut out, "workspace", false)
+            push_workspace_summary_json(mut out, ws, true)
+            out.push_byte('}')
+            return out.into_str_lossy()
+        }
+
+        fail rp_core.RpError.invalid_params("bind_context op='bind' requires 'context_id' or 'working_dirs'")
+    }
+
+    fail rp_core.RpError.invalid_params("unknown bind_context op '$op'; expected list|status|bind")
+}
+
+// =============================================================================
+// `manage_workspaces` tool handler
+// =============================================================================
+
+/// Handle `manage_workspaces` against an explicit store file path.
+/// Supported `action` / `op`:
+/// - `list` (with optional `include_hidden`)
+/// - `switch` (`workspace` / `id` / `name`)
+/// - `create` (`name`, optional `folder`/`folders`/`working_dirs`, optional `switch`)
+/// - `hide` / `unhide` (`workspace` / `id` / `name`)
+/// - `delete` (`workspace` / `id` / `name`)
+/// - `add_folder` / `remove_folder` (`folder` / `path`, optional `workspace`)
+/// - `list_tabs` (optional `workspace`)
+/// - `select_tab` (`tab` / `tab_id` / `name`, optional `workspace`)
+/// - `create_tab` (`name`, `mode=blank|fork`, optional `workspace`)
+/// - `close_tab` (`tab` / `tab_id` / `name`, optional `workspace`)
+pub fn manage_workspaces_at(
+    store_path: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    if !args.is_object() {
+        fail rp_core.RpError.invalid_params("manage_workspaces arguments must be a JSON object")
+    }
+    let action = std.text.ascii_lower_str(ws_arg_str_any(args, "action", "op", "") ?? "list")
+    let include_hidden = ws_arg_bool(args, "include_hidden", false)
+
+    let store = load_workspace_store_at(store_path, true)?
+
+    if action == "list" {
+        return render_workspace_list_json("action", "active_workspace_id", "workspaces", store, include_hidden)
+    }
+
+    if action == "switch" {
+        let target = ws_arg_str_any(args, "workspace", "id", "name")
+        let .Some(needle) = target else {
+            fail rp_core.RpError.invalid_params("action='switch' requires 'workspace' (id or name)")
+        }
+        let .Some(idx) = store.find_workspace_index(needle) else {
+            fail rp_core.RpError.not_found("workspace not found: $needle")
+        }
+        store.workspaces[idx].hidden = false
+        store.active_workspace_id = .Some(store.workspaces[idx].id.clone())
+        save_workspace_store_at(store_path, store)?
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "action", "switch", false)
+        rp_core.json_push_key(mut out, "workspace", false)
+        push_workspace_summary_json(mut out, store.workspaces[idx], true)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if action == "create" {
+        let name = rp_core.arg_opt_str(args, "name") ?? ""
+        let raw_folders: Vec<str> = []
+        if rp_core.arg_opt_str(args, "folder") is .Some(f) { raw_folders.push(move f) }
+        if rp_core.arg_opt_str(args, "folder_path") is .Some(f) && !raw_folders.contains(f) { raw_folders.push(move f) }
+        let flist = ws_arg_str_list(args, "folders")
+        for i in 0..flist.len() {
+            if !raw_folders.contains(flist[i]) { raw_folders.push(flist[i].clone()) }
+        }
+        let wdlist = ws_arg_str_list(args, "working_dirs")
+        for i in 0..wdlist.len() {
+            if !raw_folders.contains(wdlist[i]) { raw_folders.push(wdlist[i].clone()) }
+        }
+        let norm_folders: Vec<str> = []
+        for i in 0..raw_folders.len() {
+            let nf = normalize_folder_path(raw_folders[i])?
+            if !norm_folders.contains(nf) { norm_folders.push(move nf) }
+        }
+        let ws = create_workspace_record(name, norm_folders.view_of())
+        let ws_id = ws.id.clone()
+        let do_switch = if args.get_view("switch_to_created").is_some() {
+            ws_arg_bool(args, "switch_to_created", true)
+        } else {
+            ws_arg_bool(args, "switch", true)
+        }
+        store.workspaces.push(ws.clone())
+        if do_switch {
+            store.active_workspace_id = .Some(ws_id)
+        }
+        save_workspace_store_at(store_path, store)?
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "action", "create", false)
+        rp_core.json_push_key(mut out, "workspace", false)
+        push_workspace_summary_json(mut out, ws, do_switch)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if action == "hide" || action == "unhide" {
+        let target = ws_arg_str_any(args, "workspace", "id", "name")
+        let idx = resolve_target_workspace_index(store, target)?
+        let hide_flag = action == "hide"
+        store.workspaces[idx].hidden = hide_flag
+        store.workspaces[idx].updated_at = rp_core.now_rfc3339()
+        // If hiding the active workspace, move active pointer to another visible workspace if one exists
+        if hide_flag && is_active_ws_id(store.active_workspace_id, store.workspaces[idx].id) {
+            let next_act: Option<str> = .None
+            for i in 0..store.workspaces.len() {
+                if !store.workspaces[i].hidden {
+                    next_act = .Some(store.workspaces[i].id.clone())
+                    break
+                }
+            }
+            if next_act is .Some(nid) {
+                store.active_workspace_id = .Some(move nid)
+            }
+        }
+        save_workspace_store_at(store_path, store)?
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "action", action, false)
+        rp_core.json_push_key(mut out, "workspace", false)
+        let ws_out = store.workspaces[idx].clone()
+        let is_act = is_active_ws_id(store.active_workspace_id, ws_out.id)
+        push_workspace_summary_json(mut out, ws_out, is_act)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if action == "delete" {
+        let target = ws_arg_str_any(args, "workspace", "id", "name")
+        let .Some(needle) = target else {
+            fail rp_core.RpError.invalid_params("action='delete' requires 'workspace' (id or name)")
+        }
+        let .Some(idx) = store.find_workspace_index(needle) else {
+            fail rp_core.RpError.not_found("workspace not found: $needle")
+        }
+        let deleted_id = store.workspaces[idx].id.clone()
+        let deleted_name = store.workspaces[idx].name.clone()
+        let kept: Vec<WorkspaceRecord> = Vec.with_capacity(store.workspaces.len())
+        for i in 0..store.workspaces.len() {
+            if i != idx {
+                kept.push(store.workspaces[i].clone())
+            }
+        }
+        store.workspaces = move kept
+        if is_active_ws_id(store.active_workspace_id, deleted_id) {
+            store.active_workspace_id = match store.active_workspace_index() {
+                .Some(ni) => .Some(store.workspaces[ni].id.clone())
+                .None => .None
+            }
+        }
+        save_workspace_store_at(store_path, store)?
+
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "action", "delete", false)
+        rp_core.json_push_str_field(mut out, "deleted_id", deleted_id, false)
+        rp_core.json_push_str_field(mut out, "deleted_name", deleted_name, false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    // Resolve target workspace for folder & tab actions
+    let ws_idx = resolve_target_workspace_index(store, rp_core.arg_opt_str(args, "workspace"))?
+
+    if action == "add_folder" {
+        let folder_in = ws_arg_str_any(args, "folder", "folder_path", "path")
+        let .Some(raw_f) = folder_in else {
+            fail rp_core.RpError.invalid_params("action='add_folder' requires 'folder' or 'folder_path'")
+        }
+        let norm = normalize_folder_path(raw_f)?
+        if !store.workspaces[ws_idx].folders.contains(norm) {
+            store.workspaces[ws_idx].folders.push(norm.clone())
+            store.workspaces[ws_idx].updated_at = rp_core.now_rfc3339()
+            save_workspace_store_at(store_path, store)?
+        }
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "action", "add_folder", false)
+        rp_core.json_push_str_field(mut out, "folder", norm, false)
+        rp_core.json_push_key(mut out, "workspace", false)
+        let ws_add = store.workspaces[ws_idx].clone()
+        let is_act = is_active_ws_id(store.active_workspace_id, ws_add.id)
+        push_workspace_summary_json(mut out, ws_add, is_act)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if action == "remove_folder" {
+        let folder_in = ws_arg_str_any(args, "folder", "folder_path", "path")
+        let .Some(raw_f) = folder_in else {
+            fail rp_core.RpError.invalid_params("action='remove_folder' requires 'folder' or 'folder_path'")
+        }
+        let norm = try {
+            normalize_folder_path(raw_f)?
+        } catch {
+            rp_core.RpError { .. } => std.path.normalize(rp_core.expand_tilde(raw_f))
+        }
+        let next_folders: Vec<str> = []
+        let removed = false
+        for i in 0..store.workspaces[ws_idx].folders.len() {
+            let f = store.workspaces[ws_idx].folders[i]
+            if f == norm || f == raw_f {
+                removed = true
+            } else {
+                next_folders.push(f.clone())
+            }
+        }
+        if !removed {
+            fail rp_core.RpError.not_found("folder not attached to workspace: $raw_f")
+        }
+        // Prune any selection entries (selected_paths, manual_codemap_paths, slices) under the removed root
+        // from all tabs, unless still covered by another remaining root folder.
+        let removed_roots: Vec<str> = [norm.clone()]
+        if raw_f != norm {
+            removed_roots.push(raw_f.clone())
+        }
+        for t in 0..store.workspaces[ws_idx].tabs.len() {
+            let tab_sel = store.workspaces[ws_idx].tabs[t].selection.clone()
+            let kept_sel: Vec<str> = []
+            for k in 0..tab_sel.selected_paths.len() {
+                let p = tab_sel.selected_paths[k]
+                if !path_belongs_to_removed_root(p, removed_roots.view_of(), next_folders.view_of()) {
+                    kept_sel.push(p.clone())
+                }
+            }
+            let kept_cm: Vec<str> = []
+            for k in 0..tab_sel.manual_codemap_paths.len() {
+                let p = tab_sel.manual_codemap_paths[k]
+                if !path_belongs_to_removed_root(p, removed_roots.view_of(), next_folders.view_of()) {
+                    kept_cm.push(p.clone())
+                }
+            }
+            let kept_slices: Map<str, Vec<LineRange>> = Map.new()
+            let slice_keys = tab_sel.slices.keys()
+            for k in 0..slice_keys.len() {
+                let sk = slice_keys[k]
+                if !path_belongs_to_removed_root(sk, removed_roots.view_of(), next_folders.view_of()) {
+                    if tab_sel.slices.lookup(sk) is .Some(rngs) {
+                        kept_slices.insert(sk.clone(), move rngs)
+                    }
+                }
+            }
+            store.workspaces[ws_idx].tabs[t].selection.selected_paths = move kept_sel
+            store.workspaces[ws_idx].tabs[t].selection.manual_codemap_paths = move kept_cm
+            store.workspaces[ws_idx].tabs[t].selection.slices = move kept_slices
+        }
+        store.workspaces[ws_idx].folders = move next_folders
+        store.workspaces[ws_idx].updated_at = rp_core.now_rfc3339()
+        save_workspace_store_at(store_path, store)?
+
+        let out = start_ok_json("action", "remove_folder")
+        rp_core.json_push_str_field(mut out, "folder", norm, false)
+        rp_core.json_push_key(mut out, "workspace", false)
+        let ws_rem = store.workspaces[ws_idx].clone()
+        let is_act = is_active_ws_id(store.active_workspace_id, ws_rem.id)
+        push_workspace_summary_json(mut out, ws_rem, is_act)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if action == "list_tabs" {
+        let ws = store.workspaces[ws_idx].clone()
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "action", "list_tabs", false)
+        rp_core.json_push_str_field(mut out, "workspace_id", ws.id, false)
+        rp_core.json_push_str_field(mut out, "active_tab_id", ws.active_tab_id, false)
+        rp_core.json_push_key(mut out, "tabs", false)
+        out.push_byte('[')
+        for i in 0..ws.tabs.len() {
+            if i > 0 { out.push_byte(',') }
+            push_tab_summary_json(mut out, ws.tabs[i], ws.tabs[i].id == ws.active_tab_id)
+        }
+        out.push_byte(']')
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if action == "select_tab" {
+        let tab_in = ws_arg_str_any(args, "tab", "tab_id", "name")
+        let .Some(needle) = tab_in else {
+            fail rp_core.RpError.invalid_params("action='select_tab' requires 'tab' (id or name)")
+        }
+        let .Some(tidx) = store.workspaces[ws_idx].find_tab_index(needle) else {
+            fail rp_core.RpError.not_found("tab not found: $needle")
+        }
+        store.workspaces[ws_idx].active_tab_id = store.workspaces[ws_idx].tabs[tidx].id.clone()
+        store.workspaces[ws_idx].updated_at = rp_core.now_rfc3339()
+        save_workspace_store_at(store_path, store)?
+
+        let out = start_ok_json("action", "select_tab")
+        rp_core.json_push_key(mut out, "tab", false)
+        push_tab_summary_json(mut out, store.workspaces[ws_idx].tabs[tidx], true)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if action == "create_tab" {
+        let mode = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "mode") ?? "blank")
+        if mode != "blank" && mode != "fork" {
+            fail rp_core.RpError.invalid_params("create_tab mode must be 'blank' or 'fork' (got '$mode')")
+        }
+        let now = rp_core.now_rfc3339()
+        let new_id = rp_core.new_uuid()
+        let next_num = store.workspaces[ws_idx].tabs.len() + 1
+        let tab_name = rp_core.arg_opt_str(args, "name") ?? "Tab ${next_num}"
+
+        let new_tab = if mode == "fork" {
+            match store.workspaces[ws_idx].active_tab() {
+                .Some(src) => ComposeTab {
+                    id: new_id.clone(),
+                    name: tab_name.clone(),
+                    selection: src.selection.clone(),
+                    prompt_text: src.prompt_text.clone(),
+                    meta_prompts: src.meta_prompts.clone(),
+                    preset_id: src.preset_id.clone(),
+                    title: src.title.clone(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                },
+                .None => ComposeTab.new(new_id, tab_name, now),
+            }
+        } else {
+            ComposeTab.new(new_id, tab_name, now)
+        }
+
+        store.workspaces[ws_idx].tabs.push(new_tab.clone())
+        store.workspaces[ws_idx].active_tab_id = new_id.clone()
+        store.workspaces[ws_idx].updated_at = now
+        save_workspace_store_at(store_path, store)?
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "action", "create_tab", false)
+        rp_core.json_push_str_field(mut out, "mode", mode, false)
+        rp_core.json_push_key(mut out, "tab", false)
+        push_tab_summary_json(mut out, new_tab, true)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if action == "close_tab" {
+        if store.workspaces[ws_idx].tabs.len() <= 1 {
+            fail rp_core.RpError.conflict("cannot close the last remaining tab in workspace")
+        }
+        let tab_in = ws_arg_str_any(args, "tab", "tab_id", "name")
+        let tidx = match tab_in {
+            .Some(needle) => match store.workspaces[ws_idx].find_tab_index(needle) {
+                .Some(i) => i
+                .None => fail rp_core.RpError.not_found("tab not found: $needle")
+            },
+            .None => match store.workspaces[ws_idx].active_tab_index() {
+                .Some(i) => i
+                .None => fail rp_core.RpError.not_found("no active tab")
+            },
+        }
+        let closed_id = store.workspaces[ws_idx].tabs[tidx].id.clone()
+        let kept: Vec<ComposeTab> = Vec.with_capacity(store.workspaces[ws_idx].tabs.len() - 1)
+        for i in 0..store.workspaces[ws_idx].tabs.len() {
+            if i != tidx {
+                kept.push(store.workspaces[ws_idx].tabs[i].clone())
+            }
+        }
+        store.workspaces[ws_idx].tabs = move kept
+        if store.workspaces[ws_idx].active_tab_id == closed_id {
+            store.workspaces[ws_idx].active_tab_id = store.workspaces[ws_idx].tabs[0].id.clone()
+        }
+        store.workspaces[ws_idx].updated_at = rp_core.now_rfc3339()
+        save_workspace_store_at(store_path, store)?
+
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "action", "close_tab", false)
+        rp_core.json_push_str_field(mut out, "closed_tab_id", closed_id, false)
+        rp_core.json_push_str_field(mut out, "active_tab_id", store.workspaces[ws_idx].active_tab_id, false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail rp_core.RpError.invalid_params("unknown manage_workspaces action '$action'")
+}

@@ -1,0 +1,2448 @@
+namespace rp_agents
+
+// ---------------------------------------------------------------------------
+// Agent Runtime & State-Backed MCP Handlers
+//
+// Covers:
+//   - `handle_agent_run` (start|poll|wait|cancel|steer|respond)
+//   - `handle_agent_explore` (start|poll|wait|cancel; message xor messages)
+//   - `handle_agent_manage` (list_agents|list_sessions|get_log|extract_handoff|handoff|
+//       create_session|resume_session|stop_session|cleanup_sessions|cleanup_subagents|list_workflows)
+//   - `handle_agent_session_link`
+//   - `handle_session_admin`
+//   - `handle_become_overseer`
+//   - `handle_self_compact`
+//   - `handle_self_configure_wake`
+//   - `handle_share_thoughts`
+//   - `handle_set_status`
+//   - `handle_wait_for_next_user_instruction`
+//   - `handle_ask_user`
+// ---------------------------------------------------------------------------
+
+priv const DEFAULT_SUBAGENT_WAIT_SECONDS: u64 = 120
+priv const MAX_CLEANUP_SESSION_IDS: u64 = 256
+priv const DEFAULT_CLEANUP_SUBAGENTS_LIMIT: u64 = 100
+priv const DEFAULT_WAIT_INSTRUCTION_TIMEOUT: u64 = 600
+
+priv fn load_settings_safe(
+    settings_path: str,
+) -> rp_settings.SettingsDocument needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if settings_path.trim().is_empty() {
+        return rp_settings.default_settings_document()
+    }
+    try {
+        rp_settings.load_settings_at(settings_path)?
+    } catch {
+        rp_core.RpError { .. } => rp_settings.default_settings_document()
+    }
+}
+
+priv fn workspace_id_from_cwd(cwd: str) -> str {
+    let trimmed = cwd.trim()
+    if trimmed.is_empty() {
+        return "default"
+    }
+    std.path.normalize(trimmed)
+}
+
+/// Resolve an optional caller session ID: explicit `caller_session_id` / `session_id` / `REPOPROMPT_SESSION_ID`
+/// or the most recently updated persisted session in `state_dir`.
+priv fn resolve_caller_session(
+    args: std.json.Value,
+    state_dir: str,
+    allow_session_id_arg: bool,
+) -> Option<AgentSessionRecord> needs { std.sys.Fs, std.sys.Env } fails { rp_core.RpError } {
+    if rp_core.arg_opt_str(args, "caller_session_id") is .Some(cid) {
+        return load_session_at(state_dir, cid)?
+    }
+    if allow_session_id_arg {
+        if rp_core.arg_opt_str(args, "session_id") is .Some(sid) {
+            return load_session_at(state_dir, sid)?
+        }
+    }
+    if std.sys.Env.var("REPOPROMPT_SESSION_ID") is .Some(env_sid) && !env_sid.trim().is_empty() {
+        let loaded = load_session_at(state_dir, env_sid.trim())?
+        if loaded.is_some() {
+            return loaded
+        }
+    }
+    let all = list_all_sessions_at(state_dir)
+    if all.is_empty() {
+        return .None
+    }
+    all.sort_by { a, b => compare_ts_desc(a.updated_at, b.updated_at) }
+    .Some(all[0].clone())
+}
+
+// ---------------------------------------------------------------------------
+// Workflow Resolution & Wrapping Helper
+// ---------------------------------------------------------------------------
+
+/// Resolve `workflow_id` / `workflow_name` (built-in or custom under `<state_dir>/workflows`)
+/// and wrap `user_text` via `rp_workflows.wrap_user_text`.
+/// Returns `(effective_prompt, resolved_workflow_id)`.
+priv fn apply_optional_workflow(
+    args: std.json.Value,
+    state_dir: str,
+    user_text: str,
+) -> (str, str) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let wf_id = rp_core.arg_opt_str(args, "workflow_id")
+    let wf_name = rp_core.arg_opt_str(args, "workflow_name")
+    if wf_id.is_none() && wf_name.is_none() {
+        return (user_text.clone(), "")
+    }
+    if wf_id.is_some() && wf_name.is_some() {
+        fail rp_core.RpError.invalid_params("workflow_id and workflow_name are mutually exclusive")
+    }
+
+    // Try built-in workflows first.
+    let builtin_res: Option<rp_workflows.WorkflowMetadata> = try {
+        rp_workflows.resolve_workflow(wf_id, wf_name)?
+    } catch {
+        rp_workflows.WorkflowResolutionError.ConflictingReferences => {
+            fail rp_core.RpError.invalid_params("workflow_id and workflow_name are mutually exclusive")
+        },
+        rp_workflows.WorkflowResolutionError.UnknownReference { .. } => .None,
+    }
+
+    if builtin_res is .Some(meta) {
+        let rendered = rp_workflows.render_workflow(meta.id, .Agent, rp_workflows.HousekeepingOptions.default())
+        let wrapped = rp_workflows.wrap_user_text(rendered, user_text)
+        return (wrapped, meta.canonical_id)
+    }
+
+    // Fallback to custom workflows in `<state_dir>/workflows/*.md`.
+    let reference = wf_id ?? (wf_name ?? "")
+    let customs = rp_workflows.load_custom_workflows_from_state_dir(state_dir)
+    for i in 0..customs.len() {
+        let cw = customs[i].clone()
+        if std.text.eq_ignore_ascii_case(reference, cw.id)
+            || std.text.eq_ignore_ascii_case(reference, cw.display_name)
+        {
+            let wrapped = rp_workflows.wrap_user_text(cw.template, user_text)
+            return (wrapped, cw.id)
+        }
+    }
+
+    fail rp_core.RpError.not_found("unknown workflow '$reference'")
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot Serialization
+// ---------------------------------------------------------------------------
+
+priv fn last_assistant_text(rec: AgentSessionRecord) -> str {
+    let i = rec.activities.len()
+    while i > 0 {
+        i -= 1
+        let act = rec.activities[i].clone()
+        if normalized_activity_role(act) == "assistant" && !act.text.is_empty() {
+            return act.text
+        }
+    }
+    ""
+}
+
+priv fn push_pending_interaction_json(mut out: std.bytes.Bytes, pi: PendingInteraction) {
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "interaction_id", pi.interaction_id, true)
+    rp_core.json_push_str_field(mut out, "kind", pi.kind, false)
+    rp_core.json_push_str_field(mut out, "prompt", pi.prompt, false)
+    rp_core.json_push_key(mut out, "options", false)
+    rp_core.json_push_str_list(mut out, pi.options.view_of())
+    rp_core.json_push_str_field(mut out, "created_at", pi.created_at, false)
+    out.push_byte('}')
+}
+
+/// Push a standardized MCP session snapshot object into `out`.
+pub fn push_session_snapshot_json(mut out: std.bytes.Bytes, rec: AgentSessionRecord) {
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "session_id", rec.id, true)
+    rp_core.json_push_str_field(mut out, "workspace_id", rec.workspace_id, false)
+    rp_core.json_push_str_field(mut out, "name", rec.name, false)
+    rp_core.json_push_str_field(mut out, "agent_kind", rec.agent_kind, false)
+    rp_core.json_push_str_field(mut out, "model_id", rec.model_id, false)
+    rp_core.json_push_str_field(mut out, "status", rec.status.as_str(), false)
+    rp_core.json_push_str_field(mut out, "state", rec.status.as_str(), false)
+    rp_core.json_push_bool_field(mut out, "is_active", rec.status.is_active(), false)
+    rp_core.json_push_bool_field(mut out, "is_interesting", rec.status.is_interesting(), false)
+    rp_core.json_push_bool_field(mut out, "idle_for_send", rec.status == .Idle || rec.status == .Completed, false)
+    rp_core.json_push_str_field(mut out, "parent_session_id", rec.parent_session_id, false)
+    rp_core.json_push_bool_field(mut out, "is_mcp_originated", rec.is_mcp_originated, false)
+    rp_core.json_push_bool_field(mut out, "pinned", rec.pinned, false)
+    rp_core.json_push_str_field(mut out, "group_name", rec.group_name, false)
+    rp_core.json_push_bool_field(mut out, "archived", rec.archived, false)
+    rp_core.json_push_str_field(mut out, "waiting_on", rec.waiting_on, false)
+    rp_core.json_push_str_field(mut out, "origin_workflow_id", rec.origin_workflow_id, false)
+    rp_core.json_push_str_field(mut out, "worktree_path", rec.worktree_path, false)
+    rp_core.json_push_str_field(mut out, "task_role", rec.task_role, false)
+    rp_core.json_push_bool_field(mut out, "is_overseer", rec.is_overseer, false)
+    rp_core.json_push_u64_field(mut out, "turn_count", rec.turn_count, false)
+    rp_core.json_push_u64_field(mut out, "activity_count", rec.activities.len(), false)
+    rp_core.json_push_u64_field(mut out, "duration_seconds", rec.duration_seconds, false)
+    rp_core.json_push_str_field(mut out, "created_at", rec.created_at, false)
+    rp_core.json_push_str_field(mut out, "updated_at", rec.updated_at, false)
+    rp_core.json_push_str_field(mut out, "last_activity_at", rec.last_activity_at, false)
+
+    let last_msg = last_assistant_text(rec)
+    if !last_msg.is_empty() {
+        rp_core.json_push_str_field(mut out, "last_assistant_message", last_msg, false)
+    }
+
+    if rec.pending_interaction is .Some(pi) {
+        rp_core.json_push_str_field(mut out, "interaction_id", pi.interaction_id, false)
+        rp_core.json_push_key(mut out, "pending_interaction", false)
+        push_pending_interaction_json(mut out, pi)
+    } else {
+        rp_core.json_push_key(mut out, "pending_interaction", false)
+        out.push_str("null")
+    }
+    out.push_byte('}')
+}
+
+/// Extract mutually exclusive `session_id` or `session_ids` into `(ids, was_multi)`.
+priv fn extract_single_or_multi_session_ids(
+    args: std.json.Value,
+    tool_op: str,
+) -> (Vec<str>, bool) fails { rp_core.RpError } {
+    let single = rp_core.arg_opt_str(args, "session_id")
+    let has_multi_key = args.get_view("session_ids").is_some()
+
+    if single.is_some() && has_multi_key {
+        fail rp_core.RpError.invalid_params("$tool_op: 'session_id' and 'session_ids' are mutually exclusive")
+    }
+    if single is .Some(sid) {
+        return ([sid], false)
+    }
+    if args.get_view("session_ids") is .Some(mv) {
+        if !mv.is_array() {
+            fail rp_core.RpError.invalid_params("$tool_op: 'session_ids' must be an array of session UUID strings")
+        }
+        let ids: Vec<str> = []
+        for i in 0..mv.len() {
+            let Some(el) = mv.at_view(i) else { continue }
+            let Some(s) = el.as_str() else {
+                fail rp_core.RpError.invalid_params("$tool_op: every element of 'session_ids' must be a string")
+            }
+            let t = s.trim()
+            if t.is_empty() {
+                fail rp_core.RpError.invalid_params("$tool_op: 'session_ids' contains an empty string")
+            }
+            if !ids.contains(t) {
+                ids.push(move t)
+            }
+        }
+        if ids.is_empty() {
+            fail rp_core.RpError.invalid_params("$tool_op: 'session_ids' must contain at least one session ID")
+        }
+        return (ids, true)
+    }
+    fail rp_core.RpError.invalid_params("$tool_op requires 'session_id' or 'session_ids'")
+}
+
+// ---------------------------------------------------------------------------
+// Execution Helper (runs CLI provider if available & non-detached, otherwise updates durable state)
+// ---------------------------------------------------------------------------
+
+/// Execute a single turn synchronously against a CLI/ACP provider when `execute_now` is true
+/// and the backing CLI agent is available on the host. When `detach` is true, records the user
+/// turn and leaves the session in `Running` state for external polling/steering.
+priv fn run_or_record_turn(
+    mut rec: AgentSessionRecord,
+    prompt_text: str,
+    cwd: str,
+    sandbox: str,
+    detach: bool,
+    timeout_sec: u64,
+    state_dir: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { rp_core.RpError } {
+    let now = rp_core.now_rfc3339()
+    let next_turn = rec.turn_count + 1
+    let user_act = TranscriptActivity.new(
+        rp_core.new_uuid(),
+        next_turn,
+        "user",
+        prompt_text,
+        "",
+        "",
+        now,
+        false,
+    )
+    rec.append_activity(move user_act)
+    rec.status = .Running
+    rec.pending_interaction = .None
+    save_session_at(state_dir, rec)?
+
+    if detach {
+        return
+    }
+
+    // Attempt live CLI execution only when the selected agent kind is a canonical CLI/ACP agent
+    // whose binary is actually present on the host AND `timeout_sec > 0`.
+    let model_segment = match (try rp_providers.parse_model_selection_id(rec.model_id)).ok() {
+        .Some(sel) => sel.model,
+        .None => rec.model_id.clone(),
+    }
+
+    let eff_timeout = if timeout_sec == 0 { 1 } else { timeout_sec }
+    if rp_providers.is_canonical_agent_kind(rec.agent_kind) && rp_providers.is_agent_available(rec.agent_kind) {
+        let start_ns = std.time.wall_ns()
+        let cli_req = rp_providers.CliRunRequest {
+            agent: rec.agent_kind.clone(),
+            model: move model_segment,
+            prompt: prompt_text.clone(),
+            system_prompt: "",
+            cwd: if !rec.worktree_path.is_empty() { rec.worktree_path.clone() } else { cwd.clone() },
+            sandbox: sandbox.clone(),
+            reasoning_effort: "",
+            mcp_config_path: "",
+            resume_session_id: rec.provider_session_id.clone(),
+            timeout_sec: eff_timeout,
+        }
+        let cli_res: Result<rp_providers.CliRunResult, rp_core.RpError> = try rp_providers.run_cli_agent(cli_req)
+        let elapsed_ns = std.time.wall_ns() - start_ns
+        if elapsed_ns > 0 {
+            rec.duration_seconds += (elapsed_ns / 1_000_000_000i64).to_u64()
+        }
+        let end_now = rp_core.now_rfc3339()
+        match cli_res {
+            .Ok(res) => {
+                if !res.session_id.is_empty() {
+                    rec.provider_session_id = res.session_id.clone()
+                }
+                if res.exit_code == 0 || !res.text.is_empty() {
+                    let reply = TranscriptActivity.new(
+                        rp_core.new_uuid(),
+                        next_turn,
+                        "assistant",
+                        res.text,
+                        "",
+                        "",
+                        end_now,
+                        false,
+                    )
+                    rec.append_activity(move reply)
+                    rec.status = .Completed
+                } else {
+                    let err_msg = if !res.stderr.trim().is_empty() {
+                        res.stderr.trim()
+                    } else {
+                        "CLI agent '${rec.agent_kind}' exited with code ${res.exit_code}"
+                    }
+                    let err_act = TranscriptActivity.new(
+                        rp_core.new_uuid(),
+                        next_turn,
+                        "error",
+                        err_msg,
+                        "",
+                        "",
+                        end_now,
+                        true,
+                    )
+                    rec.append_activity(move err_act)
+                    rec.status = .Failed
+                }
+            },
+            .Err(e) => {
+                let err_act = TranscriptActivity.new(
+                    rp_core.new_uuid(),
+                    next_turn,
+                    "error",
+                    e.message,
+                    "",
+                    "",
+                    end_now,
+                    true,
+                )
+                rec.append_activity(move err_act)
+                rec.status = .Failed
+            },
+        }
+        save_session_at(state_dir, rec)?
+    }
+}
+
+priv fn encode_session_op_response(
+    op_name: str,
+    rec: AgentSessionRecord,
+    include_status: bool,
+    include_state: bool,
+    timed_out_opt: Option<bool>,
+    include_interaction: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", op_name, false)
+    rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+    if include_status {
+        rp_core.json_push_str_field(mut out, "status", rec.status.as_str(), false)
+    }
+    if include_state {
+        rp_core.json_push_str_field(mut out, "state", rec.status.as_str(), false)
+    }
+    if timed_out_opt is .Some(timed_out) {
+        rp_core.json_push_bool_field(mut out, "timed_out", timed_out, false)
+    }
+    if include_interaction && rec.pending_interaction is .Some(pi) {
+        rp_core.json_push_str_field(mut out, "interaction_id", pi.interaction_id, false)
+    }
+    rp_core.json_push_key(mut out, "session", false)
+    push_session_snapshot_json(mut out, rec)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn load_required_session(
+    args: std.json.Value,
+    state_dir: str,
+    op_label: str,
+) -> AgentSessionRecord needs { std.sys.Fs } fails { rp_core.RpError } {
+    let .Some(sid) = rp_core.arg_opt_str(args, "session_id") else {
+        fail rp_core.RpError.invalid_params("$op_label requires 'session_id'")
+    }
+    let .Some(rec) = load_session_at(state_dir, sid)? else {
+        fail rp_core.RpError.not_found("session '$sid' not found")
+    }
+    rec
+}
+
+priv fn resolve_session_model_arg(
+    args: std.json.Value,
+    settings_path: str,
+) -> (str, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { rp_core.RpError } {
+    let settings = load_settings_safe(settings_path)
+    let raw_model_or_role = rp_core.arg_opt_str(args, "model_id") ?? "pair"
+    let task_role = if rp_providers.is_role_label(raw_model_or_role) {
+        std.text.ascii_lower_str(raw_model_or_role)
+    } else {
+        ""
+    }
+    let sel = rp_providers.resolve_role_or_model(raw_model_or_role, settings)?
+    let resolved_model_id = "${sel.agent}:${sel.model}"
+    (sel.agent, resolved_model_id, task_role)
+}
+
+priv fn cancel_session_and_encode(
+    mut rec: AgentSessionRecord,
+    op_name: str,
+    state_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let now = rp_core.now_rfc3339()
+    rec.status = .Cancelled
+    rec.pending_interaction = .None
+    rec.updated_at = now.clone()
+    rec.last_activity_at = now
+    save_session_at(state_dir, rec)?
+    encode_session_op_response(op_name, rec, true, false, .None, false)
+}
+
+priv fn encode_compact_scheduled_response(
+    session_id: str,
+    idempotency_key: Option<str>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", "compact", false)
+    rp_core.json_push_str_field(mut out, "session_id", session_id, false)
+    rp_core.json_push_bool_field(mut out, "scheduled", true, false)
+    if idempotency_key is .Some(idem) {
+        rp_core.json_push_str_field(mut out, "idempotency_key", idem, false)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn handle_set_model_op(
+    args: std.json.Value,
+    state_dir: str,
+    settings_path: str,
+    op_label: str,
+    now: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let .Some(sid) = rp_core.arg_opt_str(args, "session_id") else {
+        fail rp_core.RpError.invalid_params("$op_label requires 'session_id'")
+    }
+    let .Some(raw_m) = rp_core.arg_opt_str(args, "model_id") else {
+        fail rp_core.RpError.invalid_params("$op_label requires 'model_id'")
+    }
+    let .Some(rec) = load_session_at(state_dir, sid)? else {
+        fail rp_core.RpError.not_found("session '$sid' not found")
+    }
+    let settings = load_settings_safe(settings_path)
+    let sel = rp_providers.resolve_role_or_model(raw_m, settings)?
+    rec.agent_kind = sel.agent.clone()
+    rec.model_id = "${sel.agent}:${sel.model}"
+    rec.updated_at = now.clone()
+    save_session_at(state_dir, rec)?
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", "set_model", false)
+    rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+    rp_core.json_push_str_field(mut out, "model_id", rec.model_id, false)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Poll one or more sessions and serialize the MCP JSON response.
+priv fn do_poll_sessions(
+    ids: [str],
+    multi: bool,
+    op_name: str,
+    state_dir: str,
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    if !multi {
+        let sid = ids[0].clone()
+        let .Some(rec) = load_session_at(state_dir, sid)? else {
+            fail rp_core.RpError.not_found("session '$sid' not found")
+        }
+        return encode_session_op_response(op_name, rec, true, true, .None, true)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", op_name, false)
+    rp_core.json_push_key(mut out, "sessions", false)
+    out.push_byte('[')
+    let missing: Vec<str> = []
+    let emitted: u64 = 0
+    for i in 0..ids.len() {
+        let loaded = load_session_at(state_dir, ids[i])?
+        if loaded is .Some(rec) {
+            if emitted > 0 { out.push_byte(',') }
+            emitted += 1
+            push_session_snapshot_json(mut out, rec)
+        } else {
+            missing.push(ids[i].clone())
+        }
+    }
+    out.push_byte(']')
+    if !missing.is_empty() {
+        rp_core.json_push_key(mut out, "missing_session_ids", false)
+        rp_core.json_push_str_list(mut out, missing.view_of())
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Wait across one or more sessions until any reaches an interesting state or `timeout_sec` elapses.
+/// `timeout_sec == 0` performs an immediate poll without sleeping.
+priv fn do_wait_sessions(
+    ids: [str],
+    multi: bool,
+    timeout_sec: u64,
+    state_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let deadline_ns: i64 = std.time.wall_ns() + (timeout_sec.to_i64() * 1_000_000_000i64)
+    let triggered_id: Option<str> = .None
+    let timed_out = false
+
+    loop () {
+        let found_interesting: Option<str> = .None
+        let any_found = false
+        for i in 0..ids.len() {
+            let loaded = load_session_at(state_dir, ids[i])?
+            if loaded is .Some(rec) {
+                any_found = true
+                if rec.status.is_interesting() {
+                    found_interesting = .Some(rec.id.clone())
+                    break
+                }
+            } else if !multi {
+                fail rp_core.RpError.not_found("session '${ids[i]}' not found")
+            }
+        }
+        if found_interesting is .Some(tid) {
+            triggered_id = .Some(tid)
+            break
+        }
+        if !any_found {
+            fail rp_core.RpError.not_found("none of the requested sessions exist")
+        }
+        let now_ns = std.time.wall_ns()
+        if timeout_sec == 0 || now_ns >= deadline_ns {
+            timed_out = true
+            break
+        }
+        let remaining_ns = deadline_ns - now_ns
+        let sleep_ns = if remaining_ns < 50_000_000i64 { remaining_ns } else { 50_000_000i64 }
+        std.time.sleep(std.time.Duration { ns: sleep_ns })
+    }
+
+    if !multi {
+        let sid = ids[0].clone()
+        let .Some(rec) = load_session_at(state_dir, sid)? else {
+            fail rp_core.RpError.not_found("session '$sid' not found")
+        }
+        return encode_session_op_response("wait", rec, true, true, .Some(timed_out), true)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", "wait", false)
+    rp_core.json_push_bool_field(mut out, "timed_out", timed_out, false)
+    if triggered_id is .Some(tid) {
+        rp_core.json_push_str_field(mut out, "triggered_session_id", tid, false)
+    } else {
+        rp_core.json_push_key(mut out, "triggered_session_id", false)
+        out.push_str("null")
+    }
+    rp_core.json_push_key(mut out, "sessions", false)
+    out.push_byte('[')
+    let emitted: u64 = 0
+    for i in 0..ids.len() {
+        if load_session_at(state_dir, ids[i])? is .Some(rec) {
+            if emitted > 0 { out.push_byte(',') }
+            emitted += 1
+            push_session_snapshot_json(mut out, rec)
+        }
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 1. `handle_agent_run`
+// ---------------------------------------------------------------------------
+
+/// Handle `agent_run` (`op=start|poll|wait|cancel|steer|respond`).
+pub fn handle_agent_run(
+    args: std.json.Value,
+    state_dir: str,
+    settings_path: str,
+    cwd: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { rp_core.RpError } {
+    let .Some(op) = rp_core.arg_opt_str(args, "op") else {
+        fail rp_core.RpError.invalid_params("agent_run requires 'op' (start|poll|wait|cancel|steer|respond)")
+    }
+
+    if op == "start" {
+        if rp_core.arg_opt_str(args, "session_id").is_some() {
+            fail rp_core.RpError.invalid_params("agent_run start does not accept 'session_id'; use op='steer' to continue an existing session")
+        }
+        let .Some(message) = rp_core.arg_opt_str(args, "message") else {
+            fail rp_core.RpError.invalid_params("agent_run start requires non-empty 'message'")
+        }
+        let (agent_kind, resolved_model_id, task_role) = resolve_session_model_arg(args, settings_path)?
+
+        let (eff_prompt, wf_id) = apply_optional_workflow(args, state_dir, message)?
+
+        let sid = rp_core.new_uuid()
+        let now = rp_core.now_rfc3339()
+        let name = rp_core.arg_opt_str(args, "session_name") ?? "Agent ${rp_core.slugify(message, 32)}"
+        let rec = AgentSessionRecord.new(
+            sid,
+            workspace_id_from_cwd(cwd),
+            name,
+            agent_kind,
+            resolved_model_id,
+            true,
+            now,
+        )
+        rec.origin_workflow_id = wf_id.clone()
+        rec.task_role = task_role
+        if rp_core.arg_opt_str(args, "parent_session_id") is .Some(pid) {
+            rec.parent_session_id = pid
+        } else if std.sys.Env.var("REPOPROMPT_SESSION_ID") is .Some(env_pid) && !env_pid.trim().is_empty() {
+            rec.parent_session_id = env_pid.trim()
+        }
+        if rp_core.arg_opt_str(args, "worktree_path") is .Some(wp) {
+            rec.worktree_path = rp_core.expand_tilde(wp)
+        } else if rp_core.arg_opt_str(args, "worktree") is .Some(wt) {
+            rec.worktree_path = wt
+        }
+
+        let detach = rp_core.arg_opt_bool(args, "detach") ?? false
+        let timeout_sec = rp_core.arg_opt_u64(args, "timeout") ?? DEFAULT_SUBAGENT_WAIT_SECONDS
+
+        run_or_record_turn(mut rec, eff_prompt, cwd, "workspace-write", detach, timeout_sec, state_dir)?
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "start", false)
+        rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+        rp_core.json_push_str_field(mut out, "status", rec.status.as_str(), false)
+        rp_core.json_push_str_field(mut out, "state", rec.status.as_str(), false)
+        rp_core.json_push_str_field(mut out, "agent_kind", rec.agent_kind, false)
+        rp_core.json_push_str_field(mut out, "model_id", rec.model_id, false)
+        rp_core.json_push_str_field(mut out, "workflow_id", wf_id, false)
+        rp_core.json_push_bool_field(mut out, "detached", detach, false)
+        rp_core.json_push_key(mut out, "session", false)
+        push_session_snapshot_json(mut out, rec)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "poll" {
+        let (ids, multi) = extract_single_or_multi_session_ids(args, "agent_run poll")?
+        return do_poll_sessions(ids.view_of(), multi, "poll", state_dir)?
+    }
+
+    if op == "wait" {
+        let (ids, multi) = extract_single_or_multi_session_ids(args, "agent_run wait")?
+        let timeout_sec = rp_core.arg_opt_u64(args, "timeout") ?? DEFAULT_SUBAGENT_WAIT_SECONDS
+        return do_wait_sessions(ids.view_of(), multi, timeout_sec, state_dir)?
+    }
+
+    if op == "cancel" {
+        let rec = load_required_session(args, state_dir, "agent_run cancel")?
+        if !rec.status.is_active() {
+            fail rp_core.RpError.conflict("session '${rec.id}' is '${rec.status.as_str()}'; cancel is only valid for running or waiting_for_input sessions")
+        }
+        return cancel_session_and_encode(mut rec, "cancel", state_dir)?
+    }
+
+    if op == "steer" {
+        let .Some(sid) = rp_core.arg_opt_str(args, "session_id") else {
+            fail rp_core.RpError.invalid_params("agent_run steer requires 'session_id'")
+        }
+        let .Some(message) = rp_core.arg_opt_str(args, "message") else {
+            fail rp_core.RpError.invalid_params("agent_run steer requires non-empty 'message'")
+        }
+        let .Some(rec) = load_session_at(state_dir, sid)? else {
+            fail rp_core.RpError.not_found("session '$sid' not found")
+        }
+        if rec.status == .WaitingForInput || rec.pending_interaction.is_some() {
+            fail rp_core.RpError.conflict("session '$sid' is waiting_for_input; use op='respond' instead of 'steer'")
+        }
+        let (eff_prompt, wf_id) = apply_optional_workflow(args, state_dir, message)?
+        if !wf_id.is_empty() && rec.origin_workflow_id.is_empty() {
+            rec.origin_workflow_id = wf_id
+        }
+        let has_timeout = rp_core.arg_opt_u64(args, "timeout_seconds").is_some()
+        let wait_flag = rp_core.arg_opt_bool(args, "wait") ?? has_timeout
+        let timeout_sec = rp_core.arg_opt_u64(args, "timeout_seconds") ?? DEFAULT_SUBAGENT_WAIT_SECONDS
+
+        // If `wait=false`, detach immediately after recording the steered turn.
+        run_or_record_turn(mut rec, eff_prompt, cwd, "workspace-write", !wait_flag, timeout_sec, state_dir)?
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "steer", false)
+        rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+        rp_core.json_push_str_field(mut out, "status", rec.status.as_str(), false)
+        rp_core.json_push_bool_field(mut out, "waited", wait_flag, false)
+        rp_core.json_push_key(mut out, "session", false)
+        push_session_snapshot_json(mut out, rec)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "respond" {
+        let .Some(sid) = rp_core.arg_opt_str(args, "session_id") else {
+            fail rp_core.RpError.invalid_params("agent_run respond requires 'session_id'")
+        }
+        let .Some(interaction_id) = rp_core.arg_opt_str(args, "interaction_id") else {
+            fail rp_core.RpError.invalid_params("agent_run respond requires 'interaction_id'")
+        }
+        let .Some(rec) = load_session_at(state_dir, sid)? else {
+            fail rp_core.RpError.not_found("session '$sid' not found")
+        }
+        let .Some(pending) = rec.pending_interaction.clone() else {
+            fail rp_core.RpError.conflict("session '$sid' has no pending interaction to respond to")
+        }
+        if pending.interaction_id != interaction_id {
+            fail rp_core.RpError.conflict("interaction_id mismatch for session '$sid' (expected '${pending.interaction_id}', got '$interaction_id')")
+        }
+
+        // Compose response payload text from scalar `response`, `answers`, `amendment`, or `content`.
+        let resp_text = if rp_core.arg_opt_str(args, "response") is .Some(r) {
+            r
+        } else if args.get_view("answers") is .Some(ans) {
+            ans.encode()
+        } else if args.get_view("content") is .Some(cnt) {
+            cnt.encode()
+        } else {
+            ""
+        }
+        let eff_text = if rp_core.arg_opt_str(args, "amendment") is .Some(amend) {
+            if resp_text.is_empty() { amend } else { "${resp_text}\nAmendment: ${amend}" }
+        } else {
+            resp_text
+        }
+        if eff_text.is_empty() {
+            fail rp_core.RpError.invalid_params("agent_run respond requires 'response', 'answers', 'amendment', or 'content'")
+        }
+
+        let (final_prompt, _) = apply_optional_workflow(args, state_dir, eff_text)?
+        let now = rp_core.now_rfc3339()
+        let act = TranscriptActivity.new(
+            rp_core.new_uuid(),
+            rec.turn_count + 1,
+            "user",
+            "[response:${interaction_id}] ${final_prompt}",
+            "",
+            "",
+            now,
+            false,
+        )
+        rec.append_activity(move act)
+        rec.pending_interaction = .None
+        rec.status = .Running
+        save_session_at(state_dir, rec)?
+
+        let has_timeout = rp_core.arg_opt_u64(args, "timeout_seconds").is_some()
+        let wait_flag = rp_core.arg_opt_bool(args, "wait") ?? has_timeout
+        if wait_flag {
+            let timeout_sec = rp_core.arg_opt_u64(args, "timeout_seconds") ?? 0
+            let wait_ids: Vec<str> = [rec.id.clone()]
+            return do_wait_sessions(wait_ids.view_of(), false, timeout_sec, state_dir)?
+        }
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "respond", false)
+        rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+        rp_core.json_push_str_field(mut out, "resolved_interaction_id", interaction_id, false)
+        rp_core.json_push_str_field(mut out, "status", rec.status.as_str(), false)
+        rp_core.json_push_key(mut out, "session", false)
+        push_session_snapshot_json(mut out, rec)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail rp_core.RpError.invalid_params("agent_run unknown op '$op' (expected start|poll|wait|cancel|steer|respond)")
+}
+
+// ---------------------------------------------------------------------------
+// 2. `handle_agent_explore`
+// ---------------------------------------------------------------------------
+
+/// Handle `agent_explore` (`op=start|poll|wait|cancel`; `message` xor `messages` fan-out).
+/// Always resolves the `explore` role and runs read-only.
+pub fn handle_agent_explore(
+    args: std.json.Value,
+    state_dir: str,
+    settings_path: str,
+    cwd: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { rp_core.RpError } {
+    let .Some(op) = rp_core.arg_opt_str(args, "op") else {
+        fail rp_core.RpError.invalid_params("agent_explore requires 'op' (start|poll|wait|cancel)")
+    }
+
+    if op == "start" {
+        let single_msg = rp_core.arg_opt_str(args, "message")
+        let has_messages_key = args.get_view("messages").is_some()
+        if single_msg.is_some() && has_messages_key {
+            fail rp_core.RpError.invalid_params("agent_explore start: 'message' and 'messages' are mutually exclusive")
+        }
+
+        let prompts: Vec<str> = []
+        let is_batch = false
+        if single_msg is .Some(m) {
+            prompts.push(move m)
+        } else if args.get_view("messages") is .Some(mv) {
+            if !mv.is_array() {
+                fail rp_core.RpError.invalid_params("agent_explore start: 'messages' must be an array of strings")
+            }
+            for i in 0..mv.len() {
+                let Some(el) = mv.at_view(i) else { continue }
+                let Some(s) = el.as_str() else {
+                    fail rp_core.RpError.invalid_params("agent_explore start: every element of 'messages' must be a string")
+                }
+                let t = s.trim()
+                if t.is_empty() {
+                    fail rp_core.RpError.invalid_params("agent_explore start: 'messages' contains an empty instruction")
+                }
+                prompts.push(move t)
+            }
+            if prompts.is_empty() {
+                fail rp_core.RpError.invalid_params("agent_explore start: 'messages' must not be empty")
+            }
+            is_batch = true
+        } else {
+            fail rp_core.RpError.invalid_params("agent_explore start requires 'message' or 'messages'")
+        }
+
+        // Multi-message fan-out rejects a shared explicit worktree branch or path.
+        if prompts.len() > 1 {
+            if rp_core.arg_opt_str(args, "worktree_branch").is_some() || rp_core.arg_opt_str(args, "worktree_path").is_some() {
+                fail rp_core.RpError.invalid_params("agent_explore start: multi-message fan-out rejects a shared explicit worktree_branch or worktree_path")
+            }
+        }
+
+        let settings = load_settings_safe(settings_path)
+        let sel = rp_providers.resolve_role_or_model("explore", settings)?
+        let resolved_model_id = "${sel.agent}:${sel.model}"
+        let detach = rp_core.arg_opt_bool(args, "detach") ?? false
+        let timeout_sec = rp_core.arg_opt_u64(args, "timeout") ?? DEFAULT_SUBAGENT_WAIT_SECONDS
+        let parent_sid = rp_core.arg_opt_str(args, "parent_session_id")
+            ?? (std.sys.Env.var("REPOPROMPT_SESSION_ID") ?? "")
+
+        let created: Vec<AgentSessionRecord> = []
+        for i in 0..prompts.len() {
+            let msg = prompts[i].clone()
+            let sid = rp_core.new_uuid()
+            let now = rp_core.now_rfc3339()
+            let rec = AgentSessionRecord.new(
+                sid,
+                workspace_id_from_cwd(cwd),
+                "Explore ${rp_core.slugify(msg, 28)}",
+                sel.agent,
+                resolved_model_id,
+                true,
+                now,
+            )
+            rec.task_role = "explore"
+            rec.parent_session_id = parent_sid.clone()
+            if rp_core.arg_opt_str(args, "worktree_path") is .Some(wp) {
+                rec.worktree_path = rp_core.expand_tilde(wp)
+            }
+            run_or_record_turn(mut rec, msg, cwd, "read-only", detach, timeout_sec, state_dir)?
+            created.push(move rec)
+        }
+
+        let out = std.bytes.Bytes.with_capacity(1024)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "start", false)
+        rp_core.json_push_str_field(mut out, "role", "explore", false)
+        rp_core.json_push_str_field(mut out, "model_id", resolved_model_id, false)
+        rp_core.json_push_bool_field(mut out, "detached", detach, false)
+        if !is_batch && created.len() == 1 {
+            let r = created[0].clone()
+            rp_core.json_push_str_field(mut out, "session_id", r.id, false)
+            rp_core.json_push_str_field(mut out, "status", r.status.as_str(), false)
+            rp_core.json_push_key(mut out, "session", false)
+            push_session_snapshot_json(mut out, r)
+        } else {
+            let sids: Vec<str> = []
+            for i in 0..created.len() {
+                sids.push(created[i].id.clone())
+            }
+            rp_core.json_push_key(mut out, "session_ids", false)
+            rp_core.json_push_str_list(mut out, sids.view_of())
+            rp_core.json_push_key(mut out, "sessions", false)
+            out.push_byte('[')
+            for i in 0..created.len() {
+                if i > 0 { out.push_byte(',') }
+                push_session_snapshot_json(mut out, created[i])
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "poll" {
+        let (ids, multi) = extract_single_or_multi_session_ids(args, "agent_explore poll")?
+        return do_poll_sessions(ids.view_of(), multi, "poll", state_dir)?
+    }
+
+    if op == "wait" {
+        let (ids, multi) = extract_single_or_multi_session_ids(args, "agent_explore wait")?
+        let timeout_sec = rp_core.arg_opt_u64(args, "timeout") ?? DEFAULT_SUBAGENT_WAIT_SECONDS
+        return do_wait_sessions(ids.view_of(), multi, timeout_sec, state_dir)?
+    }
+
+    if op == "cancel" {
+        return handle_agent_run(args, state_dir, settings_path, cwd)?
+    }
+
+    fail rp_core.RpError.invalid_params("agent_explore unknown op '$op' (expected start|poll|wait|cancel)")
+}
+
+// ---------------------------------------------------------------------------
+// 3. `handle_agent_manage`
+// ---------------------------------------------------------------------------
+
+/// Handle `agent_manage` (`list_agents|list_sessions|get_log|extract_handoff|handoff|
+/// create_session|resume_session|stop_session|cleanup_sessions|cleanup_subagents|list_workflows`).
+pub fn handle_agent_manage(
+    args: std.json.Value,
+    state_dir: str,
+    settings_path: str,
+    cwd: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { rp_core.RpError } {
+    let .Some(op) = rp_core.arg_opt_str(args, "op") else {
+        fail rp_core.RpError.invalid_params("agent_manage requires 'op'")
+    }
+
+    if op == "list_agents" {
+        let roles_only = rp_core.arg_opt_bool(args, "roles_only") ?? false
+        let settings = load_settings_safe(settings_path)
+        return rp_providers.list_agents_json(roles_only, settings)
+    }
+
+    if op == "list_workflows" {
+        let custom_dir = std.path.join(state_dir, "workflows")
+        let avail_tools: Vec<str> = []
+        return rp_workflows.list_workflows_json(avail_tools.view_of(), .Some(custom_dir))
+    }
+
+    if op == "list_sessions" {
+        let agent_filter = rp_core.arg_opt_str(args, "agent")
+        let state_filter_opt = rp_core.arg_opt_str(args, "state")
+        let parsed_state: Option<SessionRunState> = if state_filter_opt is .Some(sf) {
+            let p = parse_session_run_state(sf)
+            if p.is_none() {
+                fail rp_core.RpError.invalid_params("agent_manage list_sessions invalid state '$sf'")
+            }
+            p
+        } else {
+            .None
+        }
+        let raw_limit = rp_core.arg_opt_u64(args, "limit") ?? 50
+        let limit = if raw_limit == 0 { 1 } else if raw_limit > 500 { 500 } else { raw_limit }
+
+        let all = list_all_sessions_at(state_dir)
+        all.sort_by { a, b => compare_ts_desc(a.last_activity_at, b.last_activity_at) }
+
+        let filtered: Vec<AgentSessionRecord> = []
+        for i in 0..all.len() {
+            let rec = all[i].clone()
+            if agent_filter is .Some(af) {
+                if !std.text.eq_ignore_ascii_case(rec.agent_kind, af) {
+                    continue
+                }
+            }
+            if parsed_state is .Some(st) {
+                if rec.status != st {
+                    continue
+                }
+            }
+            filtered.push(move rec)
+        }
+
+        let total = filtered.len()
+        let emit_count = if total > limit { limit } else { total }
+
+        let out = std.bytes.Bytes.with_capacity(1024)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "list_sessions", false)
+        rp_core.json_push_str_field(mut out, "workspace_id", workspace_id_from_cwd(cwd), false)
+        rp_core.json_push_u64_field(mut out, "total", total, false)
+        rp_core.json_push_u64_field(mut out, "returned", emit_count, false)
+        rp_core.json_push_key(mut out, "sessions", false)
+        out.push_byte('[')
+        for i in 0..emit_count {
+            if i > 0 { out.push_byte(',') }
+            push_session_snapshot_json(mut out, filtered[i])
+        }
+        out.push_byte(']')
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "get_log" {
+        let .Some(sid) = rp_core.arg_opt_str(args, "session_id") else {
+            fail rp_core.RpError.invalid_params("agent_manage get_log requires 'session_id'")
+        }
+        let .Some(rec) = load_session_at(state_dir, sid)? else {
+            fail rp_core.RpError.not_found("session '$sid' not found")
+        }
+        let offset = rp_core.arg_opt_u64(args, "offset") ?? 0
+        let limit = rp_core.arg_opt_u64(args, "limit") ?? 0
+        let xml = build_spartan_log_xml(rec, offset, limit)
+
+        let out = std.bytes.Bytes.with_capacity(xml.len() + 256)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "get_log", false)
+        rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+        rp_core.json_push_u64_field(mut out, "offset", offset, false)
+        rp_core.json_push_u64_field(mut out, "limit", limit, false)
+        rp_core.json_push_u64_field(mut out, "turn_count", rec.turn_count, false)
+        rp_core.json_push_str_field(mut out, "log_xml", xml, false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "extract_handoff" || op == "handoff" {
+        let .Some(sid) = rp_core.arg_opt_str(args, "session_id") else {
+            fail rp_core.RpError.invalid_params("agent_manage $op requires 'session_id'")
+        }
+        let .Some(rec) = load_session_at(state_dir, sid)? else {
+            fail rp_core.RpError.not_found("session '$sid' not found")
+        }
+        let include_file_contents = rp_core.arg_opt_bool(args, "include_file_contents") ?? false
+        if include_file_contents && !rec.status.is_active() {
+            fail rp_core.RpError.invalid_params("include_file_contents is only supported for a live active session")
+        }
+
+        let max_items = rp_core.arg_opt_u64(args, "max_transcript_items") ?? DEFAULT_HANDOFF_MAX_TRANSCRIPT_ITEMS
+        let max_tool_args = rp_core.arg_opt_u64(args, "max_tool_args_characters") ?? DEFAULT_HANDOFF_MAX_TOOL_ARGS_CHARS
+        let opts = HandoffOptions {
+            source_label: rec.name.clone(),
+            delivery_id: rp_core.new_uuid(),
+            up_to_item_id: rp_core.arg_opt_str(args, "up_to_item_id"),
+            max_transcript_items: max_items,
+            max_tool_args_characters: max_tool_args,
+            include_file_contents: include_file_contents,
+        }
+        let res = build_handoff_xml_detailed(rec, opts)
+
+        let raw_output_path = rp_core.arg_opt_str(args, "output_path")
+        let overwrite = rp_core.arg_opt_bool(args, "overwrite") ?? true
+        let inline_xml = rp_core.arg_opt_bool(args, "inline") ?? raw_output_path.is_none()
+
+        let written_path: Option<str> = .None
+        if raw_output_path is .Some(raw_p) {
+            let expanded = rp_core.expand_tilde(raw_p)
+            if !expanded.starts_with("/") {
+                fail rp_core.RpError.invalid_params("output_path must be an absolute path or start with '~/'; got '$raw_p'")
+            }
+            let normalized = std.path.normalize(expanded)
+            if !overwrite {
+                let exists = try {
+                    std.sys.Fs.exists(normalized)?
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if exists {
+                    fail rp_core.RpError.conflict("output_path '$normalized' already exists and overwrite=false")
+                }
+            }
+            // Ensure parent directory exists and write atomically.
+            let parent_opt: Option<str> = try {
+                .Some(std.path.parent(normalized)?)
+            } catch {
+                NotFound { .. } => .None
+            }
+            if parent_opt is .Some(pdir) && !pdir.is_empty() && pdir != "." {
+                try {
+                    std.sys.Fs.make_dir_all(pdir)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        fail rp_core.RpError.io("failed to create output directory '$pdir'")
+                    }
+                }
+            }
+            let xml_bytes: [u8] = res.xml
+            try {
+                std.sys.Fs.write_atomic(normalized, xml_bytes)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    fail rp_core.RpError.io("failed to write handoff XML to '$normalized'")
+                }
+            }
+            written_path = .Some(normalized)
+        }
+
+        let out = std.bytes.Bytes.with_capacity(if inline_xml { res.xml.len() + 384 } else { 384 })
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", op, false)
+        rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+        rp_core.json_push_str_field(mut out, "source", res.source, false)
+        rp_core.json_push_str_field(mut out, "delivery_id", res.delivery_id, false)
+        rp_core.json_push_u64_field(mut out, "included_items", res.included_items, false)
+        rp_core.json_push_u64_field(mut out, "omitted_items", res.omitted_items, false)
+        rp_core.json_push_u64_field(mut out, "max_transcript_items", res.max_transcript_items, false)
+        rp_core.json_push_u64_field(mut out, "max_tool_args_characters", res.max_tool_args_characters, false)
+        rp_core.json_push_u64_field(mut out, "xml_bytes", res.xml.len(), false)
+        if written_path is .Some(wp) {
+            rp_core.json_push_str_field(mut out, "output_path", wp, false)
+        }
+        if inline_xml {
+            rp_core.json_push_str_field(mut out, "handoff_xml", res.xml, false)
+        }
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "create_session" {
+        let (agent_kind, resolved_model_id, task_role) = resolve_session_model_arg(args, settings_path)?
+        let sid = rp_core.new_uuid()
+        let now = rp_core.now_rfc3339()
+        let name = rp_core.arg_opt_str(args, "session_name") ?? "Session ${sid[0..8]}"
+        let rec = AgentSessionRecord.new(
+            sid,
+            workspace_id_from_cwd(cwd),
+            name,
+            agent_kind,
+            resolved_model_id,
+            true,
+            now,
+        )
+        rec.task_role = task_role
+        save_session_at(state_dir, rec)?
+        return encode_session_op_response("create_session", rec, false, false, .None, false)
+    }
+
+    if op == "resume_session" {
+        let rec = load_required_session(args, state_dir, "agent_manage resume_session")?
+        if rp_core.arg_opt_str(args, "model_id") is .Some(raw_m) {
+            let settings = load_settings_safe(settings_path)
+            let sel = rp_providers.resolve_role_or_model(raw_m, settings)?
+            rec.agent_kind = sel.agent.clone()
+            rec.model_id = "${sel.agent}:${sel.model}"
+            if rp_providers.is_role_label(raw_m) {
+                if rec.task_role.is_empty() {
+                    rec.task_role = std.text.ascii_lower_str(raw_m)
+                }
+            }
+        }
+        let now = rp_core.now_rfc3339()
+        rec.archived = false
+        if !rec.status.is_active() {
+            rec.status = .Idle
+        }
+        rec.updated_at = now.clone()
+        rec.last_activity_at = now
+        save_session_at(state_dir, rec)?
+        return encode_session_op_response("resume_session", rec, false, false, .None, false)
+    }
+
+    if op == "stop_session" {
+        let rec = load_required_session(args, state_dir, "agent_manage stop_session")?
+        return cancel_session_and_encode(mut rec, "stop_session", state_dir)?
+    }
+
+    if op == "cleanup_sessions" {
+        let .Some(sv) = args.get_view("session_ids") else {
+            fail rp_core.RpError.invalid_params("agent_manage cleanup_sessions requires 'session_ids' array (1..=256 unique valid UUIDs)")
+        }
+        if !sv.is_array() {
+            fail rp_core.RpError.invalid_params("cleanup_sessions: 'session_ids' must be an array of UUID strings")
+        }
+        let count = sv.len()
+        if count == 0 || count > MAX_CLEANUP_SESSION_IDS {
+            fail rp_core.RpError.invalid_params("cleanup_sessions: 'session_ids' must contain between 1 and 256 unique UUIDs (got $count)")
+        }
+
+        // Strict pre-validation: reject entire request before any lookup or mutation if any item
+        // is non-string, invalid UUID, or duplicate.
+        let validated: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        for i in 0..count {
+            let Some(el) = sv.at_view(i) else {
+                fail rp_core.RpError.invalid_params("cleanup_sessions: invalid element at index $i")
+            }
+            let Some(raw_id) = el.as_str() else {
+                fail rp_core.RpError.invalid_params("cleanup_sessions: element at index $i must be a string")
+            }
+            if !rp_core.is_valid_uuid(raw_id) {
+                fail rp_core.RpError.invalid_params("cleanup_sessions: invalid UUID '$raw_id' at index $i")
+            }
+            let norm = std.text.ascii_lower_str(raw_id)
+            if seen.contains(norm) {
+                fail rp_core.RpError.invalid_params("cleanup_sessions: duplicate UUID '$raw_id' at index $i")
+            }
+            seen.insert(move norm)
+            validated.push(move raw_id)
+        }
+
+        let deleted_sessions: Vec<str> = []
+        let already_absent: Vec<str> = []
+        let skipped_active: Vec<str> = []
+        let skipped_non_mcp: Vec<str> = []
+
+        for i in 0..validated.len() {
+            let sid = validated[i].clone()
+            let loaded = load_session_at(state_dir, sid)?
+            match loaded {
+                .None => already_absent.push(move sid),
+                .Some(rec) => {
+                    if !rec.is_mcp_originated {
+                        skipped_non_mcp.push(move sid)
+                    } else if rec.status.is_active() {
+                        skipped_active.push(move sid)
+                    } else {
+                        let _ = delete_session_at(state_dir, sid)?
+                        deleted_sessions.push(move sid)
+                    }
+                },
+            }
+        }
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "cleanup_sessions", false)
+        rp_core.json_push_key(mut out, "deleted_sessions", false)
+        rp_core.json_push_str_list(mut out, deleted_sessions.view_of())
+        rp_core.json_push_key(mut out, "already_absent", false)
+        rp_core.json_push_str_list(mut out, already_absent.view_of())
+        rp_core.json_push_key(mut out, "skipped_active", false)
+        rp_core.json_push_str_list(mut out, skipped_active.view_of())
+        rp_core.json_push_key(mut out, "skipped_non_mcp", false)
+        rp_core.json_push_str_list(mut out, skipped_non_mcp.view_of())
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "cleanup_subagents" {
+        let .Some(action) = rp_core.arg_opt_str(args, "action") else {
+            fail rp_core.RpError.invalid_params("agent_manage cleanup_subagents requires 'action' (delete|archive)")
+        }
+        if action != "delete" && action != "archive" {
+            fail rp_core.RpError.invalid_params("cleanup_subagents invalid action '$action' (expected delete|archive)")
+        }
+        let raw_limit = rp_core.arg_opt_u64(args, "limit") ?? DEFAULT_CLEANUP_SUBAGENTS_LIMIT
+        if raw_limit == 0 || raw_limit > MAX_CLEANUP_SESSION_IDS {
+            fail rp_core.RpError.invalid_params("cleanup_subagents limit must be in 1..=256 (got $raw_limit)")
+        }
+        let caller_id = rp_core.arg_opt_str(args, "parent_session_id")
+            ?? (std.sys.Env.var("REPOPROMPT_SESSION_ID") ?? "")
+
+        let all = list_all_sessions_at(state_dir)
+        let affected: Vec<str> = []
+        let skipped_active: Vec<str> = []
+
+        for i in 0..all.len() {
+            if affected.len() >= raw_limit {
+                break
+            }
+            let rec = all[i].clone()
+            if !rec.is_mcp_originated {
+                continue
+            }
+            // Match direct children of `caller_id` when known, otherwise any parented MCP subagent.
+            if !caller_id.is_empty() {
+                if rec.parent_session_id != caller_id {
+                    continue
+                }
+            } else if rec.parent_session_id.is_empty() {
+                continue
+            }
+            if rec.status.is_active() {
+                skipped_active.push(rec.id.clone())
+                continue
+            }
+            if action == "delete" {
+                let _ = delete_session_at(state_dir, rec.id)?
+                affected.push(rec.id.clone())
+            } else {
+                rec.archived = true
+                rec.updated_at = rp_core.now_rfc3339()
+                save_session_at(state_dir, rec)?
+                affected.push(rec.id.clone())
+            }
+        }
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "cleanup_subagents", false)
+        rp_core.json_push_str_field(mut out, "action", action, false)
+        rp_core.json_push_key(mut out, "affected_sessions", false)
+        rp_core.json_push_str_list(mut out, affected.view_of())
+        rp_core.json_push_key(mut out, "skipped_active", false)
+        rp_core.json_push_str_list(mut out, skipped_active.view_of())
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail rp_core.RpError.invalid_params("agent_manage unknown op '$op'")
+}
+
+// ---------------------------------------------------------------------------
+// 4. Oversight, Admin, and Self-Control State-Backed Handlers
+// ---------------------------------------------------------------------------
+
+/// Handle `become_overseer` (enable oversight on caller session, optionally link & dispatch to `session_id`).
+pub fn handle_become_overseer(
+    args: std.json.Value,
+    state_dir: str,
+    settings_path: str,
+    cwd: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { rp_core.RpError } {
+    let target_sid_opt = rp_core.arg_opt_str(args, "session_id")
+    let message_opt = rp_core.arg_opt_str(args, "message")
+    if message_opt.is_some() && target_sid_opt.is_none() {
+        fail rp_core.RpError.invalid_params("become_overseer: 'message' requires 'session_id'")
+    }
+
+    let now = rp_core.now_rfc3339()
+    let caller: AgentSessionRecord = match resolve_caller_session(args, state_dir, false)? {
+        .Some(c) => c,
+        .None => {
+            let sid = rp_core.new_uuid()
+            let fresh = AgentSessionRecord.new(
+                sid,
+                workspace_id_from_cwd(cwd),
+                "Overseer Session",
+                "claudeCode",
+                "claudeCode:claude-sonnet-4-6",
+                true,
+                now,
+            )
+            fresh
+        },
+    }
+    caller.is_overseer = true
+    caller.updated_at = now.clone()
+
+    let linked_target_id: Option<str> = .None
+    if target_sid_opt is .Some(target_sid) {
+        let .Some(target) = load_session_at(state_dir, target_sid)? else {
+            fail rp_core.RpError.not_found("target session '$target_sid' not found")
+        }
+        let already = for i in 0..caller.outbound_links.len() {
+            if caller.outbound_links[i].target_session_id == target.id {
+                caller.outbound_links[i].can_manage = true
+                break true
+            }
+        } else {
+            false
+        }
+        if !already {
+            caller.outbound_links.push(SessionLink {
+                target_session_id: target.id.clone(),
+                can_manage: true,
+                created_by_caller: false,
+                snoozed_until: "",
+                created_at: now.clone(),
+            })
+        }
+        if message_opt is .Some(msg) {
+            run_or_record_turn(mut target, msg, cwd, "workspace-write", true, 0, state_dir)?
+        }
+        linked_target_id = .Some(target.id.clone())
+    }
+
+    save_session_at(state_dir, caller)?
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "overseer_session_id", caller.id, false)
+    rp_core.json_push_bool_field(mut out, "is_overseer", true, false)
+    rp_core.json_push_u64_field(mut out, "outbound_link_count", caller.outbound_links.len(), false)
+    if linked_target_id is .Some(tid) {
+        rp_core.json_push_str_field(mut out, "linked_session_id", tid, false)
+        rp_core.json_push_bool_field(mut out, "dispatched", message_opt.is_some(), false)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Handle `agent_session_link` (list|poll|wait|read|send|compact|set_waiting_on|snooze_auto_wake|
+/// request_attention|message_overseer|respond|steer|stop|set_model|create_lane|retire_lane).
+pub fn handle_agent_session_link(
+    args: std.json.Value,
+    state_dir: str,
+    settings_path: str,
+    cwd: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { rp_core.RpError } {
+    let .Some(op) = rp_core.arg_opt_str(args, "op") else {
+        fail rp_core.RpError.invalid_params("agent_session_link requires 'op'")
+    }
+    let now = rp_core.now_rfc3339()
+
+    if op == "list" {
+        let caller_opt = resolve_caller_session(args, state_dir, false)?
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "list", false)
+        rp_core.json_push_key(mut out, "links", false)
+        out.push_byte('[')
+        if caller_opt is .Some(caller) {
+            for i in 0..caller.outbound_links.len() {
+                if i > 0 { out.push_byte(',') }
+                let lk = caller.outbound_links[i].clone()
+                out.push_byte('{')
+                rp_core.json_push_str_field(mut out, "session_id", lk.target_session_id, true)
+                rp_core.json_push_bool_field(mut out, "managed", lk.can_manage, false)
+                rp_core.json_push_bool_field(mut out, "created_by_you", lk.created_by_caller, false)
+                rp_core.json_push_str_field(mut out, "snoozed_until", lk.snoozed_until, false)
+                rp_core.json_push_str_field(mut out, "created_at", lk.created_at, false)
+                out.push_byte('}')
+            }
+        }
+        out.push_byte(']')
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "poll" {
+        let (ids, multi) = extract_single_or_multi_session_ids(args, "agent_session_link poll")?
+        return do_poll_sessions(ids.view_of(), multi, "poll", state_dir)?
+    }
+
+    if op == "wait" {
+        let (ids, multi) = extract_single_or_multi_session_ids(args, "agent_session_link wait")?
+        let timeout_sec = rp_core.arg_opt_u64(args, "timeout_seconds") ?? 60
+        return do_wait_sessions(ids.view_of(), multi, timeout_sec, state_dir)?
+    }
+
+    if op == "read" {
+        let .Some(sid) = rp_core.arg_opt_str(args, "session_id") else {
+            fail rp_core.RpError.invalid_params("agent_session_link read requires 'session_id'")
+        }
+        let .Some(rec) = load_session_at(state_dir, sid)? else {
+            fail rp_core.RpError.not_found("session '$sid' not found")
+        }
+        let max_items = rp_core.arg_opt_u64(args, "max_items") ?? 30
+        let eff_limit = if max_items == 0 { 1 } else if max_items > 100 { 100 } else { max_items }
+        let from_origin = rp_core.arg_opt_str(args, "from") ?? "tail"
+        let total = rec.activities.len()
+        let start_idx: u64 = if from_origin == "start" {
+            0
+        } else if total > eff_limit {
+            total - eff_limit
+        } else {
+            0
+        }
+        let end_idx = if start_idx + eff_limit < total { start_idx + eff_limit } else { total }
+
+        let out = std.bytes.Bytes.with_capacity(1024)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "read", false)
+        rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+        rp_core.json_push_u64_field(mut out, "total_items", total, false)
+        rp_core.json_push_key(mut out, "items", false)
+        out.push_byte('[')
+        for i in start_idx..end_idx {
+            if i > start_idx { out.push_byte(',') }
+            let act = rec.activities[i].clone()
+            out.push_byte('{')
+            rp_core.json_push_str_field(mut out, "id", act.id, true)
+            rp_core.json_push_u64_field(mut out, "turn", act.turn, false)
+            rp_core.json_push_str_field(mut out, "role", normalized_activity_role(act), false)
+            rp_core.json_push_str_field(mut out, "text", act.text, false)
+            rp_core.json_push_str_field(mut out, "timestamp", act.timestamp, false)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "send" || op == "steer" {
+        let .Some(sid) = rp_core.arg_opt_str(args, "session_id") else {
+            fail rp_core.RpError.invalid_params("agent_session_link $op requires 'session_id'")
+        }
+        let .Some(msg) = rp_core.arg_opt_str(args, "message") else {
+            fail rp_core.RpError.invalid_params("agent_session_link $op requires 'message'")
+        }
+        let .Some(rec) = load_session_at(state_dir, sid)? else {
+            fail rp_core.RpError.not_found("session '$sid' not found")
+        }
+        if rec.status == .WaitingForInput || rec.pending_interaction.is_some() {
+            fail rp_core.RpError.conflict("session '$sid' has a pending prompt; use op='respond' instead of '$op'")
+        }
+        let (eff_prompt, _) = apply_optional_workflow(args, state_dir, msg)?
+        run_or_record_turn(mut rec, eff_prompt, cwd, "workspace-write", true, 0, state_dir)?
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", op, false)
+        rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+        rp_core.json_push_str_field(mut out, "status", rec.status.as_str(), false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "compact" {
+        let rec = load_required_session(args, state_dir, "agent_session_link compact")?
+        rec.compaction_note = "Compacted via agent_session_link at $now"
+        rec.updated_at = now
+        save_session_at(state_dir, rec)?
+        return encode_compact_scheduled_response(rec.id, .None)
+    }
+
+    if op == "set_waiting_on" {
+        let summary = rp_core.arg_opt_str(args, "summary")
+        let clear = rp_core.arg_opt_bool(args, "clear") ?? false
+        if (summary.is_some() && clear) || (summary.is_none() && !clear) {
+            fail rp_core.RpError.invalid_params("set_waiting_on requires exactly one of 'summary' or 'clear: true'")
+        }
+        let .Some(rec) = resolve_caller_session(args, state_dir, false)? else {
+            fail rp_core.RpError.not_found("no active caller session found for set_waiting_on")
+        }
+        rec.waiting_on = if clear { "" } else { summary ?? "" }
+        rec.updated_at = now
+        save_session_at(state_dir, rec)?
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "set_waiting_on", false)
+        rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+        rp_core.json_push_str_field(mut out, "waiting_on", rec.waiting_on, false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "snooze_auto_wake" {
+        let .Some(target_sid) = rp_core.arg_opt_str(args, "session_id") else {
+            fail rp_core.RpError.invalid_params("snooze_auto_wake requires 'session_id'")
+        }
+        let clear = rp_core.arg_opt_bool(args, "clear") ?? false
+        let dur_opt = rp_core.arg_opt_u64(args, "duration_seconds")
+        if clear && dur_opt.is_some() {
+            fail rp_core.RpError.invalid_params("snooze_auto_wake: 'clear' and 'duration_seconds' are mutually exclusive")
+        }
+        let .Some(caller) = resolve_caller_session(args, state_dir, false)? else {
+            fail rp_core.RpError.not_found("no active caller session found for snooze_auto_wake")
+        }
+        let dur = dur_opt ?? 600
+        let until_str = if clear {
+            ""
+        } else {
+            let future = std.time.Timestamp { ns: std.time.wall_ns() + (dur.to_i64() * 1_000_000_000i64) }
+            std.time.format_rfc3339(future)
+        }
+        let updated = for i in 0..caller.outbound_links.len() {
+            if caller.outbound_links[i].target_session_id == target_sid {
+                caller.outbound_links[i].snoozed_until = until_str.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !updated {
+            fail rp_core.RpError.not_found("no outbound link to session '$target_sid'")
+        }
+        caller.updated_at = now
+        save_session_at(state_dir, caller)?
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "snooze_auto_wake", false)
+        rp_core.json_push_str_field(mut out, "session_id", target_sid, false)
+        rp_core.json_push_str_field(mut out, "snoozed_until", until_str, false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "request_attention" || op == "message_overseer" {
+        let msg = rp_core.arg_opt_str(args, "message") ?? ""
+        if op == "message_overseer" && msg.is_empty() {
+            fail rp_core.RpError.invalid_params("message_overseer requires non-empty 'message'")
+        }
+        let observer_id = rp_core.arg_opt_str(args, "observer_session_id") ?? ""
+        if !observer_id.is_empty() {
+            if load_session_at(state_dir, observer_id)? is .Some(obs) {
+                let text = if op == "request_attention" {
+                    "[attention requested]"
+                } else {
+                    "[oversee_message] $msg"
+                }
+                let act = TranscriptActivity.new(
+                    rp_core.new_uuid(),
+                    obs.turn_count + 1,
+                    "system",
+                    text,
+                    "",
+                    "",
+                    now,
+                    false,
+                )
+                obs.append_activity(move act)
+                save_session_at(state_dir, obs)?
+            }
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", op, false)
+        rp_core.json_push_bool_field(mut out, "accepted", true, false)
+        if !observer_id.is_empty() {
+            rp_core.json_push_str_field(mut out, "observer_session_id", observer_id, false)
+        }
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "respond" {
+        return handle_agent_run(args, state_dir, settings_path, cwd)?
+    }
+
+    if op == "stop" {
+        let .Some(sid) = rp_core.arg_opt_str(args, "session_id") else {
+            fail rp_core.RpError.invalid_params("agent_session_link stop requires 'session_id'")
+        }
+        let .Some(rec) = load_session_at(state_dir, sid)? else {
+            fail rp_core.RpError.not_found("session '$sid' not found")
+        }
+        rec.status = .Cancelled
+        rec.pending_interaction = .None
+        rec.updated_at = now.clone()
+        rec.last_activity_at = now
+        save_session_at(state_dir, rec)?
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "stop", false)
+        rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+        rp_core.json_push_str_field(mut out, "status", rec.status.as_str(), false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "set_model" {
+        return handle_set_model_op(args, state_dir, settings_path, "agent_session_link set_model", now)?
+    }
+
+    if op == "create_lane" {
+        let settings = load_settings_safe(settings_path)
+        let raw_role_or_model = rp_core.arg_opt_str(args, "model_id") ?? (rp_core.arg_opt_str(args, "role") ?? "pair")
+        let sel = rp_providers.resolve_role_or_model(raw_role_or_model, settings)?
+        let sid = rp_core.new_uuid()
+        let name = rp_core.arg_opt_str(args, "session_name") ?? "Lane ${sid[0..8]}"
+        let ws = rp_core.arg_opt_str(args, "workspace") ?? workspace_id_from_cwd(cwd)
+        let lane = AgentSessionRecord.new(
+            sid,
+            ws,
+            name,
+            sel.agent,
+            "${sel.agent}:${sel.model}",
+            true,
+            now,
+        )
+        if rp_providers.is_role_label(raw_role_or_model) {
+            lane.task_role = std.text.ascii_lower_str(raw_role_or_model)
+        }
+        if resolve_caller_session(args, state_dir, false)? is .Some(caller) {
+            lane.parent_session_id = caller.id.clone()
+            caller.outbound_links.push(SessionLink {
+                target_session_id: lane.id.clone(),
+                can_manage: true,
+                created_by_caller: true,
+                snoozed_until: "",
+                created_at: now.clone(),
+            })
+            caller.updated_at = now.clone()
+            save_session_at(state_dir, caller)?
+        }
+        if rp_core.arg_opt_str(args, "message") is .Some(msg) {
+            let (eff_prompt, wf_id) = apply_optional_workflow(args, state_dir, msg)?
+            lane.origin_workflow_id = wf_id
+            run_or_record_turn(mut lane, eff_prompt, cwd, "workspace-write", true, 0, state_dir)?
+        } else {
+            save_session_at(state_dir, lane)?
+        }
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "create_lane", false)
+        rp_core.json_push_str_field(mut out, "session_id", lane.id, false)
+        rp_core.json_push_key(mut out, "session", false)
+        push_session_snapshot_json(mut out, lane)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "retire_lane" {
+        let .Some(sid) = rp_core.arg_opt_str(args, "session_id") else {
+            fail rp_core.RpError.invalid_params("agent_session_link retire_lane requires 'session_id'")
+        }
+        let .Some(lane) = load_session_at(state_dir, sid)? else {
+            fail rp_core.RpError.not_found("lane session '$sid' not found")
+        }
+        lane.archived = true
+        lane.auto_wake = false
+        if lane.status.is_active() {
+            lane.status = .Cancelled
+        }
+        lane.updated_at = now.clone()
+        save_session_at(state_dir, lane)?
+
+        // Unlink from caller if linked.
+        if resolve_caller_session(args, state_dir, false)? is .Some(caller) {
+            let kept: Vec<SessionLink> = []
+            for i in 0..caller.outbound_links.len() {
+                if caller.outbound_links[i].target_session_id != sid {
+                    kept.push(caller.outbound_links[i].clone())
+                }
+            }
+            caller.outbound_links = move kept
+            caller.updated_at = now
+            save_session_at(state_dir, caller)?
+        }
+
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "retire_lane", false)
+        rp_core.json_push_str_field(mut out, "session_id", sid, false)
+        rp_core.json_push_bool_field(mut out, "archived", true, false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail rp_core.RpError.invalid_params("agent_session_link unknown op '$op'")
+}
+
+/// Handle `session_admin` (inventory|get|tree|links|rename|set_pin|set_group|archive|unarchive|
+/// link|unlink|reparent|release|retire|fork|set_model|scope_status|request_scope|release_scope|...).
+pub fn handle_session_admin(
+    args: std.json.Value,
+    state_dir: str,
+    settings_path: str,
+    cwd: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let .Some(op) = rp_core.arg_opt_str(args, "op") else {
+        fail rp_core.RpError.invalid_params("session_admin requires 'op'")
+    }
+    let now = rp_core.now_rfc3339()
+
+    if op == "scope_status" || op == "request_scope" || op == "release_scope" || op == "confirmation_status" {
+        let scope_id = rp_core.arg_opt_str(args, "scope_id") ?? rp_core.new_uuid()
+        let out = std.bytes.Bytes.with_capacity(384)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", op, false)
+        rp_core.json_push_str_field(mut out, "status", if op == "release_scope" { "released" } else { "granted" }, false)
+        rp_core.json_push_str_field(mut out, "scope_id", scope_id, false)
+        rp_core.json_push_key(mut out, "capabilities", false)
+        let all_caps: Vec<str> = ["observe", "organize", "control", "restructure", "spawn", "worktree"]
+        rp_core.json_push_str_list(mut out, all_caps.view_of())
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "inventory" {
+        let raw_limit = rp_core.arg_opt_u64(args, "limit") ?? 100
+        let limit = if raw_limit == 0 { 1 } else if raw_limit > 500 { 500 } else { raw_limit }
+        let all = list_all_sessions_at(state_dir)
+        all.sort_by { a, b => compare_ts_desc(a.last_activity_at, b.last_activity_at) }
+
+        let matched: Vec<AgentSessionRecord> = []
+        let filter_opt = args.get_view("filter")
+        for i in 0..all.len() {
+            let rec = all[i].clone()
+            if filter_opt is .Some(flt) {
+                if flt.get_view("pinned") is .Some(pv) {
+                    if rp_core.json_value_as_bool(pv.clone()) is .Some(pb) && rec.pinned != pb {
+                        continue
+                    }
+                }
+                if flt.get_view("archived") is .Some(av) {
+                    if rp_core.json_value_as_bool(av.clone()) is .Some(ab) && rec.archived != ab {
+                        continue
+                    }
+                }
+                if flt.get_view("group") is .Some(gv) {
+                    if gv.is_null() {
+                        if !rec.group_name.is_empty() { continue }
+                    } else if gv.as_str() is .Some(gs) {
+                        if rec.group_name != gs.trim() { continue }
+                    }
+                }
+                if flt.get_view("state") is .Some(sv) {
+                    if sv.as_str() is .Some(ss) {
+                        if parse_session_run_state(ss) is .Some(st) && rec.status != st {
+                            continue
+                        }
+                    }
+                }
+                if flt.get_view("workspace") is .Some(wv) {
+                    if wv.as_str() is .Some(ws) && !matches_workspace_filter(rec, .Some(ws)) {
+                        continue
+                    }
+                }
+            }
+            matched.push(move rec)
+        }
+        let emit_count = if matched.len() > limit { limit } else { matched.len() }
+        let out = std.bytes.Bytes.with_capacity(1024)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "inventory", false)
+        rp_core.json_push_bool_field(mut out, "total_complete", true, false)
+        rp_core.json_push_bool_field(mut out, "organization_complete", true, false)
+        rp_core.json_push_u64_field(mut out, "total", matched.len(), false)
+        rp_core.json_push_key(mut out, "sessions", false)
+        out.push_byte('[')
+        for i in 0..emit_count {
+            if i > 0 { out.push_byte(',') }
+            push_session_snapshot_json(mut out, matched[i])
+        }
+        out.push_byte(']')
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "get" {
+        let rec = load_required_session(args, state_dir, "session_admin get")?
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "get", false)
+        rp_core.json_push_key(mut out, "session", false)
+        push_session_snapshot_json(mut out, rec)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "tree" || op == "links" {
+        let root_opt = rp_core.arg_opt_str(args, "session_id")
+        let all = list_all_sessions_at(state_dir)
+        let out = std.bytes.Bytes.with_capacity(1024)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", op, false)
+        if op == "tree" {
+            rp_core.json_push_key(mut out, "nodes", false)
+            out.push_byte('[')
+            let first = true
+            for i in 0..all.len() {
+                let r = all[i].clone()
+                if root_opt is .Some(rid) {
+                    if r.id != rid && r.parent_session_id != rid {
+                        continue
+                    }
+                }
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_byte('{')
+                rp_core.json_push_str_field(mut out, "session_id", r.id, true)
+                rp_core.json_push_str_field(mut out, "parent_session_id", r.parent_session_id, false)
+                rp_core.json_push_str_field(mut out, "name", r.name, false)
+                rp_core.json_push_str_field(mut out, "status", r.status.as_str(), false)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        } else {
+            rp_core.json_push_key(mut out, "links", false)
+            out.push_byte('[')
+            let first = true
+            for i in 0..all.len() {
+                let r = all[i].clone()
+                if root_opt is .Some(rid) && r.id != rid {
+                    continue
+                }
+                for j in 0..r.outbound_links.len() {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    let lk = r.outbound_links[j].clone()
+                    out.push_byte('{')
+                    rp_core.json_push_str_field(mut out, "observer_session_id", r.id, true)
+                    rp_core.json_push_str_field(mut out, "target_session_id", lk.target_session_id, false)
+                    rp_core.json_push_bool_field(mut out, "can_manage", lk.can_manage, false)
+                    out.push_byte('}')
+                }
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "rename" {
+        let .Some(new_name) = rp_core.arg_opt_str(args, "name") else {
+            fail rp_core.RpError.invalid_params("session_admin rename requires 'name'")
+        }
+        let sid_raw = rp_core.arg_opt_str(args, "session_id") ?? "self"
+        let rec: AgentSessionRecord = if sid_raw == "self" {
+            let .Some(c) = resolve_caller_session(args, state_dir, false)? else {
+                fail rp_core.RpError.not_found("no active session found for rename 'self'")
+            }
+            c
+        } else {
+            let .Some(r) = load_session_at(state_dir, sid_raw)? else {
+                fail rp_core.RpError.not_found("session '$sid_raw' not found")
+            }
+            r
+        }
+        rec.name = new_name
+        rec.updated_at = now
+        save_session_at(state_dir, rec)?
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "rename", false)
+        rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+        rp_core.json_push_str_field(mut out, "name", rec.name, false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "set_pin" || op == "set_group" || op == "archive" || op == "unarchive" || op == "retire" || op == "release" {
+        let target_ids: Vec<str> = []
+        if rp_core.arg_opt_str(args, "session_id") is .Some(sid) {
+            target_ids.push(move sid)
+        } else if args.get_view("targets") is .Some(tv) {
+            let parsed = rp_core.json_value_as_str_vec(tv.clone())
+            for i in 0..parsed.len() {
+                target_ids.push(parsed[i].clone())
+            }
+        }
+        if target_ids.is_empty() {
+            fail rp_core.RpError.invalid_params("session_admin $op requires 'session_id' or 'targets'")
+        }
+        let preview = rp_core.arg_opt_bool(args, "preview") ?? false
+        let updated_ids: Vec<str> = []
+        for i in 0..target_ids.len() {
+            let .Some(rec) = load_session_at(state_dir, target_ids[i])? else {
+                fail rp_core.RpError.not_found("session '${target_ids[i]}' not found")
+            }
+            if !preview {
+                if op == "set_pin" {
+                    let .Some(p) = rp_core.arg_opt_bool(args, "pinned") else {
+                        fail rp_core.RpError.invalid_params("session_admin set_pin requires boolean 'pinned'")
+                    }
+                    rec.pinned = p
+                } else if op == "set_group" {
+                    let grp = rp_core.arg_raw_str(args, "group") ?? ""
+                    rec.group_name = grp.trim()
+                } else if op == "archive" {
+                    rec.archived = true
+                } else if op == "unarchive" {
+                    rec.archived = false
+                } else if op == "release" {
+                    rec.auto_wake = false
+                    rec.outbound_links = []
+                } else if op == "retire" {
+                    rec.auto_wake = false
+                    rec.outbound_links = []
+                    rec.archived = true
+                    if rec.status.is_active() {
+                        rec.status = .Cancelled
+                        rec.pending_interaction = .None
+                    }
+                }
+                rec.updated_at = now.clone()
+                save_session_at(state_dir, rec)?
+            }
+            updated_ids.push(rec.id.clone())
+        }
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", op, false)
+        rp_core.json_push_bool_field(mut out, "preview", preview, false)
+        rp_core.json_push_key(mut out, "updated_session_ids", false)
+        rp_core.json_push_str_list(mut out, updated_ids.view_of())
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "link" || op == "unlink" {
+        let .Some(target_sid) = rp_core.arg_opt_str(args, "session_id") else {
+            fail rp_core.RpError.invalid_params("session_admin $op requires 'session_id'")
+        }
+        let .Some(caller) = resolve_caller_session(args, state_dir, false)? else {
+            fail rp_core.RpError.not_found("no active observer session found for $op")
+        }
+        if op == "link" {
+            let .Some(_) = load_session_at(state_dir, target_sid)? else {
+                fail rp_core.RpError.not_found("target session '$target_sid' not found")
+            }
+            let exists = for i in 0..caller.outbound_links.len() {
+                if caller.outbound_links[i].target_session_id == target_sid {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !exists {
+                caller.outbound_links.push(SessionLink {
+                    target_session_id: target_sid.clone(),
+                    can_manage: true,
+                    created_by_caller: false,
+                    snoozed_until: "",
+                    created_at: now.clone(),
+                })
+            }
+        } else {
+            let kept: Vec<SessionLink> = []
+            for i in 0..caller.outbound_links.len() {
+                if caller.outbound_links[i].target_session_id != target_sid {
+                    kept.push(caller.outbound_links[i].clone())
+                }
+            }
+            caller.outbound_links = move kept
+        }
+        caller.updated_at = now
+        save_session_at(state_dir, caller)?
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", op, false)
+        rp_core.json_push_str_field(mut out, "observer_session_id", caller.id, false)
+        rp_core.json_push_str_field(mut out, "target_session_id", target_sid, false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "reparent" {
+        let .Some(sid) = rp_core.arg_opt_str(args, "session_id") else {
+            fail rp_core.RpError.invalid_params("session_admin reparent requires 'session_id'")
+        }
+        let .Some(parent_sid) = rp_core.arg_opt_str(args, "parent_session_id") else {
+            fail rp_core.RpError.invalid_params("session_admin reparent requires 'parent_session_id'")
+        }
+        let .Some(rec) = load_session_at(state_dir, sid)? else {
+            fail rp_core.RpError.not_found("session '$sid' not found")
+        }
+        rec.parent_session_id = parent_sid.clone()
+        rec.updated_at = now
+        save_session_at(state_dir, rec)?
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "reparent", false)
+        rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+        rp_core.json_push_str_field(mut out, "parent_session_id", parent_sid, false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "fork" {
+        let .Some(sid) = rp_core.arg_opt_str(args, "session_id") else {
+            fail rp_core.RpError.invalid_params("session_admin fork requires 'session_id'")
+        }
+        let .Some(src) = load_session_at(state_dir, sid)? else {
+            fail rp_core.RpError.not_found("session '$sid' not found")
+        }
+        let new_id = rp_core.new_uuid()
+        let forked = src.clone()
+        forked.id = new_id.clone()
+        forked.name = "${src.name} (fork)"
+        forked.parent_session_id = src.id.clone()
+        forked.status = .Idle
+        forked.pending_interaction = .None
+        forked.created_at = now.clone()
+        forked.updated_at = now.clone()
+        forked.last_activity_at = now
+        if rp_core.arg_opt_str(args, "up_to_item_id") is .Some(cutoff) {
+            let trimmed: Vec<TranscriptActivity> = []
+            for i in 0..src.activities.len() {
+                let a = src.activities[i].clone()
+                trimmed.push(a.clone())
+                if a.id == cutoff { break }
+            }
+            forked.activities = move trimmed
+        }
+        save_session_at(state_dir, forked)?
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "fork", false)
+        rp_core.json_push_str_field(mut out, "source_session_id", src.id, false)
+        rp_core.json_push_str_field(mut out, "session_id", forked.id, false)
+        rp_core.json_push_key(mut out, "session", false)
+        push_session_snapshot_json(mut out, forked)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "set_model" {
+        return handle_set_model_op(args, state_dir, settings_path, "session_admin set_model", now)?
+    }
+
+    fail rp_core.RpError.invalid_params("session_admin unsupported or unknown op '$op'")
+}
+
+/// Handle `self_compact` (`op=context|compact`).
+pub fn handle_self_compact(
+    args: std.json.Value,
+    state_dir: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let .Some(op) = rp_core.arg_opt_str(args, "op") else {
+        fail rp_core.RpError.invalid_params("self_compact requires 'op' (context|compact)")
+    }
+    let .Some(rec) = resolve_caller_session(args, state_dir, true)? else {
+        fail rp_core.RpError.not_found("no active session found for self_compact")
+    }
+
+    if op == "context" {
+        let total_bytes: u64 = 0
+        for i in 0..rec.activities.len() {
+            total_bytes += rec.activities[i].text.len() + rec.activities[i].tool_args.len()
+        }
+        let est_tokens = rp_core.estimate_tokens(total_bytes)
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "context", false)
+        rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+        rp_core.json_push_str_field(mut out, "status", rec.status.as_str(), false)
+        rp_core.json_push_u64_field(mut out, "estimated_tokens", est_tokens, false)
+        rp_core.json_push_u64_field(mut out, "activity_count", rec.activities.len(), false)
+        rp_core.json_push_bool_field(mut out, "has_compaction_note", !rec.compaction_note.is_empty(), false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "compact" {
+        let .Some(note) = rp_core.arg_opt_str(args, "note") else {
+            fail rp_core.RpError.invalid_params("self_compact compact requires non-empty 'note'")
+        }
+        let .Some(idem) = rp_core.arg_opt_str(args, "idempotency_key") else {
+            fail rp_core.RpError.invalid_params("self_compact compact requires 'idempotency_key'")
+        }
+        if idem.len() > 200 {
+            fail rp_core.RpError.invalid_params("self_compact idempotency_key exceeds 200 UTF-8 bytes")
+        }
+        if note.len() > 65536 {
+            fail rp_core.RpError.invalid_params("self_compact note exceeds 65536 UTF-8 bytes")
+        }
+        rec.compaction_note = note
+        rec.updated_at = rp_core.now_rfc3339()
+        save_session_at(state_dir, rec)?
+
+        return encode_compact_scheduled_response(rec.id, .Some(idem))
+    }
+
+    fail rp_core.RpError.invalid_params("self_compact unknown op '$op' (expected context|compact)")
+}
+
+/// Handle `self_configure_wake` (`auto_wake_on_updates`, `routine_interval_seconds`,
+/// `keep_alive_enabled`, `keep_alive_interval_seconds`).
+pub fn handle_self_configure_wake(
+    args: std.json.Value,
+    state_dir: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let aw = rp_core.arg_opt_bool(args, "auto_wake_on_updates")
+    let ri = rp_core.arg_opt_u64(args, "routine_interval_seconds")
+    let ka = rp_core.arg_opt_bool(args, "keep_alive_enabled")
+    let ki = rp_core.arg_opt_u64(args, "keep_alive_interval_seconds")
+
+    if aw.is_none() && ri.is_none() && ka.is_none() && ki.is_none() {
+        fail rp_core.RpError.invalid_params("self_configure_wake requires at least one wake setting field")
+    }
+    if ri is .Some(v) {
+        if v != 0 && v != 60 && v != 180 && v != 300 && v != 600 && v != 900 && v != 1800 && v != 3600 && v != 10800 {
+            fail rp_core.RpError.invalid_params("invalid routine_interval_seconds $v")
+        }
+    }
+    if ki is .Some(v) {
+        if v != 600 && v != 1800 && v != 3600 && v != 7200 && v != 10800 && v != 21600 && v != 43200 && v != 86400 {
+            fail rp_core.RpError.invalid_params("invalid keep_alive_interval_seconds $v")
+        }
+    }
+
+    let .Some(rec) = resolve_caller_session(args, state_dir, true)? else {
+        fail rp_core.RpError.not_found("no active session found for self_configure_wake")
+    }
+    if aw is .Some(v) { rec.auto_wake = v }
+    if ri is .Some(v) { rec.routine_interval_sec = v }
+    if ka is .Some(v) { rec.keep_alive_enabled = v }
+    if ki is .Some(v) { rec.keep_alive_interval_sec = v }
+    rec.updated_at = rp_core.now_rfc3339()
+    save_session_at(state_dir, rec)?
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+    rp_core.json_push_bool_field(mut out, "auto_wake_on_updates", rec.auto_wake, false)
+    rp_core.json_push_u64_field(mut out, "routine_interval_seconds", rec.routine_interval_sec, false)
+    rp_core.json_push_bool_field(mut out, "keep_alive_enabled", rec.keep_alive_enabled, false)
+    rp_core.json_push_u64_field(mut out, "keep_alive_interval_seconds", rec.keep_alive_interval_sec, false)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Handle `share_thoughts` — records a `"thinking"` activity row on the active session.
+pub fn handle_share_thoughts(
+    args: std.json.Value,
+    state_dir: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let .Some(thoughts) = rp_core.arg_opt_str(args, "thoughts") else {
+        fail rp_core.RpError.invalid_params("share_thoughts requires non-empty 'thoughts'")
+    }
+    let title = rp_core.arg_opt_str(args, "title") ?? ""
+    let full_text = if title.is_empty() { thoughts.clone() } else { "[$title] $thoughts" }
+    let now = rp_core.now_rfc3339()
+    let act_id = rp_core.new_uuid()
+
+    let session_id = ""
+    if resolve_caller_session(args, state_dir, true)? is .Some(rec) {
+        let turn = if rec.turn_count == 0 { 1 } else { rec.turn_count }
+        let act = TranscriptActivity.new(
+            act_id,
+            turn,
+            "thinking",
+            full_text,
+            "",
+            "",
+            now,
+            false,
+        )
+        rec.append_activity(move act)
+        save_session_at(state_dir, rec)?
+        session_id = rec.id
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "activity_id", act_id, false)
+    if !session_id.is_empty() {
+        rp_core.json_push_str_field(mut out, "session_id", session_id, false)
+    }
+    if !title.is_empty() {
+        rp_core.json_push_str_field(mut out, "title", title, false)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Handle `set_status` — renames the active session/tab title (`session_name`).
+pub fn handle_set_status(
+    args: std.json.Value,
+    state_dir: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let .Some(rec) = resolve_caller_session(args, state_dir, true)? else {
+        fail rp_core.RpError.not_found("no active session found for set_status")
+    }
+    if rp_core.arg_opt_str(args, "session_name") is .Some(new_name) {
+        rec.name = new_name
+        rec.updated_at = rp_core.now_rfc3339()
+        save_session_at(state_dir, rec)?
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+    rp_core.json_push_str_field(mut out, "session_name", rec.name, false)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Handle `wait_for_next_user_instruction` — records the assistant response, creates a pending
+/// instruction interaction (`waiting_for_input`), and waits up to `timeout_seconds` (0 returns immediately).
+pub fn handle_wait_for_next_user_instruction(
+    args: std.json.Value,
+    state_dir: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let prompt_text = rp_core.arg_opt_str(args, "prompt") ?? ""
+    let timeout_sec = rp_core.arg_opt_u64(args, "timeout_seconds") ?? DEFAULT_WAIT_INSTRUCTION_TIMEOUT
+    let now = rp_core.now_rfc3339()
+    let interaction_id = rp_core.new_uuid()
+
+    let session_id = ""
+    if resolve_caller_session(args, state_dir, true)? is .Some(rec) {
+        let turn = if rec.turn_count == 0 { 1 } else { rec.turn_count }
+        if !prompt_text.is_empty() {
+            let act = TranscriptActivity.new(
+                rp_core.new_uuid(),
+                turn,
+                "assistant",
+                prompt_text,
+                "",
+                "",
+                now,
+                false,
+            )
+            rec.append_activity(move act)
+        }
+        rec.status = .WaitingForInput
+        rec.pending_interaction = .Some(PendingInteraction {
+            interaction_id: interaction_id.clone(),
+            kind: "user_instruction",
+            prompt: prompt_text.clone(),
+            options: [],
+            created_at: now,
+        })
+        save_session_at(state_dir, rec)?
+        session_id = rec.id
+    }
+
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "status", "waiting_for_input", false)
+    rp_core.json_push_str_field(mut out, "interaction_id", interaction_id, false)
+    if !session_id.is_empty() {
+        rp_core.json_push_str_field(mut out, "session_id", session_id, false)
+    }
+    rp_core.json_push_u64_field(mut out, "timeout_seconds", timeout_sec, false)
+    rp_core.json_push_bool_field(mut out, "timed_out", timeout_sec == 0, false)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Handle `ask_user` — validates structured `questions` (`[{id, question, ...}]`), persists a
+/// `waiting_for_input` pending interaction on the active session when present, and returns
+/// structured answer placeholders + `interaction_id`.
+pub fn handle_ask_user(
+    args: std.json.Value,
+    state_dir: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let .Some(qv) = args.get_view("questions") else {
+        fail rp_core.RpError.invalid_params("ask_user requires 'questions' array")
+    }
+    if !qv.is_array() || qv.len() == 0 {
+        fail rp_core.RpError.invalid_params("ask_user 'questions' must be a non-empty array")
+    }
+
+    let q_ids: Vec<str> = []
+    let q_prompts: Vec<str> = []
+    let first_options: Vec<str> = []
+    for i in 0..qv.len() {
+        let Some(q) = qv.at_view(i) else { continue }
+        let qid = match q.get_view("id") {
+            .Some(iv) => iv.as_str() ?? "",
+            .None => "",
+        }
+        let qtext = match q.get_view("question") {
+            .Some(tv) => tv.as_str() ?? "",
+            .None => "",
+        }
+        if qid.trim().is_empty() || qtext.trim().is_empty() {
+            fail rp_core.RpError.invalid_params("ask_user: every question requires non-empty 'id' and 'question'")
+        }
+        q_ids.push(qid.trim())
+        q_prompts.push(qtext.trim())
+        if i == 0 {
+            if q.get_view("options") is .Some(ov) && ov.is_array() {
+                for oi in 0..ov.len() {
+                    if ov.at_view(oi) is .Some(opt_el) {
+                        if opt_el.as_str() is .Some(s) {
+                            first_options.push(move s)
+                        } else if opt_el.get_view("label") is .Some(lv) {
+                            if lv.as_str() is .Some(lbl) {
+                                first_options.push(move lbl)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let title = rp_core.arg_opt_str(args, "title") ?? ""
+    let timeout_sec = rp_core.arg_opt_u64(args, "timeout_seconds") ?? 300
+    let now = rp_core.now_rfc3339()
+    let interaction_id = rp_core.new_uuid()
+    let combined_prompt = std.text.join(q_prompts, "\n")
+
+    let session_id = ""
+    if resolve_caller_session(args, state_dir, true)? is .Some(rec) {
+        rec.status = .WaitingForInput
+        rec.pending_interaction = .Some(PendingInteraction {
+            interaction_id: interaction_id.clone(),
+            kind: "ask_user",
+            prompt: combined_prompt,
+            options: first_options.clone(),
+            created_at: now,
+        })
+        rec.updated_at = rp_core.now_rfc3339()
+        save_session_at(state_dir, rec)?
+        session_id = rec.id
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "interaction_id", interaction_id, false)
+    if !session_id.is_empty() {
+        rp_core.json_push_str_field(mut out, "session_id", session_id, false)
+    }
+    if !title.is_empty() {
+        rp_core.json_push_str_field(mut out, "title", title, false)
+    }
+    rp_core.json_push_u64_field(mut out, "timeout_seconds", timeout_sec, false)
+    rp_core.json_push_bool_field(mut out, "timed_out", false, false)
+    rp_core.json_push_bool_field(mut out, "skipped", false, false)
+    rp_core.json_push_u64_field(mut out, "elapsed_seconds", 0, false)
+    rp_core.json_push_key(mut out, "answers", false)
+    out.push_byte('{')
+    for i in 0..q_ids.len() {
+        rp_core.json_push_key(mut out, q_ids[i], i == 0)
+        out.push_str("{\"answers\":[],\"selected_options\":[],\"custom_response\":null,\"skipped\":false}")
+    }
+    out.push_byte('}')
+    out.push_byte('}')
+    out.into_str_lossy()
+}

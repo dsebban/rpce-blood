@@ -1,0 +1,1061 @@
+namespace rp_agents
+
+// ---------------------------------------------------------------------------
+// History Query Engine (`history` MCP tool: list_sessions | search | time | get_session)
+// ---------------------------------------------------------------------------
+
+priv const HISTORY_DEFAULT_LIST_LIMIT: u64 = 30
+priv const HISTORY_DEFAULT_SEARCH_LIMIT: u64 = 20
+priv const HISTORY_MAX_LIMIT: u64 = 100
+priv const HISTORY_DEFAULT_CONTEXT_TURNS: u64 = 1
+priv const HISTORY_MAX_CONTEXT_TURNS: u64 = 5
+priv const HISTORY_MAX_TURN_SPAN: u64 = 20
+priv const HISTORY_DEFAULT_MAX_CHARS: u64 = 6000
+priv const HISTORY_MAX_CHARS: u64 = 20000
+priv const HISTORY_DEFAULT_IDLE_THRESHOLD_MINUTES: u64 = 10
+priv const HISTORY_MAX_IDLE_THRESHOLD_MINUTES: u64 = 1440
+priv const HISTORY_DEFAULT_MAX_SESSIONS_SCANNED: u64 = 200
+priv const HISTORY_MAX_SESSIONS_SCANNED: u64 = 1000
+
+/// Parse an RFC 3339 timestamp or `YYYY-MM-DD` date string into nanoseconds since epoch.
+priv fn parse_timestamp_ns(raw: str) -> Option<i64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let ts_opt: Option<std.time.Timestamp> = try {
+        .Some(std.time.parse_rfc3339(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if ts_opt is .Some(ts) {
+        return .Some(ts.ns)
+    }
+    // Support bare YYYY-MM-DD date bounds by promoting to midnight UTC.
+    let date_opt: Option<std.time.Date> = try {
+        .Some(std.time.parse_date(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if date_opt is .Some(d) {
+        let days = std.time.days_from_civil(d)
+        return .Some(days * 86_400_000_000_000i64)
+    }
+    .None
+}
+
+/// Format a timestamp's UTC calendar date or period bucket key (`day` | `week` | `month`).
+priv fn period_bucket_key(ts_str: str, group_by: str) -> str {
+    let ns_opt = parse_timestamp_ns(ts_str)
+    let .Some(ns) = ns_opt else {
+        return "unknown"
+    }
+    let dt = std.time.utc(std.time.Timestamp { ns: ns })
+    let d = dt.date
+    if group_by == "day" {
+        return std.time.format_date(d)
+    }
+    if group_by == "month" {
+        let y = d.year
+        let m = d.month.to_u64()
+        if m < 10 {
+            return "${y}-0${m}"
+        }
+        return "${y}-${m}"
+    }
+    if group_by == "week" {
+        // Group by Monday of that ISO week (`YYYY-MM-DD`).
+        let wd = std.time.weekday(d)
+        let offset_days: i64 = match wd {
+            .Mon => 0i64,
+            .Tue => 1i64,
+            .Wed => 2i64,
+            .Thu => 3i64,
+            .Fri => 4i64,
+            .Sat => 5i64,
+            .Sun => 6i64,
+        }
+        let monday = std.time.add_days(d, 0i64 - offset_days)
+        return std.time.format_date(monday)
+    }
+    std.time.format_date(d)
+}
+
+/// Compute active duration in seconds for `rec` using `idle_threshold_minutes` (0..=1440).
+/// Sums consecutive activity timestamp deltas <= threshold; falls back to `rec.duration_seconds`
+/// when fewer than 2 parseable activity timestamps exist.
+pub fn compute_active_duration_seconds(rec: AgentSessionRecord, idle_threshold_minutes: u64) -> u64 {
+    let threshold_min = if idle_threshold_minutes > HISTORY_MAX_IDLE_THRESHOLD_MINUTES {
+        HISTORY_MAX_IDLE_THRESHOLD_MINUTES
+    } else {
+        idle_threshold_minutes
+    }
+    let timestamps: Vec<i64> = []
+    for i in 0..rec.activities.len() {
+        if parse_timestamp_ns(rec.activities[i].timestamp) is .Some(ns) {
+            timestamps.push(ns)
+        }
+    }
+    if timestamps.len() < 2 {
+        return rec.duration_seconds
+    }
+    timestamps.sort()
+    let threshold_ns: i64 = (threshold_min * 60u64).to_i64() * 1_000_000_000i64
+    let active_ns: i64 = 0
+    for i in 1..timestamps.len() {
+        let delta = timestamps[i] - timestamps[i - 1]
+        if delta > 0 {
+            if threshold_min == 0 || delta <= threshold_ns {
+                active_ns += delta
+            }
+        }
+    }
+    if active_ns <= 0 {
+        return rec.duration_seconds
+    }
+    (active_ns / 1_000_000_000i64).to_u64()
+}
+
+/// Check if `session_ts` falls within optional `[date_from, date_to]` bounds.
+priv fn matches_date_range(
+    session_ts: str,
+    date_from_ns: Option<i64>,
+    date_to_ns: Option<i64>,
+) -> bool {
+    if date_from_ns.is_none() && date_to_ns.is_none() {
+        return true
+    }
+    let .Some(ts_ns) = parse_timestamp_ns(session_ts) else {
+        return false
+    }
+    if date_from_ns is .Some(from_ns) && ts_ns < from_ns {
+        return false
+    }
+    if date_to_ns is .Some(to_ns) && ts_ns > to_ns {
+        return false
+    }
+    true
+}
+
+/// Case-insensitive workspace filter (matches exact UUID or substring of `workspace_id`).
+priv fn matches_workspace_filter(rec: AgentSessionRecord, filter: Option<str>) -> bool {
+    let .Some(ws) = filter else { return true }
+    let needle = std.text.ascii_lower_str(ws.trim())
+    if needle.is_empty() { return true }
+    let hay = std.text.ascii_lower_str(rec.workspace_id.trim())
+    hay == needle || hay.contains(needle)
+}
+
+/// Suffix / basename matcher for `touched_file`.
+priv fn matches_touched_file(rec: AgentSessionRecord, filter: Option<str>) -> bool {
+    let .Some(raw) = filter else { return true }
+    let needle = std.text.ascii_lower_str(raw.trim()).replace("\\", "/")
+    if needle.is_empty() { return true }
+    for i in 0..rec.files_touched.len() {
+        let cand = std.text.ascii_lower_str(rec.files_touched[i].trim()).replace("\\", "/")
+        if cand == needle || cand.ends_with("/${needle}") || cand.ends_with(needle) {
+            return true
+        }
+        // Basename check
+        let parts = cand.split("/")
+        if !parts.is_empty() && parts[parts.len() - 1] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Compare two RFC 3339 strings descending (newest first).
+priv fn compare_ts_desc(a: str, b: str) -> std.Ordering {
+    let ans = parse_timestamp_ns(a) ?? 0i64
+    let bns = parse_timestamp_ns(b) ?? 0i64
+    if ans > bns { return .Less }
+    if ans < bns { return .Greater }
+    // Lexicographic fallback descending
+    if a > b { return .Less }
+    if a < b { return .Greater }
+    .Equal
+}
+
+/// Build a ~200-character UTF-8-safe snippet centered around byte offset `match_pos` in `text`.
+priv fn build_search_snippet(text: str, match_pos: u64, match_len: u64) -> str {
+    let n = text.len()
+    if n <= 200 {
+        return text.clone()
+    }
+    let half: u64 = 100
+    let raw_start = if match_pos > half { match_pos - half } else { 0 }
+    let start = text.floor_char_boundary(raw_start)
+    let target_end = if start + 200 < n { start + 200 } else { n }
+    let end_with_match = if match_pos + match_len > target_end {
+        if match_pos + match_len < n { match_pos + match_len } else { n }
+    } else {
+        target_end
+    }
+    let end = text.floor_char_boundary(end_with_match)
+    let slice: view str = text[start..end]
+    let out = std.bytes.Bytes.with_capacity((end - start) + 8)
+    if start > 0 { out.push_str("...") }
+    out.push_str(slice.to_owned())
+    if end < n { out.push_str("...") }
+    out.into_str_lossy()
+}
+
+/// Find the first case-insensitive ASCII substring position of `needle_lower` in `text`.
+priv fn find_case_insensitive_pos(text: str, needle_lower: str) -> Option<u64> {
+    if needle_lower.is_empty() {
+        return .None
+    }
+    let low_text = std.text.ascii_lower_str(text)
+    let pos_opt: Option<u64> = try {
+        .Some(low_text.find(needle_lower)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    // `ascii_lower_str` preserves byte offsets for ASCII; clamp safely for any non-ASCII edge case.
+    if pos_opt is .Some(pos) {
+        if pos <= text.len() {
+            return .Some(pos)
+        }
+        return .Some(0)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// op=list_sessions
+// ---------------------------------------------------------------------------
+
+priv struct HistorySessionRow {
+    pub rec: AgentSessionRecord
+    pub active_duration: u64
+}
+
+priv fn clamp_u64_range(raw: u64, min_v: u64, max_v: u64) -> u64 {
+    if raw < min_v {
+        min_v
+    } else if raw > max_v {
+        max_v
+    } else {
+        raw
+    }
+}
+
+priv fn parse_opt_date_arg_ns(args: std.json.Value, key: str) -> Option<i64> fails { rp_core.RpError } {
+    if rp_core.arg_opt_str(args, key) is .Some(s) {
+        let p = parse_timestamp_ns(s)
+        if p.is_none() {
+            fail rp_core.RpError.invalid_params("invalid $key '$s'")
+        }
+        p
+    } else {
+        .None
+    }
+}
+
+priv struct HistoryScanArgs {
+    pub limit: u64
+    pub max_scan: u64
+    pub date_from_ns: Option<i64>
+    pub date_to_ns: Option<i64>
+    pub sessions: Vec<AgentSessionRecord>
+}
+
+priv fn load_history_scan_args(
+    args: std.json.Value,
+    state_dir: str,
+    default_limit: u64,
+    sid_filter: Option<str>,
+) -> HistoryScanArgs needs { std.sys.Fs } fails { rp_core.RpError } {
+    let limit = clamp_u64_range(
+        rp_core.arg_opt_u64(args, "limit") ?? default_limit,
+        1,
+        HISTORY_MAX_LIMIT,
+    )
+    let max_scan = clamp_u64_range(
+        rp_core.arg_opt_u64(args, "max_sessions_scanned") ?? HISTORY_DEFAULT_MAX_SESSIONS_SCANNED,
+        1,
+        HISTORY_MAX_SESSIONS_SCANNED,
+    )
+    let date_from_ns = parse_opt_date_arg_ns(args, "date_from")?
+    let date_to_ns = parse_opt_date_arg_ns(args, "date_to")?
+    let sessions: Vec<AgentSessionRecord> = if sid_filter is .Some(sid) {
+        let loaded = load_session_at(state_dir, sid)?
+        match loaded {
+            .Some(r) => [r],
+            .None => [],
+        }
+    } else {
+        list_all_sessions_at(state_dir)
+    }
+    HistoryScanArgs {
+        limit: limit,
+        max_scan: max_scan,
+        date_from_ns: date_from_ns,
+        date_to_ns: date_to_ns,
+        sessions: move sessions,
+    }
+}
+
+priv fn build_search_hit(
+    rec: AgentSessionRecord,
+    turn: u64,
+    move role: str,
+    source: str,
+    move timestamp: str,
+    move snippet: str,
+    move turn_request_text: str,
+) -> SearchHit {
+    SearchHit {
+        session_id: rec.id.clone(),
+        session_name: rec.name.clone(),
+        workspace_id: rec.workspace_id.clone(),
+        agent_kind: rec.agent_kind.clone(),
+        model_id: rec.model_id.clone(),
+        turn: turn,
+        role: move role,
+        source: source.clone(),
+        timestamp: move timestamp,
+        snippet: move snippet,
+        turn_request_text: move turn_request_text,
+    }
+}
+
+priv fn handle_history_list_sessions(
+    args: std.json.Value,
+    state_dir: str,
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    let ws_filter = rp_core.arg_opt_str(args, "workspace")
+    let agent_filter = rp_core.arg_opt_str(args, "agent_kind")
+    let model_filter = rp_core.arg_opt_str(args, "model")
+    let file_filter = rp_core.arg_opt_str(args, "touched_file")
+    let sort_by = rp_core.arg_opt_str(args, "sort") ?? "last_activity"
+    let clamped_idle = clamp_u64_range(
+        rp_core.arg_opt_u64(args, "idle_threshold_minutes") ?? HISTORY_DEFAULT_IDLE_THRESHOLD_MINUTES,
+        0,
+        HISTORY_MAX_IDLE_THRESHOLD_MINUTES,
+    )
+
+    if sort_by != "last_activity" && sort_by != "duration" && sort_by != "turn_count" {
+        fail rp_core.RpError.invalid_params("history list_sessions invalid sort '$sort_by' (expected last_activity|duration|turn_count)")
+    }
+
+    let scan = load_history_scan_args(args, state_dir, HISTORY_DEFAULT_LIST_LIMIT, .None)?
+    let limit = scan.limit
+    let max_scan = scan.max_scan
+    let date_from_ns = scan.date_from_ns
+    let date_to_ns = scan.date_to_ns
+    let all = scan.sessions
+    let scanned: u64 = 0
+    let scan_truncated = false
+    let matched: Vec<HistorySessionRow> = []
+
+    for i in 0..all.len() {
+        if scanned >= max_scan {
+            scan_truncated = true
+            break
+        }
+        scanned += 1
+        let rec = all[i].clone()
+
+        if !matches_workspace_filter(rec, ws_filter) {
+            continue
+        }
+        if agent_filter is .Some(ak) {
+            let low_ak = std.text.ascii_lower_str(ak)
+            let low_rec = std.text.ascii_lower_str(rec.agent_kind)
+            if low_ak == "acp" {
+                if !rp_providers.is_acp_agent(rec.agent_kind) {
+                    continue
+                }
+            } else if low_rec != low_ak {
+                continue
+            }
+        }
+        if model_filter is .Some(mf) {
+            let low_m = std.text.ascii_lower_str(mf)
+            let low_rec_m = std.text.ascii_lower_str(rec.model_id)
+            if !low_rec_m.contains(low_m) {
+                continue
+            }
+        }
+        if !matches_touched_file(rec, file_filter) {
+            continue
+        }
+        let eff_ts = if !rec.last_activity_at.is_empty() { rec.last_activity_at.clone() } else { rec.created_at.clone() }
+        if !matches_date_range(eff_ts, date_from_ns, date_to_ns) {
+            continue
+        }
+
+        let active_dur = compute_active_duration_seconds(rec, clamped_idle)
+        matched.push(HistorySessionRow {
+            rec: move rec,
+            active_duration: active_dur,
+        })
+    }
+
+    // Sort according to `sort_by`.
+    matched.sort_by { a, b =>
+        if sort_by == "duration" {
+            if a.active_duration > b.active_duration {
+                .Less
+            } else if a.active_duration < b.active_duration {
+                .Greater
+            } else {
+                compare_ts_desc(a.rec.last_activity_at, b.rec.last_activity_at)
+            }
+        } else if sort_by == "turn_count" {
+            if a.rec.turn_count > b.rec.turn_count {
+                .Less
+            } else if a.rec.turn_count < b.rec.turn_count {
+                .Greater
+            } else {
+                compare_ts_desc(a.rec.last_activity_at, b.rec.last_activity_at)
+            }
+        } else {
+            compare_ts_desc(a.rec.last_activity_at, b.rec.last_activity_at)
+        }
+    }
+
+    let total_matched = matched.len()
+    let truncated = total_matched > limit
+    let emit_count = if truncated { limit } else { total_matched }
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", "list_sessions", false)
+    rp_core.json_push_str_field(mut out, "sort", sort_by, false)
+    rp_core.json_push_u64_field(mut out, "total", total_matched, false)
+    rp_core.json_push_u64_field(mut out, "returned", emit_count, false)
+    rp_core.json_push_u64_field(mut out, "sessions_scanned", scanned, false)
+    rp_core.json_push_bool_field(mut out, "truncated", truncated, false)
+    rp_core.json_push_bool_field(mut out, "scan_truncated", scan_truncated, false)
+    rp_core.json_push_u64_field(mut out, "idle_threshold_minutes", clamped_idle, false)
+
+    rp_core.json_push_key(mut out, "sessions", false)
+    out.push_byte('[')
+    for i in 0..emit_count {
+        if i > 0 { out.push_byte(',') }
+        let row = matched[i].clone()
+        let r = row.rec
+        out.push_byte('{')
+        rp_core.json_push_str_field(mut out, "session_id", r.id, true)
+        rp_core.json_push_str_field(mut out, "workspace_id", r.workspace_id, false)
+        rp_core.json_push_str_field(mut out, "name", r.name, false)
+        rp_core.json_push_str_field(mut out, "agent_kind", r.agent_kind, false)
+        rp_core.json_push_str_field(mut out, "model_id", r.model_id, false)
+        rp_core.json_push_str_field(mut out, "state", r.status.as_str(), false)
+        rp_core.json_push_u64_field(mut out, "turn_count", r.turn_count, false)
+        rp_core.json_push_u64_field(mut out, "duration_seconds", row.active_duration, false)
+        rp_core.json_push_u64_field(mut out, "raw_duration_seconds", r.duration_seconds, false)
+        rp_core.json_push_str_field(mut out, "created_at", r.created_at, false)
+        rp_core.json_push_str_field(mut out, "last_activity_at", r.last_activity_at, false)
+        rp_core.json_push_key(mut out, "files_touched", false)
+        rp_core.json_push_str_list(mut out, r.files_touched.view_of())
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// op=search
+// ---------------------------------------------------------------------------
+
+priv struct SearchHit {
+    pub session_id: str
+    pub session_name: str
+    pub workspace_id: str
+    pub agent_kind: str
+    pub model_id: str
+    pub turn: u64
+    pub role: str
+    pub source: str
+    pub timestamp: str
+    pub snippet: str
+    pub turn_request_text: str
+}
+
+priv fn find_turn_user_request(rec: AgentSessionRecord, turn: u64) -> str {
+    for i in 0..rec.activities.len() {
+        let act = rec.activities[i].clone()
+        if act.turn == turn && std.text.ascii_lower_str(act.role.trim()) == "user" {
+            return truncate_chars_with_ellipsis(act.text, 240)
+        }
+    }
+    ""
+}
+
+priv fn handle_history_search(
+    args: std.json.Value,
+    state_dir: str,
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    let .Some(query) = rp_core.arg_opt_str(args, "query") else {
+        fail rp_core.RpError.invalid_params("history search requires non-empty 'query'")
+    }
+    let query_lower = std.text.ascii_lower_str(query)
+    let ws_filter = rp_core.arg_opt_str(args, "workspace")
+    let sid_filter = rp_core.arg_opt_str(args, "session_id")
+    let source = rp_core.arg_opt_str(args, "source") ?? "all"
+    if source != "activities" && source != "summaries" && source != "all" {
+        fail rp_core.RpError.invalid_params("history search invalid source '$source' (expected activities|summaries|all)")
+    }
+    let include_turn_req = rp_core.arg_opt_bool(args, "include_turn_request_text") ?? false
+    let scan = load_history_scan_args(args, state_dir, HISTORY_DEFAULT_SEARCH_LIMIT, sid_filter)?
+    let limit = scan.limit
+    let max_scan = scan.max_scan
+    let date_from_ns = scan.date_from_ns
+    let date_to_ns = scan.date_to_ns
+    let all = scan.sessions
+
+    let scanned: u64 = 0
+    let scan_truncated = false
+    let hits: Vec<SearchHit> = []
+
+    for i in 0..all.len() {
+        if scanned >= max_scan {
+            scan_truncated = true
+            break
+        }
+        scanned += 1
+        let rec = all[i].clone()
+        if !matches_workspace_filter(rec, ws_filter) {
+            continue
+        }
+
+        // Search compaction_note as summary when requested.
+        if (source == "summaries" || source == "all") && !rec.compaction_note.trim().is_empty() {
+            let eff_ts = if !rec.updated_at.is_empty() { rec.updated_at.clone() } else { rec.last_activity_at.clone() }
+            if matches_date_range(eff_ts, date_from_ns, date_to_ns) {
+                if find_case_insensitive_pos(rec.compaction_note, query_lower) is .Some(pos) {
+                    let snip = build_search_snippet(rec.compaction_note, pos, query.len())
+                    hits.push(build_search_hit(
+                        rec,
+                        rec.turn_count,
+                        "summary",
+                        "summaries",
+                        move eff_ts,
+                        move snip,
+                        "",
+                    ))
+                }
+            }
+        }
+
+        for j in 0..rec.activities.len() {
+            let act = rec.activities[j].clone()
+            let role = normalized_activity_role(act)
+            let is_summary = role == "summary"
+            if source == "summaries" && !is_summary {
+                continue
+            }
+            if source == "activities" && is_summary {
+                continue
+            }
+            let act_ts = if !act.timestamp.is_empty() { act.timestamp.clone() } else { rec.last_activity_at.clone() }
+            if !matches_date_range(act_ts, date_from_ns, date_to_ns) {
+                continue
+            }
+
+            let matched_text = ""
+            let matched_pos: Option<u64> = find_case_insensitive_pos(act.text, query_lower)
+            if matched_pos.is_some() {
+                matched_text = act.text.clone()
+            } else if !act.tool_args.is_empty() {
+                let args_pos = find_case_insensitive_pos(act.tool_args, query_lower)
+                if args_pos.is_some() {
+                    matched_pos = args_pos
+                    matched_text = act.tool_args.clone()
+                }
+            }
+
+            if matched_pos is .Some(pos) {
+                let snip = build_search_snippet(matched_text, pos, query.len())
+                let req_text = if include_turn_req {
+                    find_turn_user_request(rec, act.turn)
+                } else {
+                    ""
+                }
+                hits.push(build_search_hit(
+                    rec,
+                    act.turn,
+                    move role,
+                    if is_summary { "summaries" } else { "activities" },
+                    move act_ts,
+                    move snip,
+                    move req_text,
+                ))
+            }
+        }
+    }
+
+    // Sort newest-first.
+    hits.sort_by { a, b =>
+        let cmp = compare_ts_desc(a.timestamp, b.timestamp)
+        if cmp != .Equal {
+            cmp
+        } else if a.turn > b.turn {
+            .Less
+        } else if a.turn < b.turn {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let total_hits = hits.len()
+    let truncated = total_hits > limit
+    let emit_count = if truncated { limit } else { total_hits }
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", "search", false)
+    rp_core.json_push_str_field(mut out, "query", query, false)
+    rp_core.json_push_str_field(mut out, "source", source, false)
+    rp_core.json_push_u64_field(mut out, "total", total_hits, false)
+    rp_core.json_push_u64_field(mut out, "returned", emit_count, false)
+    rp_core.json_push_u64_field(mut out, "sessions_scanned", scanned, false)
+    rp_core.json_push_bool_field(mut out, "truncated", truncated, false)
+    rp_core.json_push_bool_field(mut out, "scan_truncated", scan_truncated, false)
+
+    rp_core.json_push_key(mut out, "results", false)
+    out.push_byte('[')
+    for i in 0..emit_count {
+        if i > 0 { out.push_byte(',') }
+        let h = hits[i].clone()
+        out.push_byte('{')
+        rp_core.json_push_str_field(mut out, "session_id", h.session_id, true)
+        rp_core.json_push_str_field(mut out, "session_name", h.session_name, false)
+        rp_core.json_push_str_field(mut out, "workspace_id", h.workspace_id, false)
+        rp_core.json_push_str_field(mut out, "agent_kind", h.agent_kind, false)
+        rp_core.json_push_str_field(mut out, "model_id", h.model_id, false)
+        rp_core.json_push_u64_field(mut out, "turn", h.turn, false)
+        rp_core.json_push_str_field(mut out, "role", h.role, false)
+        rp_core.json_push_str_field(mut out, "source", h.source, false)
+        rp_core.json_push_str_field(mut out, "timestamp", h.timestamp, false)
+        rp_core.json_push_str_field(mut out, "snippet", h.snippet, false)
+        if include_turn_req && !h.turn_request_text.is_empty() {
+            rp_core.json_push_str_field(mut out, "turn_request_text", h.turn_request_text, false)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// op=get_session
+// ---------------------------------------------------------------------------
+
+priv fn role_allowed_in_get_session(role: str, roles: [str]) -> bool {
+    for i in 0..roles.len() {
+        let r = std.text.ascii_lower_str(roles[i].trim())
+        if r == role {
+            return true
+        }
+        if r == "errors" && role == "error" { return true }
+        if r == "summaries" && role == "summary" { return true }
+    }
+    false
+}
+
+priv fn handle_history_get_session(
+    args: std.json.Value,
+    state_dir: str,
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    let .Some(session_id) = rp_core.arg_opt_str(args, "session_id") else {
+        fail rp_core.RpError.invalid_params("history get_session requires 'session_id'")
+    }
+    let .Some(rec) = load_session_at(state_dir, session_id)? else {
+        fail rp_core.RpError.not_found("session '$session_id' not found")
+    }
+
+    let around_opt = rp_core.arg_opt_u64(args, "around_turn")
+    let turn_start_opt = rp_core.arg_opt_u64(args, "turn_start")
+    let turn_end_opt = rp_core.arg_opt_u64(args, "turn_end")
+
+    if around_opt.is_some() && (turn_start_opt.is_some() || turn_end_opt.is_some()) {
+        fail rp_core.RpError.invalid_params("history get_session: 'around_turn' is mutually exclusive with 'turn_start'/'turn_end'")
+    }
+
+    let range_start: u64 = 0
+    let range_end: u64 = 0
+    if around_opt is .Some(center) {
+        let raw_ctx = rp_core.arg_opt_u64(args, "context_turns") ?? HISTORY_DEFAULT_CONTEXT_TURNS
+        let ctx = if raw_ctx > HISTORY_MAX_CONTEXT_TURNS { HISTORY_MAX_CONTEXT_TURNS } else { raw_ctx }
+        range_start = if center > ctx { center - ctx } else { 0 }
+        range_end = center + ctx
+    } else if turn_start_opt.is_some() || turn_end_opt.is_some() {
+        let s = turn_start_opt ?? 0
+        let e = turn_end_opt ?? s
+        if e < s {
+            fail rp_core.RpError.invalid_params("history get_session: 'turn_end' ($e) must be >= 'turn_start' ($s)")
+        }
+        let span = (e - s) + 1
+        if span > HISTORY_MAX_TURN_SPAN {
+            fail rp_core.RpError.invalid_params("history get_session: turn range span ($span) exceeds maximum of 20 turns")
+        }
+        range_start = s
+        range_end = e
+    } else {
+        // Require bounded selection (no whole-session dumps); default to last turn window if turn_count > 0.
+        fail rp_core.RpError.invalid_params("history get_session requires 'around_turn' or 'turn_start'/'turn_end' (whole-session dumps are unsupported)")
+    }
+
+    let roles: Vec<str> = if args.get_view("roles") is .Some(rv) {
+        let parsed = rp_core.json_value_as_str_vec(rv.clone())
+        if parsed.is_empty() {
+            ["user", "assistant", "error", "summary"]
+        } else {
+            parsed
+        }
+    } else {
+        ["user", "assistant", "error", "summary"]
+    }
+
+    let raw_max_chars = rp_core.arg_opt_u64(args, "max_chars") ?? HISTORY_DEFAULT_MAX_CHARS
+    let max_chars = if raw_max_chars == 0 {
+        1
+    } else if raw_max_chars > HISTORY_MAX_CHARS {
+        HISTORY_MAX_CHARS
+    } else {
+        raw_max_chars
+    }
+
+    let include_individual_tools = role_allowed_in_get_session("tool", roles.view_of())
+
+    // Collect ordered turn indices within [range_start, range_end].
+    let turns: Vec<u64> = []
+    for i in 0..rec.activities.len() {
+        let t = rec.activities[i].turn
+        if t >= range_start && t <= range_end && !turns.contains(t) {
+            turns.push(t)
+        }
+    }
+    turns.sort()
+
+    let chars_used: u64 = 0
+    let truncated = false
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", "get_session", false)
+    rp_core.json_push_str_field(mut out, "session_id", rec.id, false)
+    rp_core.json_push_str_field(mut out, "name", rec.name, false)
+    rp_core.json_push_str_field(mut out, "workspace_id", rec.workspace_id, false)
+    rp_core.json_push_str_field(mut out, "agent_kind", rec.agent_kind, false)
+    rp_core.json_push_str_field(mut out, "model_id", rec.model_id, false)
+    rp_core.json_push_u64_field(mut out, "turn_start", range_start, false)
+    rp_core.json_push_u64_field(mut out, "turn_end", range_end, false)
+    rp_core.json_push_u64_field(mut out, "total_turns", rec.turn_count, false)
+    rp_core.json_push_u64_field(mut out, "max_chars", max_chars, false)
+
+    rp_core.json_push_key(mut out, "turns", false)
+    out.push_byte('[')
+    let emitted_turns: u64 = 0
+    for ti in 0..turns.len() {
+        if truncated { break }
+        let turn_num = turns[ti]
+        let tool_names: Vec<str> = []
+        let tool_count: u64 = 0
+        for i in 0..rec.activities.len() {
+            let act = rec.activities[i].clone()
+            if act.turn == turn_num && normalized_activity_role(act) == "tool" {
+                tool_count += 1
+                if !act.tool_name.is_empty() && !tool_names.contains(act.tool_name) {
+                    tool_names.push(act.tool_name.clone())
+                }
+            }
+        }
+
+        if emitted_turns > 0 { out.push_byte(',') }
+        emitted_turns += 1
+        out.push_byte('{')
+        rp_core.json_push_u64_field(mut out, "turn", turn_num, true)
+        rp_core.json_push_u64_field(mut out, "tool_calls_count", tool_count, false)
+        rp_core.json_push_key(mut out, "tools_used", false)
+        rp_core.json_push_str_list(mut out, tool_names.view_of())
+        rp_core.json_push_key(mut out, "items", false)
+        out.push_byte('[')
+        let first_item = true
+
+        for i in 0..rec.activities.len() {
+            let act = rec.activities[i].clone()
+            if act.turn != turn_num { continue }
+            let role = normalized_activity_role(act)
+            if role == "tool" && !include_individual_tools {
+                continue
+            }
+            if !role_allowed_in_get_session(role, roles.view_of()) {
+                continue
+            }
+            if chars_used >= max_chars {
+                truncated = true
+                break
+            }
+            let remaining = max_chars - chars_used
+            let clipped_text = if act.text.len() > remaining {
+                truncated = true
+                truncate_chars_with_ellipsis(act.text, remaining)
+            } else {
+                act.text.clone()
+            }
+            chars_used += clipped_text.len()
+
+            if !first_item { out.push_byte(',') }
+            first_item = false
+            out.push_byte('{')
+            rp_core.json_push_str_field(mut out, "id", act.id, true)
+            rp_core.json_push_str_field(mut out, "role", role, false)
+            rp_core.json_push_str_field(mut out, "text", clipped_text, false)
+            if !act.tool_name.is_empty() {
+                rp_core.json_push_str_field(mut out, "tool_name", act.tool_name, false)
+            }
+            if !act.tool_args.is_empty() && include_individual_tools {
+                rp_core.json_push_str_field(mut out, "tool_args", truncate_chars_with_ellipsis(act.tool_args, 500), false)
+            }
+            if !act.timestamp.is_empty() {
+                rp_core.json_push_str_field(mut out, "timestamp", act.timestamp, false)
+            }
+            if act.is_error {
+                rp_core.json_push_bool_field(mut out, "is_error", true, false)
+            }
+            out.push_byte('}')
+        }
+
+        out.push_byte(']')
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    rp_core.json_push_u64_field(mut out, "chars_returned", chars_used, false)
+    rp_core.json_push_bool_field(mut out, "truncated", truncated, false)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// op=time
+// ---------------------------------------------------------------------------
+
+priv struct TimeSessionDetail {
+    pub session_id: str
+    pub name: str
+    pub workspace_id: str
+    pub duration_seconds: u64
+    pub turn_count: u64
+    pub last_activity_at: str
+}
+
+priv struct TimeGroupBucket {
+    pub key: str
+    pub active_seconds: u64
+    pub session_count: u64
+    pub turn_count: u64
+    pub details: Vec<TimeSessionDetail>
+}
+
+priv fn handle_history_time(
+    args: std.json.Value,
+    state_dir: str,
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    let .Some(group_by) = rp_core.arg_opt_str(args, "group_by") else {
+        fail rp_core.RpError.invalid_params("history time requires 'group_by' (day|week|month|session|workspace)")
+    }
+    if group_by != "day"
+        && group_by != "week"
+        && group_by != "month"
+        && group_by != "session"
+        && group_by != "workspace"
+    {
+        fail rp_core.RpError.invalid_params("history time invalid group_by '$group_by' (expected day|week|month|session|workspace)")
+    }
+
+    let ws_filter = rp_core.arg_opt_str(args, "workspace")
+    let sid_filter = rp_core.arg_opt_str(args, "session_id")
+    let include_details = rp_core.arg_opt_bool(args, "include_details") ?? false
+
+    let idle_min = clamp_u64_range(
+        rp_core.arg_opt_u64(args, "idle_threshold_minutes") ?? HISTORY_DEFAULT_IDLE_THRESHOLD_MINUTES,
+        0,
+        HISTORY_MAX_IDLE_THRESHOLD_MINUTES,
+    )
+    let scan = load_history_scan_args(args, state_dir, HISTORY_DEFAULT_LIST_LIMIT, sid_filter)?
+    let limit = scan.limit
+    let max_scan = scan.max_scan
+    let date_from_ns = scan.date_from_ns
+    let date_to_ns = scan.date_to_ns
+    let all = scan.sessions
+
+    let buckets: Vec<TimeGroupBucket> = []
+    let scanned: u64 = 0
+    let scan_truncated = false
+    let total_active_seconds: u64 = 0
+    let total_sessions: u64 = 0
+
+    for i in 0..all.len() {
+        if scanned >= max_scan {
+            scan_truncated = true
+            break
+        }
+        scanned += 1
+        let rec = all[i].clone()
+        if !matches_workspace_filter(rec, ws_filter) {
+            continue
+        }
+        let eff_ts = if !rec.last_activity_at.is_empty() { rec.last_activity_at.clone() } else { rec.created_at.clone() }
+        if !matches_date_range(eff_ts, date_from_ns, date_to_ns) {
+            continue
+        }
+
+        let active_sec = compute_active_duration_seconds(rec, idle_min)
+        total_active_seconds += active_sec
+        total_sessions += 1
+
+        let key = if group_by == "session" {
+            rec.id.clone()
+        } else if group_by == "workspace" {
+            if rec.workspace_id.trim().is_empty() { "default" } else { rec.workspace_id.clone() }
+        } else {
+            period_bucket_key(eff_ts, group_by)
+        }
+
+        let found_idx: Option<u64> = .None
+        for bi in 0..buckets.len() {
+            if buckets[bi].key == key {
+                found_idx = .Some(bi)
+                break
+            }
+        }
+        let detail = TimeSessionDetail {
+            session_id: rec.id.clone(),
+            name: rec.name.clone(),
+            workspace_id: rec.workspace_id.clone(),
+            duration_seconds: active_sec,
+            turn_count: rec.turn_count,
+            last_activity_at: move eff_ts,
+        }
+        if found_idx is .Some(bi) {
+            buckets[bi].active_seconds += active_sec
+            buckets[bi].session_count += 1
+            buckets[bi].turn_count += rec.turn_count
+            if include_details {
+                buckets[bi].details.push(move detail)
+            }
+        } else {
+            let dets: Vec<TimeSessionDetail> = []
+            if include_details {
+                dets.push(move detail)
+            }
+            buckets.push(TimeGroupBucket {
+                key: move key,
+                active_seconds: active_sec,
+                session_count: 1,
+                turn_count: rec.turn_count,
+                details: move dets,
+            })
+        }
+    }
+
+    // Sort buckets: chronological descending for day/week/month, active_seconds descending for session/workspace.
+    buckets.sort_by { a, b =>
+        if group_by == "day" || group_by == "week" || group_by == "month" {
+            if a.key > b.key {
+                .Less
+            } else if a.key < b.key {
+                .Greater
+            } else {
+                .Equal
+            }
+        } else {
+            if a.active_seconds > b.active_seconds {
+                .Less
+            } else if a.active_seconds < b.active_seconds {
+                .Greater
+            } else if a.key < b.key {
+                .Less
+            } else if a.key > b.key {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+
+    let total_groups = buckets.len()
+    let truncated = total_groups > limit
+    let emit_count = if truncated { limit } else { total_groups }
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", "time", false)
+    rp_core.json_push_str_field(mut out, "group_by", group_by, false)
+    rp_core.json_push_u64_field(mut out, "idle_threshold_minutes", idle_min, false)
+    rp_core.json_push_u64_field(mut out, "total_active_seconds", total_active_seconds, false)
+    rp_core.json_push_u64_field(mut out, "total_sessions", total_sessions, false)
+    rp_core.json_push_u64_field(mut out, "total_groups", total_groups, false)
+    rp_core.json_push_u64_field(mut out, "sessions_scanned", scanned, false)
+    rp_core.json_push_bool_field(mut out, "truncated", truncated, false)
+    rp_core.json_push_bool_field(mut out, "scan_truncated", scan_truncated, false)
+
+    rp_core.json_push_key(mut out, "groups", false)
+    out.push_byte('[')
+    for i in 0..emit_count {
+        if i > 0 { out.push_byte(',') }
+        let b = buckets[i].clone()
+        out.push_byte('{')
+        rp_core.json_push_str_field(mut out, "key", b.key, true)
+        rp_core.json_push_u64_field(mut out, "active_seconds", b.active_seconds, false)
+        rp_core.json_push_u64_field(mut out, "session_count", b.session_count, false)
+        rp_core.json_push_u64_field(mut out, "turn_count", b.turn_count, false)
+        if include_details {
+            rp_core.json_push_key(mut out, "details", false)
+            out.push_byte('[')
+            for di in 0..b.details.len() {
+                if di > 0 { out.push_byte(',') }
+                let d = b.details[di].clone()
+                out.push_byte('{')
+                rp_core.json_push_str_field(mut out, "session_id", d.session_id, true)
+                rp_core.json_push_str_field(mut out, "name", d.name, false)
+                rp_core.json_push_str_field(mut out, "workspace_id", d.workspace_id, false)
+                rp_core.json_push_u64_field(mut out, "duration_seconds", d.duration_seconds, false)
+                rp_core.json_push_u64_field(mut out, "turn_count", d.turn_count, false)
+                rp_core.json_push_str_field(mut out, "last_activity_at", d.last_activity_at, false)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Top-level handler for the `history` MCP tool (`op=list_sessions|search|time|get_session`).
+pub fn handle_history(
+    args: std.json.Value,
+    state_dir: str,
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    let .Some(op) = rp_core.arg_opt_str(args, "op") else {
+        fail rp_core.RpError.invalid_params("history requires 'op' (list_sessions|search|time|get_session)")
+    }
+    if op == "list_sessions" {
+        return handle_history_list_sessions(args, state_dir)?
+    }
+    if op == "search" {
+        return handle_history_search(args, state_dir)?
+    }
+    if op == "get_session" {
+        return handle_history_get_session(args, state_dir)?
+    }
+    if op == "time" {
+        return handle_history_time(args, state_dir)?
+    }
+    fail rp_core.RpError.invalid_params("history unknown op '$op' (expected list_sessions|search|time|get_session)")
+}

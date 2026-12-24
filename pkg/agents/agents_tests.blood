@@ -1,0 +1,866 @@
+namespace rp_agents
+
+priv fn parse_json_or_trap(raw: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+priv fn j_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn j_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn j_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn j_len(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(fv) => fv.len(),
+        .None => 0,
+    }
+}
+
+priv fn j_at(v: std.json.Value, key: str, idx: u64) -> std.json.Value {
+    try {
+        let arr = v.get(key)?
+        arr.at(idx)?
+    } catch {
+        NotFound { .. } => std.json.Value.Null
+    }
+}
+
+priv fn record_file_touched_for_test(mut rec: AgentSessionRecord, path: str) {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return }
+    if !rec.files_touched.contains(trimmed) {
+        rec.files_touched.push(move trimmed)
+    }
+}
+
+priv fn make_sample_session(
+    id: str,
+    ws: str,
+    name: str,
+    agent_kind: str,
+    model_id: str,
+    status: SessionRunState,
+    created: str,
+    last_act: str,
+    duration: u64,
+    is_mcp: bool,
+) -> AgentSessionRecord {
+    let rec = AgentSessionRecord.new(id, ws, name, agent_kind, model_id, is_mcp, created)
+    rec.status = status
+    rec.last_activity_at = last_act.clone()
+    rec.updated_at = last_act.clone()
+    rec.duration_seconds = duration
+    rec
+}
+
+// ---------------------------------------------------------------------------
+// 1. Session Persistence & Index Tests
+// ---------------------------------------------------------------------------
+
+test "session_persistence_roundtrip_and_index" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-agents-sess-")?
+        defer tmp.close_quiet()
+        let state_dir = tmp.join("state")?
+        let sid = "11111111-1111-4111-8111-111111111111"
+        let rec = AgentSessionRecord.new(
+            sid,
+            "/work/alpha",
+            "Auth Refactor",
+            "claudeCode",
+            "claudeCode:claude-sonnet-4-6",
+            true,
+            "2026-03-10T10:00:00Z",
+        )
+        rec.status = .Completed
+        record_file_touched_for_test(mut rec, "src/auth/jwt.blood")
+        record_file_touched_for_test(mut rec, "src/auth/jwt.blood")
+        rec.append_activity(TranscriptActivity.new(
+            "act-1",
+            1,
+            "user",
+            "Refactor JWT validation",
+            "",
+            "",
+            "2026-03-10T10:00:05Z",
+            false,
+        ))
+        rec.append_activity(TranscriptActivity.new(
+            "act-2",
+            1,
+            "assistant",
+            "Refactored JWT validation cleanly.",
+            "",
+            "",
+            "2026-03-10T10:01:05Z",
+            false,
+        ))
+
+        save_session_at(state_dir, rec)?
+        assert rec.files_touched.len() == 1
+        assert rec.turn_count == 1
+
+        let loaded = load_session_at(state_dir, sid)?
+        let .Some(got) = loaded else { assert false; return }
+        assert got.version == 9
+        assert got.id == sid
+        assert got.name == "Auth Refactor"
+        assert got.activities.len() == 2
+        assert got.files_touched.len() == 1
+
+        let idx = load_session_index_at(state_dir)?
+        assert idx.sessions.len() == 1
+        assert idx.sessions[0].id == sid
+
+        let deleted = delete_session_at(state_dir, sid)?
+        assert deleted
+        let after = load_session_at(state_dir, sid)?
+        assert after.is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Handoff XML Trimming, Merging, Escaping & Spartan Log Tests
+// ---------------------------------------------------------------------------
+
+test "handoff_xml_drops_ede_and_thinking_merges_system_and_escapes" {
+    let rec = AgentSessionRecord.new(
+        "22222222-2222-4222-8222-222222222222",
+        "/work/demo",
+        "Handoff <Demo> & \"Test\"",
+        "claudeCode",
+        "claudeCode:claude-sonnet-4-6",
+        true,
+        "2026-03-11T09:00:00Z",
+    )
+    rec.append_activity(TranscriptActivity.new("a1", 1, "system", "Sys A", "", "", "2026-03-11T09:00:01Z", false))
+    rec.append_activity(TranscriptActivity.new("a2", 1, "system", "Sys B", "", "", "2026-03-11T09:00:02Z", false))
+    rec.append_activity(TranscriptActivity.new("a3", 1, "thinking", "Hidden reasoning...", "", "", "2026-03-11T09:00:03Z", false))
+    rec.append_activity(TranscriptActivity.new("a4", 1, "error", "[ede_diagnostic] transient internal error", "", "", "2026-03-11T09:00:04Z", true))
+    rec.append_activity(TranscriptActivity.new("a5", 1, "user", "Check a < b && c > d", "", "", "2026-03-11T09:00:05Z", false))
+    // 12 chars of `{"path":"src/main.blood"}` is `{"path":"src` -> XML escaped `{&quot;path&quot;:&quot;src...`
+    rec.append_activity(TranscriptActivity.new("a6", 1, "tool", "ok", "read_file", "{\"path\":\"src/main.blood\",\"extra\":\"0123456789\"}", "2026-03-11T09:00:06Z", false))
+    rec.append_activity(TranscriptActivity.new("a7", 1, "assistant", "Done & verified.", "", "", "2026-03-11T09:00:07Z", false))
+
+    let opts = HandoffOptions {
+        source_label: "Handoff <Demo> & \"Test\"",
+        delivery_id: "deliv-42",
+        up_to_item_id: .None,
+        max_transcript_items: 200,
+        max_tool_args_characters: 12,
+        include_file_contents: false,
+    }
+    let res = build_handoff_xml_detailed(rec, opts)
+    assert res.omitted_items == 0
+    assert res.xml.starts_with("<forked_session source=\"Handoff &lt;Demo&gt; &amp; &quot;Test&quot;\" delivery_id=\"deliv-42\">")
+    assert res.xml.contains("<system>Sys A\n\nSys B</system>")
+    assert !res.xml.contains("Hidden reasoning")
+    assert !res.xml.contains("[ede_diagnostic]")
+    assert res.xml.contains("Check a &lt; b &amp;&amp; c &gt; d")
+    assert res.xml.contains("<args>{&quot;path&quot;:&quot;src...</args>")
+    assert res.xml.ends_with("</forked_session>")
+}
+
+test "handoff_xml_priority_trimming_drops_tools_before_essential_turns" {
+    let rec = AgentSessionRecord.new(
+        "33333333-3333-4333-8333-333333333333",
+        "/work/demo",
+        "Trim Test",
+        "codexExec",
+        "codexExec:gpt-5.3-codex",
+        true,
+        "2026-03-11T10:00:00Z",
+    )
+    // Turn 1: user, 2 tool calls, summary, assistant
+    rec.append_activity(TranscriptActivity.new("t1-u", 1, "user", "Early question", "", "", "2026-03-11T10:00:01Z", false))
+    rec.append_activity(TranscriptActivity.new("t1-tool1", 1, "tool", "out1", "file_search", "q1", "2026-03-11T10:00:02Z", false))
+    rec.append_activity(TranscriptActivity.new("t1-tool2", 1, "tool", "out2", "read_file", "q2", "2026-03-11T10:00:03Z", false))
+    rec.append_activity(TranscriptActivity.new("t1-sum", 1, "summary", "Turn 1 summary", "", "", "2026-03-11T10:00:04Z", false))
+    rec.append_activity(TranscriptActivity.new("t1-a", 1, "assistant", "Early answer", "", "", "2026-03-11T10:00:05Z", false))
+    // Turn 2 (essential): user + assistant
+    rec.append_activity(TranscriptActivity.new("t2-u", 2, "user", "Final critical question", "", "", "2026-03-11T10:01:00Z", false))
+    rec.append_activity(TranscriptActivity.new("t2-a", 2, "assistant", "Final critical answer", "", "", "2026-03-11T10:01:05Z", false))
+
+    // Budget = 3 items out of 7 => drops 4 items (both tools, summary, and oldest context turn)
+    let opts = HandoffOptions {
+        source_label: "Trim Test",
+        delivery_id: "deliv-trim",
+        up_to_item_id: .None,
+        max_transcript_items: 3,
+        max_tool_args_characters: 2000,
+        include_file_contents: false,
+    }
+    let res = build_handoff_xml_detailed(rec, opts)
+    assert res.included_items == 3
+    assert res.omitted_items == 4
+    assert !res.xml.contains("file_search")
+    assert !res.xml.contains("read_file")
+    assert !res.xml.contains("Turn 1 summary")
+    assert res.xml.contains("Final critical question")
+    assert res.xml.contains("Final critical answer")
+    assert res.xml.contains("<note>4 items omitted to fit 3 item budget.</note>")
+
+    // Verify clamping bounds: 0 -> 1, 5000 -> 1000; tool args 99999 -> 20000.
+    assert clamp_handoff_max_items(0) == 1
+    assert clamp_handoff_max_items(5000) == 1000
+    assert clamp_handoff_max_tool_args(99999) == 20000
+}
+
+test "spartan_log_xml_pages_by_turn_preserving_order" {
+    let rec = AgentSessionRecord.new(
+        "44444444-4444-4444-8444-444444444444",
+        "/work/demo",
+        "Log Session",
+        "claudeCode",
+        "claudeCode:claude-haiku-4-5",
+        true,
+        "2026-03-11T11:00:00Z",
+    )
+    rec.append_activity(TranscriptActivity.new("u1", 1, "user", "Turn one user", "", "", "2026-03-11T11:00:01Z", false))
+    rec.append_activity(TranscriptActivity.new("a1", 1, "assistant", "Turn one reply", "", "", "2026-03-11T11:00:02Z", false))
+    rec.append_activity(TranscriptActivity.new("u2", 2, "user", "Turn two user", "", "", "2026-03-11T11:01:01Z", false))
+    rec.append_activity(TranscriptActivity.new("t2", 2, "tool", "matched 3 lines", "file_search", "{\"pattern\":\"foo\"}", "2026-03-11T11:01:02Z", false))
+    rec.append_activity(TranscriptActivity.new("a2", 2, "assistant", "Turn two reply", "", "", "2026-03-11T11:01:03Z", false))
+    rec.append_activity(TranscriptActivity.new("u3", 3, "user", "Turn three user", "", "", "2026-03-11T11:02:01Z", false))
+
+    let xml = build_spartan_log_xml(rec, 1, 1)
+    assert xml.contains("total_turns=\"3\"")
+    assert xml.contains("offset=\"1\"")
+    assert xml.contains("returned_turns=\"1\"")
+    assert xml.contains("<turn index=\"2\">")
+    assert xml.contains("Turn two user")
+    assert xml.contains("name=\"file_search\"")
+    assert xml.contains("Turn two reply")
+    assert !xml.contains("Turn one user")
+    assert !xml.contains("Turn three user")
+}
+
+// ---------------------------------------------------------------------------
+// 3. `agent_run` & `agent_explore` Tests (start/poll/wait/cancel/steer/respond)
+// ---------------------------------------------------------------------------
+
+test "agent_run_lifecycle_start_poll_wait_steer_respond_cancel" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-agents-run-")?
+        defer tmp.close_quiet()
+        let state_dir = tmp.join("state")?
+        let settings_path = std.path.join(state_dir, "settings.json")
+
+        // 1. start (detached) with workflow_name="investigate" and role="design"
+        let start_args = parse_json_or_trap(
+            "{\"op\":\"start\",\"message\":\"Find deadlock in worker pool\",\"model_id\":\"design\",\"workflow_name\":\"investigate\",\"session_name\":\"Deadlock Hunt\",\"detach\":true}"
+        )
+        let start_raw = handle_agent_run(start_args, state_dir, settings_path, "/work/repo")?
+        let start_val = parse_json_or_trap(start_raw)
+        let sid = j_str(start_val, "session_id")
+        assert rp_core.is_valid_uuid(sid)
+        assert j_str(start_val, "status") == "running"
+        assert j_str(start_val, "workflow_id") == "builtin-investigate"
+
+        // Verify workflow wrapped the user text into the first activity.
+        let .Some(r1) = load_session_at(state_dir, sid)? else { assert false; return }
+        assert r1.activities.len() == 1
+        assert r1.activities[0].text.contains("Find deadlock in worker pool")
+        assert r1.activities[0].text.len() > 200
+        assert r1.task_role == "design"
+
+        // 2. single poll
+        let poll_raw = handle_agent_run(
+            parse_json_or_trap("{\"op\":\"poll\",\"session_id\":\"${sid}\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        assert j_str(parse_json_or_trap(poll_raw), "status") == "running"
+
+        // 3. steer (wait=false)
+        let steer_raw = handle_agent_run(
+            parse_json_or_trap("{\"op\":\"steer\",\"session_id\":\"${sid}\",\"message\":\"Also check lock ordering\",\"wait\":false}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        assert j_str(parse_json_or_trap(steer_raw), "op") == "steer"
+
+        // 4. simulate waiting_for_input with pending interaction
+        let .Some(r2) = load_session_at(state_dir, sid)? else { assert false; return }
+        assert r2.turn_count == 2
+        r2.status = .WaitingForInput
+        r2.pending_interaction = .Some(PendingInteraction {
+            interaction_id: "int-abc-123",
+            kind: "approval",
+            prompt: "Run cargo test?",
+            options: ["accept", "decline"],
+            created_at: "2026-03-11T12:00:00Z",
+        })
+        save_session_at(state_dir, r2)?
+
+        // steer must fail while waiting_for_input
+        let steer_while_wait = try handle_agent_run(
+            parse_json_or_trap("{\"op\":\"steer\",\"session_id\":\"${sid}\",\"message\":\"nope\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert steer_while_wait.is_err()
+
+        // wait returns immediately because WaitingForInput is an interesting state
+        let wait_raw = handle_agent_run(
+            parse_json_or_trap("{\"op\":\"wait\",\"session_id\":\"${sid}\",\"timeout\":2}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        let wait_val = parse_json_or_trap(wait_raw)
+        assert j_bool(wait_val, "timed_out") == .Some(false)
+        assert j_str(wait_val, "interaction_id") == "int-abc-123"
+
+        // respond with wrong interaction_id fails
+        let bad_resp = try handle_agent_run(
+            parse_json_or_trap("{\"op\":\"respond\",\"session_id\":\"${sid}\",\"interaction_id\":\"wrong\",\"response\":\"accept\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert bad_resp.is_err()
+
+        // respond with exact interaction_id succeeds & clears pending interaction
+        let resp_raw = handle_agent_run(
+            parse_json_or_trap("{\"op\":\"respond\",\"session_id\":\"${sid}\",\"interaction_id\":\"int-abc-123\",\"response\":\"accept\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        let resp_val = parse_json_or_trap(resp_raw)
+        assert j_str(resp_val, "resolved_interaction_id") == "int-abc-123"
+        assert j_str(resp_val, "status") == "running"
+
+        // 5. cancel active session
+        let cancel_raw = handle_agent_run(
+            parse_json_or_trap("{\"op\":\"cancel\",\"session_id\":\"${sid}\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        assert j_str(parse_json_or_trap(cancel_raw), "status") == "cancelled"
+
+        // cancelling an already-cancelled session fails
+        let cancel_again = try handle_agent_run(
+            parse_json_or_trap("{\"op\":\"cancel\",\"session_id\":\"${sid}\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert cancel_again.is_err()
+    }
+}
+
+test "agent_explore_fanout_and_multi_poll_multi_wait" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-agents-exp-")?
+        defer tmp.close_quiet()
+        let state_dir = tmp.join("state")?
+        let settings_path = std.path.join(state_dir, "settings.json")
+
+        // message + messages together must fail
+        let both_err = try handle_agent_explore(
+            parse_json_or_trap("{\"op\":\"start\",\"message\":\"a\",\"messages\":[\"b\"]}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert both_err.is_err()
+
+        // Fan-out 2 explore children (detached)
+        let exp_raw = handle_agent_explore(
+            parse_json_or_trap("{\"op\":\"start\",\"messages\":[\"Map parser module\",\"Map lexer module\"],\"detach\":true}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        let exp_val = parse_json_or_trap(exp_raw)
+        assert j_len(exp_val, "session_ids") == 2
+        let sid0 = j_at(exp_val, "session_ids", 0).as_str() ?? ""
+        let sid1 = j_at(exp_val, "session_ids", 1).as_str() ?? ""
+        assert rp_core.is_valid_uuid(sid0)
+        assert rp_core.is_valid_uuid(sid1)
+
+        // Mark second session completed, then multi-poll and multi-wait
+        let .Some(r1) = load_session_at(state_dir, sid1)? else { assert false; return }
+        assert r1.task_role == "explore"
+        r1.status = .Completed
+        save_session_at(state_dir, r1)?
+
+        let mpoll_raw = handle_agent_explore(
+            parse_json_or_trap("{\"op\":\"poll\",\"session_ids\":[\"${sid0}\",\"${sid1}\"]}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        assert j_len(parse_json_or_trap(mpoll_raw), "sessions") == 2
+
+        let mwait_raw = handle_agent_run(
+            parse_json_or_trap("{\"op\":\"wait\",\"session_ids\":[\"${sid0}\",\"${sid1}\"],\"timeout\":2}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        let mwait_val = parse_json_or_trap(mwait_raw)
+        assert j_bool(mwait_val, "timed_out") == .Some(false)
+        assert j_str(mwait_val, "triggered_session_id") == sid1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `agent_manage` Tests (all ops including handoff output_path & cleanup_sessions)
+// ---------------------------------------------------------------------------
+
+test "agent_manage_all_ops_handoff_file_and_cleanup_validation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-agents-mgt-")?
+        defer tmp.close_quiet()
+        let state_dir = tmp.join("state")?
+        let settings_path = std.path.join(state_dir, "settings.json")
+
+        // list_agents (roles_only=true)
+        let agents_raw = handle_agent_manage(
+            parse_json_or_trap("{\"op\":\"list_agents\",\"roles_only\":true}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        assert j_len(parse_json_or_trap(agents_raw), "roles") == 4
+
+        // list_workflows
+        let wf_raw = handle_agent_manage(
+            parse_json_or_trap("{\"op\":\"list_workflows\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        assert j_len(parse_json_or_trap(wf_raw), "workflows") == 8
+
+        // create_session
+        let cs_raw = handle_agent_manage(
+            parse_json_or_trap("{\"op\":\"create_session\",\"model_id\":\"engineer\",\"session_name\":\"Core Engine\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        let sid = j_str(parse_json_or_trap(cs_raw), "session_id")
+        assert rp_core.is_valid_uuid(sid)
+
+        // Add activity & verify list_sessions + get_log + extract_handoff
+        let .Some(r) = load_session_at(state_dir, sid)? else { assert false; return }
+        r.append_activity(TranscriptActivity.new("m1", 1, "user", "Build engine", "", "", "2026-03-12T08:00:00Z", false))
+        r.append_activity(TranscriptActivity.new("m2", 1, "assistant", "Engine built", "", "", "2026-03-12T08:01:00Z", false))
+        r.status = .Completed
+        save_session_at(state_dir, r)?
+
+        let ls_raw = handle_agent_manage(
+            parse_json_or_trap("{\"op\":\"list_sessions\",\"state\":\"completed\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        assert j_u64(parse_json_or_trap(ls_raw), "total") == .Some(1)
+
+        let log_raw = handle_agent_manage(
+            parse_json_or_trap("{\"op\":\"get_log\",\"session_id\":\"${sid}\",\"offset\":0,\"limit\":5}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        assert log_raw.contains("Engine built")
+
+        // extract_handoff writing to output_path (inline defaults to false when output_path is set)
+        let out_xml_path = std.path.join(state_dir, "exports/handoff.xml")
+        let hf_raw = handle_agent_manage(
+            parse_json_or_trap("{\"op\":\"handoff\",\"session_id\":\"${sid}\",\"output_path\":\"${out_xml_path}\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        let hf_val = parse_json_or_trap(hf_raw)
+        assert hf_val.get_view("handoff_xml").is_none()
+        assert j_str(hf_val, "output_path") == out_xml_path
+        let file_text = std.sys.Fs.read_text(out_xml_path)?
+        assert file_text.contains("<forked_session")
+        assert file_text.contains("Engine built")
+
+        // overwrite=false must fail when file exists
+        let no_ow = try handle_agent_manage(
+            parse_json_or_trap("{\"op\":\"extract_handoff\",\"session_id\":\"${sid}\",\"output_path\":\"${out_xml_path}\",\"overwrite\":false}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert no_ow.is_err()
+
+        // inline=true without output_path returns handoff_xml inline
+        let inline_raw = handle_agent_manage(
+            parse_json_or_trap("{\"op\":\"extract_handoff\",\"session_id\":\"${sid}\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        assert j_str(parse_json_or_trap(inline_raw), "handoff_xml").contains("<forked_session")
+
+        // resume_session + stop_session
+        let res_raw = handle_agent_manage(
+            parse_json_or_trap("{\"op\":\"resume_session\",\"session_id\":\"${sid}\",\"model_id\":\"pair\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        assert res_raw.contains("claude-sonnet-4-6")
+
+        let stop_raw = handle_agent_manage(
+            parse_json_or_trap("{\"op\":\"stop_session\",\"session_id\":\"${sid}\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        assert j_str(parse_json_or_trap(stop_raw), "status") == "cancelled"
+
+        // cleanup_sessions strict pre-validation: invalid UUID or duplicate rejects entire batch
+        let bad_uuid = try handle_agent_manage(
+            parse_json_or_trap("{\"op\":\"cleanup_sessions\",\"session_ids\":[\"not-a-uuid\"]}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert bad_uuid.is_err()
+
+        let dup_uuid = try handle_agent_manage(
+            parse_json_or_trap("{\"op\":\"cleanup_sessions\",\"session_ids\":[\"${sid}\",\"${sid}\"]}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert dup_uuid.is_err()
+
+        // Active session + absent UUID + deletable stopped MCP session
+        let active_id = "55555555-5555-4555-8555-555555555555"
+        let active_rec = make_sample_session(active_id, "/work/repo", "Active", "claudeCode", "claudeCode:claude-sonnet-4-6", .Running, "2026-03-12T08:00:00Z", "2026-03-12T08:05:00Z", 300, true)
+        save_session_at(state_dir, active_rec)?
+
+        let absent_id = "66666666-6666-4666-8666-666666666666"
+        let clean_raw = handle_agent_manage(
+            parse_json_or_trap("{\"op\":\"cleanup_sessions\",\"session_ids\":[\"${sid}\",\"${active_id}\",\"${absent_id}\"]}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        let clean_val = parse_json_or_trap(clean_raw)
+        assert j_len(clean_val, "deleted_sessions") == 1
+        assert j_len(clean_val, "skipped_active") == 1
+        assert j_len(clean_val, "already_absent") == 1
+
+        // cleanup_subagents archives inactive child session
+        let parent_id = "77777777-7777-4777-8777-777777777777"
+        let child_id = "88888888-8888-4888-8888-888888888888"
+        let child_rec = make_sample_session(child_id, "/work/repo", "Child", "claudeCode", "claudeCode:claude-haiku-4-5", .Completed, "2026-03-12T08:00:00Z", "2026-03-12T08:02:00Z", 120, true)
+        child_rec.parent_session_id = parent_id.clone()
+        save_session_at(state_dir, child_rec)?
+
+        let csub_raw = handle_agent_manage(
+            parse_json_or_trap("{\"op\":\"cleanup_subagents\",\"action\":\"archive\",\"parent_session_id\":\"${parent_id}\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        assert j_len(parse_json_or_trap(csub_raw), "affected_sessions") == 1
+        let .Some(child_after) = load_session_at(state_dir, child_id)? else { assert false; return }
+        assert child_after.archived
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Oversight, Admin & Self-Control Tools Tests
+// ---------------------------------------------------------------------------
+
+test "oversight_admin_and_self_control_tools_end_to_end" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-agents-ovs-")?
+        defer tmp.close_quiet()
+        let state_dir = tmp.join("state")?
+        let settings_path = std.path.join(state_dir, "settings.json")
+
+        let main_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let worker_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        let main_rec = make_sample_session(main_id, "/work/proj", "Main", "claudeCode", "claudeCode:claude-sonnet-4-6", .Running, "2026-03-13T09:00:00Z", "2026-03-13T09:00:00Z", 60, true)
+        let worker_rec = make_sample_session(worker_id, "/work/proj", "Worker", "codexExec", "codexExec:gpt-5.3-codex", .Idle, "2026-03-13T09:00:00Z", "2026-03-13T09:00:00Z", 30, true)
+        save_session_at(state_dir, main_rec)?
+        save_session_at(state_dir, worker_rec)?
+
+        // become_overseer + link to worker_id
+        let ovs_raw = handle_become_overseer(
+            parse_json_or_trap("{\"caller_session_id\":\"${main_id}\",\"session_id\":\"${worker_id}\",\"message\":\"Check parser tests\"}"),
+            state_dir,
+            settings_path,
+            "/work/proj",
+        )?
+        let ovs_val = parse_json_or_trap(ovs_raw)
+        assert j_bool(ovs_val, "is_overseer") == .Some(true)
+        assert j_str(ovs_val, "linked_session_id") == worker_id
+
+        // agent_session_link list + set_waiting_on + snooze_auto_wake + create_lane + retire_lane
+        let list_raw = handle_agent_session_link(
+            parse_json_or_trap("{\"op\":\"list\",\"caller_session_id\":\"${main_id}\"}"),
+            state_dir,
+            settings_path,
+            "/work/proj",
+        )?
+        assert j_len(parse_json_or_trap(list_raw), "links") == 1
+
+        let wait_on_raw = handle_agent_session_link(
+            parse_json_or_trap("{\"op\":\"set_waiting_on\",\"caller_session_id\":\"${main_id}\",\"summary\":\"CI build\"}"),
+            state_dir,
+            settings_path,
+            "/work/proj",
+        )?
+        assert j_str(parse_json_or_trap(wait_on_raw), "waiting_on") == "CI build"
+
+        let snooze_raw = handle_agent_session_link(
+            parse_json_or_trap("{\"op\":\"snooze_auto_wake\",\"caller_session_id\":\"${main_id}\",\"session_id\":\"${worker_id}\",\"duration_seconds\":300}"),
+            state_dir,
+            settings_path,
+            "/work/proj",
+        )?
+        assert !j_str(parse_json_or_trap(snooze_raw), "snoozed_until").is_empty()
+
+        let lane_raw = handle_agent_session_link(
+            parse_json_or_trap("{\"op\":\"create_lane\",\"caller_session_id\":\"${main_id}\",\"role\":\"engineer\",\"session_name\":\"Lint Lane\"}"),
+            state_dir,
+            settings_path,
+            "/work/proj",
+        )?
+        let lane_id = j_str(parse_json_or_trap(lane_raw), "session_id")
+        assert rp_core.is_valid_uuid(lane_id)
+
+        let retire_raw = handle_agent_session_link(
+            parse_json_or_trap("{\"op\":\"retire_lane\",\"caller_session_id\":\"${main_id}\",\"session_id\":\"${lane_id}\"}"),
+            state_dir,
+            settings_path,
+            "/work/proj",
+        )?
+        assert j_bool(parse_json_or_trap(retire_raw), "archived") == .Some(true)
+
+        // session_admin: set_pin, set_group, inventory, fork
+        let _ = handle_session_admin(parse_json_or_trap("{\"op\":\"set_pin\",\"session_id\":\"${worker_id}\",\"pinned\":true}"), state_dir, settings_path, "/work/proj")?
+        let _ = handle_session_admin(parse_json_or_trap("{\"op\":\"set_group\",\"session_id\":\"${worker_id}\",\"group\":\"Backend\"}"), state_dir, settings_path, "/work/proj")?
+        let inv_raw = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"inventory\",\"filter\":{\"pinned\":true,\"group\":\"Backend\"}}"),
+            state_dir,
+            settings_path,
+            "/work/proj",
+        )?
+        assert j_u64(parse_json_or_trap(inv_raw), "total") == .Some(1)
+
+        let fork_raw = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"fork\",\"session_id\":\"${worker_id}\"}"),
+            state_dir,
+            settings_path,
+            "/work/proj",
+        )?
+        assert rp_core.is_valid_uuid(j_str(parse_json_or_trap(fork_raw), "session_id"))
+
+        // self_compact + self_configure_wake + share_thoughts + set_status + ask_user + wait_for_next_user_instruction
+        let cmp_raw = handle_self_compact(
+            parse_json_or_trap("{\"op\":\"compact\",\"session_id\":\"${main_id}\",\"note\":\"Keep auth state\",\"idempotency_key\":\"k1\"}"),
+            state_dir,
+        )?
+        assert j_bool(parse_json_or_trap(cmp_raw), "scheduled") == .Some(true)
+
+        let ctx_raw = handle_self_compact(
+            parse_json_or_trap("{\"op\":\"context\",\"session_id\":\"${main_id}\"}"),
+            state_dir,
+        )?
+        assert j_bool(parse_json_or_trap(ctx_raw), "has_compaction_note") == .Some(true)
+
+        let wake_raw = handle_self_configure_wake(
+            parse_json_or_trap("{\"session_id\":\"${main_id}\",\"auto_wake_on_updates\":true,\"routine_interval_seconds\":300,\"keep_alive_enabled\":true,\"keep_alive_interval_seconds\":1800}"),
+            state_dir,
+        )?
+        let wake_val = parse_json_or_trap(wake_raw)
+        assert j_bool(wake_val, "auto_wake_on_updates") == .Some(true)
+        assert j_u64(wake_val, "routine_interval_seconds") == .Some(300)
+
+        let st_raw = handle_share_thoughts(
+            parse_json_or_trap("{\"session_id\":\"${main_id}\",\"title\":\"Plan\",\"thoughts\":\"Checking AST\"}"),
+            state_dir,
+        )?
+        assert j_bool(parse_json_or_trap(st_raw), "ok") == .Some(true)
+
+        let ren_raw = handle_set_status(
+            parse_json_or_trap("{\"session_id\":\"${main_id}\",\"session_name\":\"Renamed Main\"}"),
+            state_dir,
+        )?
+        assert j_str(parse_json_or_trap(ren_raw), "session_name") == "Renamed Main"
+
+        let ask_raw = handle_ask_user(
+            parse_json_or_trap("{\"session_id\":\"${main_id}\",\"title\":\"Confirm\",\"questions\":[{\"id\":\"q1\",\"question\":\"Proceed?\",\"options\":[\"Yes\",\"No\"]}]}"),
+            state_dir,
+        )?
+        let ask_val = parse_json_or_trap(ask_raw)
+        assert ask_val.get_view("answers").is_some()
+        assert !j_str(ask_val, "interaction_id").is_empty()
+
+        let wni_raw = handle_wait_for_next_user_instruction(
+            parse_json_or_trap("{\"session_id\":\"${main_id}\",\"prompt\":\"Completed phase 1\",\"timeout_seconds\":0}"),
+            state_dir,
+        )?
+        assert j_str(parse_json_or_trap(wni_raw), "status") == "waiting_for_input"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. `history` Tests (list_sessions, search, get_session, time)
+// ---------------------------------------------------------------------------
+
+test "history_list_search_get_session_and_time_aggregation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-agents-hist-")?
+        defer tmp.close_quiet()
+        let state_dir = tmp.join("state")?
+
+        // Session A: workspace /proj/alpha, claudeCode, 3 turns, touched pkg/auth/jwt.blood
+        // Timestamps have 2m + 3m + 1m active gaps and a 30m idle gap (> 10m threshold)
+        let s1 = make_sample_session(
+            "c1111111-1111-4111-8111-111111111111",
+            "/proj/alpha",
+            "Alpha JWT Fix",
+            "claudeCode",
+            "claudeCode:claude-sonnet-4-6",
+            .Completed,
+            "2026-03-01T10:00:00Z",
+            "2026-03-01T10:36:00Z",
+            2160,
+            true,
+        )
+        record_file_touched_for_test(mut s1, "pkg/auth/jwt.blood")
+        s1.append_activity(TranscriptActivity.new("a1", 1, "user", "Fix JWT token expiry panic", "", "", "2026-03-01T10:00:00Z", false))
+        s1.append_activity(TranscriptActivity.new("a2", 1, "tool", "found jwt.blood", "file_search", "{\"pattern\":\"exp\"}", "2026-03-01T10:02:00Z", false))
+        s1.append_activity(TranscriptActivity.new("a3", 1, "assistant", "Located TokenExpiry check in jwt.blood", "", "", "2026-03-01T10:05:00Z", false))
+        s1.append_activity(TranscriptActivity.new("a4", 2, "user", "Add unit tests for clock skew", "", "", "2026-03-01T10:35:00Z", false))
+        s1.append_activity(TranscriptActivity.new("a5", 2, "assistant", "Added clock skew unit tests and verified.", "", "", "2026-03-01T10:36:00Z", false))
+        s1.append_activity(TranscriptActivity.new("a6", 3, "summary", "Summary: Fixed JWT expiry and clock skew", "", "", "2026-03-01T10:36:00Z", false))
+        save_session_at(state_dir, s1)?
+
+        // Session B: workspace /proj/beta, codexExec, 1 turn, touched src/router.blood
+        let s2 = make_sample_session(
+            "c2222222-2222-4222-8222-222222222222",
+            "/proj/beta",
+            "Beta Router",
+            "codexExec",
+            "codexExec:gpt-5.3-codex",
+            .Completed,
+            "2026-03-02T14:00:00Z",
+            "2026-03-02T14:04:00Z",
+            240,
+            true,
+        )
+        record_file_touched_for_test(mut s2, "src/router.blood")
+        s2.append_activity(TranscriptActivity.new("b1", 1, "user", "Optimize router dispatch table", "", "", "2026-03-02T14:00:00Z", false))
+        s2.append_activity(TranscriptActivity.new("b2", 1, "assistant", "Optimized router dispatch table by 3x.", "", "", "2026-03-02T14:04:00Z", false))
+        save_session_at(state_dir, s2)?
+
+        // 1. list_sessions filtered by touched_file basename + model substring
+        let list_raw = handle_history(
+            parse_json_or_trap("{\"op\":\"list_sessions\",\"touched_file\":\"jwt.blood\",\"model\":\"sonnet\",\"sort\":\"duration\"}"),
+            state_dir,
+        )?
+        let list_val = parse_json_or_trap(list_raw)
+        assert j_u64(list_val, "total") == .Some(1)
+        let first_sess = j_at(list_val, "sessions", 0)
+        assert j_str(first_sess, "session_id") == "c1111111-1111-4111-8111-111111111111"
+        // Active duration for s1: 2m + 3m + 1m = 360s (30m idle gap excluded)
+        assert j_u64(first_sess, "duration_seconds") == .Some(360)
+
+        // 2. search case-insensitive across summaries only vs all
+        let sum_raw = handle_history(
+            parse_json_or_trap("{\"op\":\"search\",\"query\":\"clock SKEW\",\"source\":\"summaries\"}"),
+            state_dir,
+        )?
+        let sum_val = parse_json_or_trap(sum_raw)
+        assert j_u64(sum_val, "total") == .Some(1)
+        assert j_str(j_at(sum_val, "results", 0), "source") == "summaries"
+
+        let all_raw = handle_history(
+            parse_json_or_trap("{\"op\":\"search\",\"query\":\"clock skew\",\"source\":\"all\"}"),
+            state_dir,
+        )?
+        assert j_u64(parse_json_or_trap(all_raw), "total") == .Some(3)
+
+        // 3. get_session around_turn=1 context_turns=0 (tool summarized, not individually listed by default)
+        let gs_raw = handle_history(
+            parse_json_or_trap("{\"op\":\"get_session\",\"session_id\":\"c1111111-1111-4111-8111-111111111111\",\"around_turn\":1,\"context_turns\":0,\"max_chars\":6000}"),
+            state_dir,
+        )?
+        let gs_val = parse_json_or_trap(gs_raw)
+        assert j_len(gs_val, "turns") == 1
+        let t1 = j_at(gs_val, "turns", 0)
+        assert j_u64(t1, "tool_calls_count") == .Some(1)
+        assert j_len(t1, "items") == 2
+
+        // get_session rejects span > 20 turns
+        let bad_span = try handle_history(
+            parse_json_or_trap("{\"op\":\"get_session\",\"session_id\":\"c1111111-1111-4111-8111-111111111111\",\"turn_start\":1,\"turn_end\":25}"),
+            state_dir,
+        )
+        assert bad_span.is_err()
+
+        // 4. time aggregation by day, week, month, and workspace with include_details=true
+        let time_day_raw = handle_history(
+            parse_json_or_trap("{\"op\":\"time\",\"group_by\":\"day\",\"idle_threshold_minutes\":10,\"include_details\":true}"),
+            state_dir,
+        )?
+        let time_day_val = parse_json_or_trap(time_day_raw)
+        assert j_u64(time_day_val, "total_active_seconds") == .Some(600)
+        assert j_u64(time_day_val, "total_groups") == .Some(2)
+        let g0 = j_at(time_day_val, "groups", 0)
+        assert j_str(g0, "key") == "2026-03-02"
+        assert j_len(g0, "details") == 1
+
+        let time_month_raw = handle_history(
+            parse_json_or_trap("{\"op\":\"time\",\"group_by\":\"month\",\"idle_threshold_minutes\":10}"),
+            state_dir,
+        )?
+        let time_month_val = parse_json_or_trap(time_month_raw)
+        assert j_u64(time_month_val, "total_groups") == .Some(1)
+        assert j_str(j_at(time_month_val, "groups", 0), "key") == "2026-03"
+
+        let time_ws_raw = handle_history(
+            parse_json_or_trap("{\"op\":\"time\",\"group_by\":\"workspace\",\"idle_threshold_minutes\":10}"),
+            state_dir,
+        )?
+        let time_ws_val = parse_json_or_trap(time_ws_raw)
+        let w0 = j_at(time_ws_val, "groups", 0)
+        assert j_str(w0, "key") == "/proj/alpha"
+        assert j_u64(w0, "active_seconds") == .Some(360)
+    }
+}

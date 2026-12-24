@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# End-to-end smoke test suite for `rpce-blood`.
+# Runs in an isolated temporary REPOPROMPT_STATE_DIR so it never mutates user state.
+
+BIN="${1:-./rpce-blood}"
+
+if [ ! -x "$BIN" ]; then
+    printf 'smoke: binary not found or not executable: %s\n' "$BIN" >&2
+    exit 1
+fi
+
+command -v jq >/dev/null 2>&1 || {
+    printf 'smoke: jq is required on PATH\n' >&2
+    exit 1
+}
+
+TMPSTATE="$(mktemp -d)"
+trap 'rm -rf "$TMPSTATE"' EXIT
+export REPOPROMPT_STATE_DIR="$TMPSTATE"
+
+pass() { printf '  [PASS] %s\n' "$1"; }
+fail() { printf '  [FAIL] %s\n' "$1" >&2; exit 1; }
+
+printf 'smoke: testing %s (state=%s)\n' "$BIN" "$TMPSTATE"
+
+# 1. --version and --help
+ver_out="$("$BIN" --version)"
+printf '%s' "$ver_out" | grep -q 'repoprompt-blood' || fail "--version missing repoprompt-blood: $ver_out"
+help_out="$("$BIN" --help)"
+printf '%s' "$help_out" | grep -q -- '--backend headless' || fail "--help missing --backend headless"
+pass "--version and --help"
+
+# 2. prompt op=export path confinement rejection (/tmp/...)
+set +e
+export_out="$("$BIN" -c prompt -j '{"op":"export","path":"/tmp/rpce-blood-escape-smoke.txt"}' --raw-json 2>&1)"
+export_rc=$?
+set -e
+[ "$export_rc" -ne 0 ] || fail "prompt export to /tmp unexpectedly succeeded: $export_out"
+printf '%s' "$export_out" | jq -e '.ok == false and .error.code == "denied"' >/dev/null \
+    || fail "prompt export confinement error malformed: $export_out"
+[ ! -e "/tmp/rpce-blood-escape-smoke.txt" ] || fail "prompt export created file outside workspace!"
+pass "prompt op=export path confinement rejects /tmp escape"
+
+# 3. bind_context op=status stable context_id persistence across invocations
+status1="$("$BIN" -c bind_context -j '{"op":"status"}' --raw-json)"
+ctx1="$(printf '%s' "$status1" | jq -r '.context_id')"
+[ -n "$ctx1" ] && [ "$ctx1" != "null" ] || fail "bind_context status #1 missing context_id: $status1"
+status2="$("$BIN" -c bind_context -j '{"op":"status"}' --raw-json)"
+ctx2="$(printf '%s' "$status2" | jq -r '.context_id')"
+[ "$ctx1" = "$ctx2" ] || fail "bind_context context_id drifted: $ctx1 != $ctx2"
+pass "bind_context op=status persists stable context_id ($ctx1)"
+
+# 4. file_search with pre-cap filter.extensions & filter.exclude
+search_out="$("$BIN" -c file_search -j '{"pattern":"state_root_dir","mode":"content","filter":{"extensions":[".blood"],"exclude":["pkg/mcp"]}}' --raw-json)"
+printf '%s' "$search_out" | grep -q 'pkg/core/lib.blood' \
+    || fail "file_search did not find pkg/core/lib.blood: $search_out"
+if printf '%s' "$search_out" | grep -q 'pkg/mcp/'; then
+    fail "file_search did not exclude pkg/mcp: $search_out"
+fi
+if printf '%s' "$search_out" | grep -q 'tools/ci/smoke.sh'; then
+    fail "file_search did not apply .blood extension filter: $search_out"
+fi
+pass "file_search with filter.extensions and filter.exclude"
+
+# 5. get_code_structure on pkg/core/lib.blood (.blood CodeMap graph)
+codemap_out="$("$BIN" -c get_code_structure -j '{"paths":["pkg/core/lib.blood"]}' --raw-json)"
+printf '%s' "$codemap_out" | grep -q 'pkg/core/lib.blood \[seed, blood\]' \
+    || fail "get_code_structure missing .blood graph node: $codemap_out"
+printf '%s' "$codemap_out" | grep -q 'pub struct RpError' \
+    || fail "get_code_structure missing RpError signature: $codemap_out"
+pass "get_code_structure parses native .blood CodeMap graph"
+
+# 6. Dual-era MCP stdio conformance
+# 6a. Modern 2026-07-28 server/discover + tools/list (32 tools)
+mcp_modern_out="$(
+    printf '%s\n%s\n' \
+        '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"protocolVersion":"2026-07-28","clientInfo":{"name":"smoke","version":"1.0"}}}' \
+        '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+        | "$BIN" --backend headless
+)"
+line1="$(printf '%s\n' "$mcp_modern_out" | sed -n '1p')"
+line2="$(printf '%s\n' "$mcp_modern_out" | sed -n '2p')"
+
+printf '%s' "$line1" | jq -e '
+    .id == 1
+    and .result.resultType == "complete"
+    and (.result._meta["io.modelcontextprotocol/serverInfo"].name == "repoprompt-blood")
+    and (.result.supportedProtocolVersions | index("2026-07-28") != null)
+' >/dev/null || fail "MCP 2026-07-28 server/discover mismatch: $line1"
+
+tool_count="$(printf '%s' "$line2" | jq -r '.result.tools | length')"
+[ "$tool_count" -eq 32 ] || fail "MCP tools/list expected 32 tools, got ${tool_count}"
+pass "MCP 2026-07-28 server/discover (_meta, resultType=complete) + tools/list (32 tools)"
+
+# 6b. Unsupported modern protocolVersion -> -32022
+unsup_out="$(
+    printf '%s\n' \
+        '{"jsonrpc":"2.0","id":11,"method":"ping","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2099-01-01","io.modelcontextprotocol/clientCapabilities":{}}}}' \
+        | "$BIN" --backend headless
+)"
+printf '%s' "$unsup_out" | jq -e '.id == 11 and .error.code == -32022' >/dev/null \
+    || fail "MCP unsupported protocolVersion expected -32022, got: $unsup_out"
+pass "MCP unsupported protocolVersion returns -32022"
+
+# 6c. Legacy 2025-11-25 initialize
+legacy_out="$(
+    printf '%s\n' \
+        '{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"smoke","version":"1.0"}}}' \
+        | "$BIN" --backend headless
+)"
+printf '%s' "$legacy_out" | jq -e '
+    .id == 3
+    and .result.protocolVersion == "2025-11-25"
+    and .result.serverInfo.name == "repoprompt-blood"
+' >/dev/null || fail "MCP legacy 2025-11-25 initialize mismatch: $legacy_out"
+pass "MCP legacy 2025-11-25 initialize conformance"
+
+# 6d. Strict JSON-RPC: null id -> -32600
+null_id_out="$(
+    printf '%s\n' \
+        '{"jsonrpc":"2.0","id":null,"method":"tools/list"}' \
+        | "$BIN" --backend headless
+)"
+printf '%s' "$null_id_out" | jq -e '.error.code == -32600' >/dev/null \
+    || fail "MCP null id expected -32600, got: $null_id_out"
+pass "MCP null id rejected with -32600"
+
+# 6e. Strict JSON-RPC: batch array -> -32600
+batch_out="$(
+    printf '%s\n' \
+        '[{"jsonrpc":"2.0","id":1,"method":"tools/list"}]' \
+        | "$BIN" --backend headless
+)"
+printf '%s' "$batch_out" | jq -e '.error.code == -32600' >/dev/null \
+    || fail "MCP batch array expected -32600, got: $batch_out"
+pass "MCP JSON-RPC batch array rejected with -32600"
+
+printf 'smoke: all checks passed!\n'

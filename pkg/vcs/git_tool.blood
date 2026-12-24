@@ -1,0 +1,1112 @@
+namespace rp_vcs
+
+pub const DEFAULT_PATCH_LINE_CAP: u64 = 300
+pub const DEFAULT_CONTEXT_LINES: u64 = 3
+pub const DEFAULT_LOG_COUNT: u64 = 20
+
+/// Parsed diff file stat row from `--numstat` + `--name-status`.
+@derive(std.Eq, std.Show)
+pub struct DiffFileStat {
+    pub status: str
+    pub path: str
+    pub old_path: str
+    pub additions: u64
+    pub deletions: u64
+    pub binary: bool
+}
+
+/// Resolved compare specification for `git diff`.
+@derive(std.Eq, std.Show)
+pub struct CompareSpec {
+    pub label: str
+    pub mode: str
+    pub base_ref: str
+    pub args: Vec<str>
+}
+
+/// Artifact bundle metadata emitted when `artifacts=true`.
+@derive(std.Eq, std.Show)
+pub struct DiffArtifacts {
+    pub repo_key: str
+    pub snapshot_id: str
+    pub dir: str
+    pub map_path: str
+    pub files_tsv_path: str
+    pub diff_patch_path: str
+    pub manifest_path: str
+    pub map_alias: str
+    pub files_tsv_alias: str
+    pub diff_patch_alias: str
+    pub manifest_alias: str
+}
+
+/// Extract `path` and/or `paths` filters from JSON args.
+priv fn arg_paths(args: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if rp_core.arg_opt_str(args, "path") is .Some(t) {
+        out.push(move t)
+    }
+    if args.get_view("paths") is .Some(psv) {
+        let items = rp_core.json_value_as_str_vec(psv)
+        for i in 0..items.len() {
+            let t = items[i].trim()
+            if !t.is_empty() && !out.contains(t) {
+                out.push(move t)
+            }
+        }
+    }
+    out
+}
+
+/// Resolve compare mode string into concrete git diff arguments.
+/// Supported:
+/// - `uncommitted` (default): `HEAD` (working tree + index vs HEAD; falls back to unstaged if unborn HEAD)
+/// - `staged` / `cached` / `index`: `--cached`
+/// - `unstaged` / `worktree` / `working`: working tree vs index (no ref arg)
+/// - `back:N`: `HEAD~N..HEAD` (or `HEAD~N`)
+/// - `mergebase:X`: `<merge-base(X, HEAD)>` (diffs working tree vs merge-base)
+/// - `main` / `trunk`: `<merge-base(main_branch, HEAD)>..HEAD`
+/// - `uncommitted:main` / `uncommitted:<ref>`: `<merge-base(ref, HEAD)>` (working tree + staged vs merge-base)
+/// - `staged:main` / `staged:<ref>`: `--cached <ref>`
+/// - arbitrary revspec (`A..B`, `A...B`, `<commit>`, `<branch>`)
+/// Resolve a prefixed target ref (`mergebase:<ref>`, `uncommitted:<ref>`, `staged:<ref>`),
+/// defaulting empty / `main` / `trunk` to `detect_main_branch(repo_dir)`.
+priv fn resolve_prefixed_merge_base(
+    repo_dir: str,
+    raw_target: str,
+) -> (str, str) needs { std.sys.Process } fails { rp_core.RpError } {
+    let target_in = raw_target.trim()
+    let target = if target_in.is_empty() || target_in == "main" || target_in == "trunk" {
+        detect_main_branch(repo_dir)
+    } else {
+        target_in
+    }
+    let mb = resolve_merge_base_or_ref(repo_dir, target)?
+    (target, mb)
+}
+
+pub fn resolve_compare_spec(
+    repo_dir: str,
+    compare_raw: str,
+) -> CompareSpec needs { std.sys.Process } fails { rp_core.RpError } {
+    let trimmed = compare_raw.trim()
+    let spec = if trimmed.is_empty() { "uncommitted" } else { trimmed }
+    let lower = std.text.ascii_lower_str(spec)
+
+    let has_head = git_ref_exists(repo_dir, "HEAD")
+
+    if lower == "uncommitted" {
+        let args: Vec<str> = []
+        if has_head {
+            args.push("HEAD")
+        }
+        return CompareSpec {
+            label: "uncommitted",
+            mode: "uncommitted",
+            base_ref: if has_head { "HEAD" } else { "" },
+            args: move args,
+        }
+    }
+
+    if lower == "staged" || lower == "cached" || lower == "index" {
+        let args: Vec<str> = ["--cached"]
+        return CompareSpec {
+            label: "staged",
+            mode: "staged",
+            base_ref: "HEAD",
+            args: move args,
+        }
+    }
+
+    if lower == "unstaged" || lower == "worktree" || lower == "working" {
+        let args: Vec<str> = []
+        return CompareSpec {
+            label: "unstaged",
+            mode: "unstaged",
+            base_ref: "",
+            args: move args,
+        }
+    }
+
+    if lower.starts_with("back:") {
+        let num_str: view str = spec[5..]
+        let n = try {
+            std.text.parse_u64(num_str.trim())?
+        } catch {
+            std.Malformed { .. } => fail rp_core.RpError.invalid_params("invalid back:N value: ${spec}")
+            std.Overflow { .. } => fail rp_core.RpError.invalid_params("back:N overflow: ${spec}")
+        }
+        if n == 0 {
+            fail rp_core.RpError.invalid_params("back:N requires N >= 1")
+        }
+        let base = "HEAD~${n}"
+        let args: Vec<str> = ["${base}..HEAD"]
+        return CompareSpec {
+            label: "back:${n}",
+            mode: "back",
+            base_ref: move base,
+            args: move args,
+        }
+    }
+
+    if lower.starts_with("mergebase:") {
+        let raw_target: view str = spec[10..]
+        let (target, mb) = resolve_prefixed_merge_base(repo_dir, raw_target.to_owned())?
+        let args: Vec<str> = [mb.clone()]
+        return CompareSpec {
+            label: "mergebase:${target}",
+            mode: "mergebase",
+            base_ref: move mb,
+            args: move args,
+        }
+    }
+
+    if lower == "main" || lower == "trunk" {
+        let main_ref = detect_main_branch(repo_dir)
+        let mb = resolve_merge_base_or_ref(repo_dir, main_ref)?
+        let args: Vec<str> = ["${mb}..HEAD"]
+        return CompareSpec {
+            label: lower,
+            mode: "main",
+            base_ref: move mb,
+            args: move args,
+        }
+    }
+
+    if lower.starts_with("uncommitted:") {
+        let raw_target: view str = spec[12..]
+        let (target, mb) = resolve_prefixed_merge_base(repo_dir, raw_target.to_owned())?
+        let args: Vec<str> = [mb.clone()]
+        return CompareSpec {
+            label: "uncommitted:${target}",
+            mode: "uncommitted_ref",
+            base_ref: move mb,
+            args: move args,
+        }
+    }
+
+    if lower.starts_with("staged:") {
+        let raw_target: view str = spec[7..]
+        let (target, mb) = resolve_prefixed_merge_base(repo_dir, raw_target.to_owned())?
+        let args: Vec<str> = ["--cached", mb.clone()]
+        return CompareSpec {
+            label: "staged:${target}",
+            mode: "staged_ref",
+            base_ref: move mb,
+            args: move args,
+        }
+    }
+
+    // Arbitrary revspec (e.g., `HEAD~1..HEAD`, `v1...v2`, `<sha>`)
+    let args: Vec<str> = [spec.clone()]
+    CompareSpec {
+        label: spec.clone(),
+        mode: "revspec",
+        base_ref: spec.clone(),
+        args: move args,
+    }
+}
+
+priv fn resolve_merge_base_or_ref(repo_dir: str, target: str) -> str needs { std.sys.Process } fails { rp_core.RpError } {
+    let out = run_git(repo_dir, ["merge-base", target.clone(), "HEAD"], 10)?
+    if out.ok() {
+        let mb = out.stdout.trim()
+        if !mb.is_empty() { return mb }
+    }
+    if git_ref_exists(repo_dir, target) {
+        return target.clone()
+    }
+    fail rp_core.RpError.not_found("could not resolve base ref or merge-base for: ${target}")
+}
+
+/// Parse `git diff --numstat` and `git diff --name-status` outputs into structured file stats.
+pub fn collect_diff_file_stats(
+    repo_dir: str,
+    spec: CompareSpec,
+    detect_renames: bool,
+    paths: [str],
+) -> Vec<DiffFileStat> needs { std.sys.Process } fails { rp_core.RpError } {
+    // 1. --name-status
+    let ns_args: Vec<str> = ["diff", "--name-status"]
+    if detect_renames { ns_args.push("-M") } else { ns_args.push("--no-renames") }
+    for i in 0..spec.args.len() { ns_args.push(spec.args[i].clone()) }
+    if paths.len() > 0 {
+        ns_args.push("--")
+        for i in 0..paths.len() { ns_args.push(paths[i].clone()) }
+    }
+    let ns_out = run_git_checked(repo_dir, ns_args.view_of(), 15)?
+
+    // 2. --numstat
+    let num_args: Vec<str> = ["diff", "--numstat"]
+    if detect_renames { num_args.push("-M") } else { num_args.push("--no-renames") }
+    for i in 0..spec.args.len() { num_args.push(spec.args[i].clone()) }
+    if paths.len() > 0 {
+        num_args.push("--")
+        for i in 0..paths.len() { num_args.push(paths[i].clone()) }
+    }
+    let num_out = run_git_checked(repo_dir, num_args.view_of(), 15)?
+
+    let ns_lines = ns_out.stdout.lines()
+    let num_lines = num_out.stdout.lines()
+
+    // Map path -> (add, del, binary)
+    let add_map: Map<str, u64> = Map.new()
+    let del_map: Map<str, u64> = Map.new()
+    let bin_map: Map<str, bool> = Map.new()
+
+    for i in 0..num_lines.len() {
+        let line = num_lines[i]
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() < 3 { continue }
+        let a_str = parts[0]
+        let d_str = parts[1]
+        let raw_path = parts[2]
+        let eff_path = normalize_rename_path(raw_path)
+        if a_str == "-" || d_str == "-" {
+            add_map.insert(eff_path.clone(), 0u64)
+            del_map.insert(eff_path.clone(), 0u64)
+            bin_map.insert(eff_path.clone(), true)
+        } else {
+            let add_n = parse_u64_or(a_str, 0u64)
+            let del_n = parse_u64_or(d_str, 0u64)
+            add_map.insert(eff_path.clone(), add_n)
+            del_map.insert(eff_path.clone(), del_n)
+            bin_map.insert(eff_path.clone(), false)
+        }
+    }
+
+    let stats: Vec<DiffFileStat> = []
+    for i in 0..ns_lines.len() {
+        let line = ns_lines[i]
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() < 2 { continue }
+        let raw_status = parts[0]
+        let status_char = if raw_status.len() > 0 {
+            let v: view str = raw_status[0..1]
+            v.to_owned()
+        } else {
+            "M"
+        }
+        let old_p = if parts.len() >= 3 && (status_char == "R" || status_char == "C") {
+            parts[1].clone()
+        } else {
+            ""
+        }
+        let new_p = if parts.len() >= 3 && (status_char == "R" || status_char == "C") {
+            parts[2].clone()
+        } else {
+            parts[1].clone()
+        }
+        let adds = add_map.lookup(new_p) ?? 0u64
+        let dels = del_map.lookup(new_p) ?? 0u64
+        let is_bin = bin_map.lookup(new_p) ?? false
+        stats.push(DiffFileStat {
+            status: raw_status.clone(),
+            path: move new_p,
+            old_path: move old_p,
+            additions: adds,
+            deletions: dels,
+            binary: is_bin,
+        })
+    }
+
+    stats
+}
+
+/// Normalize git numstat rename syntax like `dir/{old.rs => new.rs}` or `old.rs => new.rs` to new path.
+priv fn normalize_rename_path(raw: str) -> str {
+    let arrow = try {
+        raw.find(" => ")?
+    } catch {
+        NotFound => return raw.clone()
+    }
+    let brace_open = try {
+        raw.find("{")?
+    } catch {
+        NotFound => {
+            let after: view str = raw[arrow + 4..]
+            return after.to_owned()
+        }
+    }
+    let brace_close = try {
+        raw.find_from("}", arrow + 4)?
+    } catch {
+        NotFound => {
+            let after: view str = raw[arrow + 4..]
+            return after.to_owned()
+        }
+    }
+    let prefix: view str = raw[0..brace_open]
+    let new_mid: view str = raw[arrow + 4..brace_close]
+    let suffix: view str = raw[brace_close + 1..]
+    let combined = "${prefix}${new_mid}${suffix}"
+    combined.replace("//", "/")
+}
+
+/// Collect untracked files when diffing uncommitted/unstaged changes (restricted by `paths` if given).
+priv fn collect_untracked_files(
+    repo_dir: str,
+    paths: [str],
+) -> Vec<str> needs { std.sys.Process } {
+    let args: Vec<str> = ["ls-files", "--others", "--exclude-standard"]
+    if paths.len() > 0 {
+        args.push("--")
+        for i in 0..paths.len() { args.push(paths[i].clone()) }
+    }
+    run_git_lines_quiet(repo_dir, args.view_of(), 10)
+}
+
+/// Truncate patch text to at most `max_lines` lines, returning `(text, truncated, total_lines)`.
+pub fn cap_patch_lines(patch: str, max_lines: u64) -> (str, bool, u64) {
+    let lines = patch.lines()
+    let total = lines.len()
+    if max_lines == 0 || total <= max_lines {
+        return (patch.clone(), false, total)
+    }
+    let out = std.bytes.Bytes.with_capacity(patch.len() / 2 + 64)
+    for i in 0..max_lines {
+        out.push_str(lines[i])
+        out.push_byte('\n')
+    }
+    let omitted = total - max_lines
+    out.push_str("... [truncated ${omitted} more lines; use detail=\"full\" or artifacts=true to inspect everything]\n")
+    (out.into_str_lossy(), true, total)
+}
+
+/// Write `_git_data/repos/<repo_key>/<snapshot_id>/{MAP.txt,files.tsv,diff.patch,manifest.json}`
+/// under `state_dir` and return artifact paths + aliases.
+pub fn write_diff_artifacts(
+    state_dir: str,
+    repo_root: str,
+    compare_label: str,
+    head_sha: str,
+    stats: [DiffFileStat],
+    untracked: [str],
+    patch_text: str,
+) -> DiffArtifacts needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let rkey = repo_key_for(repo_root)
+    let uuid = vcs_new_uuid()
+    let short_id: view str = uuid[0..12]
+    let snap_id = "snap-${short_id}"
+    let rel_base = "_git_data/repos/${rkey}/${snap_id}"
+    let dir = std.path.join(state_dir, rel_base)
+
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            fail rp_core.RpError.io("failed to create artifacts dir ${path}: ${std.text.show(kind)}")
+        }
+    }
+
+    // Build files.tsv
+    let tsv = std.bytes.Bytes.new()
+    tsv.push_str("status\tadditions\tdeletions\tbinary\tpath\told_path\n")
+    let total_add: u64 = 0
+    let total_del: u64 = 0
+    for i in 0..stats.len() {
+        let s = stats[i]
+        total_add += s.additions
+        total_del += s.deletions
+        tsv.push_str(s.status)
+        tsv.push_byte('\t')
+        tsv.push_u64(s.additions)
+        tsv.push_byte('\t')
+        tsv.push_u64(s.deletions)
+        tsv.push_byte('\t')
+        tsv.push_str(if s.binary { "true" } else { "false" })
+        tsv.push_byte('\t')
+        tsv.push_str(s.path)
+        tsv.push_byte('\t')
+        tsv.push_str(s.old_path)
+        tsv.push_byte('\n')
+    }
+    for i in 0..untracked.len() {
+        tsv.push_str("?\t0\t0\tfalse\t")
+        tsv.push_str(untracked[i])
+        tsv.push_str("\t\n")
+    }
+    let tsv_str = tsv.into_str_lossy()
+
+    // Build MAP.txt
+    let map_b = std.bytes.Bytes.new()
+    map_b.push_str("Repo: ${repo_root}\n")
+    map_b.push_str("Compare: ${compare_label}\n")
+    map_b.push_str("HEAD: ${head_sha}\n")
+    map_b.push_str("Files: ${stats.len()} changed, ${untracked.len()} untracked (+${total_add} -${total_del})\n")
+    map_b.push_str("Artifacts:\n")
+    map_b.push_str("  MAP.txt       - Snapshot overview and file map\n")
+    map_b.push_str("  files.tsv     - Tab-separated per-file diff statistics\n")
+    map_b.push_str("  diff.patch    - Complete unified diff patch\n")
+    map_b.push_str("  manifest.json - Machine-readable snapshot metadata\n\n")
+    map_b.push_str("Changed files:\n")
+    for i in 0..stats.len() {
+        let s = stats[i]
+        if !s.old_path.is_empty() {
+            map_b.push_str("  [${s.status}] ${s.old_path} -> ${s.path} (+${s.additions}/-${s.deletions})\n")
+        } else {
+            map_b.push_str("  [${s.status}] ${s.path} (+${s.additions}/-${s.deletions})\n")
+        }
+    }
+    if untracked.len() > 0 {
+        map_b.push_str("\nUntracked files:\n")
+        for i in 0..untracked.len() {
+            map_b.push_str("  [?] ${untracked[i]}\n")
+        }
+    }
+    let map_str = map_b.into_str_lossy()
+
+    let map_path = std.path.join(dir, "MAP.txt")
+    let files_tsv_path = std.path.join(dir, "files.tsv")
+    let diff_patch_path = std.path.join(dir, "diff.patch")
+    let manifest_path = std.path.join(dir, "manifest.json")
+
+    let map_alias = "${rel_base}/MAP.txt"
+    let files_tsv_alias = "${rel_base}/files.tsv"
+    let diff_patch_alias = "${rel_base}/diff.patch"
+    let manifest_alias = "${rel_base}/manifest.json"
+
+    // Build manifest.json
+    let now = rp_core.now_rfc3339()
+    let patch_bytes: [u8] = patch_text
+    let patch_lines = rp_core.count_newlines_simd(patch_bytes)
+    let mf = std.bytes.Bytes.new()
+    mf.push_byte('{')
+    rp_core.json_push_str_field(mut mf, "snapshot_id", snap_id, true)
+    rp_core.json_push_str_field(mut mf, "repo_key", rkey, false)
+    rp_core.json_push_str_field(mut mf, "repo_root", repo_root, false)
+    rp_core.json_push_str_field(mut mf, "compare", compare_label, false)
+    rp_core.json_push_str_field(mut mf, "head", head_sha, false)
+    rp_core.json_push_str_field(mut mf, "created_at", now, false)
+    rp_core.json_push_u64_field(mut mf, "files_changed", stats.len(), false)
+    rp_core.json_push_u64_field(mut mf, "untracked_files", untracked.len(), false)
+    rp_core.json_push_u64_field(mut mf, "additions", total_add, false)
+    rp_core.json_push_u64_field(mut mf, "deletions", total_del, false)
+    rp_core.json_push_u64_field(mut mf, "patch_bytes", patch_text.len(), false)
+    rp_core.json_push_u64_field(mut mf, "patch_lines", patch_lines, false)
+    rp_core.json_push_key(mut mf, "aliases", false)
+    mf.push_byte('{')
+    rp_core.json_push_str_field(mut mf, "map", map_alias, true)
+    rp_core.json_push_str_field(mut mf, "files_tsv", files_tsv_alias, false)
+    rp_core.json_push_str_field(mut mf, "diff_patch", diff_patch_alias, false)
+    rp_core.json_push_str_field(mut mf, "manifest", manifest_alias, false)
+    mf.push_str("}}")
+    let manifest_str = mf.into_str_lossy()
+
+    write_text_atomic(map_path, map_str)?
+    write_text_atomic(files_tsv_path, tsv_str)?
+    write_text_atomic(diff_patch_path, patch_text)?
+    write_text_atomic(manifest_path, manifest_str)?
+
+    DiffArtifacts {
+        repo_key: move rkey,
+        snapshot_id: move snap_id,
+        dir: move dir,
+        map_path: move map_path,
+        files_tsv_path: move files_tsv_path,
+        diff_patch_path: move diff_patch_path,
+        manifest_path: move manifest_path,
+        map_alias: move map_alias,
+        files_tsv_alias: move files_tsv_alias,
+        diff_patch_alias: move diff_patch_alias,
+        manifest_alias: move manifest_alias,
+    }
+}
+
+/// Generate a focused git diff for Oracle review and `<git_diff>` context injection.
+/// Scoped to `selected_paths` when non-empty, comparing working tree + index vs HEAD (or unstaged fallback).
+pub fn get_review_git_diff(
+    repo_dir: str,
+    selected_paths: [str],
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let root = git_top_level(repo_dir)?
+    let spec = resolve_compare_spec(root, "uncommitted")?
+
+    // Normalize any absolute selected paths to repo-relative paths
+    let rel_paths: Vec<str> = []
+    for i in 0..selected_paths.len() {
+        let p = selected_paths[i].trim()
+        if p.is_empty() { continue }
+        if std.path.is_abs_in(std.path.host_flavor(), p) {
+            let rel = std.path.relative(root, p)
+            if !rel.starts_with("..") && !rel.is_empty() {
+                rel_paths.push(move rel)
+            }
+        } else {
+            rel_paths.push(move p)
+        }
+    }
+
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--unified=3", "-M"]
+    for i in 0..spec.args.len() { args.push(spec.args[i].clone()) }
+    if rel_paths.len() > 0 {
+        args.push("--")
+        for i in 0..rel_paths.len() { args.push(rel_paths[i].clone()) }
+    }
+    let out = run_git_checked(root, args.view_of(), 20)?
+    let patch = out.stdout
+
+    // Also include untracked selected files as synthetic diff headers if present
+    let untracked = collect_untracked_files(root, rel_paths.view_of())
+    if untracked.is_empty() {
+        return patch
+    }
+    let buf = std.bytes.Bytes.with_capacity(patch.len() + 256)
+    buf.push_str(patch)
+    if !patch.is_empty() && !patch.ends_with("\n") {
+        buf.push_byte('\n')
+    }
+    for i in 0..untracked.len() {
+        let up = untracked[i]
+        let abs = std.path.join(root, up)
+        let content_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(abs)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .Some("[binary or non-UTF8 untracked file]")
+        }
+        buf.push_str("diff --git a/${up} b/${up}\nnew file mode 100644\n--- /dev/null\n+++ b/${up}\n")
+        if content_opt is .Some(content) && !content.is_empty() {
+            let lines = content.lines()
+            buf.push_str("@@ -0,0 +1,${lines.len()} @@\n")
+            for j in 0..lines.len() {
+                buf.push_byte('+')
+                buf.push_str(lines[j])
+                buf.push_byte('\n')
+            }
+        }
+    }
+    buf.into_str_lossy()
+}
+
+/// Handle `git` MCP tool `op=status`.
+priv fn handle_git_status(repo_root: str) -> str needs { std.sys.Process } fails { rp_core.RpError } {
+    let out = run_git_checked(repo_root, ["status", "--porcelain=v2", "--branch"], 10)?
+    let branch_head = ""
+    let branch_oid = ""
+    let branch_upstream = ""
+    let ahead: u64 = 0
+    let behind: u64 = 0
+    let staged: Vec<str> = []
+    let unstaged: Vec<str> = []
+    let untracked: Vec<str> = []
+    let unmerged: Vec<str> = []
+
+    let lines = out.stdout.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("# branch.head ") {
+            let v: view str = line[14..]
+            branch_head = v.trim()
+        } else if line.starts_with("# branch.oid ") {
+            let v: view str = line[13..]
+            branch_oid = v.trim()
+        } else if line.starts_with("# branch.upstream ") {
+            let v: view str = line[18..]
+            branch_upstream = v.trim()
+        } else if line.starts_with("# branch.ab ") {
+            let v: view str = line[12..]
+            let parts = v.trim().split(" ")
+            for j in 0..parts.len() {
+                let tok = parts[j]
+                if tok.starts_with("+") {
+                    let ns: view str = tok[1..]
+                    ahead = parse_u64_or(ns.to_owned(), 0u64)
+                } else if tok.starts_with("-") {
+                    let ns: view str = tok[1..]
+                    behind = parse_u64_or(ns.to_owned(), 0u64)
+                }
+            }
+        } else if line.starts_with("? ") {
+            let p: view str = line[2..]
+            untracked.push(p.to_owned())
+        } else if line.starts_with("u ") {
+            // `u <xy> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
+            let parts = std.text.splitn(line, " ", 11)
+            if parts.len() >= 11 {
+                unmerged.push(parts[10].clone())
+            }
+        } else if line.starts_with("1 ") {
+            // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>`
+            let parts = std.text.splitn(line, " ", 9)
+            if parts.len() >= 9 {
+                let xy = parts[1]
+                let path = parts[8]
+                if xy.len() >= 2 {
+                    let x = xy.byte(0)
+                    let y = xy.byte(1)
+                    if x != '.' { staged.push("${xy[0..1]} ${path}") }
+                    if y != '.' { unstaged.push("${xy[1..2]} ${path}") }
+                }
+            }
+        } else if line.starts_with("2 ") {
+            // `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\t<origPath>`
+            let parts = std.text.splitn(line, " ", 10)
+            if parts.len() >= 10 {
+                let xy = parts[1]
+                let path_pair = parts[9].replace("\t", " <- ")
+                if xy.len() >= 2 {
+                    let x = xy.byte(0)
+                    let y = xy.byte(1)
+                    if x != '.' { staged.push("${xy[0..1]} ${path_pair}") }
+                    if y != '.' { unstaged.push("${xy[1..2]} ${path_pair}") }
+                }
+            }
+        }
+    }
+
+    let clean = staged.is_empty() && unstaged.is_empty() && untracked.is_empty() && unmerged.is_empty()
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "status", true)
+    rp_core.json_push_str_field(mut jb, "repo_root", repo_root, false)
+    rp_core.json_push_str_field(mut jb, "branch", branch_head, false)
+    rp_core.json_push_str_field(mut jb, "head", branch_oid, false)
+    rp_core.json_push_str_field(mut jb, "upstream", branch_upstream, false)
+    rp_core.json_push_u64_field(mut jb, "ahead", ahead, false)
+    rp_core.json_push_u64_field(mut jb, "behind", behind, false)
+    rp_core.json_push_bool_field(mut jb, "clean", clean, false)
+    rp_core.json_push_key(mut jb, "staged", false)
+    rp_core.json_push_str_list(mut jb, staged.view_of())
+    rp_core.json_push_key(mut jb, "unstaged", false)
+    rp_core.json_push_str_list(mut jb, unstaged.view_of())
+    rp_core.json_push_key(mut jb, "untracked", false)
+    rp_core.json_push_str_list(mut jb, untracked.view_of())
+    rp_core.json_push_key(mut jb, "unmerged", false)
+    rp_core.json_push_str_list(mut jb, unmerged.view_of())
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// Handle `git` MCP tool `op=diff`.
+priv fn handle_git_diff(
+    repo_root: str,
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let compare_in = rp_core.arg_opt_str(args, "compare") ?? "uncommitted"
+    let detail_in = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "detail") ?? "patches")
+    let context_lines = rp_core.arg_opt_u64(args, "context_lines") ?? DEFAULT_CONTEXT_LINES
+    let detect_renames = rp_core.arg_opt_bool(args, "detect_renames") ?? true
+    let emit_artifacts = rp_core.arg_opt_bool(args, "artifacts") ?? false
+    let paths = arg_paths(args)
+
+    if detail_in != "summary" && detail_in != "files" && detail_in != "patches" && detail_in != "full" {
+        fail rp_core.RpError.invalid_params("invalid detail '${detail_in}'; expected summary|files|patches|full")
+    }
+
+    let spec = resolve_compare_spec(repo_root, compare_in)?
+    let stats = collect_diff_file_stats(repo_root, spec, detect_renames, paths.view_of())?
+
+    let include_untracked = spec.mode == "uncommitted" || spec.mode == "unstaged" || spec.mode == "uncommitted_ref"
+    let untracked = if include_untracked {
+        collect_untracked_files(repo_root, paths.view_of())
+    } else {
+        []
+    }
+
+    let total_add: u64 = 0
+    let total_del: u64 = 0
+    for i in 0..stats.len() {
+        total_add += stats[i].additions
+        total_del += stats[i].deletions
+    }
+
+    // Fetch full patch if needed for patches/full/artifacts
+    let need_patch = detail_in == "patches" || detail_in == "full" || emit_artifacts
+    let full_patch = ""
+    if need_patch {
+        let pargs: Vec<str> = ["diff", "--no-ext-diff", "--unified=${context_lines}"]
+        if detect_renames { pargs.push("-M") } else { pargs.push("--no-renames") }
+        for i in 0..spec.args.len() { pargs.push(spec.args[i].clone()) }
+        if paths.len() > 0 {
+            pargs.push("--")
+            for i in 0..paths.len() { pargs.push(paths[i].clone()) }
+        }
+        let pout = run_git_checked(repo_root, pargs.view_of(), 20)?
+        full_patch = pout.stdout
+    }
+
+    let head_sha_opt: Option<str> = try {
+        let ho = run_git_checked(repo_root, ["rev-parse", "HEAD"], 5)?
+        .Some(ho.stdout.trim())
+    } catch {
+        rp_core.RpError { .. } => .None
+    }
+    let head_sha = head_sha_opt ?? ""
+
+    let maybe_artifacts: Option<DiffArtifacts> = if emit_artifacts {
+        .Some(write_diff_artifacts(
+            state_dir,
+            repo_root,
+            spec.label,
+            head_sha,
+            stats.view_of(),
+            untracked.view_of(),
+            full_patch,
+        )?)
+    } else {
+        .None
+    }
+
+    let shown_patch = ""
+    let truncated = false
+    let total_patch_lines: u64 = 0
+    if detail_in == "patches" {
+        let (capped, was_trunc, tot) = cap_patch_lines(full_patch, DEFAULT_PATCH_LINE_CAP)
+        shown_patch = move capped
+        truncated = was_trunc
+        total_patch_lines = tot
+    } else if detail_in == "full" {
+        shown_patch = full_patch.clone()
+        let pb: [u8] = full_patch
+        total_patch_lines = rp_core.count_newlines_simd(pb)
+    }
+
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "diff", true)
+    rp_core.json_push_str_field(mut jb, "repo_root", repo_root, false)
+    rp_core.json_push_str_field(mut jb, "compare", spec.label, false)
+    rp_core.json_push_str_field(mut jb, "detail", detail_in, false)
+    rp_core.json_push_str_field(mut jb, "base_ref", spec.base_ref, false)
+    rp_core.json_push_u64_field(mut jb, "context_lines", context_lines, false)
+    rp_core.json_push_bool_field(mut jb, "detect_renames", detect_renames, false)
+    rp_core.json_push_u64_field(mut jb, "files_changed", stats.len(), false)
+    rp_core.json_push_u64_field(mut jb, "additions", total_add, false)
+    rp_core.json_push_u64_field(mut jb, "deletions", total_del, false)
+    rp_core.json_push_u64_field(mut jb, "untracked_count", untracked.len(), false)
+
+    if detail_in != "summary" {
+        rp_core.json_push_key(mut jb, "files", false)
+        jb.push_byte('[')
+        for i in 0..stats.len() {
+            if i > 0 { jb.push_byte(',') }
+            let s = stats[i]
+            jb.push_byte('{')
+            rp_core.json_push_str_field(mut jb, "status", s.status, true)
+            rp_core.json_push_str_field(mut jb, "path", s.path, false)
+            if !s.old_path.is_empty() {
+                rp_core.json_push_str_field(mut jb, "old_path", s.old_path, false)
+            }
+            rp_core.json_push_u64_field(mut jb, "additions", s.additions, false)
+            rp_core.json_push_u64_field(mut jb, "deletions", s.deletions, false)
+            rp_core.json_push_bool_field(mut jb, "binary", s.binary, false)
+            jb.push_byte('}')
+        }
+        jb.push_byte(']')
+    }
+
+    if !untracked.is_empty() {
+        rp_core.json_push_key(mut jb, "untracked", false)
+        rp_core.json_push_str_list(mut jb, untracked.view_of())
+    }
+
+    if detail_in == "patches" || detail_in == "full" {
+        rp_core.json_push_str_field(mut jb, "patch", shown_patch, false)
+        rp_core.json_push_bool_field(mut jb, "truncated", truncated, false)
+        rp_core.json_push_u64_field(mut jb, "patch_lines", total_patch_lines, false)
+    }
+
+    if maybe_artifacts is .Some(art) {
+        rp_core.json_push_key(mut jb, "artifacts", false)
+        jb.push_byte('{')
+        rp_core.json_push_str_field(mut jb, "repo_key", art.repo_key, true)
+        rp_core.json_push_str_field(mut jb, "snapshot_id", art.snapshot_id, false)
+        rp_core.json_push_str_field(mut jb, "dir", art.dir, false)
+        rp_core.json_push_str_field(mut jb, "map", art.map_alias, false)
+        rp_core.json_push_str_field(mut jb, "files_tsv", art.files_tsv_alias, false)
+        rp_core.json_push_str_field(mut jb, "diff_patch", art.diff_patch_alias, false)
+        rp_core.json_push_str_field(mut jb, "manifest", art.manifest_alias, false)
+        jb.push_byte('}')
+    }
+
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// Handle `git` MCP tool `op=log` (`count`, optional `ref`/`compare`, optional `path`/`paths`).
+priv fn handle_git_log(repo_root: str, args: std.json.Value) -> str needs { std.sys.Process } fails { rp_core.RpError } {
+    let count_raw = rp_core.arg_opt_u64(args, "count") ?? DEFAULT_LOG_COUNT
+    let count = if count_raw == 0 { 1u64 } else if count_raw > 200 { 200u64 } else { count_raw }
+    let ref_opt = rp_core.arg_opt_str(args, "ref")
+    let paths = arg_paths(args)
+
+    // Use unit-separator (\x1f) and record-separator (\x1e) for unambiguous parsing
+    let fmt = "%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s%x1e"
+    let gargs: Vec<str> = ["log", "-n", "${count}", "--format=${fmt}"]
+    if ref_opt is .Some(r) {
+        gargs.push(r)
+    }
+    if paths.len() > 0 {
+        gargs.push("--")
+        for i in 0..paths.len() { gargs.push(paths[i].clone()) }
+    }
+    let out = run_git_checked(repo_root, gargs.view_of(), 15)?
+
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "log", true)
+    rp_core.json_push_str_field(mut jb, "repo_root", repo_root, false)
+    rp_core.json_push_u64_field(mut jb, "count", count, false)
+    rp_core.json_push_key(mut jb, "commits", false)
+    jb.push_byte('[')
+
+    let records = out.stdout.split("\x1e")
+    let emitted: u64 = 0
+    for i in 0..records.len() {
+        let rec = records[i].trim()
+        if rec.is_empty() { continue }
+        let fields = rec.split("\x1f")
+        if fields.len() < 6 { continue }
+        if emitted > 0 { jb.push_byte(',') }
+        jb.push_byte('{')
+        rp_core.json_push_str_field(mut jb, "hash", fields[0], true)
+        rp_core.json_push_str_field(mut jb, "short_hash", fields[1], false)
+        rp_core.json_push_str_field(mut jb, "author", fields[2], false)
+        rp_core.json_push_str_field(mut jb, "email", fields[3], false)
+        rp_core.json_push_str_field(mut jb, "date", fields[4], false)
+        rp_core.json_push_str_field(mut jb, "subject", fields[5], false)
+        jb.push_byte('}')
+        emitted += 1
+    }
+
+    jb.push_byte(']')
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// Handle `git` MCP tool `op=show` (`ref`, optional `detail`, `context_lines`, `path`/`paths`).
+priv fn handle_git_show(repo_root: str, args: std.json.Value) -> str needs { std.sys.Process } fails { rp_core.RpError } {
+    let ref_name = rp_core.arg_opt_str(args, "ref") ?? "HEAD"
+    let detail_in = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "detail") ?? "patches")
+    let context_lines = rp_core.arg_opt_u64(args, "context_lines") ?? DEFAULT_CONTEXT_LINES
+    let paths = arg_paths(args)
+
+    // Metadata
+    let meta_out = run_git_checked(
+        repo_root,
+        ["show", "--no-patch", "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%B", ref_name.clone()],
+        10,
+    )?
+    let fields = meta_out.stdout.split("\x1f")
+    let hash = if fields.len() > 0 { fields[0].trim() } else { ref_name.clone() }
+    let short_hash = if fields.len() > 1 { fields[1].trim() } else { "" }
+    let author = if fields.len() > 2 { fields[2].trim() } else { "" }
+    let email = if fields.len() > 3 { fields[3].trim() } else { "" }
+    let date = if fields.len() > 4 { fields[4].trim() } else { "" }
+    let parents_raw = if fields.len() > 5 { fields[5].trim() } else { "" }
+    let message = if fields.len() > 6 { fields[6].trim() } else { "" }
+
+    // Stat summary
+    let stat_args: Vec<str> = ["show", "--stat", "--format=", ref_name.clone()]
+    if paths.len() > 0 {
+        stat_args.push("--")
+        for i in 0..paths.len() { stat_args.push(paths[i].clone()) }
+    }
+    let stat_out = run_git_checked(repo_root, stat_args.view_of(), 15)?
+
+    // Patch
+    let patch_text = ""
+    let truncated = false
+    let total_lines: u64 = 0
+    if detail_in != "summary" && detail_in != "files" {
+        let pargs: Vec<str> = ["show", "--no-ext-diff", "--format=", "--unified=${context_lines}", ref_name.clone()]
+        if paths.len() > 0 {
+            pargs.push("--")
+            for i in 0..paths.len() { pargs.push(paths[i].clone()) }
+        }
+        let pout = run_git_checked(repo_root, pargs.view_of(), 15)?
+        if detail_in == "full" {
+            patch_text = pout.stdout
+            let pb: [u8] = patch_text
+            total_lines = rp_core.count_newlines_simd(pb)
+        } else {
+            let (capped, was_trunc, tot) = cap_patch_lines(pout.stdout, DEFAULT_PATCH_LINE_CAP)
+            patch_text = move capped
+            truncated = was_trunc
+            total_lines = tot
+        }
+    }
+
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "show", true)
+    rp_core.json_push_str_field(mut jb, "repo_root", repo_root, false)
+    rp_core.json_push_str_field(mut jb, "ref", ref_name, false)
+    rp_core.json_push_str_field(mut jb, "hash", hash, false)
+    rp_core.json_push_str_field(mut jb, "short_hash", short_hash, false)
+    rp_core.json_push_str_field(mut jb, "author", author, false)
+    rp_core.json_push_str_field(mut jb, "email", email, false)
+    rp_core.json_push_str_field(mut jb, "date", date, false)
+    rp_core.json_push_str_field(mut jb, "parents", parents_raw, false)
+    rp_core.json_push_str_field(mut jb, "message", message, false)
+    rp_core.json_push_str_field(mut jb, "stat", stat_out.stdout.trim(), false)
+    if detail_in != "summary" && detail_in != "files" {
+        rp_core.json_push_str_field(mut jb, "patch", patch_text, false)
+        rp_core.json_push_bool_field(mut jb, "truncated", truncated, false)
+        rp_core.json_push_u64_field(mut jb, "patch_lines", total_lines, false)
+    }
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// Parse `"start-end"` or `"N"` line range specification for `git blame`.
+pub fn parse_line_range(spec: str) -> (u64, u64) fails { rp_core.RpError } {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        fail rp_core.RpError.invalid_params("empty lines range")
+    }
+    let dash = try {
+        trimmed.find("-")?
+    } catch {
+        NotFound => {
+            let n = try {
+                std.text.parse_u64(trimmed)?
+            } catch {
+                std.Malformed { .. } => fail rp_core.RpError.invalid_params("invalid line number: ${trimmed}")
+                std.Overflow { .. } => fail rp_core.RpError.invalid_params("line number overflow: ${trimmed}")
+            }
+            if n == 0 { fail rp_core.RpError.invalid_params("line numbers are 1-based") }
+            return (n, n)
+        }
+    }
+    let s_part: view str = trimmed[0..dash]
+    let e_part: view str = trimmed[dash + 1..]
+    let start = try {
+        std.text.parse_u64(s_part.trim())?
+    } catch {
+        std.Malformed { .. } => fail rp_core.RpError.invalid_params("invalid start line in '${trimmed}'")
+        std.Overflow { .. } => fail rp_core.RpError.invalid_params("start line overflow in '${trimmed}'")
+    }
+    let end = try {
+        std.text.parse_u64(e_part.trim())?
+    } catch {
+        std.Malformed { .. } => fail rp_core.RpError.invalid_params("invalid end line in '${trimmed}'")
+        std.Overflow { .. } => fail rp_core.RpError.invalid_params("end line overflow in '${trimmed}'")
+    }
+    if start == 0 || end < start {
+        fail rp_core.RpError.invalid_params("invalid line range '${trimmed}': require 1 <= start <= end")
+    }
+    (start, end)
+}
+
+/// Handle `git` MCP tool `op=blame` (`path`, optional `lines: "start-end"`, optional `ref`).
+priv fn handle_git_blame(repo_root: str, args: std.json.Value) -> str needs { std.sys.Process } fails { rp_core.RpError } {
+    let path = match rp_core.arg_opt_str(args, "path") {
+        .Some(p) => p
+        .None => fail rp_core.RpError.invalid_params("blame requires 'path'")
+    }
+    let gargs: Vec<str> = ["blame", "--line-porcelain"]
+    let lines_label = ""
+    if rp_core.arg_opt_str(args, "lines") is .Some(lspec) {
+        let (s, e) = parse_line_range(lspec)?
+        gargs.push("-L")
+        gargs.push("${s},${e}")
+        lines_label = "${s}-${e}"
+    }
+    if rp_core.arg_opt_str(args, "ref") is .Some(r) {
+        gargs.push(r)
+    }
+    gargs.push("--")
+    gargs.push(path.clone())
+
+    let out = run_git_checked(repo_root, gargs.view_of(), 15)?
+    let raw_lines = out.stdout.lines()
+
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "blame", true)
+    rp_core.json_push_str_field(mut jb, "repo_root", repo_root, false)
+    rp_core.json_push_str_field(mut jb, "path", path, false)
+    if !lines_label.is_empty() {
+        rp_core.json_push_str_field(mut jb, "lines", lines_label, false)
+    }
+    rp_core.json_push_key(mut jb, "entries", false)
+    jb.push_byte('[')
+
+    let cur_hash = ""
+    let cur_line: u64 = 0
+    let cur_author = ""
+    let cur_time: i64 = 0
+    let cur_summary = ""
+    let emitted: u64 = 0
+
+    for i in 0..raw_lines.len() {
+        let ln = raw_lines[i]
+        if ln.starts_with("\t") {
+            let text_v: view str = ln[1..]
+            if emitted > 0 { jb.push_byte(',') }
+            jb.push_byte('{')
+            rp_core.json_push_u64_field(mut jb, "line", cur_line, true)
+            rp_core.json_push_str_field(mut jb, "hash", cur_hash, false)
+            let short_h = if cur_hash.len() >= 8 {
+                let sv: view str = cur_hash[0..8]
+                sv.to_owned()
+            } else {
+                cur_hash.clone()
+            }
+            rp_core.json_push_str_field(mut jb, "short_hash", short_h, false)
+            rp_core.json_push_str_field(mut jb, "author", cur_author, false)
+            rp_core.json_push_i64_field(mut jb, "author_time", cur_time, false)
+            rp_core.json_push_str_field(mut jb, "summary", cur_summary, false)
+            rp_core.json_push_str_field(mut jb, "text", text_v.to_owned(), false)
+            jb.push_byte('}')
+            emitted += 1
+            cur_hash = ""
+            cur_author = ""
+            cur_summary = ""
+            cur_time = 0
+        } else if cur_hash.is_empty() {
+            // Header line: `<40-hex-sha> <orig-line> <final-line> [<num-lines>]`
+            let parts = ln.split(" ")
+            if parts.len() >= 3 && parts[0].len() >= 40 {
+                cur_hash = parts[0].clone()
+                cur_line = parse_u64_or(parts[2], 0u64)
+            }
+        } else if ln.starts_with("author ") {
+            let v: view str = ln[7..]
+            cur_author = v.to_owned()
+        } else if ln.starts_with("author-time ") {
+            let v: view str = ln[12..]
+            cur_time = parse_i64_or(v.to_owned(), 0i64)
+        } else if ln.starts_with("summary ") {
+            let v: view str = ln[8..]
+            cur_summary = v.to_owned()
+        }
+    }
+
+    jb.push_byte(']')
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// Top-level handler for the `git` MCP tool (`op=status|diff|log|show|blame`).
+pub fn handle_git_tool(
+    roots: [str],
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let op = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "status")
+    let repo_arg = rp_core.arg_opt_str(args, "repo")
+    let repo_root = resolve_repo_root(roots, repo_arg)?
+
+    if op == "status" {
+        return handle_git_status(repo_root)?
+    }
+    if op == "diff" {
+        return handle_git_diff(repo_root, state_dir, args)?
+    }
+    if op == "log" {
+        return handle_git_log(repo_root, args)?
+    }
+    if op == "show" {
+        return handle_git_show(repo_root, args)?
+    }
+    if op == "blame" {
+        return handle_git_blame(repo_root, args)?
+    }
+    fail rp_core.RpError.invalid_params("unknown git op '${op}'; expected status|diff|log|show|blame")
+}

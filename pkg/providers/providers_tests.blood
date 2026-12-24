@@ -1,0 +1,1313 @@
+namespace rp_providers
+
+// ---------------------------------------------------------------------------
+// 1. Model Selection ID parsing/formatting & Role resolution
+// ---------------------------------------------------------------------------
+
+test "parse_model_selection_id splits on first colon and rejects invalid forms" {
+    let s1 = parse_model_selection_id("codexExec:gpt-5.3-codex")?
+    assert s1.agent == "codexExec"
+    assert s1.model == "gpt-5.3-codex"
+    assert format_model_selection_id(s1)? == "codexExec:gpt-5.3-codex"
+
+    // Splits on FIRST colon only (preserves colons inside model tags like Ollama/OpenRouter).
+    let s2 = parse_model_selection_id("ollama:qwen2.5-coder:32b")?
+    assert s2.agent == "ollama"
+    assert s2.model == "qwen2.5-coder:32b"
+    assert format_model_selection_id(s2)? == "ollama:qwen2.5-coder:32b"
+
+    // Rejects legacy `agent-selection:` prefix (case-insensitive).
+    let r_legacy = try parse_model_selection_id("agent-selection:claudeCode:claude-sonnet-4-6")
+    assert r_legacy.is_err()
+    let r_legacy_uc = try parse_model_selection_id("Agent-Selection:codexExec:gpt-5.3-codex")
+    assert r_legacy_uc.is_err()
+
+    // Rejects empty agent, empty model, missing colon, empty string.
+    assert (try parse_model_selection_id(":gpt-5")).is_err()
+    assert (try parse_model_selection_id("codexExec:")).is_err()
+    assert (try parse_model_selection_id("no-colon-here")).is_err()
+    assert (try parse_model_selection_id("   ")).is_err()
+
+    // Rejects formatting invalid IDs.
+    assert (try format_model_selection_id(ModelSelectionId { agent: "", model: "m" })).is_err()
+    assert (try format_model_selection_id(ModelSelectionId { agent: "agent-selection", model: "m" })).is_err()
+    assert (try format_model_selection_id(ModelSelectionId { agent: "a:b", model: "m" })).is_err()
+}
+
+test "resolve_role_or_model resolves canonical roles, overrides, compound IDs, and provider/model" {
+    let doc = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+
+    let explore = resolve_role_or_model("explore", doc)?
+    assert explore.agent == "claudeCode"
+    assert explore.model == "claude-haiku-4-5"
+
+    let engineer = resolve_role_or_model("engineer", doc)?
+    assert engineer.agent == "codexExec"
+    assert engineer.model == "gpt-5.3-codex"
+
+    let pair = resolve_role_or_model("pair", doc)?
+    assert pair.agent == "claudeCode"
+    assert pair.model == "claude-sonnet-4-6"
+
+    let design = resolve_role_or_model("design", doc)?
+    assert design.agent == "claudeCode"
+    assert design.model == "claude-opus-4-6"
+
+    // Settings override for planning_model redirects `design` role.
+    let _ = doc.set_value("models.planning_model", std.json.Value.Str { value: "codexExec:gpt-5.3-codex" })?
+    let design_ov = resolve_role_or_model("design", doc)?
+    assert design_ov.agent == "codexExec"
+    assert design_ov.model == "gpt-5.3-codex"
+
+    // Direct compound ID & provider/model shorthand.
+    let direct = resolve_role_or_model("claudeCodeGLM:glm-4.7", doc)?
+    assert direct.agent == "claudeCodeGLM"
+    assert direct.model == "glm-4.7"
+
+    let slash = resolve_role_or_model("openai/gpt-5.2", doc)?
+    assert slash.agent == "openai"
+    assert slash.model == "gpt-5.2"
+
+    assert (try resolve_role_or_model("agent-selection:foo:bar", doc)).is_err()
+    assert (try resolve_role_or_model("unknown-role", doc)).is_err()
+}
+
+test "canonical agent kinds and HTTP providers counts and membership" {
+    assert agent_kind_count() == 10
+    assert http_provider_count() == 12
+    assert is_canonical_agent_kind("claudeCode")
+    assert is_canonical_agent_kind("codexExec")
+    assert is_canonical_agent_kind("openCode")
+    assert is_canonical_agent_kind("cursor")
+    assert is_canonical_agent_kind("grokBuild")
+    assert is_canonical_agent_kind("antigravity")
+    assert is_canonical_agent_kind("devin")
+    assert is_canonical_agent_kind("claudeCodeGLM")
+    assert is_canonical_agent_kind("kimiCode")
+    assert is_canonical_agent_kind("customClaudeCompatible")
+    assert !is_canonical_agent_kind("openai")
+
+    assert is_canonical_http_provider("openai")
+    assert is_canonical_http_provider("openai-responses")
+    assert is_canonical_http_provider("anthropic")
+    assert is_canonical_http_provider("gemini")
+    assert is_canonical_http_provider("openrouter")
+    assert is_canonical_http_provider("deepseek")
+    assert is_canonical_http_provider("grok")
+    assert is_canonical_http_provider("xai")
+    assert is_canonical_http_provider("groq")
+    assert is_canonical_http_provider("fireworks")
+    assert is_canonical_http_provider("zai")
+    assert is_canonical_http_provider("ollama")
+    assert is_canonical_http_provider("azure")
+    assert is_canonical_http_provider("custom")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Portable Credentials & Discovery (MemFs + Env.Test + Process.Test)
+// ---------------------------------------------------------------------------
+
+test "credentials: env precedence over XDG credentials.json and atomic save roundtrip" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", "/state/rp")
+        assert credentials_file_path() == "/state/rp/credentials.json"
+
+        // Empty initially.
+        assert resolve_api_key("openai").is_none()
+        assert resolve_api_key("grok").is_none()
+
+        // Store keys in XDG credentials.json via set_stored_api_key.
+        set_stored_api_key("openai", .Some("sk-file-openai"))?
+        set_stored_api_key("anthropic", .Some("sk-ant-file"))?
+        set_stored_api_key("grok", .Some("xai-file-key"))?
+
+        assert resolve_api_key("openai") == .Some("sk-file-openai")
+        assert resolve_api_key("anthropic") == .Some("sk-ant-file")
+        assert resolve_api_key("grok") == .Some("xai-file-key")
+        assert resolve_api_key("xai") == .Some("xai-file-key")
+
+        // Environment variable overrides stored credential.
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-env-override")
+        assert resolve_api_key("openai") == .Some("sk-env-override")
+
+        // XAI_API_KEY fallback for grok when GROK_API_KEY is unset.
+        std.sys.Env.Test.set("XAI_API_KEY", "xai-env-fallback")
+        assert resolve_api_key("grok") == .Some("xai-env-fallback")
+        std.sys.Env.Test.set("GROK_API_KEY", "grok-env-primary")
+        assert resolve_api_key("grok") == .Some("grok-env-primary")
+
+        // Delete stored key.
+        std.sys.Env.Test.unset("OPENAI_API_KEY")
+        set_stored_api_key("openai", .None)?
+        assert resolve_api_key("openai").is_none()
+    }
+}
+
+test "detect_cli_binary respects env override and PATH in MemFs" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/custom/bin")?
+        std.sys.Fs.make_dir_all("/usr/local/bin")?
+        std.sys.Fs.write("/custom/bin/codex-custom", std.bytes.of_str("#!/bin/sh\n"))?
+        std.sys.Fs.write("/usr/local/bin/claude", std.bytes.of_str("#!/bin/sh\n"))?
+        std.sys.Env.Test.set("PATH", "/usr/local/bin")
+        std.sys.Env.Test.set("REPOPROMPT_CODEX_COMMAND", "/custom/bin/codex-custom")
+
+        let codex_bin = detect_cli_binary("codex", "REPOPROMPT_CODEX_COMMAND")
+        assert codex_bin == .Some("/custom/bin/codex-custom")
+
+        let claude_bin = detect_cli_binary("claude", "REPOPROMPT_CLAUDE_COMMAND")
+        assert claude_bin == .Some("/usr/local/bin/claude")
+
+        assert detect_cli_binary("nonexistent-cli-tool", "").is_none()
+    }
+}
+
+test "discover_available_models, list_agents_json, and list_oracle_models_json" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", "/state/rp")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-test-openai")
+        std.sys.Env.Test.set("PATH", "/opt/bin")
+        std.sys.Fs.make_dir_all("/opt/bin")?
+        std.sys.Fs.write("/opt/bin/codex", std.bytes.of_str("#!/bin/sh\n"))?
+
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let models = discover_available_models(settings)
+        assert models.len() > 20
+
+        let found_codex_avail = false
+        let found_openai_avail = false
+        let found_anthropic_unavail = false
+        for i in 0..models.len() {
+            if models[i].id == "codexExec:gpt-5.3-codex" && models[i].available {
+                found_codex_avail = true
+            }
+            if models[i].id == "openai/gpt-5.2" && models[i].available {
+                found_openai_avail = true
+            }
+            if models[i].id == "anthropic/claude-opus-4-6" && !models[i].available {
+                found_anthropic_unavail = true
+            }
+        }
+        assert found_codex_avail
+        assert found_openai_avail
+        assert found_anthropic_unavail
+
+        // list_agents_json roles_only=true omits `agents` array.
+        let roles_json = list_agents_json(true, settings)
+        let roles_val = std.json.Value.parse(roles_json)?
+        assert roles_val.get_view("ok").is_some()
+        assert roles_val.get_view("roles").is_some()
+        assert roles_val.get_view("agents").is_none()
+
+        // list_agents_json roles_only=false includes all 10 agents.
+        let full_json = list_agents_json(false, settings)
+        let full_val = std.json.Value.parse(full_json)?
+        if full_val.get_view("agents") is .Some(agents_arr) {
+            assert agents_arr.len() == 10
+        } else {
+            assert false
+        }
+
+        // list_oracle_models_json reports total + available_count > 0.
+        let oracle_json = list_oracle_models_json(settings)
+        let oracle_val = std.json.Value.parse(oracle_json)?
+        if oracle_val.get_view("available_count") is .Some(ac) {
+            assert (rp_core.json_value_as_u64(ac.clone()) ?? 0) >= 7
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. OpenAI Chat, OpenAI Responses, & Anthropic JSON Encoding / Decoding
+// ---------------------------------------------------------------------------
+
+test "OpenAI Responses API auto-selection and JSON encode/decode" {
+    assert should_use_openai_responses_api("openai", "gpt-5.2")
+    assert should_use_openai_responses_api("openai", "gpt-6-preview")
+    assert should_use_openai_responses_api("openai", "gpt-5.3-codex")
+    assert should_use_openai_responses_api("openai", "o3")
+    assert should_use_openai_responses_api("openai", "o4-mini")
+    assert should_use_openai_responses_api("openai-responses", "gpt-4.1")
+    assert !should_use_openai_responses_api("openai", "gpt-4.1")
+    assert !should_use_openai_responses_api("openrouter", "gpt-5.2")
+
+    let req = CompletionRequest {
+        provider: "openai",
+        model: "gpt-5.2",
+        system_prompt: "Be concise.",
+        messages: [ChatMessage { role: "user", content: "Hello" }],
+        temperature: .None,
+        max_tokens: .Some(1024),
+        reasoning_effort: "high",
+        base_url_override: "",
+        api_key_override: "",
+        timeout_ms: 30_000,
+    }
+    let encoded = encode_openai_responses_request(req)
+    let val = std.json.Value.parse(encoded)?
+    assert val.get("model")?.as_str() == .Some("gpt-5.2")
+    assert val.get("instructions")?.as_str() == .Some("Be concise.")
+    assert val.get("max_output_tokens")?.as_u64() == .Some(1024)
+    assert val.get("reasoning")?.get("effort")?.as_str() == .Some("high")
+    assert val.get("input")?.len() == 1
+
+    let raw_resp = """
+    {
+      "id": "resp_123",
+      "model": "gpt-5.2",
+      "status": "completed",
+      "output": [
+        {
+          "type": "reasoning",
+          "summary": [{"type": "summary_text", "text": "Evaluated options."}]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [{"type": "output_text", "text": "Hi there!"}]
+        }
+      ],
+      "usage": {"input_tokens": 42, "output_tokens": 17}
+    }
+    """
+    let parsed = parse_openai_responses_response(raw_resp, "openai", "gpt-5.2")?
+    assert parsed.text == "Hi there!"
+    assert parsed.reasoning_summary == "Evaluated options."
+    assert parsed.input_tokens == 42
+    assert parsed.output_tokens == 17
+    assert parsed.finish_reason == "completed"
+    assert parsed.provider == "openai"
+}
+
+test "OpenAI Chat Completions JSON encode/decode" {
+    let req = CompletionRequest {
+        provider: "deepseek",
+        model: "deepseek-reasoner",
+        system_prompt: "System rule.",
+        messages: [
+            ChatMessage { role: "user", content: "2+2?" },
+        ],
+        temperature: .Some(0.25),
+        max_tokens: .Some(512),
+        reasoning_effort: "medium",
+        base_url_override: "",
+        api_key_override: "",
+        timeout_ms: 30_000,
+    }
+    let encoded = encode_openai_chat_request(req)
+    let val = std.json.Value.parse(encoded)?
+    assert val.get("model")?.as_str() == .Some("deepseek-reasoner")
+    assert val.get("messages")?.len() == 2
+    assert val.get("max_tokens")?.as_u64() == .Some(512)
+    assert val.get("reasoning_effort")?.as_str() == .Some("medium")
+
+    let raw_resp = """
+    {
+      "id": "chatcmpl-1",
+      "model": "deepseek-reasoner",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "4",
+            "reasoning_content": "Basic arithmetic."
+          },
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {"prompt_tokens": 12, "completion_tokens": 5}
+    }
+    """
+    let parsed = parse_openai_chat_response(raw_resp, "deepseek", "deepseek-reasoner")?
+    assert parsed.text == "4"
+    assert parsed.reasoning_summary == "Basic arithmetic."
+    assert parsed.input_tokens == 12
+    assert parsed.output_tokens == 5
+    assert parsed.finish_reason == "stop"
+    assert parsed.provider == "deepseek"
+}
+
+test "Anthropic Messages API encode/decode with -thinking suffix and top-level system" {
+    let (m, on, budget) = parse_anthropic_thinking("claude-sonnet-4-6-thinking", "high")
+    assert m == "claude-sonnet-4-6"
+    assert on
+    assert budget == 16_384
+
+    let req = CompletionRequest {
+        provider: "anthropic",
+        model: "claude-sonnet-4-6-thinking",
+        system_prompt: "You are helpful.",
+        messages: [
+            ChatMessage { role: "user", content: "Explain Blood effects." },
+        ],
+        temperature: .Some(0.7),
+        max_tokens: .Some(2048),
+        reasoning_effort: "low",
+        base_url_override: "",
+        api_key_override: "",
+        timeout_ms: 30_000,
+    }
+    let encoded = encode_anthropic_messages_request(req)
+    let val = std.json.Value.parse(encoded)?
+    assert val.get("model")?.as_str() == .Some("claude-sonnet-4-6")
+    assert val.get("system")?.as_str() == .Some("You are helpful.")
+    assert val.get("thinking")?.get("type")?.as_str() == .Some("enabled")
+    assert val.get("thinking")?.get("budget_tokens")?.as_u64() == .Some(4_096)
+    // When thinking is enabled, max_tokens is bumped above budget_tokens and temperature omitted.
+    assert (val.get("max_tokens")?.as_u64() ?? 0) > 4_096
+    assert val.get_view("temperature").is_none()
+
+    let raw_resp = """
+    {
+      "id": "msg_1",
+      "type": "message",
+      "role": "assistant",
+      "model": "claude-sonnet-4-6",
+      "content": [
+        {"type": "thinking", "thinking": "Considering service layers."},
+        {"type": "text", "text": "Blood models effects via services and layers."}
+      ],
+      "stop_reason": "end_turn",
+      "usage": {"input_tokens": 25, "output_tokens": 30}
+    }
+    """
+    let parsed = parse_anthropic_messages_response(raw_resp, "claude-sonnet-4-6")?
+    assert parsed.text == "Blood models effects via services and layers."
+    assert parsed.reasoning_summary == "Considering service layers."
+    assert parsed.input_tokens == 25
+    assert parsed.output_tokens == 30
+    assert parsed.finish_reason == "end_turn"
+    assert parsed.provider == "anthropic"
+}
+
+// ---------------------------------------------------------------------------
+// 4. Offline Live-Path Roundtrips via http.Client.Stub
+// ---------------------------------------------------------------------------
+
+test "call_http_provider roundtrips OpenAI Responses, Anthropic, and OpenRouter via http.Client.Stub" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", "/state/rp")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-stub")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-stub")
+        std.sys.Env.Test.set("OPENROUTER_API_KEY", "sk-or-stub")
+
+        http.ClientStubCtrl.on_post(
+            "/v1/responses",
+            200u16,
+            "{\"model\":\"gpt-5.2\",\"status\":\"completed\",\"output_text\":\"responses-ok\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}",
+        )
+        http.ClientStubCtrl.on_post(
+            "/v1/messages",
+            200u16,
+            "{\"model\":\"claude-opus-4-6\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"anthropic-ok\"}],\"usage\":{\"input_tokens\":8,\"output_tokens\":3}}",
+        )
+        http.ClientStubCtrl.on_post(
+            "/api/v1/chat/completions",
+            200u16,
+            "{\"model\":\"openai/gpt-5.2\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"openrouter-ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":2}}",
+        )
+
+        // 1. OpenAI Responses API auto-routed for gpt-5.2.
+        let r1 = call_http_provider(simple_completion_request("openai", "gpt-5.2", "ping"))?
+        assert r1.text == "responses-ok"
+        assert r1.input_tokens == 10
+        assert r1.output_tokens == 4
+
+        // 2. Anthropic Messages API with x-api-key + anthropic-version headers.
+        let r2 = call_http_provider(simple_completion_request("anthropic", "claude-opus-4-6", "ping"))?
+        assert r2.text == "anthropic-ok"
+        assert r2.finish_reason == "end_turn"
+
+        // 3. OpenRouter via dispatch_completion with packed `provider/model` in `model`.
+        let or_req = simple_completion_request("", "openrouter/openai/gpt-5.2", "ping")
+        let r3 = dispatch_completion(or_req, ".", "read-only")?
+        assert r3.text == "openrouter-ok"
+        assert r3.provider == "openrouter"
+
+        // Verify recorded HTTP requests and headers.
+        let recorded = http.ClientStubCtrl.requests()
+        assert recorded.len() == 3
+        assert recorded[0].url == "https://api.openai.com/v1/responses"
+        assert recorded[0].headers.get("Authorization") == .Some("Bearer sk-openai-stub")
+
+        assert recorded[1].url == "https://api.anthropic.com/v1/messages"
+        assert recorded[1].headers.get("x-api-key") == .Some("sk-ant-stub")
+        assert recorded[1].headers.get("anthropic-version") == .Some("2023-06-01")
+
+        assert recorded[2].url == "https://openrouter.ai/api/v1/chat/completions"
+        assert recorded[2].headers.get("HTTP-Referer") == .Some("https://repoprompt.com/")
+        assert recorded[2].headers.get("X-Title") == .Some("Repo Prompt")
+    }
+}
+
+test "call_http_provider surfaces HTTP 401/429 errors cleanly" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-bad")
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            401u16,
+            "{\"error\":{\"message\":\"invalid api key\"}}",
+        )
+        let res = try call_http_provider(simple_completion_request("openai", "gpt-4.1", "hi"))
+        match res {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.code == "denied"
+                assert error.message.contains("invalid api key")
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. CLI Runners: Codex JSONL, Claude stream-json, ACP JSON-RPC, argv/env builders
+// ---------------------------------------------------------------------------
+
+test "parse_codex_jsonl extracts thread_id and agent_message text" {
+    let sample = """
+    {"type":"thread.started","thread_id":"thr_abc123"}
+    {"type":"turn.started"}
+    {"type":"item.completed","item":{"id":"item_1","type":"reasoning","text":"Thinking..."}}
+    {"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Implemented the fix."}}
+    {"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}
+    """
+    let (text, sid) = parse_codex_jsonl(sample)
+    assert sid == "thr_abc123"
+    assert text == "Implemented the fix."
+}
+
+test "parse_claude_stream_json extracts session_id and assistant/result text" {
+    let sample = """
+    {"type":"system","subtype":"init","session_id":"sess_xyz789"}
+    {"type":"assistant","session_id":"sess_xyz789","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Draft answer."}]}}
+    {"type":"result","subtype":"success","session_id":"sess_xyz789","result":"Final verified answer."}
+    """
+    let (text, sid) = parse_claude_stream_json(sample)
+    assert sid == "sess_xyz789"
+    assert text == "Final verified answer."
+
+    // Without a trailing `result` event, falls back to assistant content blocks (excluding thinking).
+    let no_result = """
+    {"type":"system","subtype":"init","session_id":"sess_only_asst"}
+    {"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"secret"},{"type":"text","text":"Hello from assistant"}]}}
+    """
+    let (text2, sid2) = parse_claude_stream_json(no_result)
+    assert sid2 == "sess_only_asst"
+    assert text2 == "Hello from assistant"
+}
+
+test "ACP JSON-RPC request encoders and NDJSON response parser" {
+    let init = encode_acp_initialize_request(1)
+    let v1 = std.json.Value.parse(init.trim())?
+    assert v1.get("method")?.as_str() == .Some("initialize")
+    assert v1.get("id")?.as_u64() == .Some(1)
+
+    let snew = encode_acp_session_new_request(2, "/repo", "grok-code-fast-1")
+    let v2 = std.json.Value.parse(snew.trim())?
+    assert v2.get("method")?.as_str() == .Some("session/new")
+    assert v2.get("params")?.get("cwd")?.as_str() == .Some("/repo")
+
+    let sprompt = encode_acp_session_prompt_request(3, "acp-sess-1", "Review diff")
+    let v3 = std.json.Value.parse(sprompt.trim())?
+    assert v3.get("method")?.as_str() == .Some("session/prompt")
+    assert v3.get("params")?.get("sessionId")?.as_str() == .Some("acp-sess-1")
+
+    let acp_stream = """
+    {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+    {"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-sess-42"}}
+    {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-sess-42","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello "}}}}
+    {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-sess-42","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP!"}}}}
+    {"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+    """
+    let (acp_text, acp_sid, acp_events) = parse_acp_ndjson(acp_stream)
+    assert acp_sid == "acp-sess-42"
+    assert acp_text == "Hello ACP!"
+    assert acp_events == 5
+}
+
+test "build_codex_args, build_claude_args, and claude_env_overrides for GLM/Kimi/effort" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("ZAI_API_KEY", "zai-secret")
+        std.sys.Env.Test.set("KIMI_API_KEY", "kimi-secret")
+
+        let codex_req = CliRunRequest {
+            agent: "codexExec",
+            model: "gpt-5.3-codex",
+            prompt: "hi",
+            system_prompt: "",
+            cwd: "/work",
+            sandbox: "workspace-write",
+            reasoning_effort: "high",
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: 60,
+        }
+        let cargs = build_codex_args(codex_req)
+        assert cargs[0] == "--model"
+        assert cargs[1] == "gpt-5.3-codex"
+        assert cargs[2] == "exec"
+        assert cargs[3] == "--skip-git-repo-check"
+        assert cargs[4] == "--sandbox"
+        assert cargs[5] == "workspace-write"
+        assert cargs[6] == "--json"
+        assert cargs[cargs.len() - 1] == "-"
+
+        let glm_req = CliRunRequest {
+            agent: "claudeCodeGLM",
+            model: "glm-4.7",
+            prompt: "hi",
+            system_prompt: "sys",
+            cwd: "/work",
+            sandbox: "read-only",
+            reasoning_effort: "high",
+            mcp_config_path: "/tmp/mcp.json",
+            resume_session_id: "sess-1",
+            timeout_sec: 60,
+        }
+        let cl_args = build_claude_args(glm_req)
+        assert cl_args.contains("-p")
+        assert cl_args.contains("--output-format")
+        assert cl_args.contains("stream-json")
+        assert cl_args.contains("--system-prompt")
+        assert cl_args.contains("--resume")
+        assert cl_args.contains("--mcp-config")
+        assert cl_args.contains("--strict-mcp-config")
+
+        let glm_env = claude_env_overrides(glm_req)
+        let has_effort = false
+        let has_base = false
+        let has_key = false
+        for i in 0..glm_env.len() {
+            if glm_env[i].0 == "CLAUDE_CODE_EFFORT_LEVEL" && glm_env[i].1 == "high" { has_effort = true }
+            if glm_env[i].0 == "ANTHROPIC_BASE_URL" && glm_env[i].1 == "https://api.z.ai/api/anthropic" { has_base = true }
+            if glm_env[i].0 == "ANTHROPIC_AUTH_TOKEN" && glm_env[i].1 == "zai-secret" { has_key = true }
+        }
+        assert has_effort
+        assert has_base
+        assert has_key
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Regression Tests: Security, Parsing, CLI/ACP Protocol, and Routing
+// ---------------------------------------------------------------------------
+
+test "claude_env_overrides blanks inherited keys when zai/kimi missing and skips keys without custom base URL" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", "/state/rp")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-parent-secret")
+        std.sys.Env.Test.set("ANTHROPIC_AUTH_TOKEN", "tok-parent-secret")
+
+        // GLM without ZAI_API_KEY must explicitly blank both ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN.
+        let glm_req = CliRunRequest {
+            agent: "claudeCodeGLM",
+            model: "glm-4.7",
+            prompt: "hi",
+            system_prompt: "",
+            cwd: "/work",
+            sandbox: "read-only",
+            reasoning_effort: "",
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: 30,
+        }
+        let glm_ov = claude_env_overrides(glm_req)
+        let glm_blank_api = false
+        let glm_blank_tok = false
+        for i in 0..glm_ov.len() {
+            if glm_ov[i].0 == "ANTHROPIC_API_KEY" && glm_ov[i].1 == "" { glm_blank_api = true }
+            if glm_ov[i].0 == "ANTHROPIC_AUTH_TOKEN" && glm_ov[i].1 == "" { glm_blank_tok = true }
+        }
+        assert glm_blank_api
+        assert glm_blank_tok
+
+        // run_claude_cli must fail BEFORE spawning when ZAI_API_KEY is missing.
+        let glm_res = try run_claude_cli(glm_req)
+        match glm_res {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.code == "denied",
+        }
+
+        // Kimi without KIMI_API_KEY must also blank both keys and fail before spawning.
+        let kimi_req = CliRunRequest {
+            agent: "kimiCode",
+            model: "kimi-k2-thinking",
+            prompt: "hi",
+            system_prompt: "",
+            cwd: "/work",
+            sandbox: "read-only",
+            reasoning_effort: "",
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: 30,
+        }
+        let kimi_ov = claude_env_overrides(kimi_req)
+        let kimi_blank_api = false
+        let kimi_blank_tok = false
+        for i in 0..kimi_ov.len() {
+            if kimi_ov[i].0 == "ANTHROPIC_API_KEY" && kimi_ov[i].1 == "" { kimi_blank_api = true }
+            if kimi_ov[i].0 == "ANTHROPIC_AUTH_TOKEN" && kimi_ov[i].1 == "" { kimi_blank_tok = true }
+        }
+        assert kimi_blank_api
+        assert kimi_blank_tok
+
+        let kimi_res = try run_claude_cli(kimi_req)
+        match kimi_res {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.code == "denied",
+        }
+
+        // customClaudeCompatible with REPOPROMPT_CUSTOM_API_KEY but NO REPOPROMPT_CUSTOM_BASE_URL
+        // must NOT override ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN.
+        std.sys.Env.Test.set("REPOPROMPT_CUSTOM_API_KEY", "custom-key-only")
+        let custom_req = CliRunRequest {
+            agent: "customClaudeCompatible",
+            model: "default",
+            prompt: "hi",
+            system_prompt: "",
+            cwd: "/work",
+            sandbox: "read-only",
+            reasoning_effort: "",
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: 30,
+        }
+        let custom_ov = claude_env_overrides(custom_req)
+        for i in 0..custom_ov.len() {
+            assert custom_ov[i].0 != "ANTHROPIC_API_KEY"
+            assert custom_ov[i].0 != "ANTHROPIC_AUTH_TOKEN"
+            assert custom_ov[i].0 != "ANTHROPIC_BASE_URL"
+        }
+
+        // Once REPOPROMPT_CUSTOM_BASE_URL is set, both base URL and custom key are applied.
+        std.sys.Env.Test.set("REPOPROMPT_CUSTOM_BASE_URL", "https://custom.example/anthropic")
+        let custom_ov2 = claude_env_overrides(custom_req)
+        let has_cbase = false
+        let has_ckey = false
+        for i in 0..custom_ov2.len() {
+            if custom_ov2[i].0 == "ANTHROPIC_BASE_URL" && custom_ov2[i].1 == "https://custom.example/anthropic" { has_cbase = true }
+            if custom_ov2[i].0 == "ANTHROPIC_API_KEY" && custom_ov2[i].1 == "custom-key-only" { has_ckey = true }
+        }
+        assert has_cbase
+        assert has_ckey
+    }
+}
+
+test "parse_codex_jsonl_detailed does not duplicate text when delta and done both appear" {
+    let stream_both = """
+    {"type":"thread.started","thread_id":"thr_dup"}
+    {"type":"response.output_text.delta","delta":"Hello "}
+    {"type":"response.output_text.delta","delta":"world!"}
+    {"type":"response.output_text.done","text":"Hello world!"}
+    """
+    let (text, sid, evs) = parse_codex_jsonl_detailed(stream_both)
+    assert sid == "thr_dup"
+    assert text == "Hello world!"
+    assert evs == 4
+
+    // When no deltas were emitted, `response.output_text.done` is still captured.
+    let done_only = """
+    {"type":"response.output_text.done","text":"Only done"}
+    """
+    let (text2, _, _) = parse_codex_jsonl_detailed(done_only)
+    assert text2 == "Only done"
+}
+
+test "build_codex_args validates reasoning_effort allowlist and build_claude_args enforces read-only plan mode" {
+    let injected_req = CliRunRequest {
+        agent: "codexExec",
+        model: "gpt-5.3-codex",
+        prompt: "hi",
+        system_prompt: "",
+        cwd: "/work",
+        sandbox: "read-only",
+        reasoning_effort: "high\"; evil_key=\"1",
+        mcp_config_path: "",
+        resume_session_id: "",
+        timeout_sec: 60,
+    }
+    let bad_args = build_codex_args(injected_req)
+    assert !bad_args.contains("-c")
+
+    let valid_efforts: Vec<str> = ["minimal", "low", "medium", "high", "xhigh", "max"]
+    for i in 0..valid_efforts.len() {
+        let req = CliRunRequest {
+            agent: "codexExec",
+            model: "gpt-5.3-codex",
+            prompt: "hi",
+            system_prompt: "",
+            cwd: "/work",
+            sandbox: "read-only",
+            reasoning_effort: valid_efforts[i].clone(),
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: 60,
+        }
+        let args = build_codex_args(req)
+        assert args.contains("-c")
+        assert args.contains("model_reasoning_effort=\"${valid_efforts[i]}\"")
+    }
+
+    let ro_claude = CliRunRequest {
+        agent: "claudeCode",
+        model: "claude-sonnet-4-6",
+        prompt: "hi",
+        system_prompt: "",
+        cwd: "/work",
+        sandbox: "read-only",
+        reasoning_effort: "",
+        mcp_config_path: "",
+        resume_session_id: "",
+        timeout_sec: 60,
+    }
+    let ro_args = build_claude_args(ro_claude)
+    assert ro_args.contains("--permission-mode")
+    assert ro_args.contains("plan")
+
+    let rw_claude = CliRunRequest {
+        agent: "claudeCode",
+        model: "claude-sonnet-4-6",
+        prompt: "hi",
+        system_prompt: "",
+        cwd: "/work",
+        sandbox: "workspace-write",
+        reasoning_effort: "",
+        mcp_config_path: "",
+        resume_session_id: "",
+        timeout_sec: 60,
+    }
+    let rw_args = build_claude_args(rw_claude)
+    assert !rw_args.contains("--permission-mode")
+}
+
+test "drain_acp_pending preserves split multibyte UTF-8, replies to agent requests, and ignores method collisions" {
+    // 1. Split a 4-byte UTF-8 emoji (🚀 = F0 9F 9A 80) across two chunks without corrupting to U+FFFD.
+    let pending = std.bytes.Bytes.new()
+    let transcript = std.bytes.Bytes.new()
+    let replies: Vec<str> = []
+
+    let line1 = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hi \"}}}}\n"
+    let line2_prefix = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\""
+    let line2_suffix = "\"}}}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+    let rocket = std.bytes.of_str("🚀")
+    assert rocket.len() == 4
+
+    pending.push_str(line1)
+    pending.push_str(line2_prefix)
+    pending.push_byte(rocket[0])
+    pending.push_byte(rocket[1])
+
+    // First drain processes line1 and keeps the incomplete raw UTF-8 bytes of line2 intact.
+    let found1 = drain_acp_pending(mut pending, mut transcript, 3, mut replies)
+    assert found1.is_none()
+    assert replies.is_empty()
+
+    // Feed remaining 2 bytes of rocket + newline.
+    pending.push_byte(rocket[2])
+    pending.push_byte(rocket[3])
+    pending.push_str(line2_suffix)
+
+    let found2 = drain_acp_pending(mut pending, mut transcript, 3, mut replies)
+    assert found2.is_some()
+    let (parsed_text, _, _) = parse_acp_ndjson(transcript.into_str_lossy())
+    assert parsed_text == "hi 🚀"
+    assert !parsed_text.contains("\u{FFFD}")
+
+    // 2. Agent-to-client request with same `id` as `target_id` must NOT match as response,
+    //    and MUST queue an immediate JSON-RPC reply so the agent cannot deadlock.
+    let pending2 = std.bytes.Bytes.new()
+    let transcript2 = std.bytes.Bytes.new()
+    let replies2: Vec<str> = []
+    pending2.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/request_permission\",\"params\":{\"tool\":\"bash\"}}\n")
+    let found_req = drain_acp_pending(mut pending2, mut transcript2, 3, mut replies2)
+    assert found_req.is_none()
+    assert replies2.len() == 1
+    let rval = std.json.Value.parse(replies2[0].trim())?
+    assert rval.get("id")?.as_u64() == .Some(3)
+    assert rval.get("result")?.get("outcome")?.get("outcome")?.as_str() == .Some("cancelled")
+
+    // 3. Subsequent actual response with id=3 and `result` matches.
+    pending2.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\n")
+    let found_resp = drain_acp_pending(mut pending2, mut transcript2, 3, mut replies2)
+    assert found_resp.is_some()
+}
+
+test "run_codex_cli, run_claude_cli, and run_acp_cli fail cleanly on non-zero exit, is_error, and ACP errors" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("rp-prov-cli-")?
+        let dir = td.path()
+        let run_err: Option<str> = try {
+            // 1. Fake codex that prints NDJSON and exits non-zero -> must fail RpError, never return NDJSON as text.
+            let bad_codex = std.path.join(dir, "bad-codex.sh")
+            std.sys.write_text(bad_codex, "#!/bin/sh\necho '{\"type\":\"turn.started\"}'\necho 'auth expired' >&2\nexit 1\n")?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", bad_codex.clone()],
+                cwd: dir.clone(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
+
+            // 2. Fake claude that exits 0 with `"is_error": true` -> must fail RpError.
+            let err_claude = std.path.join(dir, "err-claude.sh")
+            std.sys.write_text(err_claude, "#!/bin/sh\necho '{\"type\":\"result\",\"is_error\":true,\"result\":\"credit balance too low\"}'\nexit 0\n")?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", err_claude.clone()],
+                cwd: dir.clone(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
+
+            // 3. Fake ACP agent that returns a JSON-RPC error on session/new -> must fail RpError.
+            let err_acp = std.path.join(dir, "err-acp.sh")
+            std.sys.write_text(err_acp, "#!/bin/sh\nread l1\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\nread l2\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"no workspace\"}}'\n")?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", err_acp.clone()],
+                cwd: dir.clone(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
+
+            // 4. Fake ACP agent that requests permission mid-prompt and waits for our reply before responding.
+            let perm_acp = std.path.join(dir, "perm-acp.sh")
+            std.sys.write_text(perm_acp, "#!/bin/sh\nread l1\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\nread l2\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-perm\"}}'\nread l3\necho '{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/request_permission\",\"params\":{}}'\nread perm_reply\necho '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"done-after-perm\"}}}}'\necho '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}'\n")?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", perm_acp.clone()],
+                cwd: dir.clone(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
+
+            // 5. Fake ACP agent that returns session/new without sessionId -> must fail RpError (never invent "default").
+            let nosid_acp = std.path.join(dir, "nosid-acp.sh")
+            std.sys.write_text(nosid_acp, "#!/bin/sh\nread l1\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\nread l2\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}'\n")?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", nosid_acp.clone()],
+                cwd: dir.clone(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
+
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("REPOPROMPT_CODEX_COMMAND", bad_codex)
+                std.sys.Env.Test.set("REPOPROMPT_CLAUDE_COMMAND", err_claude)
+                std.sys.Env.Test.set("REPOPROMPT_OPENCODE_COMMAND", err_acp)
+
+                let r_codex = try run_codex_cli(CliRunRequest {
+                    agent: "codexExec",
+                    model: "gpt-5.3-codex",
+                    prompt: "hi",
+                    system_prompt: "",
+                    cwd: dir.clone(),
+                    sandbox: "read-only",
+                    reasoning_effort: "",
+                    mcp_config_path: "",
+                    resume_session_id: "",
+                    timeout_sec: 10,
+                })
+                match r_codex {
+                    .Ok { .. } => assert false,
+                    .Err { error } => assert error.message.contains("auth expired"),
+                }
+
+                let r_claude = try run_claude_cli(CliRunRequest {
+                    agent: "claudeCode",
+                    model: "claude-sonnet-4-6",
+                    prompt: "hi",
+                    system_prompt: "",
+                    cwd: dir.clone(),
+                    sandbox: "read-only",
+                    reasoning_effort: "",
+                    mcp_config_path: "",
+                    resume_session_id: "",
+                    timeout_sec: 10,
+                })
+                match r_claude {
+                    .Ok { .. } => assert false,
+                    .Err { error } => assert error.message.contains("credit balance too low"),
+                }
+
+                let r_acp_err = try run_acp_cli(CliRunRequest {
+                    agent: "openCode",
+                    model: "default",
+                    prompt: "hi",
+                    system_prompt: "",
+                    cwd: dir.clone(),
+                    sandbox: "read-only",
+                    reasoning_effort: "",
+                    mcp_config_path: "",
+                    resume_session_id: "",
+                    timeout_sec: 10,
+                })
+                match r_acp_err {
+                    .Ok { .. } => assert false,
+                    .Err { error } => assert error.message.contains("no workspace"),
+                }
+
+                // Missing sessionId in session/new must fail (never invent "default").
+                std.sys.Env.Test.set("REPOPROMPT_OPENCODE_COMMAND", nosid_acp)
+                let r_acp_nosid = try run_acp_cli(CliRunRequest {
+                    agent: "openCode",
+                    model: "default",
+                    prompt: "hi",
+                    system_prompt: "",
+                    cwd: dir.clone(),
+                    sandbox: "read-only",
+                    reasoning_effort: "",
+                    mcp_config_path: "",
+                    resume_session_id: "",
+                    timeout_sec: 10,
+                })
+                match r_acp_nosid {
+                    .Ok { .. } => assert false,
+                    .Err { error } => assert error.message.contains("sessionId"),
+                }
+
+                // ACP permission request reply (must not deadlock and returns expected text).
+                std.sys.Env.Test.set("REPOPROMPT_OPENCODE_COMMAND", perm_acp)
+                let r_acp_ok = run_acp_cli(CliRunRequest {
+                    agent: "openCode",
+                    model: "default",
+                    prompt: "hi",
+                    system_prompt: "",
+                    cwd: dir.clone(),
+                    sandbox: "read-only",
+                    reasoning_effort: "",
+                    mcp_config_path: "",
+                    resume_session_id: "",
+                    timeout_sec: 10,
+                })?
+                assert r_acp_ok.session_id == "sess-perm"
+                assert r_acp_ok.text == "done-after-perm"
+                assert r_acp_ok.exit_code == 0
+            }
+            .None
+        } catch {
+            std.sys.IoError { .. } => .Some("io error in CLI subprocess test"),
+            rp_core.RpError { message, .. } => .Some(message),
+        }
+
+        std.r#test.TempDir.close(move td)?
+        assert run_err.is_none()
+    }
+}
+
+test "dispatch_completion routes slash-prefixed HTTP provider with colon tag before splitting on colon" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", "/state/rp")
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ollama-ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}",
+        )
+
+        let req = simple_completion_request("", "ollama/qwen2.5-coder:32b", "hi")
+        let resp = dispatch_completion(req, ".", "read-only")?
+        assert resp.provider == "ollama"
+        assert resp.model == "qwen2.5-coder:32b"
+        assert resp.text == "ollama-ok"
+
+        let recorded = http.ClientStubCtrl.requests()
+        assert recorded.len() == 1
+        assert recorded[0].url == "http://127.0.0.1:11434/v1/chat/completions"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Round 2 Regression Tests
+// ---------------------------------------------------------------------------
+
+test "parse_codex_jsonl_detailed gates Pattern A on item.completed, skips user messages, and avoids delta duplication" {
+    // 1. User message item and item.started must be ignored; only item.completed assistant/agent_message emits.
+    let with_user = """
+    {"type":"thread.started","thread_id":"thr_r2"}
+    {"type":"item.started","item":{"id":"u1","type":"message","role":"user","text":"secret prompt"}}
+    {"type":"item.completed","item":{"id":"u1","type":"message","role":"user","text":"secret prompt"}}
+    {"type":"item.started","item":{"id":"a1","type":"agent_message","text":"partial draft"}}
+    {"type":"item.completed","item":{"id":"a1","type":"message","role":"assistant","text":"assistant reply"}}
+    """
+    let (t1, sid1, _) = parse_codex_jsonl_detailed(with_user)
+    assert sid1 == "thr_r2"
+    assert t1 == "assistant reply"
+    assert !t1.contains("secret prompt")
+    assert !t1.contains("partial draft")
+
+    // 2. When response.output_text.delta already accumulated text, item.completed must NOT duplicate it.
+    let with_deltas = """
+    {"type":"response.output_text.delta","delta":"Streamed "}
+    {"type":"response.output_text.delta","delta":"text."}
+    {"type":"item.completed","item":{"id":"a2","type":"agent_message","text":"Streamed text."}}
+    """
+    let (t2, _, _) = parse_codex_jsonl_detailed(with_deltas)
+    assert t2 == "Streamed text."
+}
+
+test "parse_claude_stream_json_detailed avoids duplicating deltas with assistant snapshot" {
+    // Deltas + assistant snapshot (no `result` event): use deltas only, do NOT append assistant snapshot.
+    let stream = """
+    {"type":"system","subtype":"init","session_id":"sess_r2"}
+    {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}
+    {"type":"content_block_delta","delta":{"type":"text_delta","text":"Claude"}}
+    {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hello Claude"}]}}
+    """
+    let (text, sid, _) = parse_claude_stream_json_detailed(stream)
+    assert sid == "sess_r2"
+    assert text == "Hello Claude"
+
+    // Assistant snapshot before deltas: deltas still win without concatenating both.
+    let rev_stream = """
+    {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Snapshot"}]}}
+    {"type":"content_block_delta","delta":{"type":"text_delta","text":"DeltaOnly"}}
+    """
+    let (text2, _, _) = parse_claude_stream_json_detailed(rev_stream)
+    assert text2 == "DeltaOnly"
+}
+
+test "parse_acp_ndjson avoids duplicating streamed chunks with final result.text or result.output" {
+    let dup_stream = """
+    {"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-r2"}}
+    {"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello "}}}}
+    {"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"World"}}}}
+    {"jsonrpc":"2.0","id":3,"result":{"text":"Hello World","output":"Hello World"}}
+    """
+    let (text, sid, _) = parse_acp_ndjson(dup_stream)
+    assert sid == "acp-r2"
+    assert text == "Hello World"
+
+    // Without chunks, result.text still works.
+    let res_only = """
+    {"jsonrpc":"2.0","id":3,"result":{"text":"Direct result"}}
+    """
+    let (text2, _, _) = parse_acp_ndjson(res_only)
+    assert text2 == "Direct result"
+}
+
+test "encode_acp_agent_request_reply selects reject optionId when present and falls back to cancelled" {
+    let req_with_opts = std.json.Value.parse("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/request_permission\",\"params\":{\"options\":[{\"optionId\":\"allow_once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject_once\",\"kind\":\"reject_once\"}]}}")?
+    let .Some(reply_str) = encode_acp_agent_request_reply(req_with_opts) else { assert false; return }
+    let r = std.json.Value.parse(reply_str.trim())?
+    assert r.get("id")?.as_u64() == .Some(7)
+    assert r.get("result")?.get("outcome")?.get("outcome")?.as_str() == .Some("selected")
+    assert r.get("result")?.get("outcome")?.get("optionId")?.as_str() == .Some("reject_once")
+
+    let req_deny = std.json.Value.parse("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/request_permission\",\"params\":{\"options\":[{\"optionId\":\"allow\"},{\"optionId\":\"deny_tool\"}]}}")?
+    let .Some(reply_deny) = encode_acp_agent_request_reply(req_deny) else { assert false; return }
+    let rd = std.json.Value.parse(reply_deny.trim())?
+    assert rd.get("result")?.get("outcome")?.get("outcome")?.as_str() == .Some("selected")
+    assert rd.get("result")?.get("outcome")?.get("optionId")?.as_str() == .Some("deny_tool")
+
+    let req_no_reject = std.json.Value.parse("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/request_permission\",\"params\":{\"options\":[{\"optionId\":\"allow_once\",\"kind\":\"allow_once\"}]}}")?
+    let .Some(reply_cancel) = encode_acp_agent_request_reply(req_no_reject) else { assert false; return }
+    let rc = std.json.Value.parse(reply_cancel.trim())?
+    assert rc.get("result")?.get("outcome")?.get("outcome")?.as_str() == .Some("cancelled")
+}
+
+test "run_acp_cli parses trailing line without newline on EOF and does not fail on slow exit after clean prompt" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("rp-prov-acp-r2-")?
+        let dir = td.path()
+        let run_err: Option<str> = try {
+            // Agent prints final id=3 response WITHOUT trailing newline and closes stdout immediately.
+            let no_nl_acp = std.path.join(dir, "nonl-acp.sh")
+            std.sys.write_text(no_nl_acp, "#!/bin/sh\nread l1\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\nread l2\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-nonl\"}}'\nread l3\nprintf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"text\":\"eof-no-newline\"}}'\n")?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", no_nl_acp.clone()],
+                cwd: dir.clone(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
+
+            // Agent stays alive after responding to id=3 (simulating slow/resident ACP exit after stdin close).
+            let slow_acp = std.path.join(dir, "slow-acp.sh")
+            std.sys.write_text(slow_acp, "#!/bin/sh\nread l1\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\nread l2\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-slow\"}}'\nread l3\necho '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"text\":\"slow-exit-ok\"}}'\nsleep 5\n")?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", slow_acp.clone()],
+                cwd: dir.clone(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
+
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("REPOPROMPT_OPENCODE_COMMAND", no_nl_acp)
+                let r1 = run_acp_cli(CliRunRequest {
+                    agent: "openCode",
+                    model: "default",
+                    prompt: "hi",
+                    system_prompt: "",
+                    cwd: dir.clone(),
+                    sandbox: "read-only",
+                    reasoning_effort: "",
+                    mcp_config_path: "",
+                    resume_session_id: "",
+                    timeout_sec: 10,
+                })?
+                assert r1.session_id == "sess-nonl"
+                assert r1.text == "eof-no-newline"
+                assert r1.exit_code == 0
+
+                std.sys.Env.Test.set("REPOPROMPT_OPENCODE_COMMAND", slow_acp)
+                let r2 = run_acp_cli(CliRunRequest {
+                    agent: "openCode",
+                    model: "default",
+                    prompt: "hi",
+                    system_prompt: "",
+                    cwd: dir.clone(),
+                    sandbox: "read-only",
+                    reasoning_effort: "",
+                    mcp_config_path: "",
+                    resume_session_id: "",
+                    timeout_sec: 10,
+                })?
+                assert r2.session_id == "sess-slow"
+                assert r2.text == "slow-exit-ok"
+                assert r2.exit_code == 0
+            }
+            .None
+        } catch {
+            std.sys.IoError { .. } => .Some("io error in ACP r2 test"),
+            rp_core.RpError { message, .. } => .Some(message),
+        }
+        std.r#test.TempDir.close(move td)?
+        assert run_err.is_none()
+    }
+}
+
+test "claude_env_overrides falls back on empty base URL env and run_claude_cli fails closed for customClaudeCompatible" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", "/state/rp")
+        std.sys.Env.Test.set("ZAI_ANTHROPIC_BASE_URL", "   ")
+        std.sys.Env.Test.set("KIMI_ANTHROPIC_BASE_URL", "")
+        std.sys.Env.Test.set("ZAI_API_KEY", "zai-k")
+        std.sys.Env.Test.set("KIMI_API_KEY", "kimi-k")
+
+        let glm_ov = claude_env_overrides(CliRunRequest {
+            agent: "claudeCodeGLM",
+            model: "glm-4.7",
+            prompt: "hi",
+            system_prompt: "",
+            cwd: "/work",
+            sandbox: "read-only",
+            reasoning_effort: "",
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: 30,
+        })
+        let glm_base_ok = false
+        for i in 0..glm_ov.len() {
+            if glm_ov[i].0 == "ANTHROPIC_BASE_URL" && glm_ov[i].1 == "https://api.z.ai/api/anthropic" {
+                glm_base_ok = true
+            }
+        }
+        assert glm_base_ok
+
+        let kimi_ov = claude_env_overrides(CliRunRequest {
+            agent: "kimiCode",
+            model: "kimi-k2",
+            prompt: "hi",
+            system_prompt: "",
+            cwd: "/work",
+            sandbox: "read-only",
+            reasoning_effort: "",
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: 30,
+        })
+        let kimi_base_ok = false
+        for i in 0..kimi_ov.len() {
+            if kimi_ov[i].0 == "ANTHROPIC_BASE_URL" && kimi_ov[i].1 == "https://api.moonshot.ai/anthropic" {
+                kimi_base_ok = true
+            }
+        }
+        assert kimi_base_ok
+
+        // customClaudeCompatible without REPOPROMPT_CUSTOM_BASE_URL must fail closed before spawning.
+        let custom_res = try run_claude_cli(CliRunRequest {
+            agent: "customClaudeCompatible",
+            model: "default",
+            prompt: "hi",
+            system_prompt: "",
+            cwd: "/work",
+            sandbox: "read-only",
+            reasoning_effort: "",
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: 30,
+        })
+        match custom_res {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.code == "invalid_params",
+        }
+    }
+}
+
+test "dispatch_completion preserves model prefix when req.provider is explicitly supplied" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", "/state/rp")
+        std.sys.Env.Test.set("OPENROUTER_API_KEY", "sk-or-test")
+        http.ClientStubCtrl.on_post(
+            "/api/v1/chat/completions",
+            200u16,
+            "{\"model\":\"openrouter/auto\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"auto-ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}",
+        )
+
+        // Explicit provider="openrouter" with model="openrouter/auto" must NOT strip "openrouter/".
+        let req = simple_completion_request("openrouter", "openrouter/auto", "hi")
+        let resp = dispatch_completion(req, ".", "read-only")?
+        assert resp.provider == "openrouter"
+        assert resp.model == "openrouter/auto"
+        assert resp.text == "auto-ok"
+
+        let recorded = http.ClientStubCtrl.requests()
+        assert recorded.len() == 1
+        let body_str = match recorded[0].body {
+            http.ClientBody.Json { data } => data,
+            http.ClientBody.Text { data } => data,
+            http.ClientBody.Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+            http.ClientBody.Empty => "",
+        }
+        let body = std.json.Value.parse(body_str)?
+        assert body.get("model")?.as_str() == .Some("openrouter/auto")
+    }
+}

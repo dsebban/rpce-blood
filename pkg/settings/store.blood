@@ -1,0 +1,771 @@
+namespace rp_settings
+
+/// Current on-disk settings document schema version.
+pub const SETTINGS_SCHEMA_VERSION: u64 = 2
+
+/// On-disk RepoPrompt direct settings document (`<state_root>/settings/direct-settings.json`).
+/// `values` holds canonical JSON strings for allowlisted keys; `unknown_fields` preserves
+/// unrecognized top-level keys and unknown `values` keys across round-trips.
+pub struct SettingsDocument {
+    pub version: u64
+    pub profile: str
+    pub revision: u64
+    pub updated_at: str
+    pub values: Map<str, str>
+    pub unknown_fields: Map<str, str>
+    pub source_sha256: Option<str>
+}
+
+/// Construct a fresh default settings document populated with all catalog defaults.
+pub fn SettingsDocument.default_for_profile(profile: str, updated_at: str) -> SettingsDocument {
+    let values: Map<str, str> = Map.new()
+    let cat = setting_catalog()
+    for i in 0..cat.len() {
+        values.insert(cat[i].key.clone(), cat[i].default_json.clone())
+    }
+    SettingsDocument {
+        version: SETTINGS_SCHEMA_VERSION,
+        profile: profile.clone(),
+        revision: 0,
+        updated_at: updated_at.clone(),
+        values: move values,
+        unknown_fields: Map.new(),
+        source_sha256: .None,
+    }
+}
+
+/// Construct a fresh default settings document using active profile and wall clock.
+pub fn default_settings_document() -> SettingsDocument needs { std.sys.Env, std.sys.Clock } {
+    SettingsDocument.default_for_profile(rp_core.profile_name(), rp_core.now_rfc3339())
+}
+
+/// Canonical settings file path: `<state_root>/settings/direct-settings.json`.
+pub fn direct_settings_path() -> str needs { std.sys.Env } {
+    let root = rp_core.state_root_dir()
+    let dir = std.path.join(root, "settings")
+    std.path.join(dir, "direct-settings.json")
+}
+
+/// Return raw JSON string for `key` (stored value or catalog default).
+pub fn SettingsDocument.get_raw_json(doc: SettingsDocument, key: str) -> Option<str> {
+    if doc.values.get_cloned_str(key) is .Some(v) {
+        return .Some(v)
+    }
+    default_json_for_key(key)
+}
+
+/// Typed getter for boolean settings with fallback.
+pub fn SettingsDocument.get_bool(doc: SettingsDocument, key: str, fallback: bool) -> bool {
+    let .Some(raw) = doc.get_raw_json(key) else { return fallback }
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return fallback }
+    rp_core.json_value_as_bool(parsed) ?? fallback
+}
+
+/// Typed getter for string/enum settings with fallback.
+pub fn SettingsDocument.get_str(doc: SettingsDocument, key: str, fallback: str) -> str {
+    let .Some(raw) = doc.get_raw_json(key) else { return fallback.clone() }
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return fallback.clone() }
+    parsed.as_str() ?? fallback.clone()
+}
+
+/// Typed getter for optional string settings (`null` or empty -> `.None`).
+pub fn SettingsDocument.get_opt_str(doc: SettingsDocument, key: str) -> Option<str> {
+    let .Some(raw) = doc.get_raw_json(key) else { return .None }
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .None }
+    if parsed.is_null() {
+        return .None
+    }
+    if parsed.as_str() is .Some(s) {
+        let trimmed = s.trim()
+        if trimmed.is_empty() { return .None }
+        return .Some(trimmed)
+    }
+    .None
+}
+
+/// Typed getter for non-negative integer settings with fallback.
+priv fn settings_get_u64(doc: SettingsDocument, key: str, fallback: u64) -> u64 {
+    let .Some(raw) = doc.get_raw_json(key) else { return fallback }
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return fallback }
+    rp_core.json_value_as_u64(parsed) ?? fallback
+}
+
+/// Typed getter for floating-point settings with fallback.
+pub fn SettingsDocument.get_f64(doc: SettingsDocument, key: str, fallback: f64) -> f64 {
+    let .Some(raw) = doc.get_raw_json(key) else { return fallback }
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return fallback }
+    if parsed.as_f64() is .Some(f) && std.f64.is_finite(f) {
+        return f
+    }
+    if parsed.as_i64() is .Some(n) {
+        return n.to_f64()
+    }
+    fallback
+}
+
+/// Typed getter for string-list / enum-list settings.
+pub fn SettingsDocument.get_str_list(doc: SettingsDocument, key: str) -> Vec<str> {
+    let .Some(raw) = doc.get_raw_json(key) else { return [] }
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return [] }
+    rp_core.json_value_as_str_vec(parsed)
+}
+
+/// Validate and set a setting value in memory; returns canonical JSON written.
+pub fn SettingsDocument.set_value(
+    mut doc: SettingsDocument,
+    key: str,
+    val: std.json.Value,
+) -> str fails { rp_core.RpError } {
+    let canonical = validate_setting_value(key, val)?
+    doc.values.insert(key.clone(), canonical.clone())
+    canonical
+}
+
+/// Serialize a `SettingsDocument` into canonical pretty-printed JSON.
+pub fn serialize_settings_document(doc: SettingsDocument) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_byte('{')
+    rp_core.json_push_u64_field(mut out, "version", doc.version, true)
+    rp_core.json_push_str_field(mut out, "profile", doc.profile, false)
+    rp_core.json_push_u64_field(mut out, "revision", doc.revision, false)
+    rp_core.json_push_str_field(mut out, "updated_at", doc.updated_at, false)
+
+    // Serialize `values` in deterministic sorted key order (catalog keys first, then any extra keys).
+    rp_core.json_push_key(mut out, "values", false)
+    out.push_byte('{')
+    let first_val = true
+    let emitted: Set<str> = Set.new()
+    let cat = setting_catalog()
+    for i in 0..cat.len() {
+        let k = cat[i].key.clone()
+        let v = doc.values.get_cloned_str(k) ?? cat[i].default_json.clone()
+        rp_core.json_push_key(mut out, k, first_val)
+        out.push_str(v)
+        first_val = false
+        emitted.insert(move k)
+    }
+    let extra_keys: Vec<str> = []
+    let val_keys = doc.values.keys_view()
+    for i in 0..val_keys.len() {
+        if !emitted.contains(val_keys[i]) {
+            extra_keys.push(val_keys[i].clone())
+        }
+    }
+    extra_keys.sort()
+    for i in 0..extra_keys.len() {
+        let k = extra_keys[i].clone()
+        if doc.values.get_cloned_str(k) is .Some(v) {
+            rp_core.json_push_key(mut out, k, first_val)
+            out.push_str(v)
+            first_val = false
+        }
+    }
+    out.push_byte('}')
+
+    // Preserve unknown top-level fields in sorted key order.
+    let unk_keys = doc.unknown_fields.keys()
+    unk_keys.sort()
+    for i in 0..unk_keys.len() {
+        let k = unk_keys[i].clone()
+        if k == "version" || k == "profile" || k == "revision" || k == "updated_at" || k == "values" {
+            continue
+        }
+        if doc.unknown_fields.get_cloned_str(k) is .Some(raw_v) {
+            rp_core.json_push_key(mut out, k, false)
+            out.push_str(raw_v)
+        }
+    }
+
+    out.push_byte('}')
+    let compact = out.into_str_lossy()
+    let pretty = try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact
+    }
+    let with_nl = std.bytes.Bytes.with_capacity(pretty.len() + 1)
+    with_nl.push_str(pretty)
+    with_nl.push_byte('\n')
+    with_nl.into_str_lossy()
+}
+
+/// Parse a `SettingsDocument` from JSON text, preserving unknown fields and unknown value entries.
+pub fn parse_settings_document(
+    raw: str,
+    default_profile: str,
+    default_updated_at: str,
+) -> SettingsDocument fails { rp_core.RpError } {
+    let root = try {
+        rp_core.parse_json_repaired(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail rp_core.RpError.invalid_params("malformed settings JSON document")
+        }
+    }
+    if !root.is_object() {
+        fail rp_core.RpError.invalid_params("settings document root must be a JSON object")
+    }
+
+    let doc = SettingsDocument.default_for_profile(default_profile, default_updated_at)
+    let raw_bytes: [u8] = raw
+    doc.source_sha256 = .Some(rp_core.sha256_hex(raw_bytes))
+
+    match root {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let v = values[i].clone()
+                if k == "version" {
+                    if rp_core.json_value_as_u64(v) is .Some(ver) && ver > 0 {
+                        doc.version = ver
+                    }
+                } else if k == "profile" {
+                    if v.as_str() is .Some(p) && !p.is_empty() {
+                        doc.profile = move p
+                    }
+                } else if k == "revision" {
+                    if rp_core.json_value_as_u64(v) is .Some(rev) {
+                        doc.revision = rev
+                    }
+                } else if k == "updated_at" {
+                    if v.as_str() is .Some(ts) && !ts.is_empty() {
+                        doc.updated_at = move ts
+                    }
+                } else if k == "values" {
+                    match v {
+                        .Object { keys: vk, values: vv } => {
+                            for j in 0..vk.len() {
+                                let sk = vk[j].clone()
+                                let sv = vv[j].clone()
+                                if find_setting_descriptor(sk) is .Some(desc) {
+                                    // Validate known keys; fall back to catalog default if an on-disk value is invalid.
+                                    let fallback_json = desc.default_json.clone()
+                                    let validated = try {
+                                        validate_setting_with_descriptor(desc, sv)?
+                                    } catch {
+                                        rp_core.RpError { .. } => fallback_json
+                                    }
+                                    doc.values.insert(move sk, move validated)
+                                } else {
+                                    // Preserve unknown keys inside `values` verbatim as encoded JSON.
+                                    doc.values.insert(move sk, sv.encode())
+                                }
+                            }
+                        },
+                        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+                            fail rp_core.RpError.invalid_params("settings document 'values' must be a JSON object")
+                        },
+                    }
+                } else {
+                    // Preserve unknown top-level fields verbatim as encoded JSON.
+                    doc.unknown_fields.insert(move k, v.encode())
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+
+    doc
+}
+
+/// Load settings from an explicit path. Returns defaults (`source_sha256: .None`) if the file does not exist.
+pub fn load_settings_at(path: str) -> SettingsDocument needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { rp_core.RpError } {
+    let profile = rp_core.profile_name()
+    let now = rp_core.now_rfc3339()
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                return SettingsDocument.default_for_profile(profile, now)
+            }
+            fail rp_core.RpError.io("failed to read settings file '$path'")
+        },
+        std.Malformed { .. } => {
+            fail rp_core.RpError.invalid_params("settings file '$path' is not valid UTF-8")
+        },
+    }
+    parse_settings_document(raw, profile, now)?
+}
+
+/// Atomically save settings to `path` using SHA-256 compare-and-swap against `doc.source_sha256`.
+/// Increments `revision`, updates `updated_at`, upgrades `version` to `SETTINGS_SCHEMA_VERSION`,
+/// ensures parent directories exist, writes atomically via `std.sys.Fs.write_atomic`, and updates
+/// `doc.source_sha256` to the new digest.
+pub fn save_settings_at(
+    path: str,
+    mut doc: SettingsDocument,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    // Compare-and-swap check against current on-disk SHA-256.
+    let current_disk: Option<str> = try {
+        let bytes = std.sys.Fs.read(path)?
+        .Some(rp_core.sha256_hex(bytes.view_of()))
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                .None
+            } else {
+                fail rp_core.RpError.io("failed to inspect existing settings file '$path'")
+            }
+        },
+    }
+
+    match doc.source_sha256 {
+        .Some(expected) => {
+            match current_disk {
+                .Some(actual) => {
+                    if actual != expected {
+                        fail rp_core.RpError.conflict("settings file '$path' changed concurrently (expected sha256 $expected, found $actual)")
+                    }
+                },
+                .None => {
+                    fail rp_core.RpError.conflict("settings file '$path' was removed concurrently (expected sha256 $expected)")
+                },
+            }
+        },
+        .None => {
+            if current_disk is .Some(actual) {
+                fail rp_core.RpError.conflict("settings file '$path' was created concurrently (found sha256 $actual)")
+            }
+        },
+    }
+
+    // Ensure parent directory exists.
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent_dir) && !parent_dir.is_empty() && parent_dir != "." {
+        try {
+            std.sys.Fs.make_dir_all(parent_dir)?
+        } catch {
+            std.sys.IoError { .. } => {
+                fail rp_core.RpError.io("failed to create settings directory '$parent_dir'")
+            }
+        }
+    }
+
+    doc.version = SETTINGS_SCHEMA_VERSION
+    doc.revision += 1
+    doc.updated_at = rp_core.now_rfc3339()
+
+    let encoded = serialize_settings_document(doc)
+    let encoded_bytes: [u8] = encoded
+    try {
+        std.sys.Fs.write_atomic(path, encoded_bytes)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail rp_core.RpError.io("failed to atomically write settings file '$path'")
+        }
+    }
+
+    let new_sha = rp_core.sha256_hex(encoded_bytes)
+    doc.source_sha256 = .Some(new_sha.clone())
+    new_sha
+}
+
+// ---------------------------------------------------------------------------
+// `app_settings` MCP / CLI tool handler
+// ---------------------------------------------------------------------------
+
+priv fn push_descriptor_json(
+    mut out: std.bytes.Bytes,
+    desc: SettingDescriptor,
+    doc: SettingsDocument,
+    detailed: bool,
+) {
+    let cur_raw = doc.get_raw_json(desc.key) ?? desc.default_json.clone()
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "key", desc.key, true)
+    rp_core.json_push_str_field(mut out, "group", desc.group, false)
+    rp_core.json_push_str_field(mut out, "type", desc.value_type.as_str(), false)
+    rp_core.json_push_key(mut out, "value", false)
+    out.push_str(cur_raw)
+    if detailed {
+        rp_core.json_push_str_field(mut out, "title", desc.title, false)
+        rp_core.json_push_str_field(mut out, "description", desc.description, false)
+        rp_core.json_push_key(mut out, "default", false)
+        out.push_str(desc.default_json)
+        rp_core.json_push_bool_field(mut out, "nullable", desc.nullable, false)
+        if !desc.allowed_values.is_empty() {
+            rp_core.json_push_key(mut out, "allowed_values", false)
+            rp_core.json_push_str_list(mut out, desc.allowed_values.view_of())
+        }
+        if desc.min_int is .Some(lo) {
+            rp_core.json_push_i64_field(mut out, "min", lo, false)
+        }
+        if desc.max_int is .Some(hi) {
+            rp_core.json_push_i64_field(mut out, "max", hi, false)
+        }
+        if desc.min_float is .Some(lo) {
+            rp_core.json_push_key(mut out, "min", false)
+            out.push_str(std.json.encode(lo))
+        }
+        if desc.max_float is .Some(hi) {
+            rp_core.json_push_key(mut out, "max", false)
+            out.push_str(std.json.encode(hi))
+        }
+        if desc.max_items is .Some(m) {
+            rp_core.json_push_u64_field(mut out, "max_items", m, false)
+        }
+        if desc.max_str_len is .Some(m) {
+            rp_core.json_push_u64_field(mut out, "max_length", m, false)
+        }
+        if desc.dynamic_options is .Some(src) {
+            rp_core.json_push_str_field(mut out, "dynamic_options", src, false)
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn push_error_json(code: str, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", false, true)
+    rp_core.json_push_key(mut out, "error", false)
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "code", code, true)
+    rp_core.json_push_str_field(mut out, "message", message, false)
+    out.push_byte('}')
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn filter_models_for_agent(available_models: [str], agent_opt: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let agent = match agent_opt {
+        .Some(a) => std.text.ascii_lower_str(a.trim()),
+        .None => "",
+    }
+    if agent.is_empty() || agent == "auto" || agent == "builtin" {
+        for i in 0..available_models.len() {
+            out.push(available_models[i].clone())
+        }
+        return out
+    }
+    // Filter by agent affinity when a specific provider agent is requested; fall back to all models if none match.
+    for i in 0..available_models.len() {
+        let m = available_models[i].clone()
+        let low = std.text.ascii_lower_str(m)
+        let matches = if agent == "codex" {
+            low.contains("gpt") || low.contains("codex") || low.contains("o1") || low.contains("o3") || low.contains("o4") || low.contains("openai")
+        } else if agent == "claude" {
+            low.contains("claude") || low.contains("anthropic") || low.contains("sonnet") || low.contains("opus") || low.contains("haiku")
+        } else if agent == "gemini" {
+            low.contains("gemini") || low.contains("google")
+        } else {
+            true
+        }
+        if matches {
+            out.push(move m)
+        }
+    }
+    if out.is_empty() {
+        for i in 0..available_models.len() {
+            out.push(available_models[i].clone())
+        }
+    }
+    out
+}
+
+priv fn extract_opt_str_arg(args: std.json.Value, name: str) -> Option<str> {
+    if args.get_view(name) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            let trimmed = s.trim()
+            if !trimmed.is_empty() {
+                return .Some(trimmed)
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_bool_arg(args: std.json.Value, name: str, fallback: bool) -> bool {
+    if args.get_view(name) is .Some(v) {
+        if rp_core.json_value_as_bool(v.clone()) is .Some(b) {
+            return b
+        }
+    }
+    fallback
+}
+
+priv fn extract_opt_u64_arg(args: std.json.Value, name: str) -> Option<u64> {
+    if args.get_view(name) is .Some(v) {
+        if rp_core.json_value_as_u64(v.clone()) is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+/// Handle `app_settings` against an explicit settings file path (ideal for unit tests and isolated profiles).
+/// Supports `op`: `list`, `get`, `set`, `options` with optional `group`, `key`, `keys`, `value`, `agent`, `detailed`, `limit`.
+pub fn handle_app_settings_at(
+    path: str,
+    args: std.json.Value,
+    available_models: [str],
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !args.is_object() {
+        return push_error_json("invalid_params", "app_settings arguments must be a JSON object")
+    }
+    let op = extract_opt_str_arg(args, "op") ?? "list"
+    let detailed = extract_bool_arg(args, "detailed", false)
+    let limit_opt = extract_opt_u64_arg(args, "limit")
+    let group_opt = extract_opt_str_arg(args, "group")
+    let key_opt = extract_opt_str_arg(args, "key")
+    let agent_opt = extract_opt_str_arg(args, "agent")
+
+    let doc = try {
+        load_settings_at(path)?
+    } catch {
+        rp_core.RpError { code, message } => {
+            return push_error_json(code, message)
+        }
+    }
+
+    if op == "list" {
+        if group_opt is .Some(g) && !is_valid_group(g) {
+            return push_error_json("invalid_params", "unknown settings group '$g'")
+        }
+        let descs = match group_opt {
+            .Some(g) => descriptors_for_group(g),
+            .None => setting_catalog(),
+        }
+        let total = descs.len()
+        let count = match limit_opt {
+            .Some(lim) => if lim < total { lim } else { total },
+            .None => total,
+        }
+        let out = std.bytes.Bytes.with_capacity(2048)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "list", false)
+        rp_core.json_push_str_field(mut out, "profile", doc.profile, false)
+        rp_core.json_push_u64_field(mut out, "revision", doc.revision, false)
+        rp_core.json_push_u64_field(mut out, "total", total, false)
+        rp_core.json_push_bool_field(mut out, "truncated", count < total, false)
+        if group_opt is .Some(g) {
+            rp_core.json_push_str_field(mut out, "group", g, false)
+        } else {
+            rp_core.json_push_key(mut out, "groups", false)
+            out.push_byte('[')
+            let grps = setting_groups()
+            for i in 0..grps.len() {
+                if i > 0 { out.push_byte(',') }
+                if detailed {
+                    out.push_byte('{')
+                    rp_core.json_push_str_field(mut out, "id", grps[i].id, true)
+                    rp_core.json_push_str_field(mut out, "title", grps[i].title, false)
+                    rp_core.json_push_str_field(mut out, "description", grps[i].description, false)
+                    out.push_byte('}')
+                } else {
+                    std.json.push_str(mut out, grps[i].id)
+                }
+            }
+            out.push_byte(']')
+        }
+        rp_core.json_push_key(mut out, "settings", false)
+        out.push_byte('[')
+        for i in 0..count {
+            if i > 0 { out.push_byte(',') }
+            push_descriptor_json(mut out, descs[i], doc, detailed)
+        }
+        out.push_byte(']')
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "get" {
+        let req_keys: Vec<str> = []
+        if key_opt is .Some(k) {
+            req_keys.push(k.clone())
+        }
+        if args.get_view("keys") is .Some(kv) {
+            let list = rp_core.json_value_as_str_vec(kv.clone())
+            for i in 0..list.len() {
+                let k = list[i].trim()
+                if !k.is_empty() && !contains_str_local(req_keys.view_of(), k) {
+                    req_keys.push(move k)
+                }
+            }
+        }
+        if req_keys.is_empty() {
+            if group_opt is .Some(g) {
+                if !is_valid_group(g) {
+                    return push_error_json("invalid_params", "unknown settings group '$g'")
+                }
+                let gdescs = descriptors_for_group(g)
+                for i in 0..gdescs.len() {
+                    req_keys.push(gdescs[i].key.clone())
+                }
+            } else {
+                return push_error_json("invalid_params", "op='get' requires 'key', 'keys', or 'group'")
+            }
+        }
+
+        let resolved: Vec<SettingDescriptor> = []
+        for i in 0..req_keys.len() {
+            let .Some(desc) = find_setting_descriptor(req_keys[i]) else {
+                return push_error_json("invalid_params", "unknown setting key '${req_keys[i]}'")
+            }
+            resolved.push(move desc)
+        }
+
+        let total = resolved.len()
+        let count = match limit_opt {
+            .Some(lim) => if lim < total { lim } else { total },
+            .None => total,
+        }
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "get", false)
+        rp_core.json_push_str_field(mut out, "profile", doc.profile, false)
+        rp_core.json_push_u64_field(mut out, "revision", doc.revision, false)
+        if key_opt is .Some(single_k) && count == 1 && args.get_view("keys").is_none() {
+            let d = resolved[0].clone()
+            let raw_val = doc.get_raw_json(single_k) ?? d.default_json.clone()
+            rp_core.json_push_str_field(mut out, "key", d.key, false)
+            rp_core.json_push_key(mut out, "value", false)
+            out.push_str(raw_val)
+            if detailed {
+                rp_core.json_push_key(mut out, "setting", false)
+                push_descriptor_json(mut out, d, doc, true)
+            }
+        } else {
+            rp_core.json_push_key(mut out, "values", false)
+            out.push_byte('{')
+            for i in 0..count {
+                let d = resolved[i].clone()
+                let raw_val = doc.get_raw_json(d.key) ?? d.default_json.clone()
+                rp_core.json_push_key(mut out, d.key, i == 0)
+                out.push_str(raw_val)
+            }
+            out.push_byte('}')
+            if detailed {
+                rp_core.json_push_key(mut out, "settings", false)
+                out.push_byte('[')
+                for i in 0..count {
+                    if i > 0 { out.push_byte(',') }
+                    push_descriptor_json(mut out, resolved[i], doc, true)
+                }
+                out.push_byte(']')
+            }
+        }
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "set" {
+        let .Some(k) = key_opt else {
+            return push_error_json("invalid_params", "op='set' requires 'key'")
+        }
+        let .Some(val_view) = args.get_view("value") else {
+            return push_error_json("invalid_params", "op='set' requires 'value'")
+        }
+        let .Some(desc) = find_setting_descriptor(k) else {
+            return push_error_json("invalid_params", "unknown setting key '$k'")
+        }
+        let prev_val = doc.get_raw_json(k) ?? desc.default_json.clone()
+        let canonical = try {
+            doc.set_value(k, val_view.clone())?
+        } catch {
+            rp_core.RpError { code, message } => {
+                return push_error_json(code, message)
+            }
+        }
+        let sha = try {
+            save_settings_at(path, mut doc)?
+        } catch {
+            rp_core.RpError { code, message } => {
+                return push_error_json(code, message)
+            }
+        }
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "set", false)
+        rp_core.json_push_str_field(mut out, "key", desc.key, false)
+        rp_core.json_push_key(mut out, "previous_value", false)
+        out.push_str(prev_val)
+        rp_core.json_push_key(mut out, "value", false)
+        out.push_str(canonical)
+        rp_core.json_push_u64_field(mut out, "revision", doc.revision, false)
+        rp_core.json_push_str_field(mut out, "sha256", sha, false)
+        if detailed {
+            rp_core.json_push_key(mut out, "setting", false)
+            push_descriptor_json(mut out, desc, doc, true)
+        }
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "options" {
+        let .Some(k) = key_opt else {
+            return push_error_json("invalid_params", "op='options' requires 'key'")
+        }
+        let .Some(desc) = find_setting_descriptor(k) else {
+            return push_error_json("invalid_params", "unknown setting key '$k'")
+        }
+        let opts: Vec<str> = []
+        if desc.dynamic_options is .Some(dyn_kind) {
+            if dyn_kind == "context_builder_models" {
+                let effective_agent: Option<str> = match agent_opt {
+                    .Some(a) => .Some(a.clone()),
+                    .None => .Some(doc.get_str("context_builder.agent", "auto")),
+                }
+                opts = filter_models_for_agent(available_models, effective_agent)
+            } else {
+                opts = filter_models_for_agent(available_models, agent_opt)
+            }
+        } else if !desc.allowed_values.is_empty() {
+            for i in 0..desc.allowed_values.len() {
+                opts.push(desc.allowed_values[i].clone())
+            }
+        } else if desc.value_type == .Bool {
+            opts.push("true")
+            opts.push("false")
+        }
+
+        let total = opts.len()
+        let count = match limit_opt {
+            .Some(lim) => if lim < total { lim } else { total },
+            .None => total,
+        }
+        let sliced: Vec<str> = []
+        for i in 0..count {
+            sliced.push(opts[i].clone())
+        }
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "options", false)
+        rp_core.json_push_str_field(mut out, "key", desc.key, false)
+        rp_core.json_push_str_field(mut out, "type", desc.value_type.as_str(), false)
+        if agent_opt is .Some(a) {
+            rp_core.json_push_str_field(mut out, "agent", a, false)
+        }
+        rp_core.json_push_u64_field(mut out, "total", total, false)
+        rp_core.json_push_bool_field(mut out, "truncated", count < total, false)
+        rp_core.json_push_key(mut out, "options", false)
+        rp_core.json_push_str_list(mut out, sliced.view_of())
+        if detailed {
+            rp_core.json_push_key(mut out, "setting", false)
+            push_descriptor_json(mut out, desc, doc, true)
+        }
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    push_error_json("invalid_params", "unsupported app_settings op '$op'; expected one of: list, get, set, options")
+}
+
+priv fn contains_str_local(items: [str], needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}

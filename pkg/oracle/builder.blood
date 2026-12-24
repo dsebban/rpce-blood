@@ -1,0 +1,1116 @@
+namespace rp_oracle
+
+/// Canonical Context Builder token budget for `clarify` (context-only) runs.
+pub const CLARIFY_TOKEN_BUDGET: u64 = 160_000
+
+/// Canonical Context Builder token budget for response-generating runs (`question` | `plan` | `review`).
+pub const RESPONSE_TOKEN_BUDGET: u64 = 120_000
+
+/// Canonical headroom reserved from the Context Builder budget for prompt/framing overhead.
+pub const BUILDER_BUDGET_HEADROOM: u64 = 1_500
+
+/// Maximum content bytes read per candidate file during keyword/symbol relevance scoring.
+pub const MAX_DISCOVERY_SCAN_BYTES: u64 = 65_536
+
+/// Tag name stripped before forwarding instructions to follow-up Oracle models.
+priv const GUIDELINES_TAG: str = "discovery_agent-guidelines"
+
+/// Parsed `context_builder` response_type.
+@derive(Copy, std.Eq, std.Show)
+pub enum ContextBuilderResponseType {
+    Clarify
+    Question
+    Plan
+    Review
+}
+
+pub fn ContextBuilderResponseType.as_str(rt: ContextBuilderResponseType) -> str {
+    match rt {
+        .Clarify => "clarify"
+        .Question => "question"
+        .Plan => "plan"
+        .Review => "review"
+    }
+}
+
+pub fn ContextBuilderResponseType.generates_response(rt: ContextBuilderResponseType) -> bool {
+    rt != .Clarify
+}
+
+pub fn parse_context_builder_response_type(raw: str) -> ContextBuilderResponseType fails { rp_core.RpError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Clarify
+    }
+    let low = std.text.ascii_lower_str(trimmed)
+    if low == "clarify" { return .Clarify }
+    if low == "question" { return .Question }
+    if low == "plan" { return .Plan }
+    if low == "review" { return .Review }
+    fail rp_core.RpError.invalid_params("invalid response_type '$trimmed'; expected 'clarify', 'question', 'plan', or 'review'")
+}
+
+/// Canonical effective file-selection token budget for a given `response_type`.
+pub fn context_builder_effective_budget(rt: ContextBuilderResponseType) -> u64 {
+    let base = if rt == .Clarify { CLARIFY_TOKEN_BUDGET } else { RESPONSE_TOKEN_BUDGET }
+    if base > BUILDER_BUDGET_HEADROOM { base - BUILDER_BUDGET_HEADROOM } else { base }
+}
+
+// ---------------------------------------------------------------------------
+// Quote-aware `<discovery_agent-guidelines>...</discovery_agent-guidelines>` scanner
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv fn is_tag_name_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '_'
+        || c == '-'
+}
+
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+/// Case-insensitive check that `bytes[pos..]` begins with `tag` followed by a tag delimiter (`>`, `/`, or ASCII whitespace).
+priv fn matches_tag_name_at(bytes: [u8], pos: u64, tag: str) -> bool {
+    let tbytes: [u8] = tag
+    if pos + tbytes.len() > bytes.len() {
+        return false
+    }
+    for i in 0..tbytes.len() {
+        if ascii_lower_byte(bytes[pos + i]) != ascii_lower_byte(tbytes[i]) {
+            return false
+        }
+    }
+    if pos + tbytes.len() == bytes.len() {
+        return true
+    }
+    let next = bytes[pos + tbytes.len()]
+    !is_tag_name_char(next)
+}
+
+/// Scan from `open_lt` (`bytes[open_lt] == '<'`) to its closing `'>'`, skipping quoted attribute
+/// strings (`"..."` and `'...'`). Returns `.Some((gt_index, is_self_closing))` or `.None` if unterminated.
+priv fn scan_xml_tag_end(bytes: [u8], open_lt: u64) -> Option<(u64, bool)> {
+    let n = bytes.len()
+    let i = open_lt + 1
+    let quote: u8 = 0u8
+    while i < n {
+        let c = bytes[i]
+        if quote != 0u8 {
+            if c == quote {
+                quote = 0u8
+            }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            quote = c
+            i += 1
+            continue
+        }
+        if c == '<' {
+            // Unescaped `<` inside an unquoted tag header is malformed.
+            return .None
+        }
+        if c == '>' {
+            // Check whether the last non-whitespace byte before `>` is `/`.
+            let j = i
+            let self_close = false
+            while j > open_lt + 1 {
+                j -= 1
+                if !is_ascii_ws(bytes[j]) {
+                    self_close = bytes[j] == '/'
+                    break
+                }
+            }
+            return .Some((i, self_close))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Quote-aware scanner that strips all `<discovery_agent-guidelines>...</discovery_agent-guidelines>`
+/// blocks (including attributes containing `>` or nested tag text inside quotes, and self-closing forms)
+/// from `instructions`. Rejects malformed, unclosed, nested, or stray closing tags with `RpError.invalid_params`.
+pub fn strip_discovery_guidelines(instructions: str) -> str fails { rp_core.RpError } {
+    let raw: [u8] = instructions
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+
+    let i: u64 = 0
+    let inside = false
+    let in_code_fence = false
+    let in_inline_quote: u8 = 0u8
+
+    while i < n {
+        // Track markdown triple-backtick fences both outside and inside guidelines blocks so
+        // fenced examples (including example `<discovery_agent-guidelines>` snippets) are skipped.
+        if in_inline_quote == 0u8 && i + 2 < n && raw[i] == '`' && raw[i + 1] == '`' && raw[i + 2] == '`' {
+            in_code_fence = !in_code_fence
+            if !inside {
+                out.push_byte('`')
+                out.push_byte('`')
+                out.push_byte('`')
+            }
+            i += 3
+            continue
+        }
+
+        // Track simple double-quoted literals outside guidelines blocks so a tag mentioned inside
+        // quotes (e.g. "omit <discovery_agent-guidelines>") is preserved verbatim, while resetting
+        // on newline so a stray `"` in prose never disables tag stripping across lines.
+        if !inside && !in_code_fence {
+            let c = raw[i]
+            if in_inline_quote != 0u8 {
+                out.push_byte(c)
+                if c == '\n' {
+                    in_inline_quote = 0u8
+                } else if c == '\\' && i + 1 < n {
+                    i += 1
+                    out.push_byte(raw[i])
+                    if raw[i] == '\n' {
+                        in_inline_quote = 0u8
+                    }
+                } else if c == in_inline_quote {
+                    in_inline_quote = 0u8
+                }
+                i += 1
+                continue
+            }
+            if c == '"' {
+                in_inline_quote = c
+                out.push_byte(c)
+                i += 1
+                continue
+            }
+        }
+
+        if raw[i] == '<' && !in_code_fence {
+            // Skip whitespace immediately after `<` only for closing detection? XML requires no space,
+            // check `<discovery_agent-guidelines...` or `</discovery_agent-guidelines...>`.
+            let is_closing = i + 1 < n && raw[i + 1] == '/'
+            let name_start = if is_closing { i + 2 } else { i + 1 }
+
+            if matches_tag_name_at(raw, name_start, GUIDELINES_TAG) {
+                let end_opt = scan_xml_tag_end(raw, i)
+                let .Some((gt_idx, is_self_closing)) = end_opt else {
+                    fail rp_core.RpError.invalid_params("malformed <${GUIDELINES_TAG}> tag: missing closing '>'")
+                }
+
+                if is_closing {
+                    if !inside {
+                        fail rp_core.RpError.invalid_params("unexpected closing </${GUIDELINES_TAG}> tag without matching opening tag")
+                    }
+                    // Closing tags must not have trailing attributes (only optional whitespace before `>`).
+                    let check = name_start + GUIDELINES_TAG.len()
+                    while check < gt_idx {
+                        if !is_ascii_ws(raw[check]) {
+                            fail rp_core.RpError.invalid_params("malformed closing </${GUIDELINES_TAG}> tag")
+                        }
+                        check += 1
+                    }
+                    inside = false
+                    i = gt_idx + 1
+                    continue
+                } else {
+                    if inside {
+                        fail rp_core.RpError.invalid_params("nested <${GUIDELINES_TAG}> tags are not allowed")
+                    }
+                    if !is_self_closing {
+                        inside = true
+                    }
+                    i = gt_idx + 1
+                    continue
+                }
+            }
+        }
+
+        if !inside {
+            out.push_byte(raw[i])
+        }
+        i += 1
+    }
+
+    if inside {
+        fail rp_core.RpError.invalid_params("unclosed <${GUIDELINES_TAG}> tag in instructions")
+    }
+
+    out.into_str_lossy().trim()
+}
+
+/// Extract inner text of a simple XML tag pair (`<tag>...</tag>`), if present.
+pub fn extract_xml_tag_content(text: str, tag: str) -> Option<str> {
+    let raw: [u8] = text
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if raw[i] == '<' && i + 1 < n && raw[i + 1] != '/' && matches_tag_name_at(raw, i + 1, tag) {
+            if scan_xml_tag_end(raw, i) is .Some((gt_idx, is_self)) {
+                if is_self {
+                    return .Some("")
+                }
+                let body_start = gt_idx + 1
+                let j = body_start
+                while j < n {
+                    if raw[j] == '<' && j + 1 < n && raw[j + 1] == '/' && matches_tag_name_at(raw, j + 2, tag) {
+                        if scan_xml_tag_end(raw, j) is .Some(_) {
+                            let body_view: view str = text[body_start..j]
+                            return .Some(body_view.trim())
+                        }
+                    }
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Autonomous codebase discovery & relevance scoring engine
+// ---------------------------------------------------------------------------
+
+priv fn is_stopword(word: str) -> bool {
+    word.len() < 3
+        || word == "the"
+        || word == "and"
+        || word == "for"
+        || word == "with"
+        || word == "that"
+        || word == "this"
+        || word == "from"
+        || word == "into"
+        || word == "have"
+        || word == "has"
+        || word == "are"
+        || word == "was"
+        || word == "were"
+        || word == "will"
+        || word == "should"
+        || word == "could"
+        || word == "would"
+        || word == "need"
+        || word == "needs"
+        || word == "want"
+        || word == "make"
+        || word == "using"
+        || word == "used"
+        || word == "use"
+        || word == "add"
+        || word == "fix"
+        || word == "update"
+        || word == "change"
+        || word == "code"
+        || word == "file"
+        || word == "files"
+        || word == "task"
+        || word == "context"
+        || word == "please"
+        || word == "about"
+        || word == "there"
+        || word == "their"
+        || word == "what"
+        || word == "when"
+        || word == "where"
+        || word == "which"
+        || word == "how"
+        || word == "also"
+        || word == "only"
+        || word == "more"
+        || word == "some"
+        || word == "all"
+        || word == "any"
+        || word == "not"
+        || word == "but"
+        || word == "can"
+}
+
+priv fn is_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '_'
+}
+
+priv fn is_path_hint_byte(c: u8) -> bool {
+    is_ident_byte(c) || c == '/' || c == '.' || c == '-'
+}
+
+/// Extracted query hints from `<task>`, `<context>`, `<discovery_agent-guidelines>`, and raw instructions.
+priv struct DiscoveryHints {
+    pub keywords: Vec<str>
+    pub path_hints: Vec<str>
+    pub symbol_hints: Vec<str>
+    pub mentions_tests: bool
+}
+
+priv fn push_unique_str(mut out: Vec<str>, mut seen: Set<str>, item: str) {
+    if item.is_empty() || seen.contains(item) {
+        return
+    }
+    seen.insert(item.clone())
+    out.push(item.clone())
+}
+
+/// Detect whether the prompt explicitly asks about tests/specs/fixtures.
+priv fn prompt_mentions_tests(instructions: str) -> bool {
+    let low = std.text.ascii_lower_str(instructions)
+    low.contains("test") || low.contains("spec") || low.contains("fixture")
+}
+
+/// Detect repository metadata / manifest / lock / agent-config files that should not outrank source files.
+priv fn is_metadata_filename(name_low: str) -> bool {
+    name_low == ".gitattributes"
+        || name_low == ".gitignore"
+        || name_low == ".repoignore"
+        || name_low == ".cursorignore"
+        || name_low == "agents.md"
+        || name_low == "claude.md"
+        || name_low == "package.blood"
+        || name_low == "package.lock"
+        || name_low == "workspace.blood"
+        || name_low == "cargo.lock"
+        || name_low == "package-lock.json"
+        || name_low == "yarn.lock"
+        || name_low == "pnpm-lock.yaml"
+        || name_low == "bun.lock"
+        || name_low == "bun.lockb"
+}
+
+/// Detect test files (`*_tests.blood`, `*_test.*`, `*.test.*`, `*.spec.*`, or under `tests/` / `test/` / `__tests__/`).
+priv fn is_test_file(rel_low: str, name_low: str) -> bool {
+    if name_low.ends_with("_tests.blood") || name_low.ends_with("_test.blood") {
+        return true
+    }
+    if name_low.contains("_test.")
+        || name_low.contains("_tests.")
+        || name_low.contains(".test.")
+        || name_low.contains(".spec.")
+        || name_low.starts_with("test_") {
+        return true
+    }
+    rel_low.starts_with("tests/")
+        || rel_low.starts_with("test/")
+        || rel_low.contains("/tests/")
+        || rel_low.contains("/test/")
+        || rel_low.contains("/__tests__/")
+}
+
+/// Check whether any explicit path hint directly targets this file.
+priv fn is_explicitly_hinted(rel_low: str, name_low: str, path_hints: [str]) -> bool {
+    for i in 0..path_hints.len() {
+        let ph = path_hints[i]
+        if rel_low == ph || name_low == ph || rel_low.ends_with("/${ph}") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_path_trim_byte(c: u8) -> bool {
+    c == '.' || c == ',' || c == ';' || c == ':' || c == '-' || c == '/'
+}
+
+priv fn trim_path_hint_token(tok: str) -> str {
+    let bytes: [u8] = tok
+    let start: u64 = 0
+    let end = bytes.len()
+    while start < end && is_path_trim_byte(bytes[start]) {
+        start += 1
+    }
+    while end > start && is_path_trim_byte(bytes[end - 1]) {
+        end -= 1
+    }
+    let v: view str = tok[start..end]
+    v.to_owned()
+}
+
+/// Extract keywords, path hints (containing `/` or `.ext`), and symbol hints (CamelCase or snake_case)
+/// from `instructions`.
+priv fn extract_discovery_hints(instructions: str) -> DiscoveryHints {
+    let raw: [u8] = instructions
+    let n = raw.len()
+    let keywords: Vec<str> = []
+    let kw_seen: Set<str> = Set.new()
+    let path_hints: Vec<str> = []
+    let ph_seen: Set<str> = Set.new()
+    let symbol_hints: Vec<str> = []
+    let sym_seen: Set<str> = Set.new()
+
+    // First scan path-like tokens (e.g. `src/auth/jwt.rs`, `pkg/oracle/runner.blood`, `auth.ts`).
+    let i: u64 = 0
+    while i < n {
+        if !is_path_hint_byte(raw[i]) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < n && is_path_hint_byte(raw[i]) {
+            i += 1
+        }
+        // Skip closing XML tags such as `</context>` or `</task>` whose token starts with `/` right after `<`.
+        if start > 0 && raw[start - 1] == '<' && raw[start] == '/' {
+            continue
+        }
+        let tok_view: view str = instructions[start..i]
+        let tok = trim_path_hint_token(tok_view.trim())
+        if tok.contains("/") || tok.contains(".") {
+            let low = std.text.ascii_lower_str(tok)
+            if low.len() >= 3 && !low.starts_with("http") {
+                push_unique_str(mut path_hints, mut ph_seen, low)
+            }
+        }
+    }
+
+    // Next scan identifier tokens for symbols (CamelCase / snake_case) and general keywords.
+    let j: u64 = 0
+    while j < n {
+        if !is_ident_byte(raw[j]) {
+            j += 1
+            continue
+        }
+        let start = j
+        let has_upper = false
+        let has_lower = false
+        let has_underscore = false
+        while j < n && is_ident_byte(raw[j]) {
+            let c = raw[j]
+            if c >= 'A' && c <= 'Z' { has_upper = true }
+            if c >= 'a' && c <= 'z' { has_lower = true }
+            if c == '_' { has_underscore = true }
+            j += 1
+        }
+        let tok_view: view str = instructions[start..j]
+        let tok = tok_view.to_owned()
+        let low = std.text.ascii_lower_str(tok)
+        if low == "task" || low == "context" || low == "discovery_agent" || low == "guidelines" {
+            continue
+        }
+        if (has_upper && has_lower && tok.len() >= 4) || (has_underscore && tok.len() >= 4) {
+            push_unique_str(mut symbol_hints, mut sym_seen, tok)
+        }
+        if !is_stopword(low) {
+            push_unique_str(mut keywords, mut kw_seen, low)
+        }
+        // Also split snake_case into component keywords.
+        if has_underscore {
+            let parts = low.split("_")
+            for k in 0..parts.len() {
+                let p = parts[k]
+                if !is_stopword(p) {
+                    push_unique_str(mut keywords, mut kw_seen, p)
+                }
+            }
+        }
+    }
+
+    DiscoveryHints {
+        keywords: move keywords,
+        path_hints: move path_hints,
+        symbol_hints: move symbol_hints,
+        mentions_tests: prompt_mentions_tests(instructions),
+    }
+}
+
+priv struct ScoredCandidate {
+    pub full_path: str
+    pub rel_path: str
+    pub score: u64
+    pub est_tokens: u64
+}
+
+/// Read up to `max_bytes` from a regular file at `path`, truncating cleanly for larger files
+/// instead of failing when the file exceeds `max_bytes`.
+priv fn read_regular_prefix(path: str, max_bytes: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind != std.sys.FileKind.File {
+            return .None
+        }
+        let to_read = if st.len < max_bytes { st.len } else { max_bytes }
+        let buf = std.bytes.Bytes.with_capacity(to_read)
+        let offset: u64 = 0
+        while offset < to_read {
+            let got = std.sys.Fs.read_at(fd, offset, to_read - offset, mut buf)?
+            if got == 0 {
+                break
+            }
+            offset += got
+        }
+        .Some(buf)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Score a workspace file against extracted `DiscoveryHints`.
+priv fn score_candidate_file(
+    entry: rp_fs.FileEntry,
+    hints: DiscoveryHints,
+) -> ScoredCandidate needs { std.sys.Fs } {
+    let rel_low = std.text.ascii_lower_str(entry.rel_path)
+    let name_low = std.text.ascii_lower_str(entry.name)
+    let score: u64 = 0
+
+    // Skip obviously noisy / binary extensions.
+    if rp_context.is_auto_bad_ext(entry.ext) {
+        return ScoredCandidate {
+            full_path: entry.full_path.clone(),
+            rel_path: entry.rel_path.clone(),
+            score: 0,
+            est_tokens: rp_core.estimate_tokens(entry.size),
+        }
+    }
+
+    // 1. Path hints (strongest signal: direct directory or file match).
+    for i in 0..hints.path_hints.len() {
+        let ph = hints.path_hints[i]
+        if rel_low == ph || name_low == ph {
+            score += 120
+        } else if rel_low.ends_with("/${ph}") || rel_low.contains(ph) {
+            score += 65
+        }
+    }
+
+    // 2. Symbol hints in filename/path.
+    for i in 0..hints.symbol_hints.len() {
+        let sym_low = std.text.ascii_lower_str(hints.symbol_hints[i])
+        if name_low.contains(sym_low) {
+            score += 40
+        } else if rel_low.contains(sym_low) {
+            score += 20
+        }
+    }
+
+    // 3. Keyword hits in filename and relative path.
+    for i in 0..hints.keywords.len() {
+        let kw = hints.keywords[i]
+        if name_low.contains(kw) {
+            score += 24
+        } else if rel_low.contains(kw) {
+            score += 12
+        }
+    }
+
+    // 4. Content scan for text files (reads up to MAX_DISCOVERY_SCAN_BYTES so large files are still scored).
+    let est_tokens = rp_core.estimate_tokens(entry.size)
+    let content_opt: Option<str> = match read_regular_prefix(entry.full_path, MAX_DISCOVERY_SCAN_BYTES) {
+        .Some(raw) => {
+            if rp_fs.looks_binary(raw.view_of()) {
+                .None
+            } else {
+                .Some(raw.into_str_lossy())
+            }
+        },
+        .None => .None,
+    }
+
+    if content_opt is .Some(body) {
+        let body_low = std.text.ascii_lower_str(body)
+        // Exact-case symbol matches are very high signal.
+        for i in 0..hints.symbol_hints.len() {
+            if body.contains(hints.symbol_hints[i]) {
+                score += 35
+            }
+        }
+        let kw_hits: u64 = 0
+        for i in 0..hints.keywords.len() {
+            if body_low.contains(hints.keywords[i]) {
+                kw_hits += 1
+                if kw_hits <= 12 {
+                    score += 8
+                }
+            }
+        }
+        // Small baseline boost for non-empty source files when hints are very generic.
+        if score == 0 && !body.trim().is_empty() && entry.size <= 32_768 {
+            score = 1
+        }
+    }
+
+    // 5. Penalize metadata files and down-weight test files when the prompt does not mention tests,
+    //    unless explicitly named in `path_hints`, so core implementation files rank first.
+    let directly_hinted = is_explicitly_hinted(rel_low, name_low, hints.path_hints.view_of())
+    if !directly_hinted {
+        if is_metadata_filename(name_low) {
+            if score > 1 {
+                let reduced = score / 8
+                score = if reduced == 0 { 1 } else { reduced }
+            }
+        } else if !hints.mentions_tests && is_test_file(rel_low, name_low) {
+            if score > 1 {
+                let reduced = score / 3
+                score = if reduced == 0 { 1 } else { reduced }
+            }
+        }
+    }
+
+    ScoredCandidate {
+        full_path: entry.full_path.clone(),
+        rel_path: entry.rel_path.clone(),
+        score: score,
+        est_tokens: if est_tokens == 0 { 1 } else { est_tokens },
+    }
+}
+
+priv fn compare_scored_candidates(a: ScoredCandidate, b: ScoredCandidate) -> Ordering {
+    if a.score != b.score {
+        return if a.score > b.score { Ordering.Less } else { Ordering.Greater }
+    }
+    if a.est_tokens != b.est_tokens {
+        return if a.est_tokens < b.est_tokens { Ordering.Less } else { Ordering.Greater }
+    }
+    std.text.cmp(a.rel_path, b.rel_path)
+}
+
+/// Build a clarified prompt from sanitized instructions and selected workspace context summary.
+priv fn build_clarified_prompt(
+    sanitized_instructions: str,
+    response_type: ContextBuilderResponseType,
+    selected_display_paths: [str],
+) -> str {
+    let task_body = extract_xml_tag_content(sanitized_instructions, "task")
+    let ctx_body = extract_xml_tag_content(sanitized_instructions, "context")
+
+    let out = std.bytes.Bytes.with_capacity(sanitized_instructions.len() + 256)
+    if task_body is .Some(tb) && !tb.is_empty() {
+        out.push_str("## Task\n")
+        out.push_str(tb)
+        out.push_byte('\n')
+        if ctx_body is .Some(cb) && !cb.is_empty() {
+            out.push_str("\n## Context\n")
+            out.push_str(cb)
+            out.push_byte('\n')
+        }
+    } else {
+        out.push_str(sanitized_instructions)
+        if !sanitized_instructions.ends_with("\n") {
+            out.push_byte('\n')
+        }
+    }
+
+    if selected_display_paths.len() > 0 {
+        out.push_str("\n## Selected Files (${selected_display_paths.len()})\n")
+        for i in 0..selected_display_paths.len() {
+            out.push_str("- ")
+            out.push_str(selected_display_paths[i])
+            out.push_byte('\n')
+        }
+    }
+
+    if response_type == .Plan {
+        out.push_str("\nProduce a concrete implementation plan grounded in the selected files.\n")
+    } else if response_type == .Review {
+        out.push_str("\nReview the changes and selected files for correctness, edge cases, and regressions.\n")
+    }
+    out.into_str_lossy().trim()
+}
+
+/// Result of the autonomous discovery pass before any optional follow-up Oracle call.
+@derive(std.Eq, std.Show)
+pub struct ContextDiscoveryResult {
+    pub selected_paths: Vec<str>
+    pub auto_codemap_paths: Vec<str>
+    pub file_tree_preview: str
+    pub clarified_prompt: str
+    pub selected_tokens: u64
+    pub budget_tokens: u64
+    pub scanned_files: u64
+}
+
+/// Execute autonomous file discovery across `roots`, returning top-scored files within
+/// `budget_tokens` plus 1-hop auto-codemap dependencies (parallelized via `std.tasks.par_map`).
+pub fn run_autonomous_discovery(
+    roots_raw: [str],
+    raw_instructions: str,
+    sanitized_instructions: str,
+    response_type: ContextBuilderResponseType,
+    ignore: rp_fs.IgnoreSettings,
+) -> ContextDiscoveryResult needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+    let budget = context_builder_effective_budget(response_type)
+    // Extract hints from raw instructions (including `<discovery_agent-guidelines>` leads!),
+    // while keeping `sanitized_instructions` for the clarified prompt and follow-up Oracle.
+    let hints = extract_discovery_hints(raw_instructions)
+
+    let all_entries: Vec<rp_fs.FileEntry> = []
+    let seen_paths: Set<str> = Set.new()
+    for r in 0..roots_raw.len() {
+        let root_dir = roots_raw[r]
+        let walked_opt: Option<Vec<rp_fs.FileEntry>> = try {
+            .Some(rp_fs.walk_files(root_dir, ignore)?)
+        } catch {
+            rp_core.RpError { .. } => .None
+        }
+        if walked_opt is .Some(entries) {
+            for j in 0..entries.len() {
+                let e = entries[j]
+                if seen_paths.contains(e.full_path) {
+                    continue
+                }
+                seen_paths.insert(e.full_path.clone())
+                all_entries.push(e.clone())
+            }
+        }
+    }
+
+    let scanned = all_entries.len()
+    let all_candidates: Vec<ScoredCandidate> = std.tasks.par_map(all_entries.view_of()) { e =>
+        score_candidate_file(e, hints)
+    }
+    all_candidates.sort_by { a, b => compare_scored_candidates(a, b) }
+
+    // Select top relevant files within the effective token budget.
+    let selected_paths: Vec<str> = []
+    let selected_rels: Vec<str> = []
+    let used_tokens: u64 = 0
+    let has_strong_hits = !all_candidates.is_empty() && all_candidates[0].score > 1
+
+    for i in 0..all_candidates.len() {
+        let cand = all_candidates[i]
+        if cand.score == 0 {
+            continue
+        }
+        if has_strong_hits && cand.score <= 1 {
+            break
+        }
+        if used_tokens + cand.est_tokens > budget {
+            continue
+        }
+        selected_paths.push(cand.full_path.clone())
+        selected_rels.push(cand.rel_path.clone())
+        used_tokens += cand.est_tokens
+    }
+
+    let sel = rp_context.StoredSelection {
+        selected_paths: selected_paths.clone(),
+        manual_codemap_paths: [],
+        slices: Map.new(),
+        codemap_auto_enabled: true,
+    }
+
+    let ws_roots = rp_context.build_workspace_roots(roots_raw)
+    let auto_codemaps = rp_context.compute_auto_codemap_paths_par(ws_roots.view_of(), sel, ignore)
+
+    let tree_preview = if roots_raw.len() > 0 {
+        rp_context.build_file_tree_text(
+            roots_raw,
+            sel,
+            auto_codemaps.view_of(),
+            ignore,
+            "files",
+            "auto",
+            .None,
+            .None,
+            rp_context.AUTO_TOKEN_BUDGET,
+        )?
+    } else {
+        ""
+    }
+
+    let clarified = build_clarified_prompt(sanitized_instructions, response_type, selected_rels.view_of())
+
+    ContextDiscoveryResult {
+        selected_paths: move selected_paths,
+        auto_codemap_paths: move auto_codemaps,
+        file_tree_preview: move tree_preview,
+        clarified_prompt: move clarified,
+        selected_tokens: used_tokens,
+        budget_tokens: budget,
+        scanned_files: scanned,
+    }
+}
+
+/// Full `context_builder` handler with explicit store/settings/oracle directories.
+///
+/// Parameters:
+/// - `instructions`: task description (may include `<task>`, `<context>`, `<discovery_agent-guidelines>`)
+/// - `response_type`: `clarify` (default) | `question` | `plan` | `review`
+/// - `export_response`: bool (requires a response-generating `response_type`)
+/// - `model`: optional primary model override for follow-up Oracle dispatch
+/// - `context_pack_ref`: optional canonical `oracle-pack:sha256:<64 hex>` frozen context pack ref
+/// - `oracle_preset`: rejected in direct-headless mode
+pub fn handle_context_builder_at(
+    args: std.json.Value,
+    store_path: str,
+    settings_path: str,
+    oracle_dir: str,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+    // Reject app-only `oracle_preset` in direct headless mode.
+    if rp_core.arg_opt_str(args, "oracle_preset").is_some() {
+        fail rp_core.RpError.unsupported("oracle_preset is only supported in the app-backed backend; use 'model' in direct headless mode")
+    }
+
+    let response_type_raw = rp_core.arg_opt_str(args, "response_type") ?? "clarify"
+    let response_type = parse_context_builder_response_type(response_type_raw)?
+    let export_response = rp_core.arg_opt_bool(args, "export_response") ?? false
+    if export_response && !response_type.generates_response() {
+        fail rp_core.RpError.invalid_params("export_response=true requires a response_type that generates a response ('question', 'plan', or 'review')")
+    }
+
+    let raw_instructions = rp_core.arg_opt_str(args, "instructions") ?? ""
+    let pack_ref_arg = rp_core.arg_opt_str(args, "context_pack_ref")
+    let model_override = rp_core.arg_opt_str(args, "model")
+
+    if raw_instructions.is_empty() && pack_ref_arg.is_none() {
+        fail rp_core.RpError.invalid_params("context_builder requires 'instructions' (or a 'context_pack_ref')")
+    }
+
+    // Always validate and strip `<discovery_agent-guidelines>` before any follow-up Oracle use.
+    let sanitized_instructions = if raw_instructions.is_empty() {
+        ""
+    } else {
+        strip_discovery_guidelines(raw_instructions)?
+    }
+
+    let settings = rp_settings.load_settings_at(settings_path)?
+    let ignore = rp_context.ignore_settings_from_doc(settings)
+    let store = rp_context.load_workspace_store_at(store_path, true)?
+
+    // Branch 1: Explicit `context_pack_ref` resolves a frozen persisted blob directly.
+    let frozen_pack_opt: Option<str> = match pack_ref_arg {
+        .Some(pref) => .Some(load_context_pack_at(oracle_dir, pref)?),
+        .None => .None,
+    }
+
+    let packaged_pack_body_opt: Option<str> = .None
+    let discovery_opt: Option<ContextDiscoveryResult> = if frozen_pack_opt.is_none() {
+        let ws_idx_opt = store.active_workspace_index()
+        let .Some(ws_idx) = ws_idx_opt else {
+            fail rp_core.RpError.not_found("no active workspace found in workspace store")
+        }
+        let target_ws_id = store.workspaces[ws_idx].id.clone()
+        let roots = store.workspaces[ws_idx].folders.clone()
+        let disc = run_autonomous_discovery(
+            roots.view_of(),
+            raw_instructions,
+            sanitized_instructions,
+            response_type,
+            ignore,
+        )?
+
+        // Reload workspace store right before mutating & saving so concurrent updates during discovery aren't clobbered.
+        let fresh_store = rp_context.load_workspace_store_at(store_path, true)?
+        let fresh_ws_idx_opt = fresh_store.find_workspace_index(target_ws_id)
+        let effective_ws_idx_opt: Option<u64> = match fresh_ws_idx_opt {
+            .Some(idx) => .Some(idx),
+            .None => fresh_store.active_workspace_index(),
+        }
+
+        let pack_roots = roots.clone()
+        let pack_tab_opt: Option<rp_context.ComposeTab> = .None
+        let pack_custom_presets = fresh_store.custom_presets.clone()
+
+        if effective_ws_idx_opt is .Some(f_ws_idx) {
+            pack_roots = fresh_store.workspaces[f_ws_idx].folders.clone()
+            let now = rp_core.now_rfc3339()
+            let tab_idx_opt = fresh_store.workspaces[f_ws_idx].active_tab_index()
+            if tab_idx_opt is .Some(t_idx) {
+                let new_sel = rp_context.StoredSelection {
+                    selected_paths: disc.selected_paths.clone(),
+                    manual_codemap_paths: [],
+                    slices: Map.new(),
+                    codemap_auto_enabled: true,
+                }
+                fresh_store.workspaces[f_ws_idx].tabs[t_idx].selection = move new_sel
+                fresh_store.workspaces[f_ws_idx].tabs[t_idx].prompt_text = disc.clarified_prompt.clone()
+                fresh_store.workspaces[f_ws_idx].tabs[t_idx].updated_at = now.clone()
+                fresh_store.workspaces[f_ws_idx].updated_at = now
+                let updated_tab = fresh_store.workspaces[f_ws_idx].tabs[t_idx].clone()
+                rp_context.save_workspace_store_at(store_path, fresh_store)?
+                pack_tab_opt = .Some(updated_tab)
+            }
+        }
+
+        // Package full workspace context (file contents, codemaps, git diff for review, prompt)
+        // so the persisted `context_pack_ref` delivers complete reusable context.
+        let pack_tab = match pack_tab_opt {
+            .Some(t) => t,
+            .None => {
+                let fallback_tab = rp_context.ComposeTab.new("context-builder", "Context Builder", rp_core.now_rfc3339())
+                fallback_tab.selection = rp_context.StoredSelection {
+                    selected_paths: disc.selected_paths.clone(),
+                    manual_codemap_paths: [],
+                    slices: Map.new(),
+                    codemap_auto_enabled: true,
+                }
+                fallback_tab.prompt_text = disc.clarified_prompt.clone()
+                fallback_tab
+            },
+        }
+        let preset = rp_context.find_copy_preset(pack_tab.preset_id, pack_custom_presets.view_of())
+            ?? rp_context.default_copy_preset()
+        let cfg = rp_context.packaging_config_from_settings(settings, preset)
+        if response_type == .Review {
+            cfg.include_git_diff = true
+        }
+        let cm_disabled = settings.get_bool("code_maps.globally_disabled", false)
+        let state_dir = (try std.path.parent(oracle_dir)).ok() ?? oracle_dir.clone()
+        let packaged = rp_context.package_context(
+            pack_roots.view_of(),
+            state_dir,
+            pack_tab,
+            cfg,
+            ignore,
+            cm_disabled,
+        )?
+        packaged_pack_body_opt = .Some(packaged.content)
+        .Some(disc)
+    } else {
+        .None
+    }
+
+    // Persist a frozen content-addressed context pack for newly built context so callers can reuse it.
+    let saved_pack_ref = match pack_ref_arg {
+        .Some(existing_ref) => existing_ref,
+        .None => {
+            let pack_body = if packaged_pack_body_opt is .Some(full_ctx) {
+                full_ctx
+            } else if discovery_opt is .Some(disc) {
+                let p = std.bytes.Bytes.with_capacity(disc.clarified_prompt.len() + disc.file_tree_preview.len() + 256)
+                p.push_str("<file_map>\n")
+                p.push_str(disc.file_tree_preview)
+                if !disc.file_tree_preview.ends_with("\n") { p.push_byte('\n') }
+                p.push_str("</file_map>\n\n<user_instructions>\n")
+                p.push_str(disc.clarified_prompt)
+                p.push_str("\n</user_instructions>\n")
+                p.into_str_lossy()
+            } else {
+                sanitized_instructions.clone()
+            }
+            save_context_pack_at(oracle_dir, pack_body)?
+        },
+    }
+
+    // If `response_type == clarify`, return the built selection, codemaps, clarified prompt, and pack ref.
+    if !response_type.generates_response() {
+        let out = std.bytes.Bytes.with_capacity(2048)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "response_type", "clarify", false)
+        rp_core.json_push_str_field(mut out, "context_pack_ref", saved_pack_ref, false)
+        if discovery_opt is .Some(disc) {
+            rp_core.json_push_str_field(mut out, "prompt", disc.clarified_prompt, false)
+            rp_core.json_push_u64_field(mut out, "selected_tokens", disc.selected_tokens, false)
+            rp_core.json_push_u64_field(mut out, "budget_tokens", disc.budget_tokens, false)
+            rp_core.json_push_u64_field(mut out, "scanned_files", disc.scanned_files, false)
+            rp_core.json_push_key(mut out, "selected_paths", false)
+            rp_core.json_push_str_list(mut out, disc.selected_paths.view_of())
+            rp_core.json_push_key(mut out, "auto_codemap_paths", false)
+            rp_core.json_push_str_list(mut out, disc.auto_codemap_paths.view_of())
+            rp_core.json_push_str_field(mut out, "file_tree", disc.file_tree_preview, false)
+        } else if frozen_pack_opt is .Some(fpack) {
+            rp_core.json_push_str_field(mut out, "prompt", sanitized_instructions, false)
+            rp_core.json_push_str_field(mut out, "frozen_context", fpack, false)
+        }
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    // Response-generating `question` | `plan` | `review`: dispatch follow-up Oracle turn via `runner.blood`.
+    let oracle_mode_str = match response_type {
+        .Question => "chat"
+        .Plan => "plan"
+        .Review => "review"
+        .Clarify => "chat"
+    }
+
+    let follow_up_msg = if discovery_opt is .Some(disc) {
+        disc.clarified_prompt.clone()
+    } else if !sanitized_instructions.is_empty() {
+        sanitized_instructions.clone()
+    } else {
+        "Respond based on the provided context pack."
+    }
+
+    // Build JSON args for `execute_oracle_turn_at`.
+    let turn_obj = std.json.object()
+    turn_obj.push("op", std.json.Value.Str { value: "send" })
+    turn_obj.push("mode", std.json.Value.Str { value: oracle_mode_str })
+    turn_obj.push("message", std.json.Value.Str { value: follow_up_msg })
+    turn_obj.push("new_chat", std.json.Value.Bool { value: true })
+    turn_obj.push("export_response", std.json.Value.Bool { value: export_response })
+    if model_override is .Some(m) {
+        turn_obj.push("model", std.json.Value.Str { value: m })
+    }
+    if args.get_view("additional_oracles") is .Some(ao) {
+        turn_obj.push("additional_oracles", ao.clone())
+    }
+    let turn_args = turn_obj.finish()
+
+    let oracle_raw = execute_oracle_turn_at(
+        turn_args,
+        store_path,
+        settings_path,
+        oracle_dir,
+        .StartNew,
+        frozen_pack_opt,
+    )?
+
+    let oracle_json = try {
+        rp_core.parse_json_repaired(oracle_raw)?
+    } catch {
+        std.json.Bad { .. } => fail rp_core.RpError.internal("invalid JSON from follow-up oracle turn")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(oracle_raw.len() + 1024)
+    out.push_byte('{')
+    let ok_val = match oracle_json.get_view("ok") {
+        .Some(v) => rp_core.json_value_as_bool(v.clone()) ?? true,
+        .None => true,
+    }
+    rp_core.json_push_bool_field(mut out, "ok", ok_val, true)
+    rp_core.json_push_str_field(mut out, "response_type", response_type.as_str(), false)
+    rp_core.json_push_str_field(mut out, "context_pack_ref", saved_pack_ref, false)
+    if oracle_json.get_view("chat_id") is .Some(v) && v.as_str() is .Some(s) {
+        rp_core.json_push_str_field(mut out, "chat_id", s, false)
+    }
+    if oracle_json.get_view("short_id") is .Some(v) && v.as_str() is .Some(s) {
+        rp_core.json_push_str_field(mut out, "short_id", s, false)
+    }
+    if oracle_json.get_view("oracle_group_id") is .Some(v) && v.as_str() is .Some(s) {
+        rp_core.json_push_str_field(mut out, "oracle_group_id", s, false)
+    }
+    if oracle_json.get_view("status") is .Some(v) && v.as_str() is .Some(s) {
+        rp_core.json_push_str_field(mut out, "status", s, false)
+    }
+    if oracle_json.get_view("model") is .Some(v) && v.as_str() is .Some(s) {
+        rp_core.json_push_str_field(mut out, "model", s, false)
+    }
+    if oracle_json.get_view("response") is .Some(v) && v.as_str() is .Some(s) {
+        rp_core.json_push_str_field(mut out, "response", s, false)
+    }
+    if oracle_json.get_view("oracle_export_path") is .Some(v) && v.as_str() is .Some(s) {
+        rp_core.json_push_str_field(mut out, "oracle_export_path", s, false)
+    }
+    if oracle_json.get_view("oracle_export_instruction") is .Some(v) && v.as_str() is .Some(s) {
+        rp_core.json_push_str_field(mut out, "oracle_export_instruction", s, false)
+    }
+    if oracle_json.get_view("oracle_export_error") is .Some(v) && v.as_str() is .Some(s) {
+        rp_core.json_push_str_field(mut out, "oracle_export_error", s, false)
+    }
+    if oracle_json.get_view("lane_results") is .Some(lr) {
+        rp_core.json_push_key(mut out, "lane_results", false)
+        out.push_str(lr.encode())
+    }
+    if discovery_opt is .Some(disc) {
+        rp_core.json_push_str_field(mut out, "prompt", disc.clarified_prompt, false)
+        rp_core.json_push_u64_field(mut out, "selected_tokens", disc.selected_tokens, false)
+        rp_core.json_push_u64_field(mut out, "budget_tokens", disc.budget_tokens, false)
+        rp_core.json_push_key(mut out, "selected_paths", false)
+        rp_core.json_push_str_list(mut out, disc.selected_paths.view_of())
+        rp_core.json_push_key(mut out, "auto_codemap_paths", false)
+        rp_core.json_push_str_list(mut out, disc.auto_codemap_paths.view_of())
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}

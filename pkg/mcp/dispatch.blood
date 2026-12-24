@@ -1,0 +1,1241 @@
+namespace rp_mcp
+
+/// Runtime configuration for executing MCP tool calls and JSON-RPC requests.
+@derive(std.Eq, std.Show)
+pub struct RuntimeContext {
+    pub state_dir: str
+    pub store_path: str
+    pub settings_path: str
+    pub oracle_dir: str
+    pub cwd: str
+    pub raw_json: bool = false
+}
+
+/// Construct default runtime paths derived from environment and current working directory.
+pub fn RuntimeContext.default() -> RuntimeContext needs { std.sys.Env, std.sys.Fs } {
+    let state_dir = rp_core.state_root_dir()
+    let store_path = rp_context.workspace_store_path()
+    let settings_path = rp_settings.direct_settings_path()
+    let oracle_dir = std.path.join(state_dir, "oracle")
+    let cwd = try {
+        rp_core.current_dir()?
+    } catch {
+        std.sys.IoError { .. } => "."
+    }
+    RuntimeContext {
+        state_dir: state_dir,
+        store_path: store_path,
+        settings_path: settings_path,
+        oracle_dir: oracle_dir,
+        cwd: cwd,
+        raw_json: false,
+    }
+}
+
+/// Outcome of dispatching a single MCP tool call.
+@derive(std.Eq, std.Show)
+pub struct ToolCallOutcome {
+    pub is_error: bool
+    pub text: str
+    pub elapsed_ms: u64
+}
+
+priv fn elapsed_millis(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns >= start_ns {
+        (end_ns - start_ns) / 1_000_000
+    } else {
+        0
+    }
+}
+
+priv fn format_tool_error(err: rp_core.RpError) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", false, true)
+    rp_core.json_push_key(mut out, "error", false)
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "code", err.code, true)
+    rp_core.json_push_str_field(mut out, "message", err.message, false)
+    out.push_byte('}')
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Workspace & Settings helpers
+// ---------------------------------------------------------------------------
+
+priv fn load_settings_safe(
+    settings_path: str,
+) -> rp_settings.SettingsDocument needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    try {
+        rp_settings.load_settings_at(settings_path)?
+    } catch {
+        rp_core.RpError { .. } => rp_settings.default_settings_document()
+    }
+}
+
+priv fn load_active_workspace_state(
+    ctx: RuntimeContext,
+) -> (Vec<str>, rp_context.StoredSelection) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let exists = try {
+        std.sys.Fs.exists(ctx.store_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return ([ctx.cwd.clone()], rp_context.StoredSelection.empty())
+    }
+    let store = rp_context.load_workspace_store_at(ctx.store_path, true)?
+    if store.active_workspace() is .Some(ws) {
+        let roots: Vec<str> = if ws.folders.is_empty() { [ctx.cwd.clone()] } else { ws.folders.clone() }
+        let sel = match ws.active_tab() {
+            .Some(tab) => tab.selection.clone()
+            .None => rp_context.StoredSelection.empty()
+        }
+        return (roots, sel)
+    }
+    ([ctx.cwd.clone()], rp_context.StoredSelection.empty())
+}
+
+priv fn resolve_active_roots(
+    ctx: RuntimeContext,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let (roots, _sel) = load_active_workspace_state(ctx)?
+    roots
+}
+
+priv fn resolve_active_cwd(
+    ctx: RuntimeContext,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let roots = resolve_active_roots(ctx)?
+    if !roots.is_empty() && !roots[0].trim().is_empty() {
+        return roots[0].clone()
+    }
+    ctx.cwd.clone()
+}
+
+priv fn discover_available_model_ids(
+    settings_path: str,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let doc = load_settings_safe(settings_path)
+    let models = rp_providers.discover_available_models(doc)
+    let ids: Vec<str> = Vec.with_capacity(models.len())
+    for i in 0..models.len() {
+        ids.push(models[i].id.clone())
+    }
+    ids
+}
+
+// ---------------------------------------------------------------------------
+// Per-tool bridge helpers (for tools not exposing a single-call JSON handler)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_app_settings(
+    ctx: RuntimeContext,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let op = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "")
+    let available_ids: Vec<str> = if op == "options" {
+        discover_available_model_ids(ctx.settings_path)
+    } else {
+        []
+    }
+    rp_settings.handle_app_settings_at(ctx.settings_path, args, available_ids.view_of())
+}
+
+priv fn dispatch_manage_selection(
+    ctx: RuntimeContext,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let store = rp_context.load_workspace_store_at(ctx.store_path, true)?
+    let .Some(ws_idx) = store.active_workspace_index() else {
+        fail rp_core.RpError.not_found("no active workspace configured; create or bind a workspace first")
+    }
+    let settings = load_settings_safe(ctx.settings_path)
+    let ignore = rp_context.ignore_settings_from_doc(settings)
+
+    let ws = store.workspaces[ws_idx].clone()
+    let roots: Vec<str> = if ws.folders.is_empty() { [ctx.cwd.clone()] } else { ws.folders.clone() }
+    let tab_idx_opt = ws.active_tab_index()
+    let sel = match tab_idx_opt {
+        .Some(ti) => ws.tabs[ti].selection.clone()
+        .None => rp_context.StoredSelection.empty()
+    }
+
+    let result = rp_context.manage_selection(
+        roots.view_of(),
+        ctx.state_dir,
+        ignore,
+        mut sel,
+        args,
+    )?
+
+    if result.changed {
+        let now = rp_core.now_rfc3339()
+        match tab_idx_opt {
+            .Some(ti) => {
+                ws.tabs[ti].selection = result.selection.clone()
+                ws.tabs[ti].updated_at = now.clone()
+            }
+            .None => {
+                let new_tab = rp_context.ComposeTab.new(rp_core.new_uuid(), "Default", now)
+                new_tab.selection = result.selection.clone()
+                ws.active_tab_id = new_tab.id.clone()
+                ws.tabs.push(move new_tab)
+            }
+        }
+        ws.updated_at = now
+        store.workspaces[ws_idx] = move ws
+        rp_context.save_workspace_store_at(ctx.store_path, store)?
+    }
+
+    result.output
+}
+
+priv fn dispatch_file_actions(
+    ctx: RuntimeContext,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let .Some(action_raw) = rp_core.arg_opt_str(args, "action") else {
+        fail rp_core.RpError.invalid_params("file_actions requires 'action' (create|delete|move|rename)")
+    }
+    let action_low = std.text.ascii_lower_str(action_raw)
+    let action = if action_low == "create" {
+        rp_fs.FileAction.Create
+    } else if action_low == "delete" {
+        rp_fs.FileAction.Delete
+    } else if action_low == "move" {
+        rp_fs.FileAction.Move
+    } else if action_low == "rename" {
+        rp_fs.FileAction.Rename
+    } else {
+        fail rp_core.RpError.invalid_params("unsupported file_actions action '$action_raw' (expected create|delete|move|rename)")
+    }
+
+    let .Some(path) = rp_core.arg_opt_str(args, "path") else {
+        fail rp_core.RpError.invalid_params("file_actions requires non-empty 'path'")
+    }
+    let content = rp_core.arg_raw_str(args, "content") ?? ""
+    let if_exists_raw = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "if_exists") ?? "error")
+    let if_exists = if if_exists_raw == "overwrite" {
+        rp_fs.IfExistsPolicy.Overwrite
+    } else if if_exists_raw == "error" {
+        rp_fs.IfExistsPolicy.Error
+    } else {
+        fail rp_core.RpError.invalid_params("file_actions if_exists must be 'error' or 'overwrite' (got '$if_exists_raw')")
+    }
+    let new_path = rp_core.arg_opt_str(args, "new_path")
+    let op_id = rp_core.arg_opt_str(args, "operation_id")
+
+    let raw_roots = resolve_active_roots(ctx)?
+    let ws_roots = rp_context.build_workspace_roots(raw_roots.view_of())
+
+    let req = rp_fs.FileActionRequest {
+        action: action,
+        path: path,
+        content: content,
+        if_exists: if_exists,
+        new_path: new_path,
+        use_trash: true,
+    }
+    let res = rp_fs.execute_file_action(ws_roots.view_of(), req)?
+
+    let action_str = match res.action {
+        rp_fs.FileAction.Create => "create"
+        rp_fs.FileAction.Delete => "delete"
+        rp_fs.FileAction.Move => "move"
+        rp_fs.FileAction.Rename => "rename"
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "action", action_str, false)
+    rp_core.json_push_str_field(mut out, "path", res.path, false)
+    if res.new_path is .Some(np) {
+        rp_core.json_push_str_field(mut out, "new_path", np, false)
+    }
+    if res.trashed_to is .Some(tt) {
+        rp_core.json_push_str_field(mut out, "trashed_to", tt, false)
+    }
+    rp_core.json_push_str_field(mut out, "message", res.message, false)
+    if op_id is .Some(oid) {
+        rp_core.json_push_str_field(mut out, "operation_id", oid, false)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn dispatch_get_code_structure(
+    ctx: RuntimeContext,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rp_core.RpError } {
+    let (roots, sel) = load_active_workspace_state(ctx)?
+    let settings = load_settings_safe(ctx.settings_path)
+    let ignore = rp_context.ignore_settings_from_doc(settings)
+    let globally_disabled = settings.get_bool("code_maps.globally_disabled", false)
+
+    // Combine selected paths + manual codemaps as seed candidates when `paths` is omitted
+    let seeds: Vec<str> = []
+    for i in 0..sel.selected_paths.len() {
+        seeds.push(sel.selected_paths[i].clone())
+    }
+    for i in 0..sel.manual_codemap_paths.len() {
+        let p = sel.manual_codemap_paths[i]
+        if !seeds.contains(p) {
+            seeds.push(p.clone())
+        }
+    }
+
+    rp_codemap.handle_get_code_structure(
+        roots.view_of(),
+        seeds.view_of(),
+        ignore,
+        globally_disabled,
+        args,
+    )?
+}
+
+priv fn dispatch_get_file_tree(
+    ctx: RuntimeContext,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let (roots, sel) = load_active_workspace_state(ctx)?
+    let settings = load_settings_safe(ctx.settings_path)
+    let ignore = rp_context.ignore_settings_from_doc(settings)
+    rp_context.get_file_tree(roots.view_of(), sel, ignore, args)?
+}
+
+priv fn format_read_file_json(res: rp_fs.ReadFileResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "path", res.path, false)
+    rp_core.json_push_u64_field(mut out, "total_lines", res.total_lines, false)
+    rp_core.json_push_u64_field(mut out, "start_line", res.start_line, false)
+    rp_core.json_push_u64_field(mut out, "end_line", res.end_line, false)
+    rp_core.json_push_u64_field(mut out, "byte_len", res.byte_len, false)
+    if res.message is .Some(msg) {
+        rp_core.json_push_str_field(mut out, "message", msg, false)
+    }
+    rp_core.json_push_key(mut out, "lines", false)
+    rp_core.json_push_str_list(mut out, res.lines.view_of())
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn dispatch_read_file(
+    ctx: RuntimeContext,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let .Some(path_in) = rp_core.arg_opt_str(args, "path") else {
+        fail rp_core.RpError.invalid_params("read_file requires non-empty 'path'")
+    }
+
+    let raw_roots = resolve_active_roots(ctx)?
+    let ws_roots = rp_context.build_workspace_roots(raw_roots.view_of())
+
+    let resolved_path = if path_in == "_git_data" || path_in.starts_with("_git_data/") {
+        let git_base = std.path.join(ctx.state_dir, "_git_data")
+        let sub = if path_in == "_git_data" {
+            ""
+        } else {
+            let v: view str = path_in[10..]
+            v.to_owned()
+        }
+        let r = rp_fs.resolve_confined_path(git_base, sub)?
+        r.full_path
+    } else {
+        let r = rp_fs.resolve_in_roots(ws_roots.view_of(), path_in)?
+        r.full_path
+    }
+
+    // Parse start_line (alias: offset)
+    let start_line: Option<i64> = if args.get_view("start_line") is .Some(v) && !v.is_null() {
+        match rp_core.json_value_as_i64(v.clone()) {
+            .Some(n) => .Some(n)
+            .None => fail rp_core.RpError.invalid_params("read_file 'start_line' must be an integer")
+        }
+    } else if args.get_view("offset") is .Some(v) && !v.is_null() {
+        match rp_core.json_value_as_i64(v.clone()) {
+            .Some(n) => .Some(n)
+            .None => fail rp_core.RpError.invalid_params("read_file 'offset' must be an integer")
+        }
+    } else {
+        .None
+    }
+
+    // Parse limit
+    let limit: Option<u64> = if args.get_view("limit") is .Some(v) && !v.is_null() {
+        match rp_core.json_value_as_i64(v.clone()) {
+            .Some(n) => {
+                if n < 0 {
+                    fail rp_core.RpError.invalid_params("read_file 'limit' must be >= 0")
+                }
+                .Some(n.to_u64())
+            }
+            .None => fail rp_core.RpError.invalid_params("read_file 'limit' must be an integer")
+        }
+    } else {
+        .None
+    }
+
+    let result = rp_fs.read_file_slice(resolved_path, start_line, limit)?
+    if ctx.raw_json {
+        return format_read_file_json(result)
+    }
+    rp_fs.format_read_file_output(result)
+}
+
+priv fn normalize_rel_prefix(raw: str) -> str {
+    let s = raw.trim().replace("\\", "/")
+    rp_fs.normalize_rel_dir(s)
+}
+
+priv fn normalize_extension(ext: str) -> str {
+    let s = std.text.ascii_lower_str(ext.trim())
+    if s.starts_with(".") {
+        let v: view str = s[1..]
+        return v.to_owned()
+    }
+    s
+}
+
+priv fn path_matches_extensions(rel_path: str, extensions: [str]) -> bool {
+    if extensions.len() == 0 {
+        return true
+    }
+    let file_ext = rp_fs.extract_extension(rel_path)
+    for i in 0..extensions.len() {
+        if file_ext == extensions[i] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn path_matches_exclude(rel_path: str, excludes: [str]) -> bool {
+    if excludes.len() == 0 {
+        return false
+    }
+    let base = (try std.path.file_name(rel_path)).ok() ?? rel_path.clone()
+    for i in 0..excludes.len() {
+        let pat = excludes[i].trim()
+        if pat.is_empty() { continue }
+        if pat.contains("*") || pat.contains("?") {
+            if rp_core.wildmatch(pat, rel_path, false) || rp_core.wildmatch(pat, base, false) {
+                return true
+            }
+        } else {
+            let norm = normalize_rel_prefix(pat)
+            if !norm.is_empty() {
+                if rel_path == norm
+                    || rel_path.starts_with("${norm}/")
+                    || rel_path.contains("/${norm}/")
+                    || rel_path.ends_with("/${norm}")
+                    || base == norm {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn canonicalize_abs_path(p: str) -> str needs { std.sys.Fs } {
+    let resolved = (try std.sys.Fs.resolve(p)).ok() ?? std.path.normalize(p)
+    let end = resolved.len()
+    while end > 1 && resolved.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let v: view str = resolved[0..end]
+    v.to_owned()
+}
+
+priv fn path_matches_scope_paths(
+    root: rp_fs.WorkspaceRoot,
+    canon_root_path: str,
+    rel_path: str,
+    full_path: str,
+    scope_paths: [str],
+) -> bool {
+    if scope_paths.len() == 0 {
+        return true
+    }
+    for i in 0..scope_paths.len() {
+        let sp = scope_paths[i].trim()
+        if sp.is_empty() { continue }
+        if sp == root.alias || sp == root.path || sp == canon_root_path || sp == "." {
+            return true
+        }
+        if std.path.is_abs(sp) {
+            if full_path == sp || full_path.starts_with("${sp}/") {
+                return true
+            }
+            continue
+        }
+        let norm = normalize_rel_prefix(sp)
+        if norm.is_empty() {
+            return true
+        }
+        if norm == root.alias {
+            return true
+        }
+        if norm.starts_with("${root.alias}/") {
+            let sub_v: view str = norm[(root.alias.len() + 1)..]
+            let sub = sub_v.to_owned()
+            if rel_path == sub || rel_path.starts_with("${sub}/") {
+                return true
+            }
+        }
+        if rel_path == norm || rel_path.starts_with("${norm}/") {
+            return true
+        }
+        if (norm.contains("*") || norm.contains("?")) && rp_core.wildmatch(norm, rel_path, false) {
+            return true
+        }
+    }
+    false
+}
+
+/// When `scope_paths` contains a single entry that resolves to an existing directory strictly
+/// inside `canon_root`, return `(search_dir, rel_prefix)` so `rp_fs` only walks that subtree.
+priv fn resolve_single_subdir_scope(
+    root: rp_fs.WorkspaceRoot,
+    canon_root: str,
+    scope_paths: [str],
+) -> Option<(str, str)> needs { std.sys.Fs } {
+    if scope_paths.len() != 1 {
+        return .None
+    }
+    let sp = scope_paths[0].trim()
+    if sp.is_empty() || sp == "." || sp == root.alias || sp == root.path || sp == canon_root {
+        return .None
+    }
+    if sp.contains("*") || sp.contains("?") {
+        return .None
+    }
+
+    let candidate_rel: Option<str> = if std.path.is_abs(sp) {
+        if !rp_fs.is_path_within_root(canon_root, sp) || sp == canon_root {
+            return .None
+        }
+        let sub_v: view str = sp[(canon_root.len() + 1)..]
+        .Some(sub_v.to_owned())
+    } else {
+        let norm = normalize_rel_prefix(sp)
+        if norm.is_empty() || norm == root.alias {
+            return .None
+        }
+        if norm.starts_with("${root.alias}/") {
+            let sub_v: view str = norm[(root.alias.len() + 1)..]
+            .Some(sub_v.to_owned())
+        } else {
+            .Some(norm)
+        }
+    }
+
+    let .Some(rel_sub) = candidate_rel else {
+        return .None
+    }
+    if rel_sub.is_empty() {
+        return .None
+    }
+
+    let resolved_opt: Option<rp_fs.ResolvedPath> = try {
+        .Some(rp_fs.resolve_confined_path(canon_root, rel_sub)?)
+    } catch {
+        rp_core.RpError { .. } => .None
+    }
+    let .Some(resolved) = resolved_opt else {
+        return .None
+    }
+    if resolved.rel_path.is_empty() {
+        return .None
+    }
+
+    let is_dir = try {
+        let st = std.sys.Fs.stat(resolved.full_path)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !is_dir {
+        return .None
+    }
+    .Some((resolved.full_path, resolved.rel_path))
+}
+
+priv fn append_merged_content_match(
+    mut merged_matches: Vec<rp_fs.ContentMatch>,
+    m: rp_fs.ContentMatch,
+    rel: str,
+    root_alias: str,
+    multi_root: bool,
+    max_results: u64,
+) -> bool {
+    if merged_matches.len() >= max_results {
+        return false
+    }
+    let disp_rel = if multi_root { "${root_alias}/${rel}" } else { rel.clone() }
+    merged_matches.push(rp_fs.ContentMatch {
+        rel_path: disp_rel,
+        full_path: m.full_path.clone(),
+        line_number: m.line_number,
+        column: m.column,
+        line: m.line.clone(),
+        context_before: m.context_before.clone(),
+        context_after: m.context_after.clone(),
+    })
+    true
+}
+
+priv fn dispatch_file_search(
+    ctx: RuntimeContext,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rp_core.RpError } {
+    let .Some(pattern) = rp_core.arg_raw_str(args, "pattern") else {
+        fail rp_core.RpError.invalid_params("file_search requires non-empty 'pattern'")
+    }
+    if pattern.is_empty() {
+        fail rp_core.RpError.invalid_params("file_search 'pattern' cannot be empty")
+    }
+
+    let mode_raw = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "mode") ?? "auto")
+    let mode = if mode_raw == "auto" {
+        rp_fs.SearchMode.Auto
+    } else if mode_raw == "path" {
+        rp_fs.SearchMode.Path
+    } else if mode_raw == "content" {
+        rp_fs.SearchMode.Content
+    } else if mode_raw == "both" {
+        rp_fs.SearchMode.Both
+    } else {
+        fail rp_core.RpError.invalid_params("file_search 'mode' must be auto|path|content|both (got '$mode_raw')")
+    }
+
+    let use_regex = rp_core.arg_opt_bool(args, "regex") ?? true
+    let whole_word = rp_core.arg_opt_bool(args, "whole_word") ?? false
+    let count_only = rp_core.arg_opt_bool(args, "count_only") ?? false
+    let case_insensitive = rp_core.arg_opt_bool(args, "case_insensitive") ?? false
+
+    let max_results: u64 = match rp_core.arg_opt_i64(args, "max_results") {
+        .Some(n) => {
+            if n < 1 {
+                fail rp_core.RpError.invalid_params("file_search 'max_results' must be >= 1")
+            }
+            n.to_u64()
+        }
+        .None => 50
+    }
+
+    let context_lines: u64 = match rp_core.arg_opt_u64(args, "context_lines") {
+        .Some(n) => n
+        .None => rp_core.arg_opt_u64(args, "-C") ?? 0
+    }
+
+    // Parse filter.{paths, extensions, exclude} and top-level `path` alias
+    let scope_paths: Vec<str> = []
+    let extensions: Vec<str> = []
+    let excludes: Vec<str> = []
+
+    if rp_core.arg_opt_str(args, "path") is .Some(single_p) {
+        let norm_p = if std.path.is_abs(single_p) { canonicalize_abs_path(single_p) } else { single_p }
+        scope_paths.push(move norm_p)
+    }
+
+    if args.get_view("filter") is .Some(fv) && fv.is_object() {
+        if fv.get_view("paths") is .Some(pv) {
+            let ps = rp_core.json_value_as_str_vec(pv.clone())
+            for i in 0..ps.len() {
+                let t = ps[i].trim()
+                if !t.is_empty() {
+                    let norm_p = if std.path.is_abs(t) { canonicalize_abs_path(t) } else { t }
+                    if !scope_paths.contains(norm_p) {
+                        scope_paths.push(move norm_p)
+                    }
+                }
+            }
+        }
+        if fv.get_view("extensions") is .Some(ev) {
+            let es = rp_core.json_value_as_str_vec(ev.clone())
+            for i in 0..es.len() {
+                let norm = normalize_extension(es[i])
+                if !norm.is_empty() && !extensions.contains(norm) {
+                    extensions.push(move norm)
+                }
+            }
+        }
+        if fv.get_view("exclude") is .Some(xv) {
+            let xs = rp_core.json_value_as_str_vec(xv.clone())
+            for i in 0..xs.len() {
+                let t = xs[i].trim()
+                if !t.is_empty() {
+                    excludes.push(move t)
+                }
+            }
+        }
+    }
+
+    let raw_roots = resolve_active_roots(ctx)?
+    let ws_roots = rp_context.build_workspace_roots(raw_roots.view_of())
+    if ws_roots.is_empty() {
+        fail rp_core.RpError.not_found("no workspace roots configured for file_search")
+    }
+    let settings = load_settings_safe(ctx.settings_path)
+    let ignore = rp_context.ignore_settings_from_doc(settings)
+
+    let merged_paths: Vec<str> = []
+    let merged_matches: Vec<rp_fs.ContentMatch> = []
+    let total_matches: u64 = 0
+    let files_matched: u64 = 0
+    let files_scanned: u64 = 0
+    let truncated = false
+    let effective_mode = rp_fs.infer_search_mode(pattern, mode)
+    let effective_pattern = pattern.clone()
+    let corrected_overescape = false
+    let multi_root = ws_roots.len() > 1
+
+    for r in 0..ws_roots.len() {
+        let root = ws_roots[r]
+        let canon_root = canonicalize_abs_path(root.path)
+
+        // When `scope_paths` targets a single existing subdirectory under this root, walk only that subtree.
+        let sub_scope = resolve_single_subdir_scope(root, canon_root, scope_paths.view_of())
+        let (search_dir, rel_prefix, scope_pre_filtered): (str, str, bool) = match sub_scope {
+            .Some((sub_full, sub_rel)) => (sub_full, sub_rel, true)
+            .None => (canon_root.clone(), "", scope_paths.is_empty())
+        }
+
+        // Push `extensions`, `exclude`, and relative `filter_paths` straight into `rp_fs.SearchOptions`
+        // so all filtering runs inside `rp_fs` BEFORE matching and BEFORE `max_results` capping!
+        let rel_filter_paths: Vec<str> = []
+        let has_external_scope = false
+        if !scope_pre_filtered {
+            for si in 0..scope_paths.len() {
+                let sp = scope_paths[si]
+                if std.path.is_abs(sp) {
+                    if rp_fs.is_path_within_root(canon_root, sp) {
+                        let rel_s = if sp == canon_root { "" } else { std.path.relative(canon_root, sp) }
+                        if !rel_s.is_empty() { rel_filter_paths.push(move rel_s) }
+                    } else {
+                        has_external_scope = true
+                    }
+                } else {
+                    rel_filter_paths.push(sp.clone())
+                }
+            }
+        }
+        // If all scope paths were absolute paths pointing outside this root, skip searching this root.
+        if !scope_pre_filtered && !scope_paths.is_empty() && rel_filter_paths.is_empty() && has_external_scope {
+            continue
+        }
+
+        let opts = rp_fs.SearchOptions {
+            pattern: pattern.clone(),
+            mode: mode,
+            filter_glob: .None,
+            extensions: extensions.clone(),
+            exclude: excludes.clone(),
+            filter_paths: rel_filter_paths,
+            case_insensitive: case_insensitive,
+            use_regex: use_regex,
+            whole_word: whole_word,
+            context_lines: context_lines,
+            max_results: max_results,
+            count_only: count_only,
+            ignore: ignore,
+        }
+        let needs_post_filter = !scope_pre_filtered && has_external_scope
+        let res = rp_fs.search_workspace_par(search_dir, opts)?
+        effective_mode = res.effective_mode
+        effective_pattern = res.effective_pattern
+        if res.corrected_overescape {
+            corrected_overescape = true
+        }
+        files_scanned += res.files_scanned
+        // Always propagate `res.truncated` truthfully even when post-filters are active.
+        if res.truncated {
+            truncated = true
+        }
+
+        for i in 0..res.path_matches.len() {
+            let sub_rel = res.path_matches[i]
+            let rel = if rel_prefix.is_empty() { sub_rel.clone() } else { "${rel_prefix}/${sub_rel}" }
+            let full = std.path.join(canon_root, rel)
+            if needs_post_filter {
+                if !path_matches_scope_paths(root, canon_root, rel, full, scope_paths.view_of()) { continue }
+                if !path_matches_extensions(rel, extensions.view_of()) { continue }
+                if path_matches_exclude(rel, excludes.view_of()) { continue }
+            }
+            if merged_paths.len() < max_results {
+                let disp = if multi_root { "${root.alias}/${rel}" } else { rel.clone() }
+                merged_paths.push(move disp)
+            } else {
+                truncated = true
+            }
+        }
+
+        if needs_post_filter {
+            let matched_files_in_root: Set<str> = Set.new()
+            for i in 0..res.content_matches.len() {
+                let m = res.content_matches[i]
+                let rel = if rel_prefix.is_empty() { m.rel_path.clone() } else { "${rel_prefix}/${m.rel_path}" }
+                if !path_matches_scope_paths(root, canon_root, rel, m.full_path, scope_paths.view_of()) { continue }
+                if !path_matches_extensions(rel, extensions.view_of()) { continue }
+                if path_matches_exclude(rel, excludes.view_of()) { continue }
+                total_matches += 1
+                let _ = matched_files_in_root.insert(m.full_path.clone())
+                if !append_merged_content_match(mut merged_matches, m, rel, root.alias, multi_root, max_results) {
+                    truncated = true
+                }
+            }
+            files_matched += matched_files_in_root.len()
+        } else {
+            total_matches += res.total_matches
+            files_matched += res.files_matched
+            for i in 0..res.content_matches.len() {
+                let m = res.content_matches[i]
+                let rel = if rel_prefix.is_empty() { m.rel_path.clone() } else { "${rel_prefix}/${m.rel_path}" }
+                if !append_merged_content_match(mut merged_matches, m, rel, root.alias, multi_root, max_results) {
+                    truncated = true
+                }
+            }
+        }
+    }
+
+    let combined = rp_fs.SearchResult {
+        pattern: pattern,
+        effective_pattern: effective_pattern,
+        effective_mode: effective_mode,
+        corrected_overescape: corrected_overescape,
+        path_matches: merged_paths,
+        content_matches: merged_matches,
+        total_matches: total_matches,
+        files_matched: files_matched,
+        files_scanned: files_scanned,
+        truncated: truncated,
+    }
+    rp_fs.format_search_output(combined, count_only)
+}
+
+priv fn dispatch_apply_edits(
+    ctx: RuntimeContext,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let .Some(path_in) = rp_core.arg_opt_str(args, "path") else {
+        fail rp_core.RpError.invalid_params("apply_edits requires non-empty 'path'")
+    }
+
+    let has_rewrite = args.get_view("rewrite") is .Some(v) && !v.is_null()
+    let has_single = (args.get_view("search") is .Some(v) && !v.is_null())
+        || (args.get_view("replace") is .Some(v) && !v.is_null())
+    let has_multi = args.get_view("edits") is .Some(v) && !v.is_null()
+
+    let mode_count: u64 = (if has_rewrite { 1u64 } else { 0u64 })
+        + (if has_single { 1u64 } else { 0u64 })
+        + (if has_multi { 1u64 } else { 0u64 })
+
+    if mode_count == 0 {
+        fail rp_core.RpError.invalid_params("apply_edits requires one of: 'rewrite', 'search'+'replace', or 'edits'")
+    }
+    if mode_count > 1 {
+        fail rp_core.RpError.invalid_params("apply_edits modes ('rewrite', 'search'/'replace', 'edits') are mutually exclusive")
+    }
+
+    let verbose = rp_core.arg_opt_bool(args, "verbose") ?? false
+    let op_id = rp_core.arg_opt_str(args, "operation_id")
+    let on_missing_raw = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "on_missing") ?? "error")
+    if on_missing_raw != "error" && on_missing_raw != "create" {
+        fail rp_core.RpError.invalid_params("apply_edits 'on_missing' must be 'error' or 'create' (got '$on_missing_raw')")
+    }
+    if on_missing_raw == "create" && !has_rewrite {
+        fail rp_core.RpError.invalid_params("apply_edits 'on_missing=create' is only valid with 'rewrite'")
+    }
+
+    let raw_roots = resolve_active_roots(ctx)?
+    let ws_roots = rp_context.build_workspace_roots(raw_roots.view_of())
+    let resolved = rp_fs.resolve_in_roots(ws_roots.view_of(), path_in)?
+
+    // Handle `rewrite` + `on_missing=create` when target file does not yet exist
+    if has_rewrite {
+        let .Some(rewrite_text) = rp_core.arg_raw_str(args, "rewrite") else {
+            fail rp_core.RpError.invalid_params("apply_edits 'rewrite' must be a string")
+        }
+        let exists = try {
+            std.sys.Fs.exists(resolved.full_path)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !exists && on_missing_raw == "create" {
+            let create_req = rp_fs.FileActionRequest {
+                action: rp_fs.FileAction.Create,
+                path: path_in.clone(),
+                content: rewrite_text.clone(),
+                if_exists: rp_fs.IfExistsPolicy.Overwrite,
+                new_path: .None,
+                use_trash: false,
+            }
+            let created = rp_fs.execute_file_action(ws_roots.view_of(), create_req)?
+            let diff_opt: Option<str> = if verbose {
+                .Some(rp_fs.build_unified_diff(created.path, "", rewrite_text))
+            } else {
+                .None
+            }
+            return format_apply_edits_json(
+                created.path,
+                1,
+                false,
+                true,
+                0,
+                rewrite_text.len(),
+                diff_opt,
+                [],
+                op_id,
+            )
+        }
+
+        let req = rp_fs.ApplyEditsRequest {
+            path: resolved.full_path,
+            edits: [],
+            rewrite: .Some(rewrite_text),
+            verbose: verbose,
+        }
+        let res = rp_fs.apply_edits(req)?
+        return format_apply_edits_json(
+            res.path,
+            res.applied_edits,
+            res.no_change,
+            false,
+            res.bytes_before,
+            res.bytes_after,
+            res.diff,
+            res.warnings.view_of(),
+            op_id,
+        )
+    }
+
+    // Build edits list from single (`search`/`replace`/`all`) or array (`edits[]`)
+    let edit_list: Vec<rp_fs.EditSpec> = []
+    if has_single {
+        let .Some(search_str) = rp_core.arg_raw_str(args, "search") else {
+            fail rp_core.RpError.invalid_params("apply_edits single mode requires string 'search'")
+        }
+        let .Some(replace_str) = rp_core.arg_raw_str(args, "replace") else {
+            fail rp_core.RpError.invalid_params("apply_edits single mode requires string 'replace'")
+        }
+        let replace_all = rp_core.arg_opt_bool(args, "all") ?? false
+        edit_list.push(rp_fs.EditSpec {
+            search: search_str,
+            replace: replace_str,
+            all: replace_all,
+        })
+    } else {
+        let .Some(ev) = args.get_view("edits") else {
+            fail rp_core.RpError.invalid_params("apply_edits requires 'edits' array")
+        }
+        if !ev.is_array() || ev.len() == 0 {
+            fail rp_core.RpError.invalid_params("apply_edits 'edits' must be a non-empty array")
+        }
+        for i in 0..ev.len() {
+            let .Some(item) = ev.at_view(i) else { continue }
+            if !item.is_object() {
+                fail rp_core.RpError.invalid_params("apply_edits edits[${i}] must be an object")
+            }
+            let s_val = match item.get_view("search") {
+                .Some(sv) => match sv.as_str() {
+                    .Some(s) => s
+                    .None => fail rp_core.RpError.invalid_params("apply_edits edits[${i}].search must be a string")
+                }
+                .None => fail rp_core.RpError.invalid_params("apply_edits edits[${i}] missing 'search'")
+            }
+            let r_val = match item.get_view("replace") {
+                .Some(rv) => match rv.as_str() {
+                    .Some(s) => s
+                    .None => fail rp_core.RpError.invalid_params("apply_edits edits[${i}].replace must be a string")
+                }
+                .None => fail rp_core.RpError.invalid_params("apply_edits edits[${i}] missing 'replace'")
+            }
+            let item_all = match item.get_view("all") {
+                .Some(av) => rp_core.json_value_as_bool(av.clone()) ?? false
+                .None => false
+            }
+            edit_list.push(rp_fs.EditSpec {
+                search: s_val,
+                replace: r_val,
+                all: item_all,
+            })
+        }
+    }
+
+    let req = rp_fs.ApplyEditsRequest {
+        path: resolved.full_path,
+        edits: edit_list,
+        rewrite: .None,
+        verbose: verbose,
+    }
+    let res = rp_fs.apply_edits(req)?
+    format_apply_edits_json(
+        res.path,
+        res.applied_edits,
+        res.no_change,
+        false,
+        res.bytes_before,
+        res.bytes_after,
+        res.diff,
+        res.warnings.view_of(),
+        op_id,
+    )
+}
+
+priv fn format_apply_edits_json(
+    path: str,
+    applied_edits: u64,
+    no_change: bool,
+    created: bool,
+    bytes_before: u64,
+    bytes_after: u64,
+    diff: Option<str>,
+    warnings: [str],
+    op_id: Option<str>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "path", path, false)
+    rp_core.json_push_u64_field(mut out, "applied_edits", applied_edits, false)
+    rp_core.json_push_bool_field(mut out, "no_change", no_change, false)
+    if created {
+        rp_core.json_push_bool_field(mut out, "created", true, false)
+    }
+    rp_core.json_push_u64_field(mut out, "bytes_before", bytes_before, false)
+    rp_core.json_push_u64_field(mut out, "bytes_after", bytes_after, false)
+    if diff is .Some(d) {
+        rp_core.json_push_str_field(mut out, "diff", d, false)
+    }
+    if warnings.len() > 0 {
+        rp_core.json_push_key(mut out, "warnings", false)
+        rp_core.json_push_str_list(mut out, warnings)
+    }
+    if op_id is .Some(oid) {
+        rp_core.json_push_str_field(mut out, "operation_id", oid, false)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Unified 32-tool dispatcher
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_canonical_inner(
+    ctx: RuntimeContext,
+    canonical: str,
+    args: std.json.Value,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+    // 1. app_settings
+    if canonical == "app_settings" {
+        return dispatch_app_settings(ctx, args)
+    }
+    // 2. bind_context
+    if canonical == "bind_context" {
+        return rp_context.bind_context_at(ctx.store_path, args)?
+    }
+    // 3. manage_workspaces
+    if canonical == "manage_workspaces" {
+        return rp_context.manage_workspaces_at(ctx.store_path, args)?
+    }
+    // 4. manage_selection
+    if canonical == "manage_selection" {
+        return dispatch_manage_selection(ctx, args)?
+    }
+    // 5. file_actions
+    if canonical == "file_actions" {
+        return dispatch_file_actions(ctx, args)?
+    }
+    // 6. get_code_structure
+    if canonical == "get_code_structure" {
+        return dispatch_get_code_structure(ctx, args)?
+    }
+    // 7. get_file_tree
+    if canonical == "get_file_tree" {
+        return dispatch_get_file_tree(ctx, args)?
+    }
+    // 8. read_file
+    if canonical == "read_file" {
+        return dispatch_read_file(ctx, args)?
+    }
+    // 9. file_search
+    if canonical == "file_search" {
+        return dispatch_file_search(ctx, args)?
+    }
+    // 10. workspace_context
+    if canonical == "workspace_context" {
+        return rp_context.workspace_context_at(ctx.store_path, ctx.settings_path, ctx.state_dir, args)?
+    }
+    // 11. prompt
+    if canonical == "prompt" {
+        return rp_context.prompt_tool_at(ctx.store_path, ctx.settings_path, ctx.state_dir, args)?
+    }
+    // 12. apply_edits
+    if canonical == "apply_edits" {
+        return dispatch_apply_edits(ctx, args)?
+    }
+    // 13. oracle_utils
+    if canonical == "oracle_utils" {
+        return rp_oracle.handle_oracle_utils(args, ctx.settings_path, ctx.oracle_dir)?
+    }
+    // 14. ask_oracle
+    if canonical == "ask_oracle" {
+        return rp_oracle.handle_ask_oracle_at(args, ctx.store_path, ctx.settings_path, ctx.oracle_dir)?
+    }
+    // 15. oracle_send
+    if canonical == "oracle_send" {
+        return rp_oracle.handle_oracle_send_at(args, ctx.store_path, ctx.settings_path, ctx.oracle_dir)?
+    }
+    // 16. oracle_chat_log
+    if canonical == "oracle_chat_log" {
+        return rp_oracle.handle_oracle_chat_log(args, ctx.oracle_dir)?
+    }
+    // 17. git
+    if canonical == "git" {
+        let roots = resolve_active_roots(ctx)?
+        return rp_vcs.handle_git_tool(roots.view_of(), ctx.state_dir, args)?
+    }
+    // 18. manage_worktree
+    if canonical == "manage_worktree" {
+        let roots = resolve_active_roots(ctx)?
+        return rp_vcs.handle_manage_worktree(roots.view_of(), ctx.state_dir, args)?
+    }
+    // 19. context_builder
+    if canonical == "context_builder" {
+        return rp_oracle.handle_context_builder_at(args, ctx.store_path, ctx.settings_path, ctx.oracle_dir)?
+    }
+    // 20. ask_user
+    if canonical == "ask_user" {
+        return rp_agents.handle_ask_user(args, ctx.state_dir)?
+    }
+    // 21. agent_explore
+    if canonical == "agent_explore" {
+        let active_cwd = resolve_active_cwd(ctx)?
+        return rp_agents.handle_agent_explore(args, ctx.state_dir, ctx.settings_path, active_cwd)?
+    }
+    // 22. agent_run
+    if canonical == "agent_run" {
+        let active_cwd = resolve_active_cwd(ctx)?
+        return rp_agents.handle_agent_run(args, ctx.state_dir, ctx.settings_path, active_cwd)?
+    }
+    // 23. agent_manage
+    if canonical == "agent_manage" {
+        let active_cwd = resolve_active_cwd(ctx)?
+        return rp_agents.handle_agent_manage(args, ctx.state_dir, ctx.settings_path, active_cwd)?
+    }
+    // 24. agent_session_link
+    if canonical == "agent_session_link" {
+        let active_cwd = resolve_active_cwd(ctx)?
+        return rp_agents.handle_agent_session_link(args, ctx.state_dir, ctx.settings_path, active_cwd)?
+    }
+    // 25. session_admin
+    if canonical == "session_admin" {
+        let active_cwd = resolve_active_cwd(ctx)?
+        return rp_agents.handle_session_admin(args, ctx.state_dir, ctx.settings_path, active_cwd)?
+    }
+    // 26. become_overseer
+    if canonical == "become_overseer" {
+        let active_cwd = resolve_active_cwd(ctx)?
+        return rp_agents.handle_become_overseer(args, ctx.state_dir, ctx.settings_path, active_cwd)?
+    }
+    // 27. self_compact
+    if canonical == "self_compact" {
+        return rp_agents.handle_self_compact(args, ctx.state_dir)?
+    }
+    // 28. self_configure_wake
+    if canonical == "self_configure_wake" {
+        return rp_agents.handle_self_configure_wake(args, ctx.state_dir)?
+    }
+    // 29. share_thoughts
+    if canonical == "share_thoughts" {
+        return rp_agents.handle_share_thoughts(args, ctx.state_dir)?
+    }
+    // 30. set_status
+    if canonical == "set_status" {
+        return rp_agents.handle_set_status(args, ctx.state_dir)?
+    }
+    // 31. wait_for_next_user_instruction
+    if canonical == "wait_for_next_user_instruction" {
+        return rp_agents.handle_wait_for_next_user_instruction(args, ctx.state_dir)?
+    }
+    // 32. history
+    if canonical == "history" {
+        return rp_agents.handle_history(args, ctx.state_dir)?
+    }
+
+    fail rp_core.RpError.not_found("Unknown MCP tool: '$canonical'")
+}
+
+/// Inspect tool JSON output for top-level `"ok": false` or `"status": "failed"`.
+priv fn output_json_indicates_error(out: str) -> bool {
+    let trimmed = out.trim()
+    if !trimmed.starts_with("{") {
+        return false
+    }
+    try {
+        let v = std.json.Value.parse(trimmed)?
+        if !v.is_object() {
+            return false
+        }
+        if v.get_view("ok") is .Some(ov) {
+            if ov.as_bool() == .Some(false) {
+                return true
+            }
+        }
+        if v.get_view("status") is .Some(sv) {
+            if sv.as_str() is .Some(st) {
+                if std.text.ascii_lower_str(st.trim()) == "failed" {
+                    return true
+                }
+            }
+        }
+        false
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// Dispatch any of the 32 canonical RepoPrompt MCP tools (or CLI/legacy wire aliases).
+/// Catches `RpError` and returns a structured `ToolCallOutcome` with `is_error`, `text`, and `elapsed_ms`.
+pub fn dispatch_tool_call(
+    ctx: RuntimeContext,
+    tool_name_or_alias: str,
+    args: std.json.Value,
+) -> ToolCallOutcome needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    let start_ns = std.sys.Clock.now()
+    let canonical = resolve_tool_alias(tool_name_or_alias)
+
+    // Normalize missing/null args to an empty JSON object for downstream handlers
+    let effective_args = if args.is_null() {
+        try {
+            std.json.Value.parse("{}")?
+        } catch {
+            std.json.Bad { .. } => args
+        }
+    } else {
+        args
+    }
+
+    let (is_err, text) = try {
+        let out = dispatch_canonical_inner(ctx, canonical, effective_args)?
+        let err_flag = output_json_indicates_error(out)
+        (err_flag, out)
+    } catch {
+        rp_core.RpError { code, message } => (true, format_tool_error(rp_core.RpError { code: code, message: message }))
+    }
+
+    let end_ns = std.sys.Clock.now()
+    ToolCallOutcome {
+        is_error: is_err,
+        text: text,
+        elapsed_ms: elapsed_millis(start_ns, end_ns),
+    }
+}

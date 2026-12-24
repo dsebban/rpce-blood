@@ -1,0 +1,843 @@
+namespace rp_fs
+
+// =============================================================================
+// 1. Ignore parser & hierarchical matcher tests
+// =============================================================================
+
+test "ignore always ignores .git regardless of settings" {
+    let settings = IgnoreSettings {
+        respect_gitignore: false,
+        respect_repo_ignore: false,
+        respect_cursorignore: false,
+        enable_hierarchical_ignores: false,
+        global_ignore_defaults: false,
+        skip_symlinks: false,
+        show_empty_folders: true,
+    }
+    let m = IgnoreMatcher.new(settings)
+    assert m.is_ignored(".git", true)
+    assert m.is_ignored(".git/config", false)
+    assert m.is_ignored("sub/.git/HEAD", false)
+    assert !m.is_ignored(".gitignore", false)
+    assert !m.is_ignored("src/main.blood", false)
+}
+
+test "ignore parser handles comments, negation, dir_only, anchoring, and wildstar" {
+    let settings = IgnoreSettings {
+        global_ignore_defaults: false,
+    }
+    let m = IgnoreMatcher.new(settings)
+    m.add_rules_from_content("", "# comment line\n*.log\n!important.log\nbuild/\n/root_only.txt\nsrc/**/gen/*.blood\n")
+
+    assert m.is_ignored("debug.log", false)
+    assert m.is_ignored("nested/app.log", false)
+    assert !m.is_ignored("important.log", false)
+    assert !m.is_ignored("nested/important.log", false)
+    assert m.is_ignored("build", true)
+    assert !m.is_ignored("build", false)
+    assert m.is_ignored("root_only.txt", false)
+    assert !m.is_ignored("sub/root_only.txt", false)
+    assert m.is_ignored("src/gen/a.blood", false)
+    assert m.is_ignored("src/deep/pkg/gen/b.blood", false)
+    assert !m.is_ignored("other/gen/b.blood", false)
+}
+
+test "ignore hierarchical scoping respects .gitignore, .cursorignore, and .repoignore" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-ignore-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        std.sys.write_text(std.path.join(root, ".gitignore"), "*.tmp\n")?
+        std.sys.write_text(std.path.join(root, ".cursorignore"), "*.cur\n")?
+        std.sys.write_text(std.path.join(root, ".repoignore"), "!keep.tmp\nsecret.key\n")?
+        std.sys.write_text(std.path.join(root, "sub/.gitignore"), "local_only.txt\n")?
+
+        let m = IgnoreMatcher.new(IgnoreSettings { global_ignore_defaults: false })
+        m.load_dir_ignores(root, "")
+        assert m.is_ignored("a.tmp", false)
+        assert !m.is_ignored("keep.tmp", false)
+        assert m.is_ignored("x.cur", false)
+        assert m.is_ignored("secret.key", false)
+
+        let sub_m = m.fork()
+        sub_m.load_dir_ignores(std.path.join(root, "sub"), "sub")
+        assert sub_m.is_ignored("sub/local_only.txt", false)
+        assert !sub_m.is_ignored("local_only.txt", false)
+        // Sibling / parent matcher must not be polluted by fork
+        assert !m.is_ignored("sub/local_only.txt", false)
+    }
+}
+
+// =============================================================================
+// 2. Workspace walk, sorting, symlink safety, and root confinement tests
+// =============================================================================
+
+test "walk_workspace sorts folders before files lex by name and skips .git and empty dirs when configured" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-walk-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.write_text(std.path.join(root, ".git/HEAD"), "ref: refs/heads/main\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "b_dir"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "a_dir"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "empty_dir"))?
+        std.sys.write_text(std.path.join(root, "z.txt"), "z")?
+        std.sys.write_text(std.path.join(root, "a.blood"), "a")?
+        std.sys.write_text(std.path.join(root, "a_dir/inner.rs"), "fn main() {}")?
+        std.sys.write_text(std.path.join(root, "b_dir/note.md"), "# hi")?
+        std.sys.write_text(std.path.join(root, ".gitignore"), "*.ignored\n")?
+        std.sys.write_text(std.path.join(root, "skip.ignored"), "nope")?
+
+        let entries = walk_workspace(root, IgnoreSettings { global_ignore_defaults: false, show_empty_folders: true })?
+        // Expected order: a_dir, a_dir/inner.rs, b_dir, b_dir/note.md, empty_dir, .gitignore, a.blood, z.txt
+        assert entries.len() == 8
+        assert entries[0].rel_path == "a_dir" && entries[0].is_dir
+        assert entries[1].rel_path == "a_dir/inner.rs" && !entries[1].is_dir && entries[1].ext == "rs"
+        assert entries[2].rel_path == "b_dir" && entries[2].is_dir
+        assert entries[3].rel_path == "b_dir/note.md" && entries[3].ext == "md"
+        assert entries[4].rel_path == "empty_dir" && entries[4].is_dir
+        assert entries[5].rel_path == ".gitignore" && entries[5].ext == ""
+        assert entries[6].rel_path == "a.blood" && entries[6].ext == "blood"
+        assert entries[7].rel_path == "z.txt" && entries[7].ext == "txt"
+
+        // With show_empty_folders = false, empty_dir disappears
+        let no_empty = walk_workspace(root, IgnoreSettings { global_ignore_defaults: false, show_empty_folders: false })?
+        let saw_empty = false
+        for i in 0..no_empty.len() {
+            if no_empty[i].rel_path == "empty_dir" { saw_empty = true }
+        }
+        assert !saw_empty
+    }
+}
+
+test "walk_workspace handles symlinks safely including cycles and skip_symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-sym-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "real"))?
+        std.sys.write_text(std.path.join(root, "real/hello.txt"), "hi")?
+        // Cyclic symlink back to root and broken symlink
+        std.sys.Fs.symlink(root, std.path.join(root, "real/loop_back"))?
+        std.sys.Fs.symlink("/nonexistent/rp_fs_missing_target", std.path.join(root, "broken_link"))?
+        std.sys.Fs.symlink(std.path.join(root, "real/hello.txt"), std.path.join(root, "file_link.txt"))?
+
+        // Following symlinks: terminates cleanly without infinite loop and skips broken_link
+        let followed = walk_workspace(root, IgnoreSettings { global_ignore_defaults: false, skip_symlinks: false })?
+        let saw_link = false
+        let saw_broken = false
+        for i in 0..followed.len() {
+            if followed[i].rel_path == "file_link.txt" { saw_link = true }
+            if followed[i].rel_path == "broken_link" { saw_broken = true }
+        }
+        assert saw_link
+        assert !saw_broken
+
+        // With skip_symlinks = true: file_link.txt is skipped too
+        let skipped = walk_workspace(root, IgnoreSettings { global_ignore_defaults: false, skip_symlinks: true })?
+        let saw_link_skipped = false
+        for i in 0..skipped.len() {
+            if skipped[i].rel_path == "file_link.txt" { saw_link_skipped = true }
+        }
+        assert !saw_link_skipped
+    }
+}
+
+test "resolve_confined_path and resolve_in_roots enforce root confinement and alias//rel syntax" {
+    provide { std.sys.Host } {
+        let tmp1 = std.r#test.TempDir.with_prefix("rp-fs-r1-")?
+        defer tmp1.close_quiet()
+        let tmp2 = std.r#test.TempDir.with_prefix("rp-fs-r2-")?
+        defer tmp2.close_quiet()
+        let r1 = tmp1.path()
+        let r2 = tmp2.path()
+        std.sys.Fs.make_dir_all(std.path.join(r1, "src"))?
+        std.sys.write_text(std.path.join(r1, "src/lib.blood"), "namespace a\n")?
+        std.sys.write_text(std.path.join(r2, "README.md"), "# r2\n")?
+        // Symlink inside r1 pointing outside r1 (into r2)
+        std.sys.Fs.symlink(std.path.join(r2, "README.md"), std.path.join(r1, "escape.md"))?
+
+        // Normal relative path
+        let ok = resolve_confined_path(r1, "src/lib.blood")?
+        assert ok.rel_path == "src/lib.blood"
+
+        // Non-existent nested path still resolves within root
+        let future = resolve_confined_path(r1, "src/new_sub/file.blood")?
+        assert future.rel_path == "src/new_sub/file.blood"
+
+        // Traversal escape rejected
+        let esc_dotdot = try { let _ = resolve_confined_path(r1, "../outside.txt")?; false } catch { rp_core.RpError { code, .. } => code == "denied" }
+        assert esc_dotdot
+
+        // Symlink escape rejected
+        let esc_sym = try { let _ = resolve_confined_path(r1, "escape.md")?; false } catch { rp_core.RpError { code, .. } => code == "denied" }
+        assert esc_sym
+
+        // Multi-root `<alias>//<rel-path>` addressing
+        let roots: Vec<WorkspaceRoot> = [
+            WorkspaceRoot { alias: "app", path: r1 },
+            WorkspaceRoot { alias: "docs", path: r2 },
+        ]
+        let resolved_docs = resolve_in_roots(roots.view_of(), "docs//README.md")?
+        assert resolved_docs.root_alias == "docs"
+        assert resolved_docs.rel_path == "README.md"
+
+        let resolved_app = resolve_in_roots(roots.view_of(), "app//src/lib.blood")?
+        assert resolved_app.root_alias == "app"
+        assert resolved_app.rel_path == "src/lib.blood"
+
+        // Unknown alias fails with not_found
+        let bad_alias = try { let _ = resolve_in_roots(roots.view_of(), "nope//a.txt")?; false } catch { rp_core.RpError { code, .. } => code == "not_found" }
+        assert bad_alias
+    }
+}
+
+// =============================================================================
+// 3. Bounded file read & slice semantics tests
+// =============================================================================
+
+test "read_file_slice strips UTF-8 BOM and enforces exact rpce-cli slice semantics" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-read-")?
+        defer tmp.close_quiet()
+        let file_path = std.path.join(tmp.path(), "sample.txt")
+
+        // Write UTF-8 BOM + 5 lines
+        let buf = std.bytes.Bytes.new()
+        buf.push_byte(0xEFu8)
+        buf.push_byte(0xBBu8)
+        buf.push_byte(0xBFu8)
+        buf.push_str("line1\nline2\nline3\nline4\nline5\n")
+        std.sys.Fs.write_atomic(file_path, buf.view_of())?
+
+        // Full read strips BOM at line 0
+        let full = read_file_slice(file_path, .None, .None)?
+        assert full.total_lines == 5
+        assert full.start_line == 1
+        assert full.end_line == 5
+        assert full.lines[0] == "line1"
+        assert full.lines[4] == "line5"
+
+        // 1-based inclusive slice
+        let mid = read_file_slice(file_path, .Some(2i64), .Some(2u64))?
+        assert mid.start_line == 2
+        assert mid.end_line == 3
+        assert mid.lines.len() == 2
+        assert mid.lines[0] == "line2"
+        assert mid.lines[1] == "line3"
+
+        // Negative tail
+        let tail = read_file_slice(file_path, .Some(-2i64), .None)?
+        assert tail.start_line == 4
+        assert tail.end_line == 5
+        assert tail.lines.len() == 2
+        assert tail.lines[0] == "line4"
+        assert tail.lines[1] == "line5"
+
+        // start_line == 0 error
+        let zero_err = try { let _ = read_file_slice(file_path, .Some(0i64), .None)?; false } catch { rp_core.RpError { code, .. } => code == "invalid_params" }
+        assert zero_err
+
+        // negative start_line + limit error
+        let neg_lim_err = try { let _ = read_file_slice(file_path, .Some(-2i64), .Some(1u64))?; false } catch { rp_core.RpError { code, .. } => code == "invalid_params" }
+        assert neg_lim_err
+
+        // start_line > total returns empty + message
+        let past_eof = read_file_slice(file_path, .Some(99i64), .None)?
+        assert past_eof.lines.is_empty()
+        assert past_eof.total_lines == 5
+        assert past_eof.message.is_some()
+
+        // Format output includes numbered lines
+        let formatted = format_read_file_output(mid)
+        assert formatted.contains("2 | line2")
+        assert formatted.contains("3 | line3")
+    }
+}
+
+// =============================================================================
+// 4. Search (infer_search_mode, regex, literal, over-escape fallback, par_map, cap)
+// =============================================================================
+
+test "infer_search_mode classifies globs, regexes, and plain identifiers" {
+    assert infer_search_mode("*.blood", SearchMode.Auto) == SearchMode.Path
+    assert infer_search_mode("src/main", SearchMode.Auto) == SearchMode.Path
+    assert infer_search_mode("fn\\s+foo\\(", SearchMode.Auto) == SearchMode.Content
+    assert infer_search_mode("foo|bar", SearchMode.Auto) == SearchMode.Content
+    assert infer_search_mode("SearchOptions", SearchMode.Auto) == SearchMode.Both
+    assert infer_search_mode("SearchOptions", SearchMode.Content) == SearchMode.Content
+}
+
+test "search_workspace and search_workspace_par match literals, regex, context, over-escape, and 48k cap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-search-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+        std.sys.write_text(
+            std.path.join(root, "src/alpha.blood"),
+            "namespace alpha\nfn greet_user(name: str) {\n    let msg = \"hello\"\n}\n",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "src/beta.blood"),
+            "namespace beta\nfn compute_42() -> u64 {\n    42\n}\n",
+        )?
+        // Binary file with NUL bytes should be skipped cleanly
+        let bin = std.bytes.Bytes.new()
+        bin.push_str("greet_user")
+        bin.push_byte(0u8)
+        bin.push_str("binary")
+        std.sys.Fs.write_atomic(std.path.join(root, "src/blob.bin"), bin.view_of())?
+
+        // Literal search with context lines
+        let lit_opts = SearchOptions {
+            pattern: "greet_user",
+            mode: SearchMode.Content,
+            context_lines: 1,
+            ignore: IgnoreSettings { global_ignore_defaults: false },
+        }
+        let lit_res = search_workspace(root, lit_opts)?
+        assert lit_res.total_matches == 1
+        assert lit_res.files_matched == 1
+        assert lit_res.content_matches[0].line_number == 2
+        assert lit_res.content_matches[0].context_before.len() == 1
+        assert lit_res.content_matches[0].context_after.len() == 1
+
+        // Regex search
+        let rx_opts = SearchOptions {
+            pattern: "compute_\\d+",
+            mode: SearchMode.Content,
+            ignore: IgnoreSettings { global_ignore_defaults: false },
+        }
+        let rx_res = search_workspace(root, rx_opts)?
+        assert rx_res.total_matches == 1
+        assert rx_res.content_matches[0].rel_path == "src/beta.blood"
+
+        // Over-escaped auto-correction fallback (`\\bcompute_\\d+\\b` -> `\bcompute_\d+\b`)
+        let over_opts = SearchOptions {
+            pattern: "\\\\bcompute_\\\\d+\\\\b",
+            mode: SearchMode.Content,
+            ignore: IgnoreSettings { global_ignore_defaults: false },
+        }
+        let over_res = search_workspace(root, over_opts)?
+        assert over_res.corrected_overescape
+        assert over_res.total_matches == 1
+
+        // Parallel search via std.tasks.par_map produces identical deterministic results
+        let par_res = search_workspace_par(root, lit_opts)?
+        assert par_res.total_matches == lit_res.total_matches
+        assert par_res.content_matches.len() == lit_res.content_matches.len()
+        assert par_res.content_matches[0].rel_path == lit_res.content_matches[0].rel_path
+
+        // Output cap at 48,000 chars
+        let big = std.text.repeat("x", 60_000)
+        let capped = cap_search_output(big, MAX_SEARCH_OUTPUT_CHARS)
+        assert capped.len() <= MAX_SEARCH_OUTPUT_CHARS
+        assert capped.contains("truncated")
+
+        let fmt = format_search_output(lit_res, false)
+        assert fmt.contains("src/alpha.blood")
+        assert fmt.contains("greet_user")
+    }
+}
+
+// =============================================================================
+// 5. Edits (echo guard, fallbacks, progressive batch, no_change, diff) & File Actions
+// =============================================================================
+
+test "apply_edits enforces echo guard, ambiguity line numbers, fallbacks, no_change, and diff" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-edit-")?
+        defer tmp.close_quiet()
+        let file_path = std.path.join(tmp.path(), "code.blood")
+        std.sys.write_text(
+            file_path,
+            "fn main() {\n    let x = 1\n    let y = 2\n    let z = x + y\n}\n",
+        )?
+
+        // Echo guard rejects `to=functions`, `RepoPrompt__apply_edits`, and >=10 `apply_edits`
+        let echo1 = try {
+            let _ = apply_edits(ApplyEditsRequest {
+                path: file_path.clone(),
+                edits: [EditSpec { search: "let x = 1", replace: "to=functions.apply" }],
+            })?
+            false
+        } catch {
+            rp_core.RpError { code, .. } => code == "invalid_params"
+        }
+        assert echo1
+
+        let echo2 = try {
+            let _ = apply_edits(ApplyEditsRequest {
+                path: file_path.clone(),
+                rewrite: .Some("call RepoPrompt__apply_edits now"),
+            })?
+            false
+        } catch {
+            rp_core.RpError { code, .. } => code == "invalid_params"
+        }
+        assert echo2
+
+        let ten_times = std.text.repeat("apply_edits ", 10)
+        assert check_echo_guard(ten_times).is_some()
+
+        // Ambiguity check reports 1-based line numbers
+        let ambig_msg = try {
+            let _ = apply_edits(ApplyEditsRequest {
+                path: file_path.clone(),
+                edits: [EditSpec { search: "let ", replace: "var " }],
+            })?
+            ""
+        } catch {
+            rp_core.RpError { message, .. } => message
+        }
+        assert ambig_msg.contains("2, 3, 4")
+
+        // Progressive batch replay + `\n` escape fallback + trimmed-indentation fallback + verbose diff
+        let res = apply_edits(ApplyEditsRequest {
+            path: file_path.clone(),
+            edits: [
+                // Escape fallback: literal `\n` inside search/replace
+                EditSpec { search: "let x = 1\\n    let y = 2", replace: "let x = 10\\n    let y = 20" },
+                // Trimmed-indentation fallback (0 spaces in multi-line block vs 4 spaces in file)
+                EditSpec { search: "let y = 20\nlet z = x + y", replace: "let y = 20\nlet z = x * y" },
+            ],
+            verbose: true,
+        })?
+        assert !res.no_change
+        assert res.applied_edits == 2
+        assert res.warnings.len() == 2
+        assert res.diff is .Some(d) && d.contains("-    let x = 1") && d.contains("+    let x = 10")
+
+        let updated = std.sys.Fs.read_text(file_path)?
+        assert updated.contains("    let x = 10\n    let y = 20\n    let z = x * y\n")
+
+        // No-op byte check sets no_change = true
+        let noop = apply_edits(ApplyEditsRequest {
+            path: file_path.clone(),
+            edits: [EditSpec { search: "let x = 10", replace: "let x = 10" }],
+        })?
+        assert noop.no_change
+    }
+}
+
+test "execute_file_action handles create, overwrite policy, move/rename guards, and delete" {
+    provide { std.sys.Host } {
+        let tmp1 = std.r#test.TempDir.with_prefix("rp-fs-act1-")?
+        defer tmp1.close_quiet()
+        let tmp2 = std.r#test.TempDir.with_prefix("rp-fs-act2-")?
+        defer tmp2.close_quiet()
+        let roots: Vec<WorkspaceRoot> = [
+            WorkspaceRoot { alias: "main", path: tmp1.path() },
+            WorkspaceRoot { alias: "other", path: tmp2.path() },
+        ]
+
+        // Create new file (with nested parents)
+        let created = execute_file_action(roots.view_of(), FileActionRequest {
+            action: FileAction.Create,
+            path: "main//sub/hello.txt",
+            content: "v1\n",
+            if_exists: IfExistsPolicy.Error,
+        })?
+        assert std.sys.Fs.read_text(created.path)? == "v1\n"
+
+        // Create with if_exists=Error rejects existing file
+        let dup_err = try {
+            let _ = execute_file_action(roots.view_of(), FileActionRequest {
+                action: FileAction.Create,
+                path: "main//sub/hello.txt",
+                content: "v2\n",
+                if_exists: IfExistsPolicy.Error,
+            })?
+            false
+        } catch {
+            rp_core.RpError { code, .. } => code == "conflict"
+        }
+        assert dup_err
+
+        // Create with if_exists=Overwrite succeeds
+        let _ = execute_file_action(roots.view_of(), FileActionRequest {
+            action: FileAction.Create,
+            path: "main//sub/hello.txt",
+            content: "v2\n",
+            if_exists: IfExistsPolicy.Overwrite,
+        })?
+        assert std.sys.Fs.read_text(created.path)? == "v2\n"
+
+        // Rename sibling file within same root
+        let renamed = execute_file_action(roots.view_of(), FileActionRequest {
+            action: FileAction.Rename,
+            path: "main//sub/hello.txt",
+            new_path: .Some("world.txt"),
+        })?
+        assert !std.sys.Fs.exists(created.path)?
+        assert renamed.new_path is .Some(np) && std.sys.Fs.read_text(np)? == "v2\n"
+
+        // Reject cross-root move
+        let cross_err = try {
+            let _ = execute_file_action(roots.view_of(), FileActionRequest {
+                action: FileAction.Move,
+                path: "main//sub/world.txt",
+                new_path: .Some("other//world.txt"),
+            })?
+            false
+        } catch {
+            rp_core.RpError { code, .. } => code == "denied"
+        }
+        assert cross_err
+
+        // Reject move overwriting existing file
+        let _ = execute_file_action(roots.view_of(), FileActionRequest {
+            action: FileAction.Create,
+            path: "main//existing.txt",
+            content: "keep\n",
+        })?
+        let overwrite_err = try {
+            let _ = execute_file_action(roots.view_of(), FileActionRequest {
+                action: FileAction.Move,
+                path: "main//sub/world.txt",
+                new_path: .Some("main//existing.txt"),
+            })?
+            false
+        } catch {
+            rp_core.RpError { code, .. } => code == "conflict"
+        }
+        assert overwrite_err
+
+        // Delete with use_trash=false removes directly
+        let del_direct = execute_file_action(roots.view_of(), FileActionRequest {
+            action: FileAction.Delete,
+            path: "main//existing.txt",
+            use_trash: false,
+        })?
+        assert del_direct.trashed_to.is_none()
+        assert !std.sys.Fs.exists(del_direct.path)?
+
+        // Delete with use_trash=true moves to XDG_DATA_HOME/Trash when env points to temp dir
+        let trash_home = std.path.join(tmp1.path(), ".xdg_data")
+        let del_trash = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_DATA_HOME", trash_home)
+            execute_file_action(roots.view_of(), FileActionRequest {
+                action: FileAction.Delete,
+                path: "main//sub/world.txt",
+                use_trash: true,
+            })?
+        }
+        assert del_trash.trashed_to is .Some(tp) && std.sys.Fs.exists(tp)?
+    }
+}
+
+test "read_file_slice handles empty files, limit=0, and CRLF line endings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-read2-")?
+        defer tmp.close_quiet()
+        let empty_p = std.path.join(tmp.path(), "empty.txt")
+        std.sys.write_text(empty_p, "")?
+        let empty_res = read_file_slice(empty_p, .None, .None)?
+        assert empty_res.total_lines == 0
+        assert empty_res.lines.is_empty()
+        assert empty_res.message.is_some()
+
+        let crlf_p = std.path.join(tmp.path(), "crlf.txt")
+        std.sys.write_text(crlf_p, "one\r\ntwo\r\nthree")?
+        let crlf_res = read_file_slice(crlf_p, .Some(1i64), .Some(2u64))?
+        assert crlf_res.total_lines == 3
+        assert crlf_res.lines.len() == 2
+        assert crlf_res.lines[0] == "one"
+        assert crlf_res.lines[1] == "two"
+
+        let zero_lim = read_file_slice(crlf_p, .Some(1i64), .Some(0u64))?
+        assert zero_lim.lines.is_empty()
+        assert zero_lim.message.is_some()
+    }
+}
+
+test "search_workspace supports filter_glob, case_insensitive, whole_word, count_only, max_results, and path mode" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-search2-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "pkg"))?
+        std.sys.write_text(std.path.join(root, "pkg/one.blood"), "Foo\nfoobar\nfoo\nFOO\n")?
+        std.sys.write_text(std.path.join(root, "pkg/two.txt"), "foo\n")?
+
+        // filter_glob + case_insensitive + whole_word
+        let res = search_workspace(root, SearchOptions {
+            pattern: "foo",
+            mode: SearchMode.Content,
+            filter_glob: .Some("*.blood"),
+            case_insensitive: true,
+            whole_word: true,
+            ignore: IgnoreSettings { global_ignore_defaults: false },
+        })?
+        // Matches lines 1 ("Foo"), 3 ("foo"), 4 ("FOO"), skipping line 2 ("foobar") and pkg/two.txt
+        assert res.total_matches == 3
+        assert res.files_matched == 1
+
+        // max_results truncation
+        let capped = search_workspace(root, SearchOptions {
+            pattern: "foo",
+            mode: SearchMode.Content,
+            case_insensitive: true,
+            max_results: 2,
+            ignore: IgnoreSettings { global_ignore_defaults: false },
+        })?
+        assert capped.content_matches.len() == 2
+        assert capped.truncated
+
+        // count_only formatting
+        let count_fmt = format_search_output(res, true)
+        assert count_fmt.contains("3 matches across 1 files")
+
+        // Path mode via glob inference
+        let path_res = search_workspace(root, SearchOptions {
+            pattern: "*.txt",
+            mode: SearchMode.Auto,
+            ignore: IgnoreSettings { global_ignore_defaults: false },
+        })?
+        assert path_res.effective_mode == SearchMode.Path
+        assert path_res.path_matches.len() == 1
+        assert path_res.path_matches[0] == "pkg/two.txt"
+    }
+}
+
+test "apply_edits rolls back batch on partial failure and supports all=true" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-edit2-")?
+        defer tmp.close_quiet()
+        let p = std.path.join(tmp.path(), "batch.txt")
+        std.sys.write_text(p, "alpha\nbeta\nalpha\n")?
+
+        // Second edit fails -> first edit must NOT be written to disk
+        let failed = try {
+            let _ = apply_edits(ApplyEditsRequest {
+                path: p.clone(),
+                edits: [
+                    EditSpec { search: "beta", replace: "BETA" },
+                    EditSpec { search: "does_not_exist", replace: "x" },
+                ],
+            })?
+            false
+        } catch {
+            rp_core.RpError { code, .. } => code == "not_found"
+        }
+        assert failed
+        assert std.sys.Fs.read_text(p)? == "alpha\nbeta\nalpha\n"
+
+        // all=true replaces both occurrences of alpha
+        let res = apply_edits(ApplyEditsRequest {
+            path: p.clone(),
+            edits: [EditSpec { search: "alpha", replace: "ALPHA", all: true }],
+        })?
+        assert !res.no_change
+        assert std.sys.Fs.read_text(p)? == "ALPHA\nbeta\nALPHA\n"
+    }
+}
+
+test "resolve_in_roots detects ambiguity across roots and supports absolute paths" {
+    provide { std.sys.Host } {
+        let tmp1 = std.r#test.TempDir.with_prefix("rp-fs-amb1-")?
+        defer tmp1.close_quiet()
+        let tmp2 = std.r#test.TempDir.with_prefix("rp-fs-amb2-")?
+        defer tmp2.close_quiet()
+        std.sys.write_text(std.path.join(tmp1.path(), "dup.txt"), "1")?
+        std.sys.write_text(std.path.join(tmp2.path(), "dup.txt"), "2")?
+        let roots: Vec<WorkspaceRoot> = [
+            WorkspaceRoot { alias: "r1", path: tmp1.path() },
+            WorkspaceRoot { alias: "r2", path: tmp2.path() },
+        ]
+        // Ambiguous relative path without alias fails with conflict
+        let ambig = try { let _ = resolve_in_roots(roots.view_of(), "dup.txt")?; false } catch { rp_core.RpError { code, .. } => code == "conflict" }
+        assert ambig
+
+        // Absolute path inside r2 resolves cleanly to r2
+        let abs = resolve_in_roots(roots.view_of(), std.path.join(tmp2.path(), "dup.txt"))?
+        assert abs.root_alias == "r2"
+        assert abs.rel_path == "dup.txt"
+    }
+}
+
+test "apply_edits preserves nested Python indentation during trimmed-line fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-py-indent-")?
+        defer tmp.close_quiet()
+        let p = std.path.join(tmp.path(), "app.py")
+        std.sys.write_text(
+            p,
+            "class Calc:\n    def run(self, x):\n        if x > 0:\n            return x\n        return 0\n",
+        )?
+
+        // Unindented search (search_indent == "") matching 8-space block in file;
+        // nested 4-space indentation inside replacement must become 12 spaces.
+        let res = apply_edits(ApplyEditsRequest {
+            path: p.clone(),
+            edits: [EditSpec {
+                search: "if x > 0:\n    return x",
+                replace: "if x > 0:\n    y = x * 2\n    return y",
+            }],
+        })?
+        assert !res.no_change
+        let after = std.sys.Fs.read_text(p)?
+        assert after == "class Calc:\n    def run(self, x):\n        if x > 0:\n            y = x * 2\n            return y\n        return 0\n"
+
+        // Non-empty search_indent (2 spaces) matching 8-space block in file;
+        // nested 6-space lines (2 + 4) must become 12 spaces (8 + 4).
+        let res2 = apply_edits(ApplyEditsRequest {
+            path: p.clone(),
+            edits: [EditSpec {
+                search: "  if x > 0:\n      y = x * 2\n      return y",
+                replace: "  if x > 0:\n      y = x + 1\n      return y",
+            }],
+        })?
+        assert !res2.no_change
+        let after2 = std.sys.Fs.read_text(p)?
+        assert after2 == "class Calc:\n    def run(self, x):\n        if x > 0:\n            y = x + 1\n            return y\n        return 0\n"
+    }
+}
+
+test "apply_edits trimmed-line fallback deletes lines without stray newline and preserves CRLF" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-del-crlf-")?
+        defer tmp.close_quiet()
+
+        // Line deletion via trimmed-line fallback (search indented with 6 spaces vs 4 in file) must not insert a stray blank line
+        let lf_p = std.path.join(tmp.path(), "del.py")
+        std.sys.write_text(lf_p, "def f():\n    keep_a()\n    remove_me()\n    keep_b()\n")?
+        let del_res = apply_edits(ApplyEditsRequest {
+            path: lf_p.clone(),
+            edits: [EditSpec {
+                search: "      remove_me()\n",
+                replace: "",
+            }],
+        })?
+        assert del_res.warnings.len() == 1
+        assert std.sys.Fs.read_text(lf_p)? == "def f():\n    keep_a()\n    keep_b()\n"
+
+        // CRLF file edited via trimmed-line fallback preserves `\r\n` endings
+        let crlf_p = std.path.join(tmp.path(), "win.py")
+        std.sys.write_text(crlf_p, "def f():\r\n    if ok:\r\n        old_call()\r\n    done()\r\n")?
+        let _ = apply_edits(ApplyEditsRequest {
+            path: crlf_p.clone(),
+            edits: [EditSpec {
+                search: "if ok:\n    old_call()\n",
+                replace: "if ok:\n    new_call()\n",
+            }],
+        })?
+        assert std.sys.Fs.read_text(crlf_p)? == "def f():\r\n    if ok:\r\n        new_call()\r\n    done()\r\n"
+
+        // CRLF line deletion via trimmed-line fallback leaves no stray newline
+        let del_crlf = apply_edits(ApplyEditsRequest {
+            path: crlf_p.clone(),
+            edits: [EditSpec {
+                search: "      done()\n",
+                replace: "",
+            }],
+        })?
+        assert del_crlf.warnings.len() == 1
+        assert std.sys.Fs.read_text(crlf_p)? == "def f():\r\n    if ok:\r\n        new_call()\r\n"
+    }
+}
+
+test "unescape_common_whitespace handles backslash pairs and apply_edits preserves multiline string literals" {
+    // `\\n` becomes literal `\n` (backslash + 'n'), NOT `\` + newline
+    assert unescape_common_whitespace("a\\\\nb") == .Some("a\\nb")
+    assert unescape_common_whitespace("a\\nb") == .Some("a\nb")
+    assert unescape_common_whitespace("a\\\\\\nb") == .Some("a\\\nb")
+    assert unescape_common_whitespace("plain") == .None
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-esc-")?
+        defer tmp.close_quiet()
+
+        // 1. Escape fallback with real-newline `replace` containing literal `\n` inside a string literal:
+        //    `search` has no real newline (uses escaped `\n`), `replace` HAS real newlines -> do NOT unescape `replace`.
+        let p1 = std.path.join(tmp.path(), "fmt.blood")
+        std.sys.write_text(p1, "fn show() {\n    let a = 1\n    let b = 2\n}\n")?
+        let _ = apply_edits(ApplyEditsRequest {
+            path: p1.clone(),
+            edits: [EditSpec {
+                search: "let a = 1\\n    let b = 2",
+                replace: "let a = \"hi\\nthere\"\n    let b = 2",
+            }],
+        })?
+        assert std.sys.Fs.read_text(p1)? == "fn show() {\n    let a = \"hi\\nthere\"\n    let b = 2\n}\n"
+
+        // 2. When `search` already contains real newlines (plus literal `\n` in a string literal),
+        //    escape fallback must NOT run and corrupt the literal `\n` into a newline.
+        let p2 = std.path.join(tmp.path(), "lit.blood")
+        std.sys.write_text(p2, "fn log() {\n    let s = \"a\\nb\"\n    let t = \"c\"\n}\n")?
+        let _ = apply_edits(ApplyEditsRequest {
+            path: p2.clone(),
+            edits: [EditSpec {
+                search: "let s = \"a\\nb\"\nlet t = \"c\"",
+                replace: "let s = \"a\\nb\"\nlet t = \"x\\ny\"",
+            }],
+        })?
+        assert std.sys.Fs.read_text(p2)? == "fn log() {\n    let s = \"a\\nb\"\n    let t = \"x\\ny\"\n}\n"
+    }
+}
+
+test "apply_edits exact match normalizes bare LF in replacement to CRLF on CRLF files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-crlf-exact-")?
+        defer tmp.close_quiet()
+        let p = std.path.join(tmp.path(), "win_exact.txt")
+        std.sys.write_text(p, "alpha\r\nbeta\r\ngamma\r\n")?
+
+        let res = apply_edits(ApplyEditsRequest {
+            path: p.clone(),
+            edits: [EditSpec {
+                search: "beta",
+                replace: "beta1\nbeta2\r\nbeta3",
+            }],
+        })?
+        assert !res.no_change
+        assert std.sys.Fs.read_text(p)? == "alpha\r\nbeta1\r\nbeta2\r\nbeta3\r\ngamma\r\n"
+
+        // LF files stay LF
+        let lf_p = std.path.join(tmp.path(), "unix_exact.txt")
+        std.sys.write_text(lf_p, "alpha\nbeta\ngamma\n")?
+        let _ = apply_edits(ApplyEditsRequest {
+            path: lf_p.clone(),
+            edits: [EditSpec { search: "beta", replace: "b1\nb2" }],
+        })?
+        assert std.sys.Fs.read_text(lf_p)? == "alpha\nb1\nb2\ngamma\n"
+    }
+}
+
+test "search_workspace applies extensions, exclude, and filter_paths pre-cap before max_results" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-precap-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "a_vendor"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "src/sub"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "other"))?
+
+        // Alphabetically earlier files that would saturate max_results=2 if filtered post-cap:
+        std.sys.write_text(std.path.join(root, "a_vendor/noise.blood"), "NEEDLE\nNEEDLE\nNEEDLE\n")?
+        std.sys.write_text(std.path.join(root, "other/skip.txt"), "NEEDLE\nNEEDLE\n")?
+        std.sys.write_text(std.path.join(root, "src/a_ignored.log"), "NEEDLE\nNEEDLE\n")?
+        std.sys.write_text(std.path.join(root, "src/sub/target.blood"), "line1 NEEDLE\nline2 NEEDLE\n")?
+        std.sys.write_text(std.path.join(root, "src/sub/target.rs"), "rs NEEDLE\n")?
+
+        let res = search_workspace(root, SearchOptions {
+            pattern: "NEEDLE",
+            mode: SearchMode.Content,
+            extensions: [".blood", "rs"],
+            exclude: ["a_vendor", "*.log"],
+            filter_paths: ["src/sub"],
+            max_results: 2,
+            ignore: IgnoreSettings { global_ignore_defaults: false },
+        })?
+        assert res.files_scanned == 2
+        assert res.files_matched == 2
+        assert res.total_matches == 3
+        assert res.content_matches.len() == 2
+        assert res.truncated
+        assert res.content_matches[0].rel_path == "src/sub/target.blood"
+        assert res.content_matches[1].rel_path == "src/sub/target.blood"
+    }
+}

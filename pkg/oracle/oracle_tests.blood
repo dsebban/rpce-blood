@@ -1,0 +1,1110 @@
+namespace rp_oracle
+
+priv fn parse_json_t(raw: str) -> std.json.Value fails { rp_core.RpError } {
+    try {
+        rp_core.parse_json_repaired(raw)?
+    } catch {
+        std.json.Bad { .. } => fail rp_core.RpError.invalid_params("bad test json: $raw")
+    }
+}
+
+priv fn request_body_str(req: http.ClientRequest) -> str fails { rp_core.RpError } {
+    match req.body {
+        .Empty => "",
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        .Bytes { data } => {
+            try {
+                std.text.from_utf8_slice(data.view_of())?
+            } catch {
+                std.Malformed { .. } => fail rp_core.RpError.invalid_params("non-UTF8 request body in test")
+            }
+        },
+    }
+}
+
+priv fn seed_workspace_in_mem(
+    root: str,
+    store_path: str,
+    settings_path: str,
+) -> (str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    write_text_atomic(
+        std.path.join(root, "src/auth/jwt.blood"),
+        "namespace auth\n\npub struct JwtToken {\n    pub subject: str\n}\n\npub fn verify_jwt_token(token: str) -> bool {\n    !token.is_empty()\n}\n",
+    )?
+    write_text_atomic(
+        std.path.join(root, "src/auth/session.blood"),
+        "namespace auth\n\npub fn create_user_session(user_id: str) -> str {\n    if verify_jwt_token(user_id) { user_id } else { \"\" }\n}\n",
+    )?
+    write_text_atomic(
+        std.path.join(root, "src/billing/invoice.blood"),
+        "namespace billing\n\npub fn render_invoice(amount: u64) -> str {\n    \"USD\"\n}\n",
+    )?
+    write_text_atomic(
+        std.path.join(root, "README.md"),
+        "# Demo Workspace\nJWT authentication and billing service.\n",
+    )?
+
+    let ws = rp_context.create_workspace_record("DemoWS", [root.clone()])
+    let ws_id = ws.id.clone()
+    let tab_id = ws.active_tab_id.clone()
+    ws.tabs[0].selection.selected_paths = [std.path.join(root, "src/auth/jwt.blood")]
+    ws.tabs[0].prompt_text = "Inspect JWT auth."
+
+    let store = rp_context.WorkspaceStore {
+        version: rp_context.WORKSPACE_STORE_VERSION,
+        workspaces: [ws],
+        active_workspace_id: .Some(ws_id.clone()),
+        custom_presets: [],
+    }
+    rp_context.save_workspace_store_at(store_path, store)?
+
+    let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+    let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+    (ws_id, tab_id)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Strict mode validation & guideline stripping
+// ---------------------------------------------------------------------------
+
+test "parse_oracle_mode enforces chat|plan|review and rejects edit" {
+    assert parse_oracle_mode("")? == .Chat
+    assert parse_oracle_mode("chat")? == .Chat
+    assert parse_oracle_mode("PLAN")? == .Plan
+    assert parse_oracle_mode("review")? == .Review
+
+    let r_edit = try parse_oracle_mode("edit")
+    match r_edit {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.code == "invalid_params"
+            assert error.message.contains("edit")
+        },
+    }
+    assert (try parse_oracle_mode("unknown")).is_err()
+}
+
+test "strip_discovery_guidelines strips blocks, respects quotes, and rejects malformed/unclosed tags" {
+    let basic = "<task>Add JWT auth</task>\n<discovery_agent-guidelines>Look under src/auth/</discovery_agent-guidelines>\n<context>Existing session store</context>"
+    let cleaned = strip_discovery_guidelines(basic)?
+    assert cleaned.contains("<task>Add JWT auth</task>")
+    assert cleaned.contains("<context>Existing session store</context>")
+    assert !cleaned.contains("Look under src/auth/")
+    assert !cleaned.contains("discovery_agent-guidelines")
+
+    // Attribute containing `>` inside quotes must not prematurely end the opening tag.
+    let attr_gt = "<task>Fix bug</task><discovery_agent-guidelines hint=\"a > b\">secret hint</discovery_agent-guidelines>Done"
+    let cleaned2 = strip_discovery_guidelines(attr_gt)?
+    assert cleaned2 == "<task>Fix bug</task>Done"
+
+    // Self-closing tag is stripped cleanly.
+    let self_close = "Keep <discovery_agent-guidelines/> this"
+    assert strip_discovery_guidelines(self_close)? == "Keep  this"
+
+    // Tag text inside double quotes outside a real tag is preserved.
+    let quoted_mention = "Do not forward \"<discovery_agent-guidelines>\" to follow-up."
+    assert strip_discovery_guidelines(quoted_mention)? == quoted_mention
+
+    // Unclosed tag is rejected.
+    assert (try strip_discovery_guidelines("<task>X</task><discovery_agent-guidelines>unterminated")).is_err()
+    // Stray closing tag is rejected.
+    assert (try strip_discovery_guidelines("<task>X</task></discovery_agent-guidelines>")).is_err()
+    // Malformed opening tag missing '>' is rejected.
+    assert (try strip_discovery_guidelines("<discovery_agent-guidelines attr=\"1\"")).is_err()
+    // Nested tags are rejected.
+    assert (try strip_discovery_guidelines("<discovery_agent-guidelines>a<discovery_agent-guidelines>b</discovery_agent-guidelines></discovery_agent-guidelines>")).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Persistence: sessions, index, content-addressed context packs, oracle_utils & oracle_chat_log
+// ---------------------------------------------------------------------------
+
+test "session persistence, content-addressed context packs, oracle_utils, and oracle_chat_log" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-test-openai")
+        let oracle_dir = "/state/oracle"
+        let settings_path = "/state/settings.json"
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "openai/gpt-5.2" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+        // Content-addressed context pack roundtrip + validation.
+        let pack_ref = save_context_pack_at(oracle_dir, "<file_map>src/main.blood</file_map>")?
+        assert pack_ref.starts_with("oracle-pack:sha256:")
+        assert pack_ref.len() == ORACLE_PACK_PREFIX.len() + 64
+        assert load_context_pack_at(oracle_dir, pack_ref)? == "<file_map>src/main.blood</file_map>"
+        assert (try load_context_pack_at(oracle_dir, "oracle-pack:sha256:not-a-valid-hash")).is_err()
+        assert (try load_context_pack_at(oracle_dir, "oracle-pack:sha256:0000000000000000000000000000000000000000000000000000000000000000")).is_err()
+
+        // Save two sessions in different contexts.
+        let s1 = OracleSession {
+            id: "11111111-1111-4111-8111-111111111111",
+            short_id: "11111111",
+            workspace_id: "ws-1",
+            context_id: "tab-a",
+            name: "Older Session",
+            mode: "chat",
+            primary_model: "openai/gpt-5.2",
+            additional_models: [],
+            messages: [
+                OracleMessage { role: "user", text: "q1", timestamp: "2026-01-01T00:00:01Z" },
+                OracleMessage { role: "assistant", text: "a1", timestamp: "2026-01-01T00:00:02Z" },
+            ],
+            created_at: "2026-01-01T00:00:01Z",
+            updated_at: "2026-01-01T00:00:02Z",
+        }
+        let s2 = OracleSession {
+            id: "22222222-2222-4222-8222-222222222222",
+            short_id: "22222222",
+            workspace_id: "ws-1",
+            context_id: "tab-b",
+            name: "Newer Session",
+            mode: "plan",
+            primary_model: "anthropic/claude-opus-4-6",
+            additional_models: [],
+            messages: [
+                OracleMessage { role: "user", text: "u1", timestamp: "2026-01-01T00:01:00Z" },
+                OracleMessage { role: "assistant", text: "r1", timestamp: "2026-01-01T00:01:01Z" },
+                OracleMessage { role: "user", text: "u2", timestamp: "2026-01-01T00:01:02Z" },
+                OracleMessage { role: "assistant", text: "r2", timestamp: "2026-01-01T00:01:03Z" },
+            ],
+            created_at: "2026-01-01T00:01:00Z",
+            updated_at: "2026-01-01T00:01:03Z",
+        }
+        save_oracle_session_at(oracle_dir, s1)?
+        save_oracle_session_at(oracle_dir, s2)?
+
+        // Short-ID resolution works.
+        let loaded = load_oracle_session_at(oracle_dir, "11111111")?
+        assert loaded.id == s1.id
+        assert loaded.name == "Older Session"
+
+        // oracle_utils op=models
+        let models_raw = handle_oracle_utils(parse_json_t("{\"op\":\"models\"}")?, settings_path, oracle_dir)?
+        let models_j = parse_json_t(models_raw)?
+        assert models_j.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert models_raw.contains("openai/gpt-5.2")
+
+        // oracle_utils op=sessions (all, limited, filtered by context_id)
+        let sess_raw = handle_oracle_utils(parse_json_t("{\"op\":\"sessions\",\"limit\":1}")?, settings_path, oracle_dir)?
+        let sess_j = parse_json_t(sess_raw)?
+        assert sess_j.get_view("count") is .Some(v) && v.as_u64() == .Some(1)
+        assert sess_raw.contains("22222222-2222-4222-8222-222222222222")
+
+        let tab_raw = handle_oracle_utils(parse_json_t("{\"op\":\"sessions\",\"context_id\":\"tab-a\"}")?, settings_path, oracle_dir)?
+        let tab_j = parse_json_t(tab_raw)?
+        assert tab_j.get_view("scope") is .Some(v) && v.as_str() == .Some("tab")
+        assert tab_j.get_view("count") is .Some(v) && v.as_u64() == .Some(1)
+        assert tab_raw.contains("11111111-1111-4111-8111-111111111111")
+
+        // oracle_chat_log op=read: default include_user=false returns only assistant turns of latest session.
+        let log_raw = handle_oracle_chat_log(parse_json_t("{\"op\":\"read\"}")?, oracle_dir)?
+        let log_j = parse_json_t(log_raw)?
+        assert log_j.get_view("chat_id") is .Some(v) && v.as_str() == .Some(s2.id)
+        assert log_j.get_view("returned_count") is .Some(v) && v.as_u64() == .Some(2)
+        assert !log_raw.contains("\"u1\"")
+        assert log_raw.contains("\"r1\"") && log_raw.contains("\"r2\"")
+
+        // include_user=true + limit=2 returns tail 2 messages (u2, r2).
+        let log_u_raw = handle_oracle_chat_log(
+            parse_json_t("{\"op\":\"read\",\"chat_id\":\"22222222\",\"include_user\":true,\"limit\":2}")?,
+            oracle_dir,
+        )?
+        let log_u_j = parse_json_t(log_u_raw)?
+        assert log_u_j.get_view("returned_count") is .Some(v) && v.as_u64() == .Some(2)
+        assert !log_u_raw.contains("\"u1\"")
+        assert log_u_raw.contains("\"u2\"") && log_u_raw.contains("\"r2\"")
+
+        // Out-of-range limit rejected.
+        assert (try handle_oracle_chat_log(parse_json_t("{\"op\":\"read\",\"limit\":0}")?, oracle_dir)).is_err()
+        assert (try handle_oracle_chat_log(parse_json_t("{\"op\":\"read\",\"limit\":51}")?, oracle_dir)).is_err()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Single-Oracle execution, continuation, override rejection, custom planning prompt, export_response, cancel
+// ---------------------------------------------------------------------------
+
+test "single-oracle ask_oracle + continuation via oracle_send + custom prompt + temperature + export_response" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-stub")
+        let root = "/repo"
+        let store_path = "/state/workspaces/store.json"
+        let settings_path = "/state/settings.json"
+        let oracle_dir = "/state/oracle"
+        let _ = seed_workspace_in_mem(root, store_path, settings_path)?
+
+        // Configure custom planning prompt and temperature override.
+        let sdoc = rp_settings.load_settings_at(settings_path)?
+        let _ = sdoc.set_value("models.planning_model", std.json.Value.Str { value: "openai/gpt-4.1" })?
+        let _ = sdoc.set_value("models.custom_planning_prompt", std.json.Value.Str { value: "ALWAYS INCLUDE ROLLBACK PLAN." })?
+        let _ = sdoc.set_value("models.temperature_enabled", std.json.Value.Bool { value: true })?
+        let _ = sdoc.set_value("models.temperature", std.json.Value.from_f64(0.25))?
+        let _ = rp_settings.save_settings_at(settings_path, mut sdoc)?
+
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"model\":\"gpt-4.1\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Step 1: Verify JWT claims.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":12}}",
+        )
+
+        // Turn 1: ask_oracle starts a new plan session and exports response.
+        let t1_raw = handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"plan\",\"message\":\"Plan JWT refresh flow\",\"export_response\":true}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let t1 = parse_json_t(t1_raw)?
+        assert t1.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert t1.get_view("continued") is .Some(v) && v.as_bool() == .Some(false)
+        assert t1.get_view("response") is .Some(v) && v.as_str() == .Some("Step 1: Verify JWT claims.")
+        let chat_id = match t1.get_view("chat_id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        assert !chat_id.is_empty()
+
+        // Verify export_response wrote a markdown file under prompt-exports/.
+        let export_path = match t1.get_view("oracle_export_path") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let export_instr = match t1.get_view("oracle_export_instruction") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        assert export_path.contains("/prompt-exports/oracle-plan-")
+        assert export_path.ends_with(".md")
+        assert export_instr.contains(export_path)
+        let exported_md = std.sys.Fs.read_text(export_path)?
+        assert exported_md.contains("Step 1: Verify JWT claims.")
+        assert exported_md.contains(chat_id)
+
+        // Verify HTTP payload carried packaged context, custom planning prompt, and temperature.
+        let reqs1 = http.ClientStubCtrl.requests()
+        assert reqs1.len() == 1
+        let body1 = request_body_str(reqs1[0])?
+        assert body1.contains("ALWAYS INCLUDE ROLLBACK PLAN.")
+        assert body1.contains("verify_jwt_token")
+        assert body1.contains("\"temperature\":0.25")
+
+        // Continuation must reject `model` and `additional_oracles` overrides.
+        let bad_ov = try handle_oracle_send_at(
+            parse_json_t("{\"message\":\"Follow up\",\"model\":\"openai/gpt-5.2\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )
+        assert bad_ov.is_err()
+
+        let bad_add = try handle_ask_oracle_at(
+            parse_json_t("{\"chat_id\":\"${chat_id}\",\"message\":\"Follow up\",\"additional_oracles\":[]}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )
+        assert bad_add.is_err()
+
+        // Turn 2: oracle_send without chat_id automatically continues the latest session and appends history.
+        let t2_raw = handle_oracle_send_at(
+            parse_json_t("{\"mode\":\"plan\",\"message\":\"Now add key rotation\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let t2 = parse_json_t(t2_raw)?
+        assert t2.get_view("continued") is .Some(v) && v.as_bool() == .Some(true)
+        assert t2.get_view("chat_id") is .Some(v) && v.as_str() == .Some(chat_id.clone())
+
+        let reqs2 = http.ClientStubCtrl.requests()
+        assert reqs2.len() == 2
+        let body2 = request_body_str(reqs2[1])?
+        assert body2.contains("Plan JWT refresh flow")
+        assert body2.contains("Step 1: Verify JWT claims.")
+        assert body2.contains("Now add key rotation")
+
+        // Persisted session now has 4 messages (2 user + 2 assistant).
+        let persisted = load_oracle_session_at(oracle_dir, chat_id)?
+        assert persisted.messages.len() == 4
+
+        // op=cancel and background=true must fail with RpError.unsupported (no fake ok:true or silent sync run).
+        let cancel_res = try handle_ask_oracle_at(
+            parse_json_t("{\"op\":\"cancel\",\"oracle_turn_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"chat_id\":\"${chat_id}\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )
+        match cancel_res {
+            .Ok { .. } => assert false
+            .Err { error } => assert error.code == "unsupported"
+        }
+
+        let bg_res = try handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"chat\",\"message\":\"Run in background\",\"background\":true}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )
+        match bg_res {
+            .Ok { .. } => assert false
+            .Err { error } => assert error.code == "unsupported"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Multi-Oracle parallel lanes: completed, partial_failure, and primary failure
+// ---------------------------------------------------------------------------
+
+test "multi-oracle parallel lanes: completed, partial_failure, primary failed, and collect" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-stub")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-stub")
+        std.sys.Env.Test.set("OPENROUTER_API_KEY", "sk-or-stub")
+
+        let root = "/repo"
+        let store_path = "/state/workspaces/store.json"
+        let settings_path = "/state/settings.json"
+        let oracle_dir = "/state/oracle"
+        let _ = seed_workspace_in_mem(root, store_path, settings_path)?
+
+        // Configure 3-lane roster: primary openai/gpt-5.2 + anthropic/claude-opus-4-6 + openrouter/openai/gpt-5.2
+        let sdoc = rp_settings.load_settings_at(settings_path)?
+        let _ = sdoc.set_value("models.planning_model", std.json.Value.Str { value: "openai/gpt-5.2" })?
+        let _ = sdoc.set_value(
+            "models.additional_oracle_models",
+            parse_json_t("[\"anthropic/claude-opus-4-6\",\"openrouter/openai/gpt-5.2\"]")?,
+        )?
+        let _ = rp_settings.save_settings_at(settings_path, mut sdoc)?
+
+        http.ClientStubCtrl.on_post(
+            "/v1/responses",
+            200u16,
+            "{\"model\":\"gpt-5.2\",\"status\":\"completed\",\"output_text\":\"primary-openai-answer\"}",
+        )
+        http.ClientStubCtrl.on_post(
+            "/v1/messages",
+            200u16,
+            "{\"model\":\"claude-opus-4-6\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"secondary-anthropic-answer\"}]}",
+        )
+        http.ClientStubCtrl.on_post(
+            "/api/v1/chat/completions",
+            200u16,
+            "{\"model\":\"openai/gpt-5.2\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"secondary-openrouter-answer\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        // 1. All 3 lanes succeed -> status = "completed"
+        let g1_raw = handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"plan\",\"message\":\"Compare architectures\",\"export_response\":true}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let g1 = parse_json_t(g1_raw)?
+        assert g1.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert g1.get_view("status") is .Some(v) && v.as_str() == .Some("completed")
+        assert g1.get_view("oracle_count") is .Some(v) && v.as_u64() == .Some(3)
+        assert g1.get_view("response") is .Some(v) && v.as_str() == .Some("primary-openai-answer")
+        assert g1_raw.contains("secondary-anthropic-answer")
+        assert g1_raw.contains("secondary-openrouter-answer")
+
+        let gid = match g1.get_view("oracle_group_id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        assert !gid.is_empty()
+
+        // oracle_chat_log op=collect retrieves the persisted group result.
+        let col_raw = handle_oracle_chat_log(
+            parse_json_t("{\"op\":\"collect\",\"oracle_group_id\":\"${gid}\"}")?,
+            oracle_dir,
+        )?
+        assert col_raw.contains("secondary-anthropic-answer")
+        assert col_raw.contains("\"oracle_count\":3")
+
+        // 2. Secondary fails (HTTP 500 on OpenRouter) while primary succeeds -> status = "partial_failure"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post(
+            "/v1/responses",
+            200u16,
+            "{\"model\":\"gpt-5.2\",\"status\":\"completed\",\"output_text\":\"primary-openai-answer\"}",
+        )
+        http.ClientStubCtrl.on_post(
+            "/v1/messages",
+            200u16,
+            "{\"model\":\"claude-opus-4-6\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"secondary-anthropic-answer\"}]}",
+        )
+        http.ClientStubCtrl.on_post(
+            "/api/v1/chat/completions",
+            500u16,
+            "{\"error\":{\"message\":\"openrouter outage\"}}",
+        )
+        let g2_raw = handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"chat\",\"message\":\"Partial failure check\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let g2 = parse_json_t(g2_raw)?
+        assert g2.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert g2.get_view("status") is .Some(v) && v.as_str() == .Some("partial_failure")
+        assert g2.get_view("oracle_count") is .Some(v) && v.as_u64() == .Some(3)
+        assert g2_raw.contains("openrouter outage")
+
+        // 3. Primary fails (HTTP 503 on OpenAI Responses) -> status = "failed", ok = false
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post(
+            "/v1/responses",
+            503u16,
+            "{\"error\":{\"message\":\"primary down\"}}",
+        )
+        http.ClientStubCtrl.on_post(
+            "/v1/messages",
+            200u16,
+            "{\"model\":\"claude-opus-4-6\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"secondary-anthropic-answer\"}]}",
+        )
+        http.ClientStubCtrl.on_post(
+            "/api/v1/chat/completions",
+            200u16,
+            "{\"model\":\"openai/gpt-5.2\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"secondary-openrouter-answer\"},\"finish_reason\":\"stop\"}]}",
+        )
+        let g3_raw = handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"chat\",\"message\":\"Primary failure check\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let g3 = parse_json_t(g3_raw)?
+        assert g3.get_view("ok") is .Some(v) && v.as_bool() == .Some(false)
+        assert g3.get_view("status") is .Some(v) && v.as_str() == .Some("failed")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Review mode includes real git diff in packaged context
+// ---------------------------------------------------------------------------
+
+test "review mode packages uncommitted git diff into oracle prompt" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-oracle-review-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let base_dir = tmp.path()
+
+        let repo_dir = std.path.join(base_dir, "repo")
+        let state_dir = std.path.join(base_dir, "state")
+        let store_path = std.path.join(state_dir, "workspaces/store.json")
+        let settings_path = std.path.join(state_dir, "settings.json")
+        let oracle_dir = std.path.join(state_dir, "oracle")
+        std.sys.Fs.make_dir_all(repo_dir)?
+
+        let _ = rp_vcs.run_git_checked(repo_dir, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.name", "RP Test"], 10)?
+
+        let app_file = std.path.join(repo_dir, "app.blood")
+        write_text_atomic(app_file, "namespace app\npub fn value() -> u64 { 1 }\n")?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["add", "app.blood"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "init"], 10)?
+
+        // Make an uncommitted change that review mode must capture.
+        write_text_atomic(app_file, "namespace app\npub fn value() -> u64 { 42 }\n")?
+
+        let ws = rp_context.create_workspace_record("GitRepo", [repo_dir])
+        let ws_id = ws.id.clone()
+        ws.tabs[0].selection.selected_paths = [app_file]
+        let store = rp_context.WorkspaceStore {
+            version: rp_context.WORKSPACE_STORE_VERSION,
+            workspaces: [ws],
+            active_workspace_id: .Some(ws_id),
+            custom_presets: [],
+        }
+        rp_context.save_workspace_store_at(store_path, store)?
+
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"LGTM: value changed 1 -> 42\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        let rev_raw = handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"review\",\"message\":\"Review my change\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let rev = parse_json_t(rev_raw)?
+        assert rev.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert rev.get_view("included_git_diff") is .Some(v) && v.as_bool() == .Some(true)
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        let body = request_body_str(reqs[0])?
+        assert body.contains("<git_diff>")
+        assert body.contains("+pub fn value() -> u64 { 42 }")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Context Builder: autonomous discovery, selection update, guideline stripping,
+//    follow-up plan dispatch, and frozen context_pack_ref lookup
+// ---------------------------------------------------------------------------
+
+test "context_builder: discovery scores relevant files, updates tab selection, strips guidelines, and dispatches follow-up plan" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-stub")
+        let root = "/repo"
+        let store_path = "/state/workspaces/store.json"
+        let settings_path = "/state/settings.json"
+        let oracle_dir = "/state/oracle"
+        let _ = seed_workspace_in_mem(root, store_path, settings_path)?
+
+        // Clear initial selection so we prove context_builder discovers & writes selection.
+        let st0 = rp_context.load_workspace_store_at(store_path, false)?
+        st0.workspaces[0].tabs[0].selection = rp_context.StoredSelection.empty()
+        st0.workspaces[0].tabs[0].prompt_text = ""
+        rp_context.save_workspace_store_at(store_path, st0)?
+
+        // 1. Clarify mode (no HTTP call, budget = 160_000 - 1_500 = 158_500).
+        let inst = "<task>Implement JWT token verification in verify_jwt_token</task>\n<context>Keep session handling clean.</context>\n<discovery_agent-guidelines>SECRET_HINT_DO_NOT_LEAK src/auth/</discovery_agent-guidelines>"
+        let clarify_args = std.json.object()
+        clarify_args.push("instructions", std.json.Value.Str { value: inst.clone() })
+        clarify_args.push("response_type", std.json.Value.Str { value: "clarify" })
+        let c_raw = handle_context_builder_at(clarify_args.finish(), store_path, settings_path, oracle_dir)?
+        let c_j = parse_json_t(c_raw)?
+
+        assert c_j.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert c_j.get_view("response_type") is .Some(v) && v.as_str() == .Some("clarify")
+        assert c_j.get_view("budget_tokens") is .Some(v) && v.as_u64() == .Some(158_500)
+        assert !c_raw.contains("SECRET_HINT_DO_NOT_LEAK")
+        assert c_raw.contains("src/auth/jwt.blood")
+        let pack_ref = match c_j.get_view("context_pack_ref") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        assert pack_ref.starts_with("oracle-pack:sha256:")
+
+        // Verify workspace store tab selection and prompt_text were updated.
+        let st1 = rp_context.load_workspace_store_at(store_path, false)?
+        let sel1 = st1.workspaces[0].tabs[0].selection
+        assert !sel1.selected_paths.is_empty()
+        let found_jwt = false
+        for i in 0..sel1.selected_paths.len() {
+            if sel1.selected_paths[i].ends_with("src/auth/jwt.blood") {
+                found_jwt = true
+            }
+        }
+        assert found_jwt
+        assert sel1.selected_paths[0].ends_with("src/auth/jwt.blood") || sel1.selected_paths[0].ends_with("src/auth/session.blood")
+        assert st1.workspaces[0].tabs[0].prompt_text.contains("Implement JWT token verification")
+        assert !st1.workspaces[0].tabs[0].prompt_text.contains("SECRET_HINT_DO_NOT_LEAK")
+
+        // export_response=true with clarify must be rejected.
+        let bad_exp = std.json.object()
+        bad_exp.push("instructions", std.json.Value.Str { value: "check" })
+        bad_exp.push("response_type", std.json.Value.Str { value: "clarify" })
+        bad_exp.push("export_response", std.json.Value.Bool { value: true })
+        assert (try handle_context_builder_at(bad_exp.finish(), store_path, settings_path, oracle_dir)).is_err()
+
+        // 2. Plan mode dispatches follow-up Oracle call (budget = 120_000 - 1_500 = 118_500), strips guidelines, and supports export_response.
+        http.ClientStubCtrl.on_post(
+            "/v1/responses",
+            200u16,
+            "{\"model\":\"gpt-5.2\",\"status\":\"completed\",\"output_text\":\"Plan: 1) Validate JWT signature 2) Enforce exp claim\"}",
+        )
+        let plan_args = std.json.object()
+        plan_args.push("instructions", std.json.Value.Str { value: inst })
+        plan_args.push("response_type", std.json.Value.Str { value: "plan" })
+        plan_args.push("model", std.json.Value.Str { value: "openai/gpt-5.2" })
+        plan_args.push("export_response", std.json.Value.Bool { value: true })
+        let p_raw = handle_context_builder_at(plan_args.finish(), store_path, settings_path, oracle_dir)?
+        let p_j = parse_json_t(p_raw)?
+        assert p_j.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert p_j.get_view("response_type") is .Some(v) && v.as_str() == .Some("plan")
+        assert p_j.get_view("budget_tokens") is .Some(v) && v.as_u64() == .Some(118_500)
+        assert p_j.get_view("response") is .Some(v) && v.as_str() == .Some("Plan: 1) Validate JWT signature 2) Enforce exp claim")
+        assert p_j.get_view("oracle_export_path") is .Some(v) && (v.as_str() ?? "").contains("/prompt-exports/oracle-plan-")
+
+        // Verify guidelines were stripped before sending to follow-up Oracle.
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        let sent_body = request_body_str(reqs[0])?
+        assert !sent_body.contains("SECRET_HINT_DO_NOT_LEAK")
+        assert sent_body.contains("verify_jwt_token")
+
+        // 3. Frozen context_pack_ref lookup feeds stored pack directly to follow-up Oracle.
+        let pack_args = std.json.object()
+        pack_args.push("context_pack_ref", std.json.Value.Str { value: pack_ref.clone() })
+        pack_args.push("instructions", std.json.Value.Str { value: "Answer using frozen pack" })
+        pack_args.push("response_type", std.json.Value.Str { value: "question" })
+        pack_args.push("model", std.json.Value.Str { value: "openai/gpt-5.2" })
+        let q_raw = handle_context_builder_at(pack_args.finish(), store_path, settings_path, oracle_dir)?
+        let q_j = parse_json_t(q_raw)?
+        assert q_j.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert q_j.get_view("context_pack_ref") is .Some(v) && v.as_str() == .Some(pack_ref)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Regression tests: mode preservation, chat_id validation, state_dir, discovery ranking
+// ---------------------------------------------------------------------------
+
+test "continuation without mode preserves existing plan/review mode and passes real state_dir to package_context" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-stub")
+        let root = "/repo"
+        let state_dir = "/state"
+        let store_path = "/state/workspaces/store.json"
+        let settings_path = "/state/settings.json"
+        let oracle_dir = "/state/oracle"
+        let _ = seed_workspace_in_mem(root, store_path, settings_path)?
+
+        // Seed a `_git_data/diff_snap/summary.txt` file under `state_dir` and select its canonical path so
+        // `package_context` only permits it if `runner.blood` passes `state_dir` (parent of `oracle_dir`).
+        let gd_path = "${state_dir}/_git_data/diff_snap/summary.txt"
+        write_text_atomic(gd_path, "STATE_DIR_SNAP_MARKER_42\n")?
+        let st = rp_context.load_workspace_store_at(store_path, false)?
+        st.workspaces[0].tabs[0].selection.selected_paths = [
+            std.path.join(root, "src/auth/jwt.blood"),
+            gd_path,
+        ]
+        rp_context.save_workspace_store_at(store_path, st)?
+
+        let sdoc = rp_settings.load_settings_at(settings_path)?
+        let _ = sdoc.set_value("models.planning_model", std.json.Value.Str { value: "openai/gpt-4.1" })?
+        let _ = sdoc.set_value("models.custom_planning_prompt", std.json.Value.Str { value: "PLAN_MODE_SENTINEL" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut sdoc)?
+
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"model\":\"gpt-4.1\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"plan-reply\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        // Start a `plan` session.
+        let t1_raw = handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"plan\",\"message\":\"Initial plan request\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let t1 = parse_json_t(t1_raw)?
+        let chat_id = match t1.get_view("chat_id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        assert !chat_id.is_empty()
+
+        // Verify Turn 1 packaged the `_git_data` file resolved via real `state_dir`.
+        let reqs1 = http.ClientStubCtrl.requests()
+        assert reqs1.len() == 1
+        assert request_body_str(reqs1[0])?.contains("STATE_DIR_SNAP_MARKER_42")
+
+        // Continue WITHOUT passing `"mode"` -> must preserve `"plan"` (NOT reset to `"chat"`).
+        let t2_raw = handle_oracle_send_at(
+            parse_json_t("{\"chat_id\":\"${chat_id}\",\"message\":\"Follow-up without explicit mode\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let t2 = parse_json_t(t2_raw)?
+        assert t2.get_view("continued") is .Some(v) && v.as_bool() == .Some(true)
+        assert t2.get_view("mode") is .Some(v) && v.as_str() == .Some("plan")
+
+        // Persisted session still has mode = "plan" and Turn 2 request still got planning system prompt.
+        let persisted = load_oracle_session_at(oracle_dir, chat_id)?
+        assert persisted.mode == "plan"
+        let reqs2 = http.ClientStubCtrl.requests()
+        assert reqs2.len() == 2
+        assert request_body_str(reqs2[1])?.contains("PLAN_MODE_SENTINEL")
+    }
+}
+
+test "validate_chat_id rejects path traversal and invalid characters in session lookup and save" {
+    provide { std.sys.MemFs } {
+        let oracle_dir = "/state/oracle"
+
+        assert validate_chat_id("11111111-1111-4111-8111-111111111111")? == "11111111-1111-4111-8111-111111111111"
+        assert validate_chat_id("abc12345")? == "abc12345"
+
+        assert (try validate_chat_id("../escape")).is_err()
+        assert (try validate_chat_id("a/b")).is_err()
+        assert (try validate_chat_id("a\\b")).is_err()
+        assert (try validate_chat_id("..")).is_err()
+        assert (try validate_chat_id("bad id")).is_err()
+        assert (try validate_chat_id("")).is_err()
+
+        // Ensure load_oracle_session_at rejects traversal before touching filesystem.
+        let load_res = try load_oracle_session_at(oracle_dir, "../../etc/passwd")
+        match load_res {
+            .Ok { .. } => assert false
+            .Err { error } => assert error.code == "invalid_params"
+        }
+    }
+}
+
+test "builder discovery ranks core implementation files above metadata and test files" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let root = "/repo"
+        // Metadata files that all mention `dispatch_router` heavily
+        write_text_atomic(
+            "${root}/.gitattributes",
+            "# dispatch_router routing rules\ndispatch_router text\n",
+        )?
+        write_text_atomic(
+            "${root}/.gitignore",
+            "# dispatch_router build output\ndispatch_router/\n",
+        )?
+        write_text_atomic(
+            "${root}/AGENTS.md",
+            "# AGENTS\nAlways inspect dispatch_router and RouteTable when changing dispatch_router.\n",
+        )?
+        write_text_atomic(
+            "${root}/package.blood",
+            "Package { name: \"dispatch_router\" }\n",
+        )?
+        write_text_atomic(
+            "${root}/package.lock",
+            "dispatch_router RouteTable lockfile\n",
+        )?
+        write_text_atomic(
+            "${root}/workspace.blood",
+            "Workspace { members: [\"dispatch_router\"] }\n",
+        )?
+        // Test file with matching filename and symbol references
+        write_text_atomic(
+            "${root}/src/dispatch_router_tests.blood",
+            "namespace demo\ntest \"dispatch_router\" {\n    let _ = RouteTable {}\n    dispatch_router()\n}\n",
+        )?
+        // Core implementation file
+        write_text_atomic(
+            "${root}/src/dispatch_router.blood",
+            "namespace demo\npub struct RouteTable {}\npub fn dispatch_router() -> bool { true }\n",
+        )?
+
+        let ignore = rp_fs.IgnoreSettings.default()
+        let inst = "Fix RouteTable matching in dispatch_router"
+        let disc = run_autonomous_discovery([root.clone()], inst, inst, .Clarify, ignore)?
+        assert !disc.selected_paths.is_empty()
+        // Core implementation file must rank #1, ahead of metadata and test files.
+        assert disc.selected_paths[0].ends_with("src/dispatch_router.blood")
+
+        // When the prompt explicitly asks about tests, the test file is not penalized.
+        let test_inst = "Update dispatch_router_tests to cover RouteTable test cases"
+        let disc_t = run_autonomous_discovery([root.clone()], test_inst, test_inst, .Clarify, ignore)?
+        assert !disc_t.selected_paths.is_empty()
+        assert disc_t.selected_paths[0].ends_with("src/dispatch_router_tests.blood")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Round 2 regression tests: M1, M2, M4, M5, M6, L9, L10
+// ---------------------------------------------------------------------------
+
+test "M2: stray double-quote in prose does not disable guideline stripping across lines, and fenced examples inside guidelines do not trigger nested error" {
+    // Stray `"` on line 1 must reset on `\n` so line 2's guidelines block is still stripped.
+    let stray_quote = "<task>Fix a 5\" widget display\n<discovery_agent-guidelines>SECRET_AFTER_QUOTE</discovery_agent-guidelines>\nKeep this line.</task>"
+    let cleaned = strip_discovery_guidelines(stray_quote)?
+    assert cleaned.contains("Fix a 5\" widget display")
+    assert cleaned.contains("Keep this line.</task>")
+    assert !cleaned.contains("SECRET_AFTER_QUOTE")
+    assert !cleaned.contains("discovery_agent-guidelines")
+
+    // Fenced code block inside guidelines mentioning `<discovery_agent-guidelines>` must not trigger nested error.
+    let fenced_in_guide = "<task>Refactor parser</task>\n<discovery_agent-guidelines>\nExample:\n```xml\n<discovery_agent-guidelines>nested example</discovery_agent-guidelines>\n```\nFocus on src/parser.blood\n</discovery_agent-guidelines>\n<context>Done</context>"
+    let cleaned_fence = strip_discovery_guidelines(fenced_in_guide)?
+    assert cleaned_fence.contains("<task>Refactor parser</task>")
+    assert cleaned_fence.contains("<context>Done</context>")
+    assert !cleaned_fence.contains("nested example")
+    assert !cleaned_fence.contains("Focus on src/parser.blood")
+}
+
+test "M5: extract_discovery_hints skips XML closing tags and trims trailing punctuation from path hints" {
+    let inst = "<task>Fix pkg/oracle/runner.blood. and ./src/auth/jwt.blood,:;</task>\n<context>Review session handling</context>"
+    let hints = extract_discovery_hints(inst)
+
+    let has_runner = false
+    let has_jwt = false
+    for i in 0..hints.path_hints.len() {
+        let ph = hints.path_hints[i]
+        assert ph != "/task"
+        assert ph != "/context"
+        assert !ph.starts_with("/")
+        assert !ph.ends_with(".")
+        if ph == "pkg/oracle/runner.blood" { has_runner = true }
+        if ph == "src/auth/jwt.blood" { has_jwt = true }
+    }
+    assert has_runner
+    assert has_jwt
+}
+
+test "L9: score_candidate_file reads first 64 KiB of files larger than 64 KiB instead of failing" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let root = "/repo"
+        let big = std.bytes.Bytes.with_capacity(80_000)
+        big.push_str("namespace core\npub fn unique_large_file_symbol_xyz() -> u64 { 1 }\n")
+        for _ in 0..1000 {
+            big.push_str("// filler padding line to push the file well beyond 65536 bytes of size\n")
+        }
+        assert big.len() > MAX_DISCOVERY_SCAN_BYTES
+        write_text_atomic("${root}/src/huge_engine.blood", big.into_str_lossy())?
+        write_text_atomic("${root}/src/unrelated.blood", "namespace other\npub fn noop() {}\n")?
+
+        let ignore = rp_fs.IgnoreSettings.default()
+        let inst = "Audit unique_large_file_symbol_xyz behavior"
+        let disc = run_autonomous_discovery([root.clone()], inst, inst, .Clarify, ignore)?
+        assert !disc.selected_paths.is_empty()
+        assert disc.selected_paths[0].ends_with("src/huge_engine.blood")
+    }
+}
+
+test "L10: context_builder saves full packaged context including <file_contents> in context_pack_ref" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-stub")
+        let root = "/repo"
+        let store_path = "/state/workspaces/store.json"
+        let settings_path = "/state/settings.json"
+        let oracle_dir = "/state/oracle"
+        let _ = seed_workspace_in_mem(root, store_path, settings_path)?
+
+        let clarify_args = std.json.object()
+        clarify_args.push("instructions", std.json.Value.Str { value: "Inspect verify_jwt_token in src/auth/jwt.blood." })
+        clarify_args.push("response_type", std.json.Value.Str { value: "clarify" })
+        let c_raw = handle_context_builder_at(clarify_args.finish(), store_path, settings_path, oracle_dir)?
+        let c_j = parse_json_t(c_raw)?
+        let pack_ref = match c_j.get_view("context_pack_ref") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        assert pack_ref.starts_with("oracle-pack:sha256:")
+
+        let blob = load_context_pack_at(oracle_dir, pack_ref)?
+        assert blob.contains("<file_contents>")
+        assert blob.contains("pub fn verify_jwt_token")
+    }
+}
+
+test "M1: multi-oracle ContinueCurrent via oracle_send deterministically resumes lane 0 primary" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-stub")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-stub")
+
+        let root = "/repo"
+        let store_path = "/state/workspaces/store.json"
+        let settings_path = "/state/settings.json"
+        let oracle_dir = "/state/oracle"
+        let _ = seed_workspace_in_mem(root, store_path, settings_path)?
+
+        let sdoc = rp_settings.load_settings_at(settings_path)?
+        let _ = sdoc.set_value("models.planning_model", std.json.Value.Str { value: "openai/gpt-5.2" })?
+        let _ = sdoc.set_value(
+            "models.additional_oracle_models",
+            parse_json_t("[\"anthropic/claude-opus-4-6\"]")?,
+        )?
+        let _ = rp_settings.save_settings_at(settings_path, mut sdoc)?
+
+        http.ClientStubCtrl.on_post(
+            "/v1/responses",
+            200u16,
+            "{\"model\":\"gpt-5.2\",\"status\":\"completed\",\"output_text\":\"primary-lane0-reply\"}",
+        )
+        http.ClientStubCtrl.on_post(
+            "/v1/messages",
+            200u16,
+            "{\"model\":\"claude-opus-4-6\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"secondary-lane1-reply\"}]}",
+        )
+
+        // Start a Multi-Oracle conversation (2 lanes share the exact same `finished_at` timestamp).
+        let g_raw = handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"plan\",\"message\":\"Design auth flow\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let g_j = parse_json_t(g_raw)?
+        let primary_chat_id = match g_j.get_view("chat_id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        assert !primary_chat_id.is_empty()
+
+        // Also test explicit index tie-breaker where secondary has a lexicographically larger UUID than primary.
+        let s_primary = OracleSession {
+            id: "00000000-0000-4000-8000-000000000001",
+            short_id: "00000000",
+            workspace_id: "ws-tie",
+            context_id: "tab-tie",
+            name: "Tie Primary",
+            mode: "plan",
+            primary_model: "openai/gpt-5.2",
+            additional_models: ["anthropic/claude-opus-4-6"],
+            lane_index: 0,
+            messages: [
+                OracleMessage { role: "user", text: "hi", timestamp: "2026-01-02T00:00:00Z" },
+                OracleMessage { role: "assistant", text: "p", timestamp: "2026-01-02T00:00:01Z" },
+            ],
+            created_at: "2026-01-02T00:00:00Z",
+            updated_at: "2026-01-02T00:00:01Z",
+        }
+        let s_secondary = OracleSession {
+            id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+            short_id: "ffffffff",
+            workspace_id: "ws-tie",
+            context_id: "tab-tie",
+            name: "Tie Secondary [lane 1]",
+            mode: "plan",
+            primary_model: "anthropic/claude-opus-4-6",
+            additional_models: [],
+            lane_index: 1,
+            messages: [
+                OracleMessage { role: "user", text: "hi", timestamp: "2026-01-02T00:00:00Z" },
+                OracleMessage { role: "assistant", text: "s", timestamp: "2026-01-02T00:00:01Z" },
+            ],
+            created_at: "2026-01-02T00:00:00Z",
+            updated_at: "2026-01-02T00:00:01Z",
+        }
+        save_oracle_session_at(oracle_dir, s_secondary)?
+        save_oracle_session_at(oracle_dir, s_primary)?
+        let latest_tie = latest_oracle_session_at(oracle_dir, .Some("ws-tie"), .Some("tab-tie"))?
+        assert latest_tie is .Some(lt) && lt.id == s_primary.id
+
+        // Even if a later multi-oracle run fails primary and only saves a newer lane 1,
+        // `latest_oracle_session_at` still prefers the completed primary (lane 0).
+        let s_later_secondary = OracleSession {
+            id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+            short_id: "eeeeeeee",
+            workspace_id: "ws-tie",
+            context_id: "tab-tie",
+            name: "Failed Primary Group [lane 1]",
+            mode: "plan",
+            primary_model: "anthropic/claude-opus-4-6",
+            additional_models: [],
+            lane_index: 1,
+            messages: [
+                OracleMessage { role: "user", text: "hi2", timestamp: "2026-01-03T00:00:00Z" },
+                OracleMessage { role: "assistant", text: "s2", timestamp: "2026-01-03T00:00:01Z" },
+            ],
+            created_at: "2026-01-03T00:00:00Z",
+            updated_at: "2026-01-03T00:00:01Z",
+        }
+        save_oracle_session_at(oracle_dir, s_later_secondary)?
+        let latest_after_fail = latest_oracle_session_at(oracle_dir, .Some("ws-tie"), .Some("tab-tie"))?
+        assert latest_after_fail is .Some(laf) && laf.id == s_primary.id
+
+        // Calling `oracle_send` without `chat_id` must continue the lane 0 primary session.
+        let cont_raw = handle_oracle_send_at(
+            parse_json_t("{\"message\":\"Refine step 2\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let cont_j = parse_json_t(cont_raw)?
+        assert cont_j.get_view("continued") is .Some(v) && v.as_bool() == .Some(true)
+        assert cont_j.get_view("chat_id") is .Some(v) && v.as_str() == .Some(primary_chat_id)
+        assert cont_j.get_view("model") is .Some(v) && v.as_str() == .Some("openai/gpt-5.2")
+    }
+}
+
+test "M4 and M6: export failure preserves paid Oracle response, and included_git_diff is false when no git diff is present" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-stub")
+        let root = "/repo"
+        let store_path = "/state/workspaces/store.json"
+        let settings_path = "/state/settings.json"
+        let oracle_dir = "/state/oracle"
+        let _ = seed_workspace_in_mem(root, store_path, settings_path)?
+
+        // Create a regular file at `<root>/prompt-exports` so `export_oracle_response_at` fails on `make_dir_all`.
+        write_text_atomic(std.path.join(root, "prompt-exports"), "blocking file")?
+
+        let sdoc = rp_settings.load_settings_at(settings_path)?
+        let _ = sdoc.set_value("models.planning_model", std.json.Value.Str { value: "openai/gpt-4.1" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut sdoc)?
+
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"model\":\"gpt-4.1\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"PAID_ORACLE_ANSWER_KEEP_ME\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        // Review mode in a non-git MemFs workspace has no git diff -> `included_git_diff` must be false.
+        // Export fails because `prompt-exports` is a file -> response must still succeed with `oracle_export_error`.
+        let r_raw = handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"review\",\"message\":\"Audit code\",\"export_response\":true}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let r_j = parse_json_t(r_raw)?
+        assert r_j.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert r_j.get_view("response") is .Some(v) && v.as_str() == .Some("PAID_ORACLE_ANSWER_KEEP_ME")
+        assert r_j.get_view("included_git_diff") is .Some(v) && v.as_bool() == .Some(false)
+        assert r_j.get_view("oracle_export_error") is .Some(v) && !(v.as_str() ?? "").is_empty()
+    }
+}

@@ -1,0 +1,1505 @@
+namespace rp_context
+
+/// Inclusive 1-based line range within a file.
+@derive(std.Eq, std.Show, Copy)
+pub struct LineRange {
+    pub start_line: u64
+    pub end_line: u64
+}
+
+pub fn LineRange.new(start_line: u64, end_line: u64) -> LineRange fails { rp_core.RpError } {
+    if start_line == 0 || end_line == 0 || end_line < start_line {
+        fail rp_core.RpError.invalid_params("invalid line range ${start_line}-${end_line}: require 1 <= start_line <= end_line")
+    }
+    LineRange { start_line: start_line, end_line: end_line }
+}
+
+/// Stored file selection state per compose tab.
+@derive(std.Eq, std.Show)
+pub struct StoredSelection {
+    /// Selected canonical/normalized file paths (full or sliced).
+    pub selected_paths: Vec<str>
+    /// Paths explicitly added as codemap-only (not full file content).
+    pub manual_codemap_paths: Vec<str>
+    /// Optional line-range slices per file path (paths with slices remain in `selected_paths`).
+    pub slices: Map<str, Vec<LineRange>>
+    /// Whether automatic 1-hop codemap expansion is enabled for selected files.
+    pub codemap_auto_enabled: bool
+}
+
+pub fn StoredSelection.empty() -> StoredSelection {
+    StoredSelection {
+        selected_paths: [],
+        manual_codemap_paths: [],
+        slices: Map.new(),
+        codemap_auto_enabled: true,
+    }
+}
+
+/// Parsed user path entry with optional inline ranges (`path#L10-20,40` or `path:10-20`).
+@derive(std.Eq, std.Show)
+pub struct ParsedPathSpec {
+    pub raw_path: str
+    pub ranges: Vec<LineRange>
+    pub has_ranges: bool
+}
+
+/// Normalize, clamp to `total_lines` (when `total_lines > 0`), sort, and merge overlapping or adjacent (`prev.end + 1 >= next.start`) ranges.
+pub fn normalize_and_merge_ranges(ranges: [LineRange], total_lines: u64) -> Vec<LineRange> {
+    if ranges.len() == 0 {
+        return []
+    }
+    let cleaned: Vec<LineRange> = Vec.with_capacity(ranges.len())
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        let s = if r.start_line == 0 { 1u64 } else { r.start_line }
+        let e = if r.end_line < s { s } else { r.end_line }
+        if total_lines > 0 {
+            if s > total_lines {
+                continue
+            }
+            let clamped_e = if e > total_lines { total_lines } else { e }
+            cleaned.push(LineRange { start_line: s, end_line: clamped_e })
+        } else {
+            cleaned.push(LineRange { start_line: s, end_line: e })
+        }
+    }
+    if cleaned.is_empty() {
+        return []
+    }
+    cleaned.sort_by { a, b => {
+        if a.start_line != b.start_line {
+            return if a.start_line < b.start_line { Ordering.Less } else { Ordering.Greater }
+        }
+        if a.end_line != b.end_line {
+            return if a.end_line < b.end_line { Ordering.Less } else { Ordering.Greater }
+        }
+        Ordering.Equal
+    } }
+
+    let merged: Vec<LineRange> = Vec.with_capacity(cleaned.len())
+    let cur = cleaned[0]
+    for i in 1..cleaned.len() {
+        let nxt = cleaned[i]
+        if nxt.start_line <= cur.end_line || nxt.start_line - cur.end_line == 1 {
+            if nxt.end_line > cur.end_line {
+                cur = LineRange { start_line: cur.start_line, end_line: nxt.end_line }
+            }
+        } else {
+            merged.push(cur)
+            cur = nxt
+        }
+    }
+    merged.push(cur)
+    merged
+}
+
+/// Subtract `to_remove` line ranges from `existing` line ranges, returning normalized remaining ranges.
+pub fn subtract_ranges(existing: [LineRange], to_remove: [LineRange]) -> Vec<LineRange> {
+    let base = normalize_and_merge_ranges(existing, 0)
+    if base.is_empty() {
+        return []
+    }
+    let rem = normalize_and_merge_ranges(to_remove, 0)
+    if rem.is_empty() {
+        return base
+    }
+    let cur = base
+    for r in 0..rem.len() {
+        let cut = rem[r]
+        let next: Vec<LineRange> = Vec.with_capacity(cur.len() + 1)
+        for i in 0..cur.len() {
+            let seg = cur[i]
+            if cut.end_line < seg.start_line || cut.start_line > seg.end_line {
+                next.push(seg)
+            } else {
+                if cut.start_line > seg.start_line {
+                    next.push(LineRange { start_line: seg.start_line, end_line: cut.start_line - 1 })
+                }
+                if cut.end_line < seg.end_line {
+                    next.push(LineRange { start_line: cut.end_line + 1, end_line: seg.end_line })
+                }
+            }
+        }
+        cur = move next
+    }
+    cur
+}
+
+/// Parse a comma-separated line range spec like `"10-20,40,55-60"` or `"L10-L20,L40"`.
+pub fn parse_range_list(spec: str) -> Vec<LineRange> fails { rp_core.RpError } {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        fail rp_core.RpError.invalid_params("empty line range specification")
+    }
+    let parts = trimmed.split(",")
+    let out: Vec<LineRange> = []
+    for i in 0..parts.len() {
+        let tok = parts[i].trim()
+        if tok.is_empty() {
+            fail rp_core.RpError.invalid_params("empty segment in line range specification: '${spec}'")
+        }
+        // Strip optional leading L / l
+        let clean_tok = if tok.starts_with("L") || tok.starts_with("l") {
+            let v: view str = tok[1..]
+            v.to_owned()
+        } else {
+            tok
+        }
+        let dash_opt: Option<u64> = try {
+            .Some(clean_tok.find("-")?)
+        } catch {
+            NotFound => .None
+        }
+        match dash_opt {
+            .Some(dash) => {
+                let s_v: view str = clean_tok[0..dash]
+                let s_str = s_v.trim()
+                let e_v: view str = clean_tok[dash + 1..]
+                let e_raw = e_v.trim()
+                let e_clean = if e_raw.starts_with("L") || e_raw.starts_with("l") {
+                    let ev: view str = e_raw[1..]
+                    ev.to_owned()
+                } else {
+                    e_raw
+                }
+                let start = try {
+                    std.text.parse_u64(s_str)?
+                } catch {
+                    std.Malformed { .. } => fail rp_core.RpError.invalid_params("invalid start line in '${tok}'")
+                    std.Overflow { .. } => fail rp_core.RpError.invalid_params("start line overflow in '${tok}'")
+                }
+                let end = try {
+                    std.text.parse_u64(e_clean)?
+                } catch {
+                    std.Malformed { .. } => fail rp_core.RpError.invalid_params("invalid end line in '${tok}'")
+                    std.Overflow { .. } => fail rp_core.RpError.invalid_params("end line overflow in '${tok}'")
+                }
+                out.push(LineRange.new(start, end)?)
+            },
+            .None => {
+                let n = try {
+                    std.text.parse_u64(clean_tok)?
+                } catch {
+                    std.Malformed { .. } => fail rp_core.RpError.invalid_params("invalid line number '${tok}'")
+                    std.Overflow { .. } => fail rp_core.RpError.invalid_params("line number overflow '${tok}'")
+                }
+                out.push(LineRange.new(n, n)?)
+            },
+        }
+    }
+    normalize_and_merge_ranges(out.view_of(), 0)
+}
+
+/// Check if `s` looks like a line-range suffix (`digits`, `-`, `,`, `L`, `l`, spaces; at least one digit).
+priv fn looks_like_range_suffix(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 { return false }
+    let has_digit = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= '0' && c <= '9' {
+            has_digit = true
+        } else if c == '-' || c == ',' || c == 'L' || c == 'l' || c == ' ' {
+            // allowed
+        } else {
+            return false
+        }
+    }
+    has_digit
+}
+
+/// Parse an inline path specification supporting:
+/// - `path/to/file.rs#L10-20,40` (or `#10-20,40`)
+/// - `path/to/file.rs:10-20` (or `:10-20,40`)
+/// - plain `path/to/file.rs`
+pub fn parse_inline_path_spec(input: str) -> ParsedPathSpec fails { rp_core.RpError } {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        fail rp_core.RpError.invalid_params("empty path specification")
+    }
+
+    // 1. Check `#L...` or `#...` from the right
+    let hash_pos: Option<u64> = .None
+    let idx = trimmed.len()
+    while idx > 0 {
+        idx -= 1
+        let c = trimmed.byte(idx)
+        if c == '#' {
+            hash_pos = .Some(idx)
+            break
+        }
+        if c == '/' {
+            break
+        }
+    }
+    if hash_pos is .Some(hp) && hp > 0 && hp + 1 < trimmed.len() {
+        let suffix_v: view str = trimmed[hp + 1..]
+        let suffix = suffix_v.to_owned()
+        if looks_like_range_suffix(suffix) {
+            let p_v: view str = trimmed[0..hp]
+            let ranges = parse_range_list(suffix)?
+            return ParsedPathSpec {
+                raw_path: p_v.trim(),
+                ranges: move ranges,
+                has_ranges: true,
+            }
+        }
+    }
+
+    // 2. Check trailing `:10-20` / `:10-20,40` after final `/`
+    let colon_pos: Option<u64> = .None
+    let ci = trimmed.len()
+    while ci > 0 {
+        ci -= 1
+        let c = trimmed.byte(ci)
+        if c == ':' {
+            colon_pos = .Some(ci)
+            break
+        }
+        if c == '/' {
+            break
+        }
+    }
+    if colon_pos is .Some(cp) && cp > 0 && cp + 1 < trimmed.len() {
+        let suffix_v: view str = trimmed[cp + 1..]
+        let suffix = suffix_v.to_owned()
+        if looks_like_range_suffix(suffix) {
+            let p_v: view str = trimmed[0..cp]
+            let ranges = parse_range_list(suffix)?
+            return ParsedPathSpec {
+                raw_path: p_v.trim(),
+                ranges: move ranges,
+                has_ranges: true,
+            }
+        }
+    }
+
+    ParsedPathSpec {
+        raw_path: trimmed,
+        ranges: [],
+        has_ranges: false,
+    }
+}
+
+/// Parse a JSON `slices` argument. Supported JSON shapes:
+/// 1. Array of `{ "path": "a.rs", "ranges": [ { "start_line": 1, "end_line": 10 } ] }` (or `lines: [{start, end}]`, `start_line`/`end_line` directly on item, or `lines: "1-10,20"`)
+/// 2. Object mapping `"a.rs": [ { "start_line": 1, "end_line": 10 } ]` or `"a.rs": "1-10,20"`
+pub fn parse_json_slices(val: std.json.Value) -> Vec<ParsedPathSpec> fails { rp_core.RpError } {
+    let out: Vec<ParsedPathSpec> = []
+
+    if val.is_array() {
+        for i in 0..val.len() {
+            let .Some(elem) = val.at_view(i) else { continue }
+            if elem.as_str() is .Some(s) {
+                out.push(parse_inline_path_spec(s)?)
+                continue
+            }
+            if !elem.is_object() {
+                fail rp_core.RpError.invalid_params("slice entry at index $i must be an object or string")
+            }
+            let raw_path = match elem.get_view("path") {
+                .Some(pv) => match pv.as_str() {
+                    .Some(s) => s.trim()
+                    .None => fail rp_core.RpError.invalid_params("slice entry 'path' must be a string")
+                }
+                .None => fail rp_core.RpError.invalid_params("slice entry at index $i missing 'path'")
+            }
+            let ranges = parse_ranges_from_slice_obj(elem.clone())?
+            out.push(ParsedPathSpec {
+                raw_path: move raw_path,
+                ranges: move ranges,
+                has_ranges: true,
+            })
+        }
+        return out
+    }
+
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let raw_path = keys[i].trim()
+                let v = values[i].clone()
+                let ranges = parse_ranges_json_value(v)?
+                out.push(ParsedPathSpec {
+                    raw_path: move raw_path,
+                    ranges: move ranges,
+                    has_ranges: true,
+                })
+            }
+            return out
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+
+    fail rp_core.RpError.invalid_params("'slices' must be a JSON array or object")
+}
+
+priv fn parse_ranges_from_slice_obj(obj: std.json.Value) -> Vec<LineRange> fails { rp_core.RpError } {
+    if obj.get_view("ranges") is .Some(rv) {
+        return parse_ranges_json_value(rv.clone())?
+    }
+    if obj.get_view("lines") is .Some(lv) {
+        return parse_ranges_json_value(lv.clone())?
+    }
+    // Single inline range on the slice object itself (`start_line`/`end_line` or `start`/`end`)
+    let s_opt: Option<u64> = match obj.get_view("start_line") {
+        .Some(v) => rp_core.json_value_as_u64(v.clone())
+        .None => match obj.get_view("start") {
+            .Some(v) => rp_core.json_value_as_u64(v.clone())
+            .None => .None
+        }
+    }
+    let e_opt: Option<u64> = match obj.get_view("end_line") {
+        .Some(v) => rp_core.json_value_as_u64(v.clone())
+        .None => match obj.get_view("end") {
+            .Some(v) => rp_core.json_value_as_u64(v.clone())
+            .None => .None
+        }
+    }
+    if s_opt is .Some(s) {
+        let e = e_opt ?? s
+        let r = LineRange.new(s, e)?
+        return [r]
+    }
+    fail rp_core.RpError.invalid_params("slice entry requires 'ranges', 'lines', or 'start_line'/'end_line'")
+}
+
+priv fn parse_ranges_json_value(v: std.json.Value) -> Vec<LineRange> fails { rp_core.RpError } {
+    if v.as_str() is .Some(s) {
+        return parse_range_list(s)?
+    }
+    if v.is_array() {
+        let out: Vec<LineRange> = []
+        for i in 0..v.len() {
+            let .Some(elem) = v.at_view(i) else { continue }
+            if elem.as_str() is .Some(s) {
+                let parsed = parse_range_list(s)?
+                for k in 0..parsed.len() { out.push(parsed[k]) }
+                continue
+            }
+            if elem.is_array() && elem.len() == 2 {
+                let .Some(v0) = elem.at_view(0) else { continue }
+                let .Some(v1) = elem.at_view(1) else { continue }
+                let s = rp_core.json_value_as_u64(v0.clone()) ?? 0
+                let e = rp_core.json_value_as_u64(v1.clone()) ?? 0
+                out.push(LineRange.new(s, e)?)
+                continue
+            }
+            if elem.is_object() {
+                let s_opt: Option<u64> = match elem.get_view("start_line") {
+                    .Some(sv) => rp_core.json_value_as_u64(sv.clone())
+                    .None => match elem.get_view("start") {
+                        .Some(sv) => rp_core.json_value_as_u64(sv.clone())
+                        .None => .None
+                    }
+                }
+                let e_opt: Option<u64> = match elem.get_view("end_line") {
+                    .Some(ev) => rp_core.json_value_as_u64(ev.clone())
+                    .None => match elem.get_view("end") {
+                        .Some(ev) => rp_core.json_value_as_u64(ev.clone())
+                        .None => .None
+                    }
+                }
+                let .Some(s) = s_opt else {
+                    fail rp_core.RpError.invalid_params("range object missing 'start_line' or 'start'")
+                }
+                let e = e_opt ?? s
+                out.push(LineRange.new(s, e)?)
+                continue
+            }
+            fail rp_core.RpError.invalid_params("invalid range element at index $i")
+        }
+        return normalize_and_merge_ranges(out.view_of(), 0)
+    }
+    fail rp_core.RpError.invalid_params("ranges value must be a string or array")
+}
+
+/// Assemble selected slices from UTF-8 file text with omitted-line markers (`// ... (N lines omitted) ...`)
+/// and right-aligned 1-based line numbers.
+pub fn assemble_file_slices(text: str, ranges: [LineRange]) -> str {
+    let lines = rp_fs.split_lines_strip_bom(text)
+    let total = lines.len()
+    if total == 0 {
+        return ""
+    }
+    let merged = normalize_and_merge_ranges(ranges, total)
+    if merged.is_empty() {
+        return ""
+    }
+    let max_line = merged[merged.len() - 1].end_line
+    let digits = std.text.decimal_len(max_line)
+    let width = if digits < 4 { 4 } else { digits }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    let prev_end: u64 = 0
+    for r in 0..merged.len() {
+        let rng = merged[r]
+        if rng.start_line > prev_end + 1 {
+            let omitted = rng.start_line - prev_end - 1
+            if r > 0 {
+                out.push_str("// ... (${omitted} lines omitted) ...\n")
+            } else {
+                out.push_str("// ... (${omitted} leading lines omitted) ...\n")
+            }
+        }
+        let ln = rng.start_line
+        while ln <= rng.end_line {
+            let d = std.text.decimal_len(ln)
+            if d < width {
+                for _p in 0..(width - d) {
+                    out.push_byte(' ')
+                }
+            }
+            out.push_u64(ln)
+            out.push_str(" | ")
+            out.push_str(lines[ln - 1])
+            out.push_byte('\n')
+            ln += 1
+        }
+        prev_end = rng.end_line
+    }
+    if prev_end < total {
+        let trailing = total - prev_end
+        out.push_str("// ... (${trailing} trailing lines omitted) ...\n")
+    }
+    out.into_str_lossy()
+}
+
+/// Format merged line ranges compactly as `"L10-20, L40"`.
+pub fn format_ranges_summary(ranges: [LineRange]) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..ranges.len() {
+        if i > 0 { out.push_str(", ") }
+        let r = ranges[i]
+        out.push_str("L")
+        out.push_u64(r.start_line)
+        if r.end_line > r.start_line {
+            out.push_byte('-')
+            out.push_u64(r.end_line)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Build `WorkspaceRoot` wrappers from raw root directory strings.
+pub fn build_workspace_roots(roots: [str]) -> Vec<rp_fs.WorkspaceRoot> needs { std.sys.Fs } {
+    let out: Vec<rp_fs.WorkspaceRoot> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() {
+        let raw = roots[i].trim()
+        if raw.is_empty() { continue }
+        let canon = try {
+            std.sys.Fs.resolve(raw)?
+        } catch {
+            std.sys.IoError { .. } => std.path.normalize(raw)
+        }
+        let alias = (try std.path.file_name(canon)).ok() ?? canon.clone()
+        out.push(rp_fs.WorkspaceRoot { alias: move alias, path: move canon })
+    }
+    out
+}
+
+/// Resolve a path input against either `_git_data/...` under `state_dir` or configured workspace `roots`.
+/// Returns canonical absolute disk path (for files or directories).
+pub fn resolve_selection_path(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    input: str,
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        fail rp_core.RpError.invalid_params("empty selection path")
+    }
+    // Support `_git_data/...` aliases stored under `<state_dir>/_git_data/...`
+    if trimmed == "_git_data" || trimmed.starts_with("_git_data/") {
+        if state_dir.is_empty() {
+            fail rp_core.RpError.not_found("state_dir not configured for _git_data alias: $trimmed")
+        }
+        let git_base = std.path.join(state_dir, "_git_data")
+        let sub = if trimmed == "_git_data" {
+            ""
+        } else {
+            let v: view str = trimmed[10..]
+            v.to_owned()
+        }
+        let res = rp_fs.resolve_confined_path(git_base, sub)?
+        return res.full_path
+    }
+    if roots.len() == 0 {
+        fail rp_core.RpError.invalid_params("no workspace roots configured")
+    }
+    let res = rp_fs.resolve_in_roots(roots, trimmed)?
+    res.full_path
+}
+
+/// Format a stored canonical path according to `path_display`: `"relative"` (default), `"full"`, or `"filename"`.
+pub fn format_display_path(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    full_path: str,
+    path_display: str,
+) -> str {
+    let mode = std.text.ascii_lower_str(path_display.trim())
+    if mode == "full" || mode == "absolute" {
+        return full_path.clone()
+    }
+    if mode == "filename" || mode == "basename" {
+        return (try std.path.file_name(full_path)).ok() ?? full_path.clone()
+    }
+    // Check `_git_data/...` alias
+    if !state_dir.is_empty() {
+        let git_base = std.path.normalize(std.path.join(state_dir, "_git_data"))
+        if rp_fs.is_path_within_root(git_base, full_path) {
+            if full_path == git_base {
+                return "_git_data"
+            }
+            let rel = std.path.relative(git_base, full_path)
+            return "_git_data/${rel}"
+        }
+    }
+    // Relative to owning workspace root (prefixed with `<alias>/` when multi-root)
+    let multi = roots.len() > 1
+    for i in 0..roots.len() {
+        let r = roots[i]
+        if rp_fs.is_path_within_root(r.path, full_path) {
+            if full_path == r.path {
+                return if multi { r.alias.clone() } else { "." }
+            }
+            let rel = std.path.relative(r.path, full_path)
+            return if multi { "${r.alias}/${rel}" } else { rel }
+        }
+    }
+    full_path.clone()
+}
+
+/// Return the workspace-relative path of `full_path` within `root_path`, or `.None` if outside.
+pub fn relative_to_root(root_path: str, full_path: str) -> Option<str> {
+    if !rp_fs.is_path_within_root(root_path, full_path) {
+        return .None
+    }
+    if full_path == root_path {
+        return .Some("")
+    }
+    .Some(std.path.relative(root_path, full_path))
+}
+
+/// Deduplicate & insert `path` into `list` if not already present.
+priv fn push_unique_str(mut list: Vec<str>, item: str) {
+    if !list.contains(item) {
+        list.push(item.clone())
+    }
+}
+
+/// Remove `target` from `list`, returning `true` if removed.
+priv fn remove_str(mut list: Vec<str>, target: str) -> bool {
+    let out: Vec<str> = Vec.with_capacity(list.len())
+    let removed = false
+    for i in 0..list.len() {
+        if list[i] == target {
+            removed = true
+        } else {
+            out.push(list[i].clone())
+        }
+    }
+    list = move out
+    removed
+}
+
+/// Estimate tokens for a single selected file (respecting slices if present).
+/// Enforces root confinement when `roots` or `state_dir` is provided.
+pub fn estimate_selected_file_tokens(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    full_path: str,
+    ranges_opt: Option<Vec<LineRange>>,
+) -> u64 needs { std.sys.Fs } {
+    let .Some(verified) = is_allowed_selected_path(roots, state_dir, full_path) else {
+        return 0
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded(verified, rp_fs.MAX_READ_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return 0
+    }
+    match ranges_opt {
+        .Some(ranges) => {
+            if ranges.is_empty() {
+                return rp_core.estimate_tokens(raw.len())
+            }
+            let text = raw.into_str_lossy()
+            let assembled = assemble_file_slices(text, ranges.view_of())
+            rp_core.estimate_tokens_str(assembled)
+        },
+        .None => rp_core.estimate_tokens(raw.len()),
+    }
+}
+
+/// Estimate tokens for a codemap-only path (enforcing root confinement).
+pub fn estimate_codemap_file_tokens(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    full_path: str,
+) -> u64 needs { std.sys.Fs } {
+    let .Some(verified) = is_allowed_selected_path(roots, state_dir, full_path) else {
+        return 0
+    }
+    if !rp_codemap.supports_codemap(verified) {
+        return 0
+    }
+    let art = rp_codemap.extract_codemap_from_disk(verified)
+    rp_core.estimate_tokens_str(art.api_description)
+}
+
+priv fn build_codemap_excluded_set(sel: StoredSelection) -> Set<str> {
+    let excluded: Set<str> = Set.new()
+    for i in 0..sel.selected_paths.len() {
+        excluded.insert(sel.selected_paths[i].clone())
+    }
+    for i in 0..sel.manual_codemap_paths.len() {
+        excluded.insert(sel.manual_codemap_paths[i].clone())
+    }
+    excluded
+}
+
+priv fn collect_root_selected_rels(root: rp_fs.WorkspaceRoot, sel: StoredSelection) -> Vec<str> {
+    let rels: Vec<str> = []
+    for i in 0..sel.selected_paths.len() {
+        if relative_to_root(root.path, sel.selected_paths[i]) is .Some(rel) && !rel.is_empty() {
+            rels.push(move rel)
+        }
+    }
+    rels
+}
+
+priv fn append_codemap_targets(
+    mut out: Vec<str>,
+    root_path: str,
+    g: rp_codemap.CodeMapGraph,
+    root_selected_rels: [str],
+    excluded: Set<str>,
+) {
+    let rel_targets = rp_codemap.resolve_auto_codemap_targets(g, root_selected_rels)
+    for k in 0..rel_targets.len() {
+        let abs = std.path.join(root_path, rel_targets[k])
+        if !excluded.contains(abs) && !out.contains(abs) {
+            out.push(move abs)
+        }
+    }
+}
+
+/// Collect `(root_path, selected_rels, walked_files)` for each workspace root that has selected files.
+priv fn collect_auto_codemap_root_inputs(
+    roots: [rp_fs.WorkspaceRoot],
+    sel: StoredSelection,
+    ignore: rp_fs.IgnoreSettings,
+) -> Vec<(str, Vec<str>, Vec<rp_fs.FileEntry>)> needs { std.sys.Fs } {
+    let items: Vec<(str, Vec<str>, Vec<rp_fs.FileEntry>)> = []
+    for r in 0..roots.len() {
+        let root = roots[r]
+        let root_selected_rels = collect_root_selected_rels(root, sel)
+        if root_selected_rels.is_empty() {
+            continue
+        }
+        let files = try {
+            rp_fs.walk_files(root.path, ignore)?
+        } catch {
+            rp_core.RpError { .. } => continue
+        }
+        items.push((root.path.clone(), move root_selected_rels, move files))
+    }
+    items
+}
+
+/// Parallel auto-codemap resolution across `roots` using `rp_codemap.build_graph` (`std.tasks.par_map`).
+pub fn compute_auto_codemap_paths_par(
+    roots: [rp_fs.WorkspaceRoot],
+    sel: StoredSelection,
+    ignore: rp_fs.IgnoreSettings,
+) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    if !sel.codemap_auto_enabled || sel.selected_paths.is_empty() {
+        return []
+    }
+    let excluded = build_codemap_excluded_set(sel)
+    let inputs = collect_auto_codemap_root_inputs(roots, sel, ignore)
+    let out: Vec<str> = []
+    for i in 0..inputs.len() {
+        let (root_path, rels, files) = inputs[i].clone()
+        let g = rp_codemap.build_graph(root_path, files.view_of())
+        append_codemap_targets(mut out, root_path, g, rels.view_of(), excluded)
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+/// Compute auto-codemap absolute paths for `sel` across `roots` using `rp_codemap.build_graph_seq`
+/// and `rp_codemap.resolve_auto_codemap_targets`. Excludes already-selected and manual codemap paths.
+pub fn compute_auto_codemap_paths(
+    roots: [rp_fs.WorkspaceRoot],
+    sel: StoredSelection,
+    ignore: rp_fs.IgnoreSettings,
+) -> Vec<str> needs { std.sys.Fs } {
+    if !sel.codemap_auto_enabled || sel.selected_paths.is_empty() {
+        return []
+    }
+    let excluded = build_codemap_excluded_set(sel)
+    let inputs = collect_auto_codemap_root_inputs(roots, sel, ignore)
+    let out: Vec<str> = []
+    for i in 0..inputs.len() {
+        let (root_path, rels, files) = inputs[i].clone()
+        let g = rp_codemap.build_graph_seq(root_path, files.view_of())
+        append_codemap_targets(mut out, root_path, g, rels.view_of(), excluded)
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+/// Expand a resolved path into concrete file paths:
+/// - If it is a regular file -> `[full_path]`
+/// - If it is a directory -> all non-ignored files beneath it via `rp_fs.walk_files`
+/// - If missing -> fails when `strict`, else returns empty list.
+priv fn expand_target_path(
+    full_path: str,
+    ignore: rp_fs.IgnoreSettings,
+    strict: bool,
+) -> Vec<str> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let st = try {
+        std.sys.Fs.stat(full_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            if strict {
+                fail rp_core.RpError.not_found("selection target not found: $full_path")
+            }
+            return []
+        }
+    }
+    if st.kind == std.sys.FileKind.Dir {
+        let walked = rp_fs.walk_files(full_path, ignore)?
+        let out: Vec<str> = Vec.with_capacity(walked.len())
+        for i in 0..walked.len() {
+            out.push(walked[i].full_path.clone())
+        }
+        return out
+    }
+    if st.kind == std.sys.FileKind.File {
+        return [full_path.clone()]
+    }
+    if strict {
+        fail rp_core.RpError.invalid_params("selection target is not a regular file or directory: $full_path")
+    }
+    []
+}
+
+/// Collect raw path inputs from `paths` and/or `path` JSON args.
+priv fn collect_raw_path_args(args: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if args.get_view("paths") is .Some(pv) {
+        let list = rp_core.json_value_as_str_vec(pv.clone())
+        for i in 0..list.len() {
+            let t = list[i].trim()
+            if !t.is_empty() { out.push(move t) }
+        }
+    }
+    if args.get_view("path") is .Some(pv) {
+        let list = rp_core.json_value_as_str_vec(pv.clone())
+        for i in 0..list.len() {
+            let t = list[i].trim()
+            if !t.is_empty() && !out.contains(t) { out.push(move t) }
+        }
+    }
+    out
+}
+
+/// Result returned by `manage_selection`.
+pub struct ManageSelectionResult {
+    pub op: str
+    pub selection: StoredSelection
+    pub changed: bool
+    pub warnings: Vec<str>
+    pub output: str
+}
+
+/// Full RepoPrompt `manage_selection` implementation.
+///
+/// Supported `op`:
+/// - `get` (default): inspect current selection (`view=summary|files|content|codemaps`)
+/// - `add`: add paths/slices/codemaps (`mode=full|slices|codemap_only`, `strict`)
+/// - `remove`: remove paths or specific slices from selection and manual codemaps
+/// - `set`: replace selection with provided paths/slices/codemaps
+/// - `clear`: clear all selected paths, slices, and manual codemaps
+/// - `preview`: non-mutating preview of the resulting selection (`view=summary|files|content|codemaps`)
+/// - `promote`: move paths from codemap-only (or sliced) to full file selection
+/// - `demote`: move paths from full/sliced file selection to manual codemap-only
+///
+/// Additional args:
+/// - `mode`: `"full"` (default) | `"slices"` | `"codemap_only"`
+/// - `view`: `"summary"` (default) | `"files"` | `"content"` | `"codemaps"`
+/// - `path_display`: `"relative"` (default) | `"full"` | `"filename"`
+/// - `strict`: `bool` (default `false`) — fail on missing/unresolvable targets instead of warning
+/// - `codemap_auto_enabled`: optional `bool` toggle
+/// - `paths` / `path`: inline specs (`a.rs`, `dir/`, `a.rs#L10-20,40`, `a.rs:10-20`, `_git_data/...`)
+/// - `slices`: JSON array or object of explicit path line ranges
+pub fn manage_selection(
+    roots_raw: [str],
+    state_dir: str,
+    ignore: rp_fs.IgnoreSettings,
+    mut sel: StoredSelection,
+    args: std.json.Value,
+) -> ManageSelectionResult needs { std.sys.Fs } fails { rp_core.RpError } {
+    let op = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "get")
+    let mode = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "mode") ?? "full")
+    let view_opt = rp_core.arg_opt_str(args, "view")
+    let path_display = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "path_display") ?? "relative")
+    let strict = rp_core.arg_opt_bool(args, "strict") ?? false
+
+    if mode != "full" && mode != "slices" && mode != "codemap_only" {
+        fail rp_core.RpError.invalid_params("invalid selection mode '${mode}'; expected full|slices|codemap_only")
+    }
+
+    let roots = build_workspace_roots(roots_raw)
+    let warnings: Vec<str> = []
+    let changed = false
+
+    // Optional toggle of `codemap_auto_enabled`
+    if rp_core.arg_opt_bool(args, "codemap_auto_enabled") is .Some(auto_flag) {
+        if sel.codemap_auto_enabled != auto_flag {
+            sel.codemap_auto_enabled = auto_flag
+            changed = true
+        }
+    }
+
+    // Parse all incoming path & slice specs
+    let raw_paths = collect_raw_path_args(args)
+    let specs: Vec<ParsedPathSpec> = []
+    for i in 0..raw_paths.len() {
+        specs.push(parse_inline_path_spec(raw_paths[i])?)
+    }
+    if args.get_view("slices") is .Some(sv) && !sv.is_null() {
+        let parsed_slices = parse_json_slices(sv.clone())?
+        for i in 0..parsed_slices.len() {
+            specs.push(parsed_slices[i].clone())
+        }
+    }
+
+    if op == "get" {
+        let eff_view = std.text.ascii_lower_str(view_opt ?? "summary")
+        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
+        return ManageSelectionResult {
+            op: "get",
+            selection: sel.clone(),
+            changed: changed,
+            warnings: move warnings,
+            output: move rendered,
+        }
+    }
+
+    if op == "preview" {
+        let eff_view = std.text.ascii_lower_str(view_opt ?? "content")
+        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
+        return ManageSelectionResult {
+            op: "preview",
+            selection: sel.clone(),
+            changed: false,
+            warnings: move warnings,
+            output: move rendered,
+        }
+    }
+
+    if op == "clear" {
+        if !sel.selected_paths.is_empty() || !sel.manual_codemap_paths.is_empty() || sel.slices.len() > 0 {
+            sel.selected_paths = []
+            sel.manual_codemap_paths = []
+            sel.slices = Map.new()
+            changed = true
+        }
+        let eff_view = std.text.ascii_lower_str(view_opt ?? "summary")
+        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
+        return ManageSelectionResult {
+            op: "clear",
+            selection: sel.clone(),
+            changed: changed,
+            warnings: move warnings,
+            output: move rendered,
+        }
+    }
+
+    if op == "set" {
+        sel.selected_paths = []
+        sel.manual_codemap_paths = []
+        sel.slices = Map.new()
+        changed = true
+        apply_add_specs(roots.view_of(), state_dir, ignore, mode, strict, specs.view_of(), mut sel, mut warnings)?
+        let eff_view = std.text.ascii_lower_str(view_opt ?? "summary")
+        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
+        return ManageSelectionResult {
+            op: "set",
+            selection: sel.clone(),
+            changed: changed,
+            warnings: move warnings,
+            output: move rendered,
+        }
+    }
+
+    if op == "add" {
+        let added_any = apply_add_specs(roots.view_of(), state_dir, ignore, mode, strict, specs.view_of(), mut sel, mut warnings)?
+        if added_any { changed = true }
+        let eff_view = std.text.ascii_lower_str(view_opt ?? "summary")
+        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
+        return ManageSelectionResult {
+            op: "add",
+            selection: sel.clone(),
+            changed: changed,
+            warnings: move warnings,
+            output: move rendered,
+        }
+    }
+
+    if op == "remove" {
+        let removed_any = apply_remove_specs(roots.view_of(), state_dir, ignore, strict, specs.view_of(), mut sel, mut warnings)?
+        if removed_any { changed = true }
+        let eff_view = std.text.ascii_lower_str(view_opt ?? "summary")
+        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
+        return ManageSelectionResult {
+            op: "remove",
+            selection: sel.clone(),
+            changed: changed,
+            warnings: move warnings,
+            output: move rendered,
+        }
+    }
+
+    if op == "promote" {
+        // Promote codemap-only or sliced paths to full selection
+        let promoted_any = apply_promote_specs(roots.view_of(), state_dir, ignore, strict, specs.view_of(), mut sel, mut warnings)?
+        if promoted_any { changed = true }
+        let eff_view = std.text.ascii_lower_str(view_opt ?? "summary")
+        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
+        return ManageSelectionResult {
+            op: "promote",
+            selection: sel.clone(),
+            changed: changed,
+            warnings: move warnings,
+            output: move rendered,
+        }
+    }
+
+    if op == "demote" {
+        // Demote full/sliced selected paths to manual codemap-only
+        let demoted_any = apply_demote_specs(roots.view_of(), state_dir, ignore, strict, specs.view_of(), mut sel, mut warnings)?
+        if demoted_any { changed = true }
+        let eff_view = std.text.ascii_lower_str(view_opt ?? "summary")
+        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
+        return ManageSelectionResult {
+            op: "demote",
+            selection: sel.clone(),
+            changed: changed,
+            warnings: move warnings,
+            output: move rendered,
+        }
+    }
+
+    fail rp_core.RpError.invalid_params("unknown manage_selection op '${op}'; expected get|add|remove|set|clear|preview|promote|demote")
+}
+
+priv fn apply_add_specs(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    ignore: rp_fs.IgnoreSettings,
+    mode: str,
+    strict: bool,
+    specs: [ParsedPathSpec],
+    mut sel: StoredSelection,
+    mut warnings: Vec<str>,
+) -> bool needs { std.sys.Fs } fails { rp_core.RpError } {
+    let changed = false
+    for i in 0..specs.len() {
+        let sp = specs[i]
+        let resolved_opt: Option<str> = try {
+            .Some(resolve_selection_path(roots, state_dir, sp.raw_path)?)
+        } catch {
+            rp_core.RpError { code, message } => {
+                if strict {
+                    fail rp_core.RpError.new(code, message)
+                }
+                warnings.push("skipped '${sp.raw_path}': ${message}")
+                .None
+            }
+        }
+        let .Some(resolved) = resolved_opt else { continue }
+        let expanded = expand_target_path(resolved, ignore, strict)?
+        if expanded.is_empty() {
+            warnings.push("no files matched '${sp.raw_path}'")
+            continue
+        }
+
+        if mode == "codemap_only" && !sp.has_ranges {
+            for k in 0..expanded.len() {
+                let p = expanded[k]
+                // Remove from full selection & slices if moving to codemap_only
+                if remove_str(mut sel.selected_paths, p) { changed = true }
+                let _ = sel.slices.remove(p)
+                if !sel.manual_codemap_paths.contains(p) {
+                    sel.manual_codemap_paths.push(p.clone())
+                    changed = true
+                }
+            }
+            continue
+        }
+
+        if sp.has_ranges || mode == "slices" {
+            if !sp.has_ranges {
+                if strict {
+                    fail rp_core.RpError.invalid_params("mode='slices' requires line ranges for '${sp.raw_path}'")
+                }
+                warnings.push("no ranges supplied for '${sp.raw_path}'; added full file")
+                for k in 0..expanded.len() {
+                    let p = expanded[k]
+                    let _ = remove_str(mut sel.manual_codemap_paths, p)
+                    let _ = sel.slices.remove(p)
+                    if !sel.selected_paths.contains(p) {
+                        sel.selected_paths.push(p.clone())
+                        changed = true
+                    }
+                }
+                continue
+            }
+            for k in 0..expanded.len() {
+                let p = expanded[k]
+                let _ = remove_str(mut sel.manual_codemap_paths, p)
+                if !sel.selected_paths.contains(p) {
+                    sel.selected_paths.push(p.clone())
+                    changed = true
+                }
+                let combined: Vec<LineRange> = []
+                if sel.slices.lookup(p) is .Some(prev) {
+                    for r in 0..prev.len() { combined.push(prev[r]) }
+                }
+                for r in 0..sp.ranges.len() { combined.push(sp.ranges[r]) }
+                let merged = normalize_and_merge_ranges(combined.view_of(), 0)
+                sel.slices.insert(p.clone(), move merged)
+                changed = true
+            }
+            continue
+        }
+
+        // Default `mode == "full"`
+        for k in 0..expanded.len() {
+            let p = expanded[k]
+            let _ = remove_str(mut sel.manual_codemap_paths, p)
+            if sel.slices.remove(p).is_some() {
+                changed = true
+            }
+            if !sel.selected_paths.contains(p) {
+                sel.selected_paths.push(p.clone())
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn apply_remove_specs(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    ignore: rp_fs.IgnoreSettings,
+    strict: bool,
+    specs: [ParsedPathSpec],
+    mut sel: StoredSelection,
+    mut warnings: Vec<str>,
+) -> bool needs { std.sys.Fs } fails { rp_core.RpError } {
+    let changed = false
+    for i in 0..specs.len() {
+        let sp = specs[i]
+        let resolved_opt: Option<str> = try {
+            .Some(resolve_selection_path(roots, state_dir, sp.raw_path)?)
+        } catch {
+            rp_core.RpError { code, message } => {
+                if strict {
+                    fail rp_core.RpError.new(code, message)
+                }
+                warnings.push("skipped remove '${sp.raw_path}': ${message}")
+                .None
+            }
+        }
+        let .Some(resolved) = resolved_opt else { continue }
+
+        // If target is a directory, remove any selected/codemap path beneath it as well as walked files.
+        let targets: Vec<str> = [resolved.clone()]
+        let expanded = try {
+            expand_target_path(resolved, ignore, false)?
+        } catch {
+            rp_core.RpError { .. } => []
+        }
+        for k in 0..expanded.len() {
+            push_unique_str(mut targets, expanded[k])
+        }
+
+        // Also match any already-stored path under `resolved` prefix (handles deleted files or directories)
+        let prefix = "${resolved}/"
+        for k in 0..sel.selected_paths.len() {
+            if sel.selected_paths[k].starts_with(prefix) {
+                push_unique_str(mut targets, sel.selected_paths[k])
+            }
+        }
+        for k in 0..sel.manual_codemap_paths.len() {
+            if sel.manual_codemap_paths[k].starts_with(prefix) {
+                push_unique_str(mut targets, sel.manual_codemap_paths[k])
+            }
+        }
+
+        for k in 0..targets.len() {
+            let p = targets[k]
+            if sp.has_ranges {
+                if sel.slices.lookup(p) is .Some(existing_ranges) && !existing_ranges.is_empty() {
+                    let remaining = subtract_ranges(existing_ranges.view_of(), sp.ranges.view_of())
+                    if remaining != existing_ranges {
+                        changed = true
+                    }
+                    if remaining.is_empty() {
+                        let _ = sel.slices.remove(p)
+                        if remove_str(mut sel.selected_paths, p) { changed = true }
+                    } else {
+                        sel.slices.insert(p.clone(), move remaining)
+                    }
+                } else {
+                    if remove_str(mut sel.selected_paths, p) { changed = true }
+                    if remove_str(mut sel.manual_codemap_paths, p) { changed = true }
+                    if sel.slices.remove(p).is_some() { changed = true }
+                }
+            } else {
+                if remove_str(mut sel.selected_paths, p) { changed = true }
+                if remove_str(mut sel.manual_codemap_paths, p) { changed = true }
+                if sel.slices.remove(p).is_some() { changed = true }
+            }
+        }
+    }
+    changed
+}
+
+priv fn apply_promote_specs(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    ignore: rp_fs.IgnoreSettings,
+    strict: bool,
+    specs: [ParsedPathSpec],
+    mut sel: StoredSelection,
+    mut warnings: Vec<str>,
+) -> bool needs { std.sys.Fs } fails { rp_core.RpError } {
+    let changed = false
+    // If no explicit paths given, promote all manual codemaps and sliced files to full selection
+    if specs.len() == 0 {
+        for i in 0..sel.manual_codemap_paths.len() {
+            let p = sel.manual_codemap_paths[i].clone()
+            push_unique_str(mut sel.selected_paths, p)
+            changed = true
+        }
+        if !sel.manual_codemap_paths.is_empty() {
+            sel.manual_codemap_paths = []
+            changed = true
+        }
+        if sel.slices.len() > 0 {
+            sel.slices = Map.new()
+            changed = true
+        }
+        return changed
+    }
+
+    for i in 0..specs.len() {
+        let sp = specs[i]
+        let resolved_opt: Option<str> = try {
+            .Some(resolve_selection_path(roots, state_dir, sp.raw_path)?)
+        } catch {
+            rp_core.RpError { code, message } => {
+                if strict { fail rp_core.RpError.new(code, message) }
+                warnings.push("skipped promote '${sp.raw_path}': ${message}")
+                .None
+            }
+        }
+        let .Some(resolved) = resolved_opt else { continue }
+        let expanded = expand_target_path(resolved, ignore, strict)?
+        for k in 0..expanded.len() {
+            let p = expanded[k]
+            if remove_str(mut sel.manual_codemap_paths, p) { changed = true }
+            if sel.slices.remove(p).is_some() { changed = true }
+            if !sel.selected_paths.contains(p) {
+                sel.selected_paths.push(p.clone())
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn apply_demote_specs(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    ignore: rp_fs.IgnoreSettings,
+    strict: bool,
+    specs: [ParsedPathSpec],
+    mut sel: StoredSelection,
+    mut warnings: Vec<str>,
+) -> bool needs { std.sys.Fs } fails { rp_core.RpError } {
+    let changed = false
+    // If no explicit paths given, demote all currently selected files to manual codemaps
+    if specs.len() == 0 {
+        for i in 0..sel.selected_paths.len() {
+            let p = sel.selected_paths[i].clone()
+            push_unique_str(mut sel.manual_codemap_paths, p)
+            changed = true
+        }
+        if !sel.selected_paths.is_empty() {
+            sel.selected_paths = []
+            changed = true
+        }
+        if sel.slices.len() > 0 {
+            sel.slices = Map.new()
+            changed = true
+        }
+        return changed
+    }
+
+    for i in 0..specs.len() {
+        let sp = specs[i]
+        let resolved_opt: Option<str> = try {
+            .Some(resolve_selection_path(roots, state_dir, sp.raw_path)?)
+        } catch {
+            rp_core.RpError { code, message } => {
+                if strict { fail rp_core.RpError.new(code, message) }
+                warnings.push("skipped demote '${sp.raw_path}': ${message}")
+                .None
+            }
+        }
+        let .Some(resolved) = resolved_opt else { continue }
+        let expanded = expand_target_path(resolved, ignore, strict)?
+        for k in 0..expanded.len() {
+            let p = expanded[k]
+            if remove_str(mut sel.selected_paths, p) { changed = true }
+            if sel.slices.remove(p).is_some() { changed = true }
+            if !sel.manual_codemap_paths.contains(p) {
+                sel.manual_codemap_paths.push(p.clone())
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn resolve_selected_display(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    sel: StoredSelection,
+    path: str,
+    path_display: str,
+) -> Option<(str, str, Option<Vec<LineRange>>)> needs { std.sys.Fs } {
+    let .Some(verified) = is_allowed_selected_path(roots, state_dir, path) else {
+        return .None
+    }
+    let disp = format_display_path(roots, state_dir, verified, path_display)
+    let rng_opt = sel.slices.lookup(path)
+    .Some((move verified, move disp, move rng_opt))
+}
+
+priv fn append_codemap_summary_section(
+    mut out: std.bytes.Bytes,
+    heading: str,
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    paths: [str],
+    path_display: str,
+) -> u64 needs { std.sys.Fs } {
+    if paths.len() == 0 {
+        return 0
+    }
+    out.push_str(heading)
+    let total_tokens: u64 = 0
+    for i in 0..paths.len() {
+        let p = paths[i]
+        let .Some(verified) = is_allowed_selected_path(roots, state_dir, p) else {
+            continue
+        }
+        let disp = format_display_path(roots, state_dir, verified, path_display)
+        let toks = estimate_codemap_file_tokens(roots, state_dir, verified)
+        total_tokens += toks
+        out.push_str("  + ")
+        out.push_str(disp)
+        out.push_str(" (~")
+        out.push_str(rp_core.format_tokens(toks))
+        out.push_str(" tokens)\n")
+    }
+    total_tokens
+}
+
+/// Render selection view (`summary` | `files` | `content` | `codemaps`).
+pub fn render_selection_view(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    ignore: rp_fs.IgnoreSettings,
+    sel: StoredSelection,
+    view: str,
+    path_display: str,
+    warnings: [str],
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    if view != "summary" && view != "files" && view != "content" && view != "codemaps" {
+        fail rp_core.RpError.invalid_params("invalid selection view '${view}'; expected summary|files|content|codemaps")
+    }
+
+    let auto_codemaps = compute_auto_codemap_paths(roots, sel, ignore)
+    let out = std.bytes.Bytes.with_capacity(512)
+
+    let total_file_tokens: u64 = 0
+    let total_codemap_tokens: u64 = 0
+
+    if view == "summary" || view == "files" {
+        out.push_str("Selection: ")
+        out.push_u64(sel.selected_paths.len())
+        out.push_str(" file(s), ")
+        out.push_u64(sel.manual_codemap_paths.len())
+        out.push_str(" manual codemap(s), ")
+        out.push_u64(auto_codemaps.len())
+        out.push_str(" auto codemap(s)\n")
+
+        if !sel.selected_paths.is_empty() {
+            out.push_str("\nSelected files:\n")
+            for i in 0..sel.selected_paths.len() {
+                let .Some((verified, disp, rng_opt)) = resolve_selected_display(roots, state_dir, sel, sel.selected_paths[i], path_display) else {
+                    continue
+                }
+                let toks = estimate_selected_file_tokens(roots, state_dir, verified, rng_opt)
+                total_file_tokens += toks
+                out.push_str("  - ")
+                out.push_str(disp)
+                if rng_opt is .Some(rngs) && !rngs.is_empty() {
+                    out.push_str(" [slices: ")
+                    out.push_str(format_ranges_summary(rngs.view_of()))
+                    out.push_str("]")
+                }
+                out.push_str(" (~")
+                out.push_str(rp_core.format_tokens(toks))
+                out.push_str(" tokens)\n")
+            }
+        }
+
+        total_codemap_tokens += append_codemap_summary_section(
+            mut out,
+            "\nManual codemaps:\n",
+            roots,
+            state_dir,
+            sel.manual_codemap_paths.view_of(),
+            path_display,
+        )
+        total_codemap_tokens += append_codemap_summary_section(
+            mut out,
+            "\nAuto codemaps:\n",
+            roots,
+            state_dir,
+            auto_codemaps.view_of(),
+            path_display,
+        )
+
+        let combined = total_file_tokens + total_codemap_tokens
+        out.push_str("\nTotal estimated tokens: ")
+        out.push_str(rp_core.format_tokens(combined))
+        out.push_str(" (files: ")
+        out.push_str(rp_core.format_tokens(total_file_tokens))
+        out.push_str(", codemaps: ")
+        out.push_str(rp_core.format_tokens(total_codemap_tokens))
+        out.push_str(")\n")
+    } else if view == "content" {
+        if sel.selected_paths.is_empty() {
+            out.push_str("(no files selected)\n")
+        } else {
+            let emitted_content: u64 = 0
+            for i in 0..sel.selected_paths.len() {
+                let .Some((verified, disp, rng_opt)) = resolve_selected_display(roots, state_dir, sel, sel.selected_paths[i], path_display) else {
+                    continue
+                }
+                let raw_opt: Option<str> = try {
+                    let bytes = std.sys.Fs.read_regular_bounded(verified, rp_fs.MAX_READ_FILE_BYTES)?
+                    .Some(bytes.into_str_lossy())
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if emitted_content > 0 { out.push_byte('\n') }
+                emitted_content += 1
+                out.push_str("=== ")
+                out.push_str(disp)
+                if rng_opt is .Some(rngs) && !rngs.is_empty() {
+                    out.push_str(" [")
+                    out.push_str(format_ranges_summary(rngs.view_of()))
+                    out.push_str("]")
+                }
+                out.push_str(" ===\n")
+                match raw_opt {
+                    .Some(text) => {
+                        match rng_opt {
+                            .Some(rngs) => {
+                                if !rngs.is_empty() {
+                                    out.push_str(assemble_file_slices(text, rngs.view_of()))
+                                } else {
+                                    out.push_str(text)
+                                    if !text.ends_with("\n") { out.push_byte('\n') }
+                                }
+                            },
+                            .None => {
+                                out.push_str(text)
+                                if !text.ends_with("\n") { out.push_byte('\n') }
+                            },
+                        }
+                    },
+                    .None => {
+                        out.push_str("[unable to read file]\n")
+                    },
+                }
+            }
+            if emitted_content == 0 {
+                out.push_str("(no files selected)\n")
+            }
+        }
+    } else {
+        // `view == "codemaps"`
+        let all_cm: Vec<str> = []
+        for i in 0..sel.manual_codemap_paths.len() {
+            push_unique_str(mut all_cm, sel.manual_codemap_paths[i])
+        }
+        for i in 0..auto_codemaps.len() {
+            push_unique_str(mut all_cm, auto_codemaps[i])
+        }
+        if all_cm.is_empty() {
+            out.push_str("(no codemaps active)\n")
+        } else {
+            let emitted_cm: u64 = 0
+            for i in 0..all_cm.len() {
+                let p = all_cm[i]
+                let .Some(verified) = is_allowed_selected_path(roots, state_dir, p) else {
+                    continue
+                }
+                let disp = format_display_path(roots, state_dir, verified, path_display)
+                let art = rp_codemap.extract_codemap_from_disk(verified)
+                if emitted_cm > 0 { out.push_byte('\n') }
+                emitted_cm += 1
+                out.push_str("--- ")
+                out.push_str(disp)
+                out.push_str(" ---\n")
+                if art.api_description.is_empty() {
+                    out.push_str("[no codemap symbols]\n")
+                } else {
+                    out.push_str(art.api_description)
+                    if !art.api_description.ends_with("\n") { out.push_byte('\n') }
+                }
+            }
+            if emitted_cm == 0 {
+                out.push_str("(no codemaps active)\n")
+            }
+        }
+    }
+
+    if warnings.len() > 0 {
+        out.push_str("\nWarnings:\n")
+        for i in 0..warnings.len() {
+            out.push_str("  ! ")
+            out.push_str(warnings[i])
+            out.push_byte('\n')
+        }
+    }
+
+    out.into_str_lossy()
+}

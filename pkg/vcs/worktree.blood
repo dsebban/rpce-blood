@@ -1,0 +1,1272 @@
+namespace rp_vcs
+
+pub const DEFAULT_GRAPH_LIMIT: u64 = 20
+
+/// Parsed entry from `git worktree list --porcelain`.
+@derive(std.Eq, std.Show)
+pub struct WorktreeEntry {
+    pub path: str
+    pub head: str
+    pub branch: str
+    pub bare: bool
+    pub detached: bool
+    pub locked: bool
+    pub lock_reason: str
+    pub prunable: bool
+    pub prunable_reason: str
+    pub is_main: bool
+}
+
+/// Optional live status snapshot for a worktree.
+@derive(std.Eq, std.Show, Copy)
+pub struct WorktreeStatus {
+    pub clean: bool
+    pub staged: u64
+    pub unstaged: u64
+    pub untracked: u64
+    pub unmerged: u64
+    pub merge_in_progress: bool
+    pub rebase_in_progress: bool
+    pub cherry_pick_in_progress: bool
+}
+
+/// Persisted preview / merge operation state stored in `<state_dir>/worktrees/state.json`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WorktreeOpRecord {
+    pub id: str
+    pub repo_common_dir: str
+    pub source_path: str
+    pub target_path: str
+    pub source_branch: str
+    pub target_branch: str
+    pub source_head: str
+    pub target_head: str
+    pub merge_base: str
+    pub status: str
+    pub blockers: Vec<str>
+    pub conflicts: Vec<str>
+    pub created_at: str
+    pub updated_at: str
+    pub commit_message: str
+}
+
+/// Persisted worktree bindings + selection + operation tracking.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WorktreeState {
+    pub version: u64
+    pub selected_worktree: str
+    pub bound_worktrees: Vec<str>
+    pub operations: Vec<WorktreeOpRecord>
+}
+
+pub fn WorktreeState.empty() -> WorktreeState {
+    WorktreeState {
+        version: 1u64,
+        selected_worktree: "",
+        bound_worktrees: [],
+        operations: [],
+    }
+}
+
+/// Path to the persistent worktree state file (`<state_dir>/worktrees/state.json`).
+pub fn worktree_state_path(state_dir: str) -> str {
+    std.path.join(std.path.join(state_dir, "worktrees"), "state.json")
+}
+
+/// Load `<state_dir>/worktrees/state.json`, returning empty state if missing.
+pub fn load_worktree_state(state_dir: str) -> WorktreeState needs { std.sys.Fs } fails { rp_core.RpError } {
+    let p = worktree_state_path(state_dir)
+    let exists = try {
+        std.sys.Fs.exists(p)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return WorktreeState.empty()
+    }
+    let raw = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        std.sys.IoError { kind, path } => fail rp_core.RpError.io("failed to read ${path}: ${std.text.show(kind)}")
+        std.Malformed { .. } => fail rp_core.RpError.io("invalid UTF-8 in ${p}")
+    }
+    if raw.trim().is_empty() {
+        return WorktreeState.empty()
+    }
+    try {
+        std.json.decode<WorktreeState>(raw)?
+    } catch {
+        std.json.Bad { .. } => WorktreeState.empty()
+    }
+}
+
+/// Atomically persist `state` to `<state_dir>/worktrees/state.json`.
+pub fn save_worktree_state(state_dir: str, state: WorktreeState) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let p = worktree_state_path(state_dir)
+    let encoded = std.json.encode_pretty(state)
+    write_text_atomic(p, encoded)?
+}
+
+priv fn empty_worktree_entry() -> WorktreeEntry {
+    WorktreeEntry {
+        path: "",
+        head: "",
+        branch: "",
+        bare: false,
+        detached: false,
+        locked: false,
+        lock_reason: "",
+        prunable: false,
+        prunable_reason: "",
+        is_main: false,
+    }
+}
+
+priv fn flush_worktree_entry(mut entries: Vec<WorktreeEntry>, mut cur: WorktreeEntry) {
+    cur.is_main = entries.is_empty()
+    entries.push(clone_entry(cur))
+    cur = empty_worktree_entry()
+}
+
+/// Parse `git worktree list --porcelain` stdout into structured entries.
+pub fn parse_worktree_porcelain(raw: str) -> Vec<WorktreeEntry> {
+    let entries: Vec<WorktreeEntry> = []
+    let lines = raw.lines()
+    let has_cur = false
+    let cur = empty_worktree_entry()
+
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() {
+            if has_cur {
+                flush_worktree_entry(mut entries, mut cur)
+                has_cur = false
+            }
+            continue
+        }
+        if line.starts_with("worktree ") {
+            if has_cur {
+                flush_worktree_entry(mut entries, mut cur)
+            }
+            let v: view str = line[9..]
+            cur.path = v.trim()
+            has_cur = true
+        } else if line.starts_with("HEAD ") {
+            let v: view str = line[5..]
+            cur.head = v.trim()
+        } else if line.starts_with("branch ") {
+            let v: view str = line[7..]
+            let b = v.trim()
+            cur.branch = try {
+                std.text.strip_prefix(b, "refs/heads/")?
+            } catch {
+                NotFound => b
+            }
+        } else if line == "bare" {
+            cur.bare = true
+        } else if line == "detached" {
+            cur.detached = true
+        } else if line == "locked" {
+            cur.locked = true
+        } else if line.starts_with("locked ") {
+            cur.locked = true
+            let v: view str = line[7..]
+            cur.lock_reason = v.trim()
+        } else if line == "prunable" {
+            cur.prunable = true
+        } else if line.starts_with("prunable ") {
+            cur.prunable = true
+            let v: view str = line[9..]
+            cur.prunable_reason = v.trim()
+        }
+    }
+
+    if has_cur {
+        flush_worktree_entry(mut entries, mut cur)
+    }
+    entries
+}
+
+/// List all worktrees of `repo_dir` with canonicalized paths.
+pub fn list_worktrees(repo_dir: str) -> Vec<WorktreeEntry> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let out = run_git_checked(repo_dir, ["worktree", "list", "--porcelain"], 10)?
+    let parsed = parse_worktree_porcelain(out.stdout)
+    let normalized: Vec<WorktreeEntry> = Vec.with_capacity(parsed.len())
+    for i in 0..parsed.len() {
+        let e = clone_entry(parsed[i])
+        e.path = canon_path(e.path)
+        normalized.push(move e)
+    }
+    normalized
+}
+
+/// Inspect dirty & in-progress merge/rebase/cherry-pick flags for a worktree directory.
+pub fn inspect_worktree_status(wt_path: str) -> WorktreeStatus needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let out = run_git_checked(wt_path, ["status", "--porcelain=v1"], 10)?
+    let staged: u64 = 0
+    let unstaged: u64 = 0
+    let untracked: u64 = 0
+    let unmerged: u64 = 0
+    let lines = out.stdout.lines()
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if l.len() < 2 { continue }
+        let x = l.byte(0)
+        let y = l.byte(1)
+        if x == '?' && y == '?' {
+            untracked += 1
+        } else if x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D') {
+            unmerged += 1
+        } else {
+            if x != ' ' { staged += 1 }
+            if y != ' ' { unstaged += 1 }
+        }
+    }
+
+    let gdir = git_dir(wt_path)?
+    let merge_head = path_exists_quiet(std.path.join(gdir, "MERGE_HEAD"))
+    let rebase_merge = path_exists_quiet(std.path.join(gdir, "rebase-merge"))
+    let rebase_apply = path_exists_quiet(std.path.join(gdir, "rebase-apply"))
+    let cherry_head = path_exists_quiet(std.path.join(gdir, "CHERRY_PICK_HEAD"))
+
+    let clean = staged == 0 && unstaged == 0 && untracked == 0 && unmerged == 0
+    WorktreeStatus {
+        clean: clean,
+        staged: staged,
+        unstaged: unstaged,
+        untracked: untracked,
+        unmerged: unmerged,
+        merge_in_progress: merge_head,
+        rebase_in_progress: rebase_merge || rebase_apply,
+        cherry_pick_in_progress: cherry_head,
+    }
+}
+
+priv fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Canonicalize a candidate path, preserving non-existent trailing segments.
+priv fn canon_path(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => std.path.normalize(path)
+    }
+}
+
+/// Return true if `path` lies inside a `.git` directory or equals/is inside `common_dir`.
+pub fn is_inside_git_dir(path: str, common_dir: str) -> bool {
+    let flavor = std.path.host_flavor()
+    let norm_p = std.path.normalize(path)
+    let norm_c = std.path.normalize(common_dir)
+    if norm_p == norm_c || std.path.is_under_in(flavor, norm_p, norm_c) {
+        return true
+    }
+    let segs = norm_p.split("/")
+    for i in 0..segs.len() {
+        if segs[i] == ".git" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn clone_entry(e: WorktreeEntry) -> WorktreeEntry {
+    WorktreeEntry {
+        path: e.path.clone(),
+        head: e.head.clone(),
+        branch: e.branch.clone(),
+        bare: e.bare,
+        detached: e.detached,
+        locked: e.locked,
+        lock_reason: e.lock_reason.clone(),
+        prunable: e.prunable,
+        prunable_reason: e.prunable_reason.clone(),
+        is_main: e.is_main,
+    }
+}
+
+/// Match a worktree selector string against the listed worktrees (by canonical path, branch,
+/// leaf directory name, or HEAD prefix).
+priv fn find_worktree_entry(entries: [WorktreeEntry], selector: str) -> Option<WorktreeEntry> needs { std.sys.Fs } {
+    let trimmed = selector.trim()
+    if trimmed.is_empty() { return .None }
+    let canon_sel = canon_path(trimmed)
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.path == canon_sel || e.path == trimmed {
+            return .Some(clone_entry(e))
+        }
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if !e.branch.is_empty() && e.branch == trimmed {
+            return .Some(clone_entry(e))
+        }
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if std.path.file_name_view_in(std.path.host_flavor(), e.path) is .Some(lv) {
+            let leaf = lv.to_owned()
+            if !leaf.is_empty() && leaf == trimmed {
+                return .Some(clone_entry(e))
+            }
+        }
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if !e.head.is_empty() && e.head.starts_with(trimmed) && trimmed.len() >= 6 {
+            return .Some(clone_entry(e))
+        }
+    }
+    .None
+}
+
+/// JSON helper for serializing a `WorktreeEntry` with optional status & state flags.
+priv fn push_worktree_entry_json(
+    mut jb: std.bytes.Bytes,
+    e: WorktreeEntry,
+    state: WorktreeState,
+    maybe_status: Option<WorktreeStatus>,
+) {
+    let is_selected = state.selected_worktree == e.path
+    let is_bound = state.bound_worktrees.contains(e.path)
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "path", e.path, true)
+    rp_core.json_push_str_field(mut jb, "head", e.head, false)
+    let short_h = if e.head.len() >= 8 {
+        let sv: view str = e.head[0..8]
+        sv.to_owned()
+    } else {
+        e.head.clone()
+    }
+    rp_core.json_push_str_field(mut jb, "short_head", short_h, false)
+    rp_core.json_push_str_field(mut jb, "branch", e.branch, false)
+    rp_core.json_push_bool_field(mut jb, "is_main", e.is_main, false)
+    rp_core.json_push_bool_field(mut jb, "bare", e.bare, false)
+    rp_core.json_push_bool_field(mut jb, "detached", e.detached, false)
+    rp_core.json_push_bool_field(mut jb, "locked", e.locked, false)
+    if !e.lock_reason.is_empty() {
+        rp_core.json_push_str_field(mut jb, "lock_reason", e.lock_reason, false)
+    }
+    rp_core.json_push_bool_field(mut jb, "prunable", e.prunable, false)
+    if !e.prunable_reason.is_empty() {
+        rp_core.json_push_str_field(mut jb, "prunable_reason", e.prunable_reason, false)
+    }
+    rp_core.json_push_bool_field(mut jb, "bound", is_bound, false)
+    rp_core.json_push_bool_field(mut jb, "selected", is_selected, false)
+    if maybe_status is .Some(st) {
+        rp_core.json_push_key(mut jb, "status", false)
+        jb.push_byte('{')
+        rp_core.json_push_bool_field(mut jb, "clean", st.clean, true)
+        rp_core.json_push_u64_field(mut jb, "staged", st.staged, false)
+        rp_core.json_push_u64_field(mut jb, "unstaged", st.unstaged, false)
+        rp_core.json_push_u64_field(mut jb, "untracked", st.untracked, false)
+        rp_core.json_push_u64_field(mut jb, "unmerged", st.unmerged, false)
+        rp_core.json_push_bool_field(mut jb, "merge_in_progress", st.merge_in_progress, false)
+        rp_core.json_push_bool_field(mut jb, "rebase_in_progress", st.rebase_in_progress, false)
+        rp_core.json_push_bool_field(mut jb, "cherry_pick_in_progress", st.cherry_pick_in_progress, false)
+        jb.push_byte('}')
+    }
+    jb.push_byte('}')
+}
+
+priv fn git_graph_log(repo_dir: str, refs: [str], limit: u64) -> str needs { std.sys.Process } {
+    let eff = if limit == 0 { DEFAULT_GRAPH_LIMIT } else if limit > 200 { 200u64 } else { limit }
+    let gargs: Vec<str> = ["log", "--graph", "--oneline", "--decorate", "-n", "${eff}"]
+    if refs.len() == 0 {
+        gargs.push("--all")
+    } else {
+        for i in 0..refs.len() {
+            gargs.push(refs[i].clone())
+        }
+    }
+    let out = try {
+        run_git(repo_dir, gargs.view_of(), 10)?
+    } catch {
+        rp_core.RpError { .. } => return ""
+    }
+    if out.ok() { out.stdout } else { "" }
+}
+
+/// `op=list`
+priv fn wt_op_list(
+    repo_root: str,
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let include_status = rp_core.arg_opt_bool(args, "include_status") ?? false
+    let include_graph = rp_core.arg_opt_bool(args, "include_graph") ?? false
+    let graph_limit = rp_core.arg_opt_u64(args, "graph_limit") ?? DEFAULT_GRAPH_LIMIT
+    let offset = rp_core.arg_opt_u64(args, "offset") ?? 0u64
+    let limit_opt = rp_core.arg_opt_u64(args, "limit")
+
+    let entries = list_worktrees(repo_root)?
+    let state = load_worktree_state(state_dir)?
+    let total = entries.len()
+
+    let start = if offset > total { total } else { offset }
+    let end = match limit_opt {
+        .Some(l) => if start + l > total { total } else { start + l }
+        .None => total
+    }
+
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "list", true)
+    rp_core.json_push_str_field(mut jb, "repo_root", repo_root, false)
+    rp_core.json_push_u64_field(mut jb, "total", total, false)
+    rp_core.json_push_u64_field(mut jb, "offset", start, false)
+    rp_core.json_push_u64_field(mut jb, "returned", end - start, false)
+    rp_core.json_push_str_field(mut jb, "selected_worktree", state.selected_worktree, false)
+    rp_core.json_push_key(mut jb, "bound_worktrees", false)
+    rp_core.json_push_str_list(mut jb, state.bound_worktrees.view_of())
+    rp_core.json_push_key(mut jb, "worktrees", false)
+    jb.push_byte('[')
+    for i in start..end {
+        if i > start { jb.push_byte(',') }
+        let e = entries[i]
+        let st_opt: Option<WorktreeStatus> = if include_status && !e.bare {
+            try {
+                .Some(inspect_worktree_status(e.path)?)
+            } catch {
+                rp_core.RpError { .. } => .None
+            }
+        } else {
+            .None
+        }
+        push_worktree_entry_json(mut jb, e, state, st_opt)
+    }
+    jb.push_byte(']')
+
+    if include_graph {
+        let g = git_graph_log(repo_root, [], graph_limit)
+        rp_core.json_push_str_field(mut jb, "graph", g, false)
+    }
+
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// `op=show`
+priv fn wt_op_show(
+    repo_root: str,
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let entries = list_worktrees(repo_root)?
+    let state = load_worktree_state(state_dir)?
+    let selector = rp_core.arg_opt_str(args, "worktree")
+        ?? rp_core.arg_opt_str(args, "path")
+        ?? rp_core.arg_opt_str(args, "branch")
+        ?? (if !state.selected_worktree.is_empty() { state.selected_worktree.clone() } else { repo_root.clone() })
+
+    let entry = match find_worktree_entry(entries.view_of(), selector) {
+        .Some(e) => e
+        .None => fail rp_core.RpError.not_found("worktree not found: ${selector}")
+    }
+    let include_status = rp_core.arg_opt_bool(args, "include_status") ?? true
+    let include_graph = rp_core.arg_opt_bool(args, "include_graph") ?? false
+    let graph_limit = rp_core.arg_opt_u64(args, "graph_limit") ?? DEFAULT_GRAPH_LIMIT
+
+    let st_opt: Option<WorktreeStatus> = if include_status && !entry.bare {
+        .Some(inspect_worktree_status(entry.path)?)
+    } else {
+        .None
+    }
+
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "show", true)
+    rp_core.json_push_key(mut jb, "worktree", false)
+    push_worktree_entry_json(mut jb, entry, state, st_opt)
+    if include_graph {
+        let g = git_graph_log(entry.path, ["HEAD"], graph_limit)
+        rp_core.json_push_str_field(mut jb, "graph", g, false)
+    }
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// `op=create`:
+/// - default directory: `<parent>/.repoprompt-worktrees/<repo>/<slug>`
+/// - default branch: `rp/worktree/<slug>` (unless `detach=true` or explicit `branch`)
+/// - supports `base_ref`, `detach`, `force`, rejects paths inside `.git`.
+priv fn wt_op_create(
+    repo_root: str,
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { rp_core.RpError } {
+    let common = git_common_dir(repo_root)?
+    let detach = rp_core.arg_opt_bool(args, "detach") ?? false
+    let force = rp_core.arg_opt_bool(args, "force") ?? false
+    let base_ref = rp_core.arg_opt_str(args, "base_ref") ?? rp_core.arg_opt_str(args, "start_point") ?? "HEAD"
+    let explicit_branch = rp_core.arg_opt_str(args, "branch")
+    let name_opt = rp_core.arg_opt_str(args, "name")
+
+    let slug = if name_opt is .Some(n) {
+        rp_core.slugify(n, 48)
+    } else if explicit_branch is .Some(b) {
+        rp_core.slugify(b, 48)
+    } else {
+        let u = vcs_new_uuid()
+        let short_u: view str = u[0..8]
+        "wt-${short_u}"
+    }
+
+    let branch_name = if detach {
+        ""
+    } else {
+        explicit_branch ?? "rp/worktree/${slug}"
+    }
+
+    let target_path = match rp_core.arg_opt_str(args, "path") {
+        .Some(p) => {
+            let expanded = std.path.normalize(p)
+            if std.path.is_abs_in(std.path.host_flavor(), expanded) {
+                expanded
+            } else {
+                std.path.normalize(std.path.join(repo_root, expanded))
+            }
+        }
+        .None => {
+            let parent = try {
+                std.path.parent_in(std.path.host_flavor(), repo_root)?
+            } catch {
+                NotFound => repo_root.clone()
+            }
+            let repo_leaf = try {
+                std.path.file_name_in(std.path.host_flavor(), repo_root)?
+            } catch {
+                NotFound => "repo"
+            }
+            let base_dir = std.path.join(std.path.join(parent, ".repoprompt-worktrees"), repo_leaf)
+            std.path.join(base_dir, slug)
+        }
+    }
+
+    if is_inside_git_dir(target_path, common) {
+        fail rp_core.RpError.invalid_params("refusing to create worktree inside .git directory: ${target_path}")
+    }
+
+    // Ensure parent directory exists
+    if std.path.parent_view_in(std.path.host_flavor(), target_path) is .Some(pv) {
+        let target_parent = pv.to_owned()
+        if !target_parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(target_parent)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    fail rp_core.RpError.io("failed to create worktree parent ${ep}: ${std.text.show(kind)}")
+                }
+            }
+        }
+    }
+
+    let gargs: Vec<str> = ["worktree", "add"]
+    if force { gargs.push("--force") }
+    if detach {
+        gargs.push("--detach")
+        gargs.push(target_path.clone())
+        gargs.push(base_ref.clone())
+    } else {
+        let branch_exists = git_ref_exists(repo_root, "refs/heads/${branch_name}")
+        if branch_exists {
+            if force {
+                gargs.push("-B")
+                gargs.push(branch_name.clone())
+                gargs.push(target_path.clone())
+                gargs.push(base_ref.clone())
+            } else {
+                gargs.push(target_path.clone())
+                gargs.push(branch_name.clone())
+            }
+        } else {
+            gargs.push("-b")
+            gargs.push(branch_name.clone())
+            gargs.push(target_path.clone())
+            gargs.push(base_ref.clone())
+        }
+    }
+
+    let _ = run_git_checked(repo_root, gargs.view_of(), 20)?
+
+    let canon_target = canon_path(target_path)
+    let entries = list_worktrees(repo_root)?
+    let state = load_worktree_state(state_dir)?
+    let created = find_worktree_entry(entries.view_of(), canon_target)
+
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "create", true)
+    rp_core.json_push_str_field(mut jb, "path", canon_target, false)
+    rp_core.json_push_str_field(mut jb, "branch", branch_name, false)
+    rp_core.json_push_str_field(mut jb, "base_ref", base_ref, false)
+    rp_core.json_push_bool_field(mut jb, "detached", detach, false)
+    if created is .Some(e) {
+        rp_core.json_push_key(mut jb, "worktree", false)
+        push_worktree_entry_json(mut jb, e, state, .None)
+    }
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// Resolve a required worktree selector from `args` (`worktree` / `path` / `branch`) against `repo_root`.
+priv fn resolve_worktree_from_args(
+    repo_root: str,
+    args: std.json.Value,
+    op_name: str,
+) -> WorktreeEntry needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let selector = rp_core.arg_opt_str(args, "worktree")
+        ?? rp_core.arg_opt_str(args, "path")
+        ?? rp_core.arg_opt_str(args, "branch")
+        ?? (fail rp_core.RpError.invalid_params("${op_name} requires 'worktree', 'path', or 'branch'"))
+
+    let entries = list_worktrees(repo_root)?
+    match find_worktree_entry(entries.view_of(), selector) {
+        .Some(e) => e
+        .None => fail rp_core.RpError.not_found("worktree not found: ${selector}")
+    }
+}
+
+/// Push the common `"selected_worktree"` and `"bound_worktrees"` fields onto a JSON response object.
+priv fn push_worktree_binding_fields(mut jb: std.bytes.Bytes, state: WorktreeState) {
+    rp_core.json_push_str_field(mut jb, "selected_worktree", state.selected_worktree, false)
+    rp_core.json_push_key(mut jb, "bound_worktrees", false)
+    rp_core.json_push_str_list(mut jb, state.bound_worktrees.view_of())
+}
+
+/// `op=bind`
+priv fn wt_op_bind(
+    repo_root: str,
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let entry = resolve_worktree_from_args(repo_root, args, "bind")?
+
+    let state = load_worktree_state(state_dir)?
+    if !state.bound_worktrees.contains(entry.path) {
+        state.bound_worktrees.push(entry.path.clone())
+    }
+    let also_select = rp_core.arg_opt_bool(args, "select") ?? false
+    if also_select || state.selected_worktree.is_empty() {
+        state.selected_worktree = entry.path.clone()
+    }
+    save_worktree_state(state_dir, state)?
+
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "bind", true)
+    rp_core.json_push_str_field(mut jb, "bound_path", entry.path, false)
+    push_worktree_binding_fields(mut jb, state)
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// `op=select`
+priv fn wt_op_select(
+    repo_root: str,
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let entry = resolve_worktree_from_args(repo_root, args, "select")?
+
+    let state = load_worktree_state(state_dir)?
+    if !state.bound_worktrees.contains(entry.path) {
+        state.bound_worktrees.push(entry.path.clone())
+    }
+    state.selected_worktree = entry.path.clone()
+    save_worktree_state(state_dir, state)?
+
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "select", true)
+    push_worktree_binding_fields(mut jb, state)
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// `op=unbind` (supports `all=true` or specific worktree)
+priv fn wt_op_unbind(
+    repo_root: str,
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let unbind_all = rp_core.arg_opt_bool(args, "all") ?? false
+    let state = load_worktree_state(state_dir)?
+    let removed: Vec<str> = []
+
+    if unbind_all {
+        for i in 0..state.bound_worktrees.len() {
+            removed.push(state.bound_worktrees[i].clone())
+        }
+        state.bound_worktrees.clear()
+        state.selected_worktree = ""
+    } else {
+        let selector = rp_core.arg_opt_str(args, "worktree")
+            ?? rp_core.arg_opt_str(args, "path")
+            ?? rp_core.arg_opt_str(args, "branch")
+            ?? (fail rp_core.RpError.invalid_params("unbind requires 'worktree'/'path'/'branch' or 'all=true'"))
+        let entries = list_worktrees(repo_root)?
+        let target_path = match find_worktree_entry(entries.view_of(), selector) {
+            .Some(e) => e.path
+            .None => canon_path(selector)
+        }
+        let kept: Vec<str> = []
+        for i in 0..state.bound_worktrees.len() {
+            let bp = state.bound_worktrees[i]
+            if bp == target_path {
+                removed.push(bp.clone())
+            } else {
+                kept.push(bp.clone())
+            }
+        }
+        state.bound_worktrees = move kept
+        if state.selected_worktree == target_path {
+            state.selected_worktree = if state.bound_worktrees.len() > 0 {
+                state.bound_worktrees[0].clone()
+            } else {
+                ""
+            }
+        }
+    }
+
+    save_worktree_state(state_dir, state)?
+
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "unbind", true)
+    rp_core.json_push_key(mut jb, "removed", false)
+    rp_core.json_push_str_list(mut jb, removed.view_of())
+    push_worktree_binding_fields(mut jb, state)
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// Parse conflicting file paths from `git merge-tree --write-tree --name-only <target> <source>` output.
+/// When merge-tree exits 1, stdout has:
+///   <tree-oid>
+///   <conflicted-file-1>
+///   ...
+///   (blank line)
+///   <informational messages>
+pub fn parse_merge_tree_conflicts(stdout: str) -> Vec<str> {
+    let conflicts: Vec<str> = []
+    let lines = stdout.lines()
+    // Line 0 is the resulting tree OID; subsequent non-empty lines before blank line are conflicted paths
+    for i in 1..lines.len() {
+        let l = lines[i]
+        if l.trim().is_empty() {
+            break
+        }
+        // In default (non-name-only) mode lines look like `100644 <oid> <stage>\t<path>`; handle both formats
+        let tab = try {
+            l.find("\t")?
+        } catch {
+            NotFound => std.u64.MAX
+        }
+        let path = if tab != std.u64.MAX {
+            let v: view str = l[tab + 1..]
+            v.trim()
+        } else {
+            l.trim()
+        }
+        if !path.is_empty() && !conflicts.contains(path) {
+            conflicts.push(move path)
+        }
+    }
+    conflicts
+}
+
+/// `op=preview`:
+/// Computes merge-base, checks cleanliness blockers (`source_dirty`, `target_dirty`,
+/// `source_merge_in_progress`, `target_merge_in_progress`, `same_worktree`, `no_source_commits`),
+/// predicts conflicts via `git merge-tree --write-tree`, collects `--graph`, persists an operation
+/// record, and returns `operation_id`.
+priv fn wt_op_preview(
+    repo_root: str,
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let entries = list_worktrees(repo_root)?
+    let state = load_worktree_state(state_dir)?
+
+    let source_sel = rp_core.arg_opt_str(args, "source")
+        ?? rp_core.arg_opt_str(args, "source_worktree")
+        ?? (if !state.selected_worktree.is_empty() { state.selected_worktree.clone() } else { fail rp_core.RpError.invalid_params("preview requires 'source'") })
+    let target_sel = rp_core.arg_opt_str(args, "target")
+        ?? rp_core.arg_opt_str(args, "target_worktree")
+        ?? (if entries.len() > 0 { entries[0].path.clone() } else { repo_root.clone() })
+
+    let source = match find_worktree_entry(entries.view_of(), source_sel) {
+        .Some(e) => e
+        .None => fail rp_core.RpError.not_found("source worktree not found: ${source_sel}")
+    }
+    let target = match find_worktree_entry(entries.view_of(), target_sel) {
+        .Some(e) => e
+        .None => fail rp_core.RpError.not_found("target worktree not found: ${target_sel}")
+    }
+
+    let blockers: Vec<str> = []
+    if source.path == target.path {
+        blockers.push("same_worktree")
+    }
+
+    let src_status = inspect_worktree_status(source.path)?
+    let tgt_status = inspect_worktree_status(target.path)?
+
+    if src_status.merge_in_progress {
+        blockers.push("source_merge_in_progress")
+    }
+    if tgt_status.merge_in_progress {
+        blockers.push("target_merge_in_progress")
+    }
+    if !src_status.clean {
+        blockers.push("source_dirty")
+    }
+    if !tgt_status.clean {
+        blockers.push("target_dirty")
+    }
+
+    let src_head = run_git_checked(source.path, ["rev-parse", "HEAD"], 5)?.stdout.trim()
+    let tgt_head = run_git_checked(target.path, ["rev-parse", "HEAD"], 5)?.stdout.trim()
+
+    let mb_out = run_git(target.path, ["merge-base", tgt_head.clone(), src_head.clone()], 10)?
+    let merge_base = if mb_out.ok() { mb_out.stdout.trim() } else { "" }
+
+    // Count commits in source not yet in target (`target..source`)
+    let count_out = run_git(target.path, ["rev-list", "--count", "${tgt_head}..${src_head}"], 10)?
+    let commits_ahead: u64 = if count_out.ok() {
+        parse_u64_or(count_out.stdout, 0u64)
+    } else {
+        0u64
+    }
+    if commits_ahead == 0 {
+        blockers.push("no_source_commits")
+    }
+
+    // Conflict prediction via `git merge-tree --write-tree --name-only <target> <source>`
+    let conflicts: Vec<str> = []
+    let merge_tree_oid = ""
+    if source.path != target.path && commits_ahead > 0 {
+        let mt = run_git(target.path, ["merge-tree", "--write-tree", "--name-only", tgt_head.clone(), src_head.clone()], 15)?
+        let mt_lines = mt.stdout.lines()
+        if mt_lines.len() > 0 {
+            merge_tree_oid = mt_lines[0].trim()
+        }
+        if mt.exit_code == 1 {
+            conflicts = parse_merge_tree_conflicts(mt.stdout)
+        }
+    }
+
+    let graph_limit = rp_core.arg_opt_u64(args, "graph_limit") ?? DEFAULT_GRAPH_LIMIT
+    let graph = git_graph_log(target.path, [tgt_head.clone(), src_head.clone()], graph_limit)
+
+    let common = git_common_dir(target.path)?
+    let op_id = vcs_new_uuid()
+    let now = rp_core.now_rfc3339()
+    let ready = blockers.is_empty()
+    let op_status = if ready { "preview_ready" } else { "preview_blocked" }
+
+    let rec = WorktreeOpRecord {
+        id: op_id.clone(),
+        repo_common_dir: move common,
+        source_path: source.path.clone(),
+        target_path: target.path.clone(),
+        source_branch: source.branch.clone(),
+        target_branch: target.branch.clone(),
+        source_head: src_head.clone(),
+        target_head: tgt_head.clone(),
+        merge_base: merge_base.clone(),
+        status: op_status.clone(),
+        blockers: blockers.clone(),
+        conflicts: conflicts.clone(),
+        created_at: now.clone(),
+        updated_at: move now,
+        commit_message: "",
+    }
+    state.operations.push(move rec)
+    save_worktree_state(state_dir, state)?
+
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "preview", true)
+    rp_core.json_push_str_field(mut jb, "operation_id", op_id, false)
+    rp_core.json_push_str_field(mut jb, "status", op_status, false)
+    rp_core.json_push_bool_field(mut jb, "ready", ready, false)
+    rp_core.json_push_bool_field(mut jb, "will_conflict", !conflicts.is_empty(), false)
+    rp_core.json_push_str_field(mut jb, "source_path", source.path, false)
+    rp_core.json_push_str_field(mut jb, "target_path", target.path, false)
+    rp_core.json_push_str_field(mut jb, "source_branch", source.branch, false)
+    rp_core.json_push_str_field(mut jb, "target_branch", target.branch, false)
+    rp_core.json_push_str_field(mut jb, "source_head", src_head, false)
+    rp_core.json_push_str_field(mut jb, "target_head", tgt_head, false)
+    rp_core.json_push_str_field(mut jb, "merge_base", merge_base, false)
+    rp_core.json_push_u64_field(mut jb, "commits_ahead", commits_ahead, false)
+    rp_core.json_push_str_field(mut jb, "merge_tree_oid", merge_tree_oid, false)
+    rp_core.json_push_key(mut jb, "blockers", false)
+    rp_core.json_push_str_list(mut jb, blockers.view_of())
+    rp_core.json_push_key(mut jb, "conflicts", false)
+    rp_core.json_push_str_list(mut jb, conflicts.view_of())
+    rp_core.json_push_str_field(mut jb, "graph", graph, false)
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// Find index of an operation record by `operation_id` (or latest if `operation_id` is `.None`).
+priv fn find_op_index(ops: [WorktreeOpRecord], op_id: Option<str>) -> Option<u64> {
+    if ops.len() == 0 { return .None }
+    match op_id {
+        .Some(id) => {
+            for i in 0..ops.len() {
+                if ops[i].id == id {
+                    return .Some(i)
+                }
+            }
+            .None
+        }
+        .None => .Some(ops.len() - 1)
+    }
+}
+
+/// Collect current unmerged (conflicted) paths in a worktree.
+priv fn list_unmerged_files(wt_path: str) -> Vec<str> needs { std.sys.Process } {
+    run_git_lines_quiet(wt_path, ["diff", "--name-only", "--diff-filter=U"], 10)
+}
+
+/// Begin an `op=apply` JSON response with the common header fields.
+priv fn start_apply_response_json(op_id: str, status: str, applied: bool) -> std.bytes.Bytes {
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "apply", true)
+    rp_core.json_push_str_field(mut jb, "operation_id", op_id, false)
+    rp_core.json_push_str_field(mut jb, "status", status, false)
+    rp_core.json_push_bool_field(mut jb, "applied", applied, false)
+    jb
+}
+
+/// Load worktree state and resolve `(state, op_idx_opt, target_path)` for `continue`/`abort`.
+priv fn load_op_target_context(
+    repo_root: str,
+    state_dir: str,
+    args: std.json.Value,
+) -> (WorktreeState, Option<u64>, str) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let state = load_worktree_state(state_dir)?
+    let op_id_opt = rp_core.arg_opt_str(args, "operation_id")
+    let op_idx_opt = find_op_index(state.operations.view_of(), op_id_opt)
+    let target_path = if op_idx_opt is .Some(idx) {
+        state.operations[idx].target_path.clone()
+    } else {
+        rp_core.arg_opt_str(args, "target") ?? rp_core.arg_opt_str(args, "worktree") ?? repo_root.clone()
+    }
+    (state, op_idx_opt, target_path)
+}
+
+/// `op=apply`:
+/// Revalidates source & target HEADs against preview (`stale` if either moved),
+/// rechecks blockers, runs `git merge --no-ff --no-commit --no-edit <source_head>`,
+/// and if clean runs `git commit --no-gpg-sign -m <msg>`.
+priv fn wt_op_apply(
+    _repo_root: str,
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let op_id = rp_core.arg_opt_str(args, "operation_id")
+        ?? (fail rp_core.RpError.invalid_params("apply requires 'operation_id' from preview"))
+
+    let state = load_worktree_state(state_dir)?
+    let idx = match find_op_index(state.operations.view_of(), .Some(op_id.clone())) {
+        .Some(i) => i
+        .None => fail rp_core.RpError.not_found("worktree operation not found: ${op_id}")
+    }
+
+    let op_source_path = state.operations[idx].source_path.clone()
+    let op_target_path = state.operations[idx].target_path.clone()
+    let op_source_branch = state.operations[idx].source_branch.clone()
+    let op_source_head = state.operations[idx].source_head.clone()
+    let op_target_head = state.operations[idx].target_head.clone()
+
+    let cur_src_head = run_git_checked(op_source_path, ["rev-parse", "HEAD"], 5)?.stdout.trim()
+    let cur_tgt_head = run_git_checked(op_target_path, ["rev-parse", "HEAD"], 5)?.stdout.trim()
+
+    let now = rp_core.now_rfc3339()
+
+    // Revalidate HEADs against preview
+    if cur_src_head != op_source_head || cur_tgt_head != op_target_head {
+        state.operations[idx].status = "stale"
+        state.operations[idx].updated_at = now
+        save_worktree_state(state_dir, state)?
+
+        let jb = start_apply_response_json(op_id, "stale", false)
+        rp_core.json_push_str_field(mut jb, "expected_source_head", op_source_head, false)
+        rp_core.json_push_str_field(mut jb, "actual_source_head", cur_src_head, false)
+        rp_core.json_push_str_field(mut jb, "expected_target_head", op_target_head, false)
+        rp_core.json_push_str_field(mut jb, "actual_target_head", cur_tgt_head, false)
+        jb.push_byte('}')
+        return jb.into_str_lossy()
+    }
+
+    // Revalidate blockers
+    let blockers: Vec<str> = []
+    if op_source_path == op_target_path { blockers.push("same_worktree") }
+    let src_st = inspect_worktree_status(op_source_path)?
+    let tgt_st = inspect_worktree_status(op_target_path)?
+    if src_st.merge_in_progress { blockers.push("source_merge_in_progress") }
+    if tgt_st.merge_in_progress { blockers.push("target_merge_in_progress") }
+    if !src_st.clean { blockers.push("source_dirty") }
+    if !tgt_st.clean { blockers.push("target_dirty") }
+    if !blockers.is_empty() {
+        let blockers_msg = std.text.join(blockers, ", ")
+        state.operations[idx].blockers = move blockers
+        state.operations[idx].status = "blocked"
+        state.operations[idx].updated_at = now
+        save_worktree_state(state_dir, state)?
+        fail rp_core.RpError.conflict("cannot apply merge due to blockers: ${blockers_msg}")
+    }
+
+    let src_label = if !op_source_branch.is_empty() { op_source_branch.clone() } else { op_source_head.clone() }
+    let commit_msg = rp_core.arg_opt_str(args, "message")
+        ?? rp_core.arg_opt_str(args, "commit_message")
+        ?? "Merge worktree '${src_label}'"
+
+    // Execute `git merge --no-ff --no-commit --no-edit <source_head>`
+    let merge_out = run_git(
+        op_target_path,
+        ["merge", "--no-ff", "--no-commit", "--no-edit", op_source_head.clone()],
+        30,
+    )?
+
+    if !merge_out.ok() {
+        let unmerged = list_unmerged_files(op_target_path)
+        let fail_status = if !unmerged.is_empty() { "conflicts" } else { "failed" }
+        state.operations[idx].conflicts = unmerged.clone()
+        state.operations[idx].commit_message = commit_msg
+        state.operations[idx].status = fail_status.clone()
+        state.operations[idx].updated_at = now
+        save_worktree_state(state_dir, state)?
+
+        let jb = start_apply_response_json(op_id, fail_status, false)
+        rp_core.json_push_key(mut jb, "conflicts", false)
+        rp_core.json_push_str_list(mut jb, unmerged.view_of())
+        rp_core.json_push_str_field(mut jb, "stderr", merge_out.stderr.trim(), false)
+        rp_core.json_push_str_field(mut jb, "stdout", merge_out.stdout.trim(), false)
+        jb.push_byte('}')
+        return jb.into_str_lossy()
+    }
+
+    // Complete merge commit with `--no-gpg-sign`
+    let commit_out = run_git_checked(
+        op_target_path,
+        ["commit", "--no-gpg-sign", "-m", commit_msg.clone()],
+        20,
+    )?
+    let new_head = run_git_checked(op_target_path, ["rev-parse", "HEAD"], 5)?.stdout.trim()
+
+    state.operations[idx].status = "applied"
+    state.operations[idx].commit_message = commit_msg.clone()
+    state.operations[idx].conflicts = []
+    state.operations[idx].updated_at = now
+    save_worktree_state(state_dir, state)?
+
+    let jb = start_apply_response_json(op_id, "applied", true)
+    rp_core.json_push_str_field(mut jb, "new_head", new_head, false)
+    rp_core.json_push_str_field(mut jb, "commit_message", commit_msg, false)
+    rp_core.json_push_str_field(mut jb, "output", commit_out.stdout.trim(), false)
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// `op=status`: inspect operation status (by `operation_id`, or latest operation / target worktree).
+priv fn wt_op_status(
+    repo_root: str,
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let state = load_worktree_state(state_dir)?
+    let op_id_opt = rp_core.arg_opt_str(args, "operation_id")
+    let op_idx_opt = find_op_index(state.operations.view_of(), op_id_opt)
+
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "status", true)
+    rp_core.json_push_str_field(mut jb, "selected_worktree", state.selected_worktree, false)
+    rp_core.json_push_key(mut jb, "bound_worktrees", false)
+    rp_core.json_push_str_list(mut jb, state.bound_worktrees.view_of())
+
+    if op_idx_opt is .Some(idx) {
+        let op = state.operations[idx]
+        let tgt_st = inspect_worktree_status(op.target_path)?
+        let unmerged = list_unmerged_files(op.target_path)
+        let cur_src_opt: Option<str> = try { .Some(run_git_checked(op.source_path, ["rev-parse", "HEAD"], 5)?.stdout.trim()) } catch { rp_core.RpError { .. } => .None }
+        let cur_tgt_opt: Option<str> = try { .Some(run_git_checked(op.target_path, ["rev-parse", "HEAD"], 5)?.stdout.trim()) } catch { rp_core.RpError { .. } => .None }
+        let cur_src = cur_src_opt ?? ""
+        let cur_tgt = cur_tgt_opt ?? ""
+        let is_stale = (op.status == "preview_ready" || op.status == "preview_blocked")
+            && (cur_src != op.source_head || cur_tgt != op.target_head)
+
+        rp_core.json_push_str_field(mut jb, "operation_id", op.id, false)
+        rp_core.json_push_str_field(mut jb, "status", if is_stale { "stale" } else { op.status }, false)
+        rp_core.json_push_str_field(mut jb, "source_path", op.source_path, false)
+        rp_core.json_push_str_field(mut jb, "target_path", op.target_path, false)
+        rp_core.json_push_bool_field(mut jb, "merge_in_progress", tgt_st.merge_in_progress, false)
+        rp_core.json_push_key(mut jb, "unmerged", false)
+        rp_core.json_push_str_list(mut jb, unmerged.view_of())
+        rp_core.json_push_bool_field(mut jb, "can_continue", tgt_st.merge_in_progress && unmerged.is_empty(), false)
+        rp_core.json_push_bool_field(mut jb, "can_abort", tgt_st.merge_in_progress, false)
+    } else {
+        let st = inspect_worktree_status(repo_root)?
+        let unmerged = list_unmerged_files(repo_root)
+        rp_core.json_push_str_field(mut jb, "status", if st.merge_in_progress { "merge_in_progress" } else { "idle" }, false)
+        rp_core.json_push_bool_field(mut jb, "merge_in_progress", st.merge_in_progress, false)
+        rp_core.json_push_key(mut jb, "unmerged", false)
+        rp_core.json_push_str_list(mut jb, unmerged.view_of())
+    }
+
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// `op=continue`: finish a conflicted merge after conflicts are resolved & staged.
+priv fn wt_op_continue(
+    repo_root: str,
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let (state, op_idx_opt, target_path) = load_op_target_context(repo_root, state_dir, args)?
+
+    let st = inspect_worktree_status(target_path)?
+    if !st.merge_in_progress {
+        fail rp_core.RpError.conflict("no merge in progress in ${target_path}")
+    }
+    let unmerged = list_unmerged_files(target_path)
+    if !unmerged.is_empty() {
+        fail rp_core.RpError.conflict("unresolved merge conflicts remain: ${std.text.join(unmerged, ", ")}")
+    }
+
+    let msg = rp_core.arg_opt_str(args, "message")
+        ?? rp_core.arg_opt_str(args, "commit_message")
+        ?? (if op_idx_opt is .Some(idx) && !state.operations[idx].commit_message.is_empty() {
+            state.operations[idx].commit_message.clone()
+        } else {
+            "Merge worktree changes"
+        })
+
+    let commit_out = run_git_checked(target_path, ["commit", "--no-gpg-sign", "-m", msg.clone()], 20)?
+    let new_head = run_git_checked(target_path, ["rev-parse", "HEAD"], 5)?.stdout.trim()
+
+    let now = rp_core.now_rfc3339()
+    let used_op_id = ""
+    if op_idx_opt is .Some(idx) {
+        used_op_id = state.operations[idx].id.clone()
+        state.operations[idx].status = "applied"
+        state.operations[idx].conflicts = []
+        state.operations[idx].commit_message = msg.clone()
+        state.operations[idx].updated_at = now
+        save_worktree_state(state_dir, state)?
+    }
+
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "continue", true)
+    if !used_op_id.is_empty() {
+        rp_core.json_push_str_field(mut jb, "operation_id", used_op_id, false)
+    }
+    rp_core.json_push_str_field(mut jb, "status", "applied", false)
+    rp_core.json_push_str_field(mut jb, "target_path", target_path, false)
+    rp_core.json_push_str_field(mut jb, "new_head", new_head, false)
+    rp_core.json_push_str_field(mut jb, "output", commit_out.stdout.trim(), false)
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// `op=abort`: abort an in-progress merge in the target worktree.
+priv fn wt_op_abort(
+    repo_root: str,
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let (state, op_idx_opt, target_path) = load_op_target_context(repo_root, state_dir, args)?
+
+    let st = inspect_worktree_status(target_path)?
+    let aborted_merge = false
+    if st.merge_in_progress {
+        let _ = run_git_checked(target_path, ["merge", "--abort"], 15)?
+        aborted_merge = true
+    }
+
+    let now = rp_core.now_rfc3339()
+    let used_op_id = ""
+    if op_idx_opt is .Some(idx) {
+        used_op_id = state.operations[idx].id.clone()
+        state.operations[idx].status = "aborted"
+        state.operations[idx].conflicts = []
+        state.operations[idx].updated_at = now
+        save_worktree_state(state_dir, state)?
+    }
+
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte('{')
+    rp_core.json_push_str_field(mut jb, "op", "abort", true)
+    if !used_op_id.is_empty() {
+        rp_core.json_push_str_field(mut jb, "operation_id", used_op_id, false)
+    }
+    rp_core.json_push_str_field(mut jb, "status", "aborted", false)
+    rp_core.json_push_str_field(mut jb, "target_path", target_path, false)
+    rp_core.json_push_bool_field(mut jb, "aborted_merge", aborted_merge, false)
+    jb.push_byte('}')
+    jb.into_str_lossy()
+}
+
+/// Top-level handler for the `manage_worktree` MCP tool
+/// (`op=list|show|create|bind|select|unbind|preview|apply|status|continue|abort`).
+pub fn handle_manage_worktree(
+    roots: [str],
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let op = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "list")
+    let repo_arg = rp_core.arg_opt_str(args, "repo")
+    let repo_root = resolve_repo_root(roots, repo_arg)?
+
+    if op == "list" {
+        return wt_op_list(repo_root, state_dir, args)?
+    }
+    if op == "show" {
+        return wt_op_show(repo_root, state_dir, args)?
+    }
+    if op == "create" {
+        return wt_op_create(repo_root, state_dir, args)?
+    }
+    if op == "bind" {
+        return wt_op_bind(repo_root, state_dir, args)?
+    }
+    if op == "select" {
+        return wt_op_select(repo_root, state_dir, args)?
+    }
+    if op == "unbind" {
+        return wt_op_unbind(repo_root, state_dir, args)?
+    }
+    if op == "preview" {
+        return wt_op_preview(repo_root, state_dir, args)?
+    }
+    if op == "apply" {
+        return wt_op_apply(repo_root, state_dir, args)?
+    }
+    if op == "status" {
+        return wt_op_status(repo_root, state_dir, args)?
+    }
+    if op == "continue" {
+        return wt_op_continue(repo_root, state_dir, args)?
+    }
+    if op == "abort" {
+        return wt_op_abort(repo_root, state_dir, args)?
+    }
+    fail rp_core.RpError.invalid_params(
+        "unknown manage_worktree op '${op}'; expected list|show|create|bind|select|unbind|preview|apply|status|continue|abort",
+    )
+}

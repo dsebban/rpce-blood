@@ -1,0 +1,748 @@
+namespace rp_oracle
+
+/// Prefix for content-addressed frozen Context Builder context pack references.
+pub const ORACLE_PACK_PREFIX: str = "oracle-pack:sha256:"
+
+/// Canonical default message limit for `oracle_chat_log`.
+pub const DEFAULT_CHAT_LOG_LIMIT: u64 = 8
+
+/// Maximum allowed message limit for `oracle_chat_log`.
+pub const MAX_CHAT_LOG_LIMIT: u64 = 50
+
+/// Maximum additional Oracle models allowed alongside the primary (1 primary + up to 4 additional = 5 lanes).
+pub const MAX_ADDITIONAL_ORACLES: u64 = 4
+
+/// Single persisted turn message inside an `OracleSession`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct OracleMessage {
+    pub role: str
+    pub text: str
+    pub timestamp: str
+}
+
+/// Durable JSON session record persisted at `<oracle_dir>/sessions/<uuid>.json`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct OracleSession {
+    pub id: str
+    pub short_id: str
+    pub workspace_id: str
+    pub context_id: str
+    pub name: str
+    pub mode: str
+    pub primary_model: str
+    pub additional_models: Vec<str>
+    pub lane_index: u64 = 0
+    pub messages: Vec<OracleMessage>
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// Result for one lane in a Multi-Oracle group execution.
+@derive(std.Eq, std.Show, std.Json)
+pub struct OracleGroupLaneResult {
+    pub lane_index: u64
+    pub role: str
+    pub chat_id: str
+    pub model_id: str
+    pub provider_id: str
+    pub status: str
+    pub response: str
+    pub error: str
+}
+
+/// Aggregate result for a Multi-Oracle group execution (`2..5` lanes).
+@derive(std.Eq, std.Show, std.Json)
+pub struct OracleGroupResult {
+    pub oracle_group_id: str
+    pub status: str
+    pub oracle_count: u64
+    pub lane_results: Vec<OracleGroupLaneResult>
+    pub warnings: Vec<str>
+}
+
+/// Lightweight index entry stored in `<oracle_dir>/index.json` for fast session lookup/listing.
+@derive(std.Eq, std.Show, std.Json)
+pub struct OracleSessionIndexEntry {
+    pub id: str
+    pub short_id: str
+    pub workspace_id: str
+    pub context_id: str
+    pub name: str
+    pub mode: str
+    pub primary_model: str
+    pub additional_models: Vec<str>
+    pub lane_index: u64 = 0
+    pub message_count: u64
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// Durable index file persisted at `<oracle_dir>/index.json`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct OracleSessionIndex {
+    pub version: u64 = 1
+    pub sessions: Vec<OracleSessionIndexEntry>
+    pub groups: Vec<OracleGroupResult>
+}
+
+pub fn OracleSessionIndex.empty() -> OracleSessionIndex {
+    OracleSessionIndex {
+        version: 1,
+        sessions: [],
+        groups: [],
+    }
+}
+
+/// Directory holding per-session JSON files: `<oracle_dir>/sessions`.
+pub fn oracle_sessions_dir_at(oracle_dir: str) -> str {
+    std.path.join(oracle_dir, "sessions")
+}
+
+/// Path to the durable session index file: `<oracle_dir>/index.json`.
+pub fn oracle_index_path_at(oracle_dir: str) -> str {
+    std.path.join(oracle_dir, "index.json")
+}
+
+/// Directory holding content-addressed context packs: `<oracle_dir>/artifacts`.
+pub fn oracle_artifacts_dir_at(oracle_dir: str) -> str {
+    std.path.join(oracle_dir, "artifacts")
+}
+
+/// Compute the short ID prefix (first 8 chars of a UUID, or the whole ID if shorter).
+priv fn make_short_id(uuid: str) -> str {
+    let trimmed = uuid.trim()
+    if trimmed.len() <= 8 {
+        return trimmed
+    }
+    let end = trimmed.floor_char_boundary(8)
+    let v: view str = trimmed[0..end]
+    v.to_owned()
+}
+
+/// Atomically write UTF-8 text to `path`, creating parent directories as needed.
+pub fn write_text_atomic(path: str, text: str) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent) && !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            err => {
+                fail rp_core.RpError.io("failed to create directory '$parent': ${err.kind}")
+            }
+        }
+    }
+    let raw: [u8] = text
+    try {
+        std.sys.Fs.write_atomic(path, raw)?
+    } catch {
+        err => {
+            fail rp_core.RpError.io("failed to write '$path': ${err.kind}")
+        }
+    }
+}
+
+/// Validate a `chat_id` (UUID or alphanumeric short ID / prefix) before joining into filesystem paths.
+/// Rejects empty strings, `/`, `\`, `..`, and any character outside `[A-Za-z0-9_-]`.
+pub fn validate_chat_id(raw: str) -> str fails { rp_core.RpError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail rp_core.RpError.invalid_params("chat_id must not be empty")
+    }
+    if trimmed.len() > 128 {
+        fail rp_core.RpError.invalid_params("invalid chat_id: exceeds maximum length")
+    }
+    if trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..") {
+        fail rp_core.RpError.invalid_params("invalid chat_id '$trimmed': path separators and '..' are not allowed")
+    }
+    let bytes: [u8] = trimmed
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+        if !ok {
+            fail rp_core.RpError.invalid_params("invalid chat_id '$trimmed': expected UUID or alphanumeric short ID")
+        }
+    }
+    trimmed
+}
+
+/// Path to one session JSON file at `<oracle_dir>/sessions/<id>.json`.
+pub fn oracle_session_path_at(oracle_dir: str, session_id: str) -> str {
+    std.path.join(oracle_sessions_dir_at(oracle_dir), "${session_id}.json")
+}
+
+/// Load `<oracle_dir>/index.json`, returning an empty index if missing.
+pub fn load_oracle_index_at(oracle_dir: str) -> OracleSessionIndex needs { std.sys.Fs } fails { rp_core.RpError } {
+    let idx_path = oracle_index_path_at(oracle_dir)
+    let exists = try {
+        std.sys.Fs.exists(idx_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return OracleSessionIndex.empty()
+    }
+    let raw = try {
+        std.sys.Fs.read_text(idx_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail rp_core.RpError.io("failed to read oracle index '$idx_path': $kind")
+        },
+        std.Malformed { .. } => {
+            fail rp_core.RpError.io("oracle index '$idx_path' is not valid UTF-8")
+        },
+    }
+    if raw.trim().is_empty() {
+        return OracleSessionIndex.empty()
+    }
+    try {
+        std.json.decode<OracleSessionIndex>(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail rp_core.RpError.internal("corrupt oracle index JSON at '$idx_path'")
+        }
+    }
+}
+
+/// Atomically persist `<oracle_dir>/index.json`.
+pub fn save_oracle_index_at(oracle_dir: str, index: OracleSessionIndex) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let idx_path = oracle_index_path_at(oracle_dir)
+    let encoded = std.json.encode_pretty<OracleSessionIndex>(index)
+    write_text_atomic(idx_path, encoded)?
+}
+
+/// Build an index summary entry from a full `OracleSession`.
+pub fn session_to_index_entry(session: OracleSession) -> OracleSessionIndexEntry {
+    OracleSessionIndexEntry {
+        id: session.id.clone(),
+        short_id: session.short_id.clone(),
+        workspace_id: session.workspace_id.clone(),
+        context_id: session.context_id.clone(),
+        name: session.name.clone(),
+        mode: session.mode.clone(),
+        primary_model: session.primary_model.clone(),
+        additional_models: session.additional_models.clone(),
+        lane_index: session.lane_index,
+        message_count: session.messages.len(),
+        created_at: session.created_at.clone(),
+        updated_at: session.updated_at.clone(),
+    }
+}
+
+/// Atomically save an `OracleSession` to `<oracle_dir>/sessions/<id>.json` and update `<oracle_dir>/index.json`.
+pub fn save_oracle_session_at(oracle_dir: str, session: OracleSession) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let valid_id = validate_chat_id(session.id)?
+    let path = oracle_session_path_at(oracle_dir, valid_id)
+    let encoded = std.json.encode_pretty<OracleSession>(session)
+    write_text_atomic(path, encoded)?
+
+    let index = load_oracle_index_at(oracle_dir)?
+    let entry = session_to_index_entry(session)
+    let updated: Vec<OracleSessionIndexEntry> = Vec.with_capacity(index.sessions.len() + 1)
+    let replaced = false
+    for i in 0..index.sessions.len() {
+        if index.sessions[i].id == session.id {
+            updated.push(entry.clone())
+            replaced = true
+        } else {
+            updated.push(index.sessions[i].clone())
+        }
+    }
+    if !replaced {
+        updated.push(move entry)
+    }
+    index.sessions = move updated
+    save_oracle_index_at(oracle_dir, index)?
+}
+
+/// Record or update an `OracleGroupResult` inside `<oracle_dir>/index.json` (for `oracle_chat_log op=collect`).
+pub fn save_oracle_group_result_at(
+    oracle_dir: str,
+    group: OracleGroupResult,
+) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let index = load_oracle_index_at(oracle_dir)?
+    let updated: Vec<OracleGroupResult> = Vec.with_capacity(index.groups.len() + 1)
+    let replaced = false
+    for i in 0..index.groups.len() {
+        if index.groups[i].oracle_group_id == group.oracle_group_id {
+            updated.push(group.clone())
+            replaced = true
+        } else {
+            updated.push(index.groups[i].clone())
+        }
+    }
+    if !replaced {
+        updated.push(group.clone())
+    }
+    index.groups = move updated
+    save_oracle_index_at(oracle_dir, index)?
+}
+
+/// Look up a persisted `OracleGroupResult` by `oracle_group_id`.
+pub fn load_oracle_group_result_at(
+    oracle_dir: str,
+    oracle_group_id: str,
+) -> Option<OracleGroupResult> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let needle = oracle_group_id.trim()
+    if needle.is_empty() {
+        return .None
+    }
+    let index = load_oracle_index_at(oracle_dir)?
+    for i in 0..index.groups.len() {
+        if index.groups[i].oracle_group_id == needle {
+            return .Some(index.groups[i].clone())
+        }
+    }
+    .None
+}
+
+/// Resolve a `chat_id` (exact UUID or `short_id` / unique prefix) to a full session UUID via `index.json`.
+pub fn resolve_oracle_session_id_at(
+    oracle_dir: str,
+    chat_id_or_short: str,
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    let needle = validate_chat_id(chat_id_or_short)?
+
+    // Fast path: direct file check when caller passed a full session ID.
+    let direct_path = oracle_session_path_at(oracle_dir, needle)
+    let direct_exists = try {
+        std.sys.Fs.exists(direct_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if direct_exists {
+        return needle
+    }
+
+    let index = load_oracle_index_at(oracle_dir)?
+    let matched: Vec<str> = []
+    for i in 0..index.sessions.len() {
+        let e = index.sessions[i]
+        if e.id == needle || e.short_id == needle || e.id.starts_with(needle) {
+            matched.push(e.id.clone())
+        }
+    }
+    if matched.len() == 1 {
+        return validate_chat_id(matched[0])?
+    }
+    if matched.len() > 1 {
+        fail rp_core.RpError.conflict("ambiguous chat_id '$needle' matches ${matched.len()} oracle sessions")
+    }
+    fail rp_core.RpError.not_found("oracle session not found: '$needle'")
+}
+
+/// Load a full `OracleSession` by full UUID or short ID from `<oracle_dir>/sessions/<uuid>.json`.
+pub fn load_oracle_session_at(
+    oracle_dir: str,
+    chat_id_or_short: str,
+) -> OracleSession needs { std.sys.Fs } fails { rp_core.RpError } {
+    let resolved_id = resolve_oracle_session_id_at(oracle_dir, chat_id_or_short)?
+    let path = oracle_session_path_at(oracle_dir, resolved_id)
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail rp_core.RpError.not_found("failed to read oracle session '$resolved_id': $kind")
+        },
+        std.Malformed { .. } => {
+            fail rp_core.RpError.io("oracle session '$resolved_id' is not valid UTF-8")
+        },
+    }
+    try {
+        std.json.decode<OracleSession>(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail rp_core.RpError.internal("corrupt oracle session JSON at '$path'")
+        }
+    }
+}
+
+/// Compare two `OracleSessionIndexEntry` values newest-first (`updated_at` descending,
+/// `created_at` descending, then `lane_index` ascending so lane 0 primary wins ties, then `id` descending).
+priv fn compare_index_newest_first(a: OracleSessionIndexEntry, b: OracleSessionIndexEntry) -> Ordering {
+    let cmp_upd = std.text.cmp(b.updated_at, a.updated_at)
+    if cmp_upd != Ordering.Equal {
+        return cmp_upd
+    }
+    let cmp_cre = std.text.cmp(b.created_at, a.created_at)
+    if cmp_cre != Ordering.Equal {
+        return cmp_cre
+    }
+    if a.lane_index != b.lane_index {
+        return if a.lane_index < b.lane_index { Ordering.Less } else { Ordering.Greater }
+    }
+    std.text.cmp(b.id, a.id)
+}
+
+/// List indexed sessions newest-first, optionally filtered by `workspace_id`, `context_id`, and `limit`.
+pub fn list_oracle_sessions_at(
+    oracle_dir: str,
+    workspace_id: Option<str>,
+    context_id: Option<str>,
+    limit: Option<u64>,
+) -> Vec<OracleSessionIndexEntry> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let index = load_oracle_index_at(oracle_dir)?
+    let filtered: Vec<OracleSessionIndexEntry> = []
+    for i in 0..index.sessions.len() {
+        let e = index.sessions[i]
+        if workspace_id is .Some(ws) && !ws.is_empty() && e.workspace_id != ws {
+            continue
+        }
+        if context_id is .Some(ctx) && !ctx.is_empty() && e.context_id != ctx {
+            continue
+        }
+        filtered.push(e.clone())
+    }
+    filtered.sort_by { a, b => compare_index_newest_first(a, b) }
+
+    if limit is .Some(max_n) && filtered.len() > max_n {
+        return filtered.slice(0, max_n)
+    }
+    filtered
+}
+
+/// Find the most recent primary (`lane_index == 0`) `OracleSession` matching optional
+/// `workspace_id` / `context_id`, falling back to any session only if no primary exists.
+pub fn latest_oracle_session_at(
+    oracle_dir: str,
+    workspace_id: Option<str>,
+    context_id: Option<str>,
+) -> Option<OracleSession> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let entries = list_oracle_sessions_at(oracle_dir, workspace_id, context_id, .None)?
+    if entries.is_empty() {
+        return .None
+    }
+    for i in 0..entries.len() {
+        if entries[i].lane_index == 0 {
+            return .Some(load_oracle_session_at(oracle_dir, entries[i].id)?)
+        }
+    }
+    .Some(load_oracle_session_at(oracle_dir, entries[0].id)?)
+}
+
+/// Validate a canonical content-addressed context pack ref (`oracle-pack:sha256:<64 lowercase hex>`),
+/// returning the 64-char hex digest.
+pub fn parse_context_pack_ref(pack_ref: str) -> str fails { rp_core.RpError } {
+    let trimmed = pack_ref.trim()
+    if !trimmed.starts_with(ORACLE_PACK_PREFIX) {
+        fail rp_core.RpError.invalid_params("invalid context_pack_ref '$trimmed': expected 'oracle-pack:sha256:<64 lowercase hex>'")
+    }
+    let digest_view: view str = trimmed[ORACLE_PACK_PREFIX.len()..]
+    let digest = digest_view.to_owned()
+    if digest.len() != 64 {
+        fail rp_core.RpError.invalid_params("invalid context_pack_ref '$trimmed': sha256 digest must be 64 lowercase hex characters")
+    }
+    for i in 0..64 {
+        let c = digest.byte(i)
+        let is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !is_hex {
+            fail rp_core.RpError.invalid_params("invalid context_pack_ref '$trimmed': non-hex character in sha256 digest")
+        }
+    }
+    digest
+}
+
+/// Format a 64-char lowercase hex SHA-256 digest as a canonical `context_pack_ref`.
+pub fn format_context_pack_ref(sha256_hex: str) -> str {
+    "${ORACLE_PACK_PREFIX}${sha256_hex}"
+}
+
+/// Store a content-addressed context pack blob at `<oracle_dir>/artifacts/<sha256>.blob`,
+/// returning its canonical `oracle-pack:sha256:<64 hex>` reference.
+pub fn save_context_pack_at(
+    oracle_dir: str,
+    content: str,
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    let raw: [u8] = content
+    let digest = rp_core.sha256_hex(raw)
+    let blob_path = std.path.join(oracle_artifacts_dir_at(oracle_dir), "${digest}.blob")
+    write_text_atomic(blob_path, content)?
+    format_context_pack_ref(digest)
+}
+
+/// Load and verify a content-addressed context pack blob from `<oracle_dir>/artifacts/<sha256>.blob`.
+pub fn load_context_pack_at(
+    oracle_dir: str,
+    pack_ref: str,
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    let digest = parse_context_pack_ref(pack_ref)?
+    let blob_path = std.path.join(oracle_artifacts_dir_at(oracle_dir), "${digest}.blob")
+    let exists = try {
+        std.sys.Fs.exists(blob_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        fail rp_core.RpError.not_found("context pack not found: '$pack_ref'")
+    }
+    let content = try {
+        std.sys.Fs.read_text(blob_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail rp_core.RpError.io("failed to read context pack '$pack_ref': $kind")
+        },
+        std.Malformed { .. } => {
+            fail rp_core.RpError.io("context pack '$pack_ref' is not valid UTF-8")
+        },
+    }
+    let raw: [u8] = content
+    let actual = rp_core.sha256_hex(raw)
+    if actual != digest {
+        fail rp_core.RpError.internal("context pack integrity mismatch for '$pack_ref': expected $digest, got $actual")
+    }
+    content
+}
+
+// ---------------------------------------------------------------------------
+// MCP tool helpers: `oracle_utils` and `oracle_chat_log`
+// ---------------------------------------------------------------------------
+
+/// `oracle_utils` tool handler (`op = "models" | "sessions"`).
+/// - `op="models"`: lists discovered Oracle models + configured defaults from `settings_path`.
+/// - `op="sessions"`: lists persisted sessions from `oracle_dir` filtered by optional `scope`, `context_id`, `workspace_id`, and `limit`.
+pub fn handle_oracle_utils(
+    args: std.json.Value,
+    settings_path: str,
+    oracle_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { rp_core.RpError } {
+    let op_raw = rp_core.arg_opt_str(args, "op") ?? ""
+    if op_raw.is_empty() {
+        fail rp_core.RpError.invalid_params("oracle_utils requires 'op' ('models' or 'sessions')")
+    }
+    let op = std.text.ascii_lower_str(op_raw)
+
+    if op == "models" {
+        let settings = rp_settings.load_settings_at(settings_path)?
+        return rp_providers.list_oracle_models_json(settings)
+    }
+
+    if op == "sessions" {
+        let context_id = rp_core.arg_opt_str(args, "context_id")
+        let workspace_id = rp_core.arg_opt_str(args, "workspace_id")
+        let scope_raw = rp_core.arg_opt_str(args, "scope")
+        let scope = if scope_raw is .Some(sc) {
+            let low = std.text.ascii_lower_str(sc)
+            if low != "workspace" && low != "tab" {
+                fail rp_core.RpError.invalid_params("oracle_utils scope must be 'workspace' or 'tab' (got '$sc')")
+            }
+            low
+        } else if context_id.is_some() {
+            "tab"
+        } else {
+            "workspace"
+        }
+
+        let limit_opt: Option<u64> = if args.get_view("limit") is .Some(lv) {
+            if lv.is_null() {
+                .None
+            } else {
+                let parsed = rp_core.json_value_as_i64(lv.clone())
+                match parsed {
+                    .Some(n) => {
+                        if n < 1 {
+                            fail rp_core.RpError.invalid_params("oracle_utils limit must be >= 1")
+                        }
+                        .Some(n.to_u64())
+                    },
+                    .None => fail rp_core.RpError.invalid_params("oracle_utils limit must be an integer"),
+                }
+            }
+        } else {
+            .None
+        }
+
+        let sessions = list_oracle_sessions_at(oracle_dir, workspace_id, context_id, limit_opt)?
+        let out = std.bytes.Bytes.with_capacity(1024)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "sessions", false)
+        rp_core.json_push_str_field(mut out, "scope", scope, false)
+        if context_id is .Some(cid) {
+            rp_core.json_push_str_field(mut out, "context_id", cid, false)
+        }
+        rp_core.json_push_u64_field(mut out, "count", sessions.len(), false)
+        rp_core.json_push_key(mut out, "sessions", false)
+        out.push_byte('[')
+        for i in 0..sessions.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(std.json.encode<OracleSessionIndexEntry>(sessions[i]))
+        }
+        out.push_byte(']')
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail rp_core.RpError.invalid_params("unsupported oracle_utils op '$op' (expected 'models' or 'sessions')")
+}
+
+/// `oracle_chat_log` tool handler (`op = "read" | "collect"`).
+/// - `op="read"` (default): reads the tail of an Oracle session (`chat_id` or latest), filtering user messages unless `include_user=true`, with `limit` in `1..50` (default 8).
+/// - `op="collect"`: returns recorded Multi-Oracle group result(s) (by `oracle_group_id`) or single session status (by `chat_id`), or lists all recorded runs when no selector is provided.
+pub fn handle_oracle_chat_log(
+    args: std.json.Value,
+    oracle_dir: str,
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    let op_raw = rp_core.arg_opt_str(args, "op") ?? "read"
+    let op = std.text.ascii_lower_str(op_raw)
+
+    if op == "collect" {
+        let include_finished = rp_core.arg_opt_bool(args, "include_finished") ?? true
+        let group_id_opt = rp_core.arg_opt_str(args, "oracle_group_id")
+        let chat_id_opt = rp_core.arg_opt_str(args, "chat_id")
+
+        if group_id_opt is .Some(gid) {
+            let grp_opt = load_oracle_group_result_at(oracle_dir, gid)?
+            let .Some(grp) = grp_opt else {
+                fail rp_core.RpError.not_found("oracle group not found: '$gid'")
+            }
+            let out = std.bytes.Bytes.with_capacity(1024)
+            out.push_byte('{')
+            rp_core.json_push_bool_field(mut out, "ok", true, true)
+            rp_core.json_push_str_field(mut out, "op", "collect", false)
+            rp_core.json_push_key(mut out, "group", false)
+            out.push_str(std.json.encode<OracleGroupResult>(grp))
+            out.push_byte('}')
+            return out.into_str_lossy()
+        }
+
+        if chat_id_opt is .Some(cid) {
+            let session = load_oracle_session_at(oracle_dir, cid)?
+            let last_assistant = ""
+            let i = session.messages.len()
+            while i > 0 {
+                i -= 1
+                if session.messages[i].role == "assistant" {
+                    last_assistant = session.messages[i].text.clone()
+                    break
+                }
+            }
+            let out = std.bytes.Bytes.with_capacity(512)
+            out.push_byte('{')
+            rp_core.json_push_bool_field(mut out, "ok", true, true)
+            rp_core.json_push_str_field(mut out, "op", "collect", false)
+            rp_core.json_push_str_field(mut out, "chat_id", session.id, false)
+            rp_core.json_push_str_field(mut out, "short_id", session.short_id, false)
+            rp_core.json_push_str_field(mut out, "status", "completed", false)
+            rp_core.json_push_str_field(mut out, "mode", session.mode, false)
+            rp_core.json_push_str_field(mut out, "primary_model", session.primary_model, false)
+            rp_core.json_push_str_field(mut out, "response", last_assistant, false)
+            rp_core.json_push_u64_field(mut out, "message_count", session.messages.len(), false)
+            out.push_byte('}')
+            return out.into_str_lossy()
+        }
+
+        // Unqualified collect: list persisted groups and recent sessions.
+        let index = load_oracle_index_at(oracle_dir)?
+        let out = std.bytes.Bytes.with_capacity(1024)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "collect", false)
+        rp_core.json_push_bool_field(mut out, "include_finished", include_finished, false)
+        rp_core.json_push_key(mut out, "groups", false)
+        out.push_byte('[')
+        let g_emitted: u64 = 0
+        for i in 0..index.groups.len() {
+            let g = index.groups[i]
+            let is_done = g.status == "completed" || g.status == "partial_failure" || g.status == "failed"
+            if !include_finished && is_done {
+                continue
+            }
+            if g_emitted > 0 { out.push_byte(',') }
+            out.push_str(std.json.encode<OracleGroupResult>(g))
+            g_emitted += 1
+        }
+        out.push_byte(']')
+        rp_core.json_push_key(mut out, "sessions", false)
+        out.push_byte('[')
+        if include_finished {
+            let sorted = list_oracle_sessions_at(oracle_dir, .None, .None, .None)?
+            for i in 0..sorted.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(std.json.encode<OracleSessionIndexEntry>(sorted[i]))
+            }
+        }
+        out.push_byte(']')
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op != "read" {
+        fail rp_core.RpError.invalid_params("unsupported oracle_chat_log op '$op' (expected 'read' or 'collect')")
+    }
+
+    // Parse and validate `limit` in 1..=50 (default 8).
+    let limit: u64 = if args.get_view("limit") is .Some(lv) && !lv.is_null() {
+        let parsed = rp_core.json_value_as_i64(lv.clone())
+        match parsed {
+            .Some(n) => {
+                if n < 1 || n > MAX_CHAT_LOG_LIMIT.to_i64() {
+                    fail rp_core.RpError.invalid_params("oracle_chat_log limit must be between 1 and ${MAX_CHAT_LOG_LIMIT} (got $n)")
+                }
+                n.to_u64()
+            },
+            .None => fail rp_core.RpError.invalid_params("oracle_chat_log limit must be an integer"),
+        }
+    } else {
+        DEFAULT_CHAT_LOG_LIMIT
+    }
+
+    let include_user = rp_core.arg_opt_bool(args, "include_user") ?? false
+    let chat_id_opt = rp_core.arg_opt_str(args, "chat_id")
+
+    let session = match chat_id_opt {
+        .Some(cid) => load_oracle_session_at(oracle_dir, cid)?,
+        .None => {
+            let latest = latest_oracle_session_at(oracle_dir, .None, .None)?
+            let .Some(s) = latest else {
+                fail rp_core.RpError.not_found("no oracle sessions found")
+            }
+            s
+        },
+    }
+
+    let filtered: Vec<OracleMessage> = []
+    for i in 0..session.messages.len() {
+        let m = session.messages[i]
+        if !include_user && m.role == "user" {
+            continue
+        }
+        filtered.push(m.clone())
+    }
+
+    let total_matching = filtered.len()
+    let start_idx: u64 = if total_matching > limit { total_matching - limit } else { 0 }
+    let tail = filtered.slice(start_idx, total_matching)
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", "read", false)
+    rp_core.json_push_str_field(mut out, "chat_id", session.id, false)
+    rp_core.json_push_str_field(mut out, "short_id", session.short_id, false)
+    rp_core.json_push_str_field(mut out, "mode", session.mode, false)
+    rp_core.json_push_str_field(mut out, "primary_model", session.primary_model, false)
+    rp_core.json_push_bool_field(mut out, "include_user", include_user, false)
+    rp_core.json_push_u64_field(mut out, "limit", limit, false)
+    rp_core.json_push_u64_field(mut out, "total_messages", total_matching, false)
+    rp_core.json_push_u64_field(mut out, "returned_count", tail.len(), false)
+    rp_core.json_push_key(mut out, "messages", false)
+    out.push_byte('[')
+    for i in 0..tail.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        rp_core.json_push_str_field(mut out, "role", tail[i].role, true)
+        rp_core.json_push_str_field(mut out, "text", tail[i].text, false)
+        rp_core.json_push_str_field(mut out, "timestamp", tail[i].timestamp, false)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    out.into_str_lossy()
+}

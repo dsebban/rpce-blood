@@ -1,0 +1,1215 @@
+namespace rp_oracle
+
+/// Strict Oracle conversation mode (`chat` | `plan` | `review`; `edit` is explicitly rejected).
+@derive(Copy, std.Eq, std.Show)
+pub enum OracleMode {
+    Chat
+    Plan
+    Review
+}
+
+pub fn OracleMode.as_str(mode: OracleMode) -> str {
+    match mode {
+        .Chat => "chat"
+        .Plan => "plan"
+        .Review => "review"
+    }
+}
+
+/// Strictly validate an Oracle mode string (`chat`, `plan`, or `review`).
+/// Explicitly rejects `edit` and any unrecognized mode.
+pub fn parse_oracle_mode(raw: str) -> OracleMode fails { rp_core.RpError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Chat
+    }
+    let low = std.text.ascii_lower_str(trimmed)
+    if low == "chat" { return .Chat }
+    if low == "plan" { return .Plan }
+    if low == "review" { return .Review }
+    if low == "edit" {
+        fail rp_core.RpError.invalid_params("oracle mode 'edit' is not supported; use 'chat', 'plan', or 'review'")
+    }
+    fail rp_core.RpError.invalid_params("invalid oracle mode '$trimmed'; expected 'chat', 'plan', or 'review'")
+}
+
+/// Build the system prompt for a given `OracleMode`, honoring `models.custom_planning_prompt`.
+pub fn build_oracle_system_prompt(
+    mode: OracleMode,
+    settings: rp_settings.SettingsDocument,
+) -> str {
+    let base = match mode {
+        .Chat => "You are RepoPrompt Oracle in chat mode. Answer technical questions about the provided codebase accurately, citing concrete file paths and symbols from the packaged context."
+        .Plan => "You are RepoPrompt Oracle in planning mode. Produce a thorough, actionable, step-by-step engineering implementation plan grounded in the packaged codebase context, calling out affected files, invariants, edge cases, and verification steps."
+        .Review => "You are RepoPrompt Oracle in code review mode. Carefully audit the packaged git diff and surrounding codebase context for correctness bugs, security or concurrency issues, regressions, and maintainability risks. Prioritize concrete findings with file paths and suggested fixes."
+    }
+    let custom = settings.get_opt_str("models.custom_planning_prompt")
+    if mode == .Plan {
+        if custom is .Some(extra) && !extra.trim().is_empty() {
+            return "${base}\n\n${extra.trim()}"
+        }
+    }
+    base
+}
+
+/// Return the effective temperature override when `models.temperature_enabled` is true.
+pub fn resolve_oracle_temperature(settings: rp_settings.SettingsDocument) -> Option<f64> {
+    if settings.get_bool("models.temperature_enabled", false) {
+        return .Some(settings.get_f64("models.temperature", 0.7))
+    }
+    .None
+}
+
+/// Split a model identifier (`provider:model`, `provider/model`, or role label) into `(provider, model, display_id)`.
+pub fn resolve_oracle_model_target(
+    raw: str,
+    settings: rp_settings.SettingsDocument,
+) -> (str, str, str) fails { rp_core.RpError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail rp_core.RpError.invalid_params("oracle model identifier must not be empty")
+    }
+    if trimmed.starts_with("custom_provider_") {
+        let model_v: view str = trimmed[16..]
+        let m = model_v.trim()
+        if !m.is_empty() {
+            return ("custom", m.clone(), "custom/${m}")
+        }
+    }
+    if trimmed.starts_with("devin_custom_") {
+        let model_v: view str = trimmed[13..]
+        let m = model_v.trim()
+        if !m.is_empty() {
+            return ("devin", m.clone(), "devin:${m}")
+        }
+    }
+    if trimmed.starts_with("claude_code__") {
+        let model_v: view str = trimmed[13..]
+        let m = model_v.trim()
+        if !m.is_empty() {
+            return ("claudeCode", m.clone(), "claudeCode:${m}")
+        }
+    }
+    // Check `<provider>/<model>` first when the prefix before `/` is a canonical HTTP provider
+    // (important for model tags containing `:`, e.g. `ollama/qwen2.5-coder:32b`).
+    if trimmed.contains("/") {
+        let slash_opt: Option<u64> = try {
+            .Some(trimmed.find("/")?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        if slash_opt is .Some(sidx) && sidx > 0 {
+            let p_view: view str = trimmed[0..sidx]
+            let p_raw = p_view.trim()
+            let m_view: view str = trimmed[(sidx + 1)..]
+            let m_raw = m_view.trim()
+            if !p_raw.is_empty() && !m_raw.is_empty() && rp_providers.is_canonical_http_provider(p_raw) {
+                let norm_p = rp_providers.normalize_provider_id(p_raw)
+                return (norm_p.clone(), m_raw.clone(), "${norm_p}/${m_raw}")
+            }
+        }
+    }
+    let sel = rp_providers.resolve_role_or_model(trimmed, settings)?
+    let display = if rp_providers.is_canonical_agent_kind(sel.agent) {
+        "${sel.agent}:${sel.model}"
+    } else {
+        "${sel.agent}/${sel.model}"
+    }
+    (sel.agent, sel.model, display)
+}
+
+/// Resolve the primary model for a new Oracle conversation.
+/// Precedence: explicit `model_override` -> `models.planning_model` -> `models.preferred_compose_model` -> `"openai/gpt-5.2"`.
+pub fn resolve_primary_oracle_model(
+    model_override: Option<str>,
+    settings: rp_settings.SettingsDocument,
+) -> (str, str, str) fails { rp_core.RpError } {
+    if model_override is .Some(ov) && !ov.trim().is_empty() {
+        return resolve_oracle_model_target(ov, settings)?
+    }
+    if settings.get_opt_str("models.planning_model") is .Some(pm) && !pm.trim().is_empty() {
+        return resolve_oracle_model_target(pm, settings)?
+    }
+    if settings.get_opt_str("models.preferred_compose_model") is .Some(cm) && !cm.trim().is_empty() {
+        return resolve_oracle_model_target(cm, settings)?
+    }
+    ("openai", "gpt-5.2", "openai/gpt-5.2")
+}
+
+/// Resolve the list of additional Oracle models (`0..=4`) for a new conversation.
+/// - `additional_override = .None`: uses all `models.additional_oracle_models` from settings.
+/// - `additional_override = .Some(list)`: uses `list` (empty list runs primary-only).
+/// Deduplicates entries and omits duplicates of the primary model.
+pub fn resolve_additional_oracle_models(
+    additional_override: Option<Vec<str>>,
+    primary_display: str,
+    settings: rp_settings.SettingsDocument,
+) -> Vec<(str, str, str)> fails { rp_core.RpError } {
+    let raw_list = match additional_override {
+        .Some(v) => v,
+        .None => settings.get_str_list("models.additional_oracle_models"),
+    }
+    if raw_list.len() > MAX_ADDITIONAL_ORACLES {
+        fail rp_core.RpError.invalid_params("additional_oracles supports at most ${MAX_ADDITIONAL_ORACLES} entries (got ${raw_list.len()})")
+    }
+
+    let seen: Set<str> = Set.new()
+    seen.insert(std.text.ascii_lower_str(primary_display))
+    let out: Vec<(str, str, str)> = []
+    for i in 0..raw_list.len() {
+        let entry = raw_list[i].trim()
+        if entry.is_empty() {
+            continue
+        }
+        let target = resolve_oracle_model_target(entry, settings)?
+        let norm_key = std.text.ascii_lower_str(target.2)
+        if seen.contains(norm_key) {
+            continue
+        }
+        seen.insert(move norm_key)
+        out.push(move target)
+    }
+    out
+}
+
+/// Format an RFC-3339 timestamp into a compact filename-safe stamp `YYYYMMDD-HHMMSS`.
+priv fn compact_timestamp(iso: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    let raw: [u8] = iso
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c >= '0' && c <= '9' {
+            out.push_byte(c)
+            if out.len() == 8 {
+                out.push_byte('-')
+            }
+            if out.len() == 15 {
+                break
+            }
+        }
+    }
+    if out.is_empty() {
+        return "00000000-000000"
+    }
+    out.into_str_lossy()
+}
+
+/// Generate a short 6-char hex nonce from `rp_core.new_uuid()`.
+priv fn short_nonce() -> str needs { std.sys.Random } {
+    let u = rp_core.new_uuid()
+    let end = u.floor_char_boundary(6)
+    let v: view str = u[0..end]
+    v.to_owned()
+}
+
+/// Export an Oracle response to `<export_base_dir>/prompt-exports/oracle-<mode>-<ts>-<slug>-<nonce>.md`
+/// via atomic write, returning `(export_path, export_instruction)`.
+pub fn export_oracle_response_at(
+    export_base_dir: str,
+    mode: OracleMode,
+    slug_source: str,
+    model_label: str,
+    chat_id: str,
+    response_text: str,
+) -> (str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let ts = compact_timestamp(rp_core.now_rfc3339())
+    let raw_slug = rp_core.slugify(slug_source, 32)
+    let slug = if raw_slug.is_empty() { "response" } else { raw_slug }
+    let nonce = short_nonce()
+    let filename = "oracle-${mode.as_str()}-${ts}-${slug}-${nonce}.md"
+    let exports_dir = std.path.join(export_base_dir, "prompt-exports")
+    let full_path = std.path.join(exports_dir, filename)
+
+    let doc = std.bytes.Bytes.with_capacity(response_text.len() + 256)
+    doc.push_str("# Oracle ")
+    doc.push_str(mode.as_str())
+    doc.push_str(" export\n\n")
+    doc.push_str("- **chat_id**: `")
+    doc.push_str(chat_id)
+    doc.push_str("`\n")
+    doc.push_str("- **model**: `")
+    doc.push_str(model_label)
+    doc.push_str("`\n")
+    doc.push_str("- **exported_at**: `")
+    doc.push_str(rp_core.now_rfc3339())
+    doc.push_str("`\n\n---\n\n")
+    doc.push_str(response_text)
+    if !response_text.ends_with("\n") {
+        doc.push_byte('\n')
+    }
+
+    write_text_atomic(full_path, doc.into_str_lossy())?
+
+    let instruction = "Read the exported Oracle ${mode.as_str()} response at `${full_path}` before proceeding."
+    (full_path, instruction)
+}
+
+/// Active workspace/tab snapshot loaded before running an Oracle turn.
+priv struct ResolvedOracleContext {
+    pub workspace_id: str
+    pub context_id: str
+    pub roots: Vec<str>
+    pub export_base_dir: str
+    pub packaged_context: str
+    pub packaged_tokens: u64
+    pub selected_count: u64
+    pub codemap_count: u64
+    pub included_git_diff: bool
+}
+
+/// Load workspace store and package the active compose tab's context via `rp_context.package_context`.
+/// Automatically enables `include_git_diff` when `mode == .Review`.
+priv fn package_active_workspace_context(
+    store_path: str,
+    settings: rp_settings.SettingsDocument,
+    oracle_dir: str,
+    mode: OracleMode,
+    context_pack_override: Option<str>,
+) -> ResolvedOracleContext needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
+    let store = rp_context.load_workspace_store_at(store_path, true)?
+    let ws_opt = store.active_workspace()
+    let (ws_id, ctx_id, roots, tab_opt): (str, str, Vec<str>, Option<rp_context.ComposeTab>) = match ws_opt {
+        .Some(ws) => {
+            let tab = ws.active_tab()
+            let cid = match tab {
+                .Some(t) => t.id.clone(),
+                .None => "",
+            }
+            (ws.id.clone(), cid, ws.folders.clone(), tab)
+        },
+        .None => ("", "", [], .None),
+    }
+
+    let export_base = if !roots.is_empty() && !roots[0].trim().is_empty() {
+        roots[0].clone()
+    } else {
+        oracle_dir.clone()
+    }
+
+    // If a pre-frozen context pack was supplied (e.g. from `context_builder`), use it directly.
+    if context_pack_override is .Some(frozen) {
+        let toks = rp_core.estimate_tokens_str(frozen)
+        let has_diff = frozen.contains("<git_diff>") || frozen.contains("## Git Diff")
+        return ResolvedOracleContext {
+            workspace_id: ws_id,
+            context_id: ctx_id,
+            roots: roots,
+            export_base_dir: export_base,
+            packaged_context: frozen.clone(),
+            packaged_tokens: toks,
+            selected_count: 0,
+            codemap_count: 0,
+            included_git_diff: has_diff,
+        }
+    }
+
+    let Some(tab) = tab_opt else {
+        return ResolvedOracleContext {
+            workspace_id: ws_id,
+            context_id: ctx_id,
+            roots: roots,
+            export_base_dir: export_base,
+            packaged_context: "",
+            packaged_tokens: 0,
+            selected_count: 0,
+            codemap_count: 0,
+            included_git_diff: false,
+        }
+    }
+
+    let preset = rp_context.find_copy_preset(tab.preset_id, store.custom_presets.view_of())
+        ?? rp_context.default_copy_preset()
+    let cfg = rp_context.packaging_config_from_settings(settings, preset)
+    if mode == .Review {
+        cfg.include_git_diff = true
+    }
+    let ignore = rp_context.ignore_settings_from_doc(settings)
+    let cm_disabled = settings.get_bool("code_maps.globally_disabled", false)
+    let state_dir = (try std.path.parent(oracle_dir)).ok() ?? oracle_dir.clone()
+
+    let packaged = rp_context.package_context(
+        roots.view_of(),
+        state_dir,
+        tab,
+        cfg,
+        ignore,
+        cm_disabled,
+    )?
+
+    ResolvedOracleContext {
+        workspace_id: ws_id,
+        context_id: ctx_id,
+        roots: roots,
+        export_base_dir: export_base,
+        packaged_context: packaged.content,
+        packaged_tokens: packaged.breakdown.total_tokens,
+        selected_count: packaged.selected_count,
+        codemap_count: packaged.codemap_count,
+        included_git_diff: packaged.breakdown.git_diff_tokens > 0,
+    }
+}
+
+/// Build the user message text combining packaged workspace context (when non-empty) and the turn message.
+priv fn compose_user_turn_prompt(packaged_context: str, message: str, is_continuation: bool) -> str {
+    let trimmed_ctx = packaged_context.trim()
+    if trimmed_ctx.is_empty() {
+        return message.clone()
+    }
+    if is_continuation {
+        return "<updated_workspace_context>\n${trimmed_ctx}\n</updated_workspace_context>\n\n${message}"
+    }
+    "<workspace_context>\n${trimmed_ctx}\n</workspace_context>\n\n${message}"
+}
+
+/// Build provider `ChatMessage` history from persisted `OracleMessage`s plus the new user turn.
+priv fn build_provider_messages(
+    prior: [OracleMessage],
+    new_user_content: str,
+) -> Vec<rp_providers.ChatMessage> {
+    let out: Vec<rp_providers.ChatMessage> = Vec.with_capacity(prior.len() + 1)
+    for i in 0..prior.len() {
+        out.push(rp_providers.ChatMessage {
+            role: prior[i].role.clone(),
+            content: prior[i].text.clone(),
+        })
+    }
+    out.push(rp_providers.ChatMessage {
+        role: "user",
+        content: new_user_content.clone(),
+    })
+    out
+}
+
+/// Pre-built lane work item so `std.tasks.par_map` workers use only `shareable` services
+/// (`http.Client`, `std.sys.Fs`, `std.sys.Process`) without needing non-shareable `std.sys.Env`.
+priv struct PreparedLane {
+    pub lane_index: u64
+    pub role: str
+    pub chat_id: str
+    pub model_id: str
+    pub provider_id: str
+    pub is_cli: bool
+    pub http_req: Option<http.ClientRequest>
+    pub wire_mode: str
+    pub cli_req: Option<rp_providers.CliRunRequest>
+    pub prep_error: str
+    pub fallback_model: str
+}
+
+priv fn lane_result_from_prepared(
+    lane: PreparedLane,
+    status: str,
+    response: str,
+    error: str,
+) -> OracleGroupLaneResult {
+    OracleGroupLaneResult {
+        lane_index: lane.lane_index,
+        role: lane.role.clone(),
+        chat_id: lane.chat_id.clone(),
+        model_id: lane.model_id.clone(),
+        provider_id: lane.provider_id.clone(),
+        status: status.clone(),
+        response: response.clone(),
+        error: error.clone(),
+    }
+}
+
+/// Execute one prepared lane using only the shareable `http.Client` service.
+priv fn execute_prepared_lane(lane: PreparedLane) -> OracleGroupLaneResult needs { http.Client } {
+    if !lane.prep_error.is_empty() {
+        return lane_result_from_prepared(lane, "failed", "", lane.prep_error)
+    }
+
+    if lane.http_req is .Some(hreq) {
+        let resp_res = try {
+            let resp = try {
+                http.Client.execute(hreq)?
+            } catch {
+                err => fail rp_core.RpError.io("HTTP request to '${lane.provider_id}' failed: ${err.describe()}")
+            }
+            let body_text = try {
+                resp.text()?
+            } catch {
+                err => fail rp_core.RpError.io("failed to decode UTF-8 response from '${lane.provider_id}': ${err.describe()}")
+            }
+            if !resp.is_ok() {
+                fail rp_core.RpError.new("provider_error", "provider '${lane.provider_id}' HTTP ${resp.status}: $body_text")
+            }
+            let parsed = if lane.wire_mode == "anthropic" {
+                rp_providers.parse_anthropic_messages_response(body_text, lane.fallback_model)?
+            } else if lane.wire_mode == "openai_responses" {
+                rp_providers.parse_openai_responses_response(body_text, lane.provider_id, lane.fallback_model)?
+            } else {
+                rp_providers.parse_openai_chat_response(body_text, lane.provider_id, lane.fallback_model)?
+            }
+            parsed.text
+        }
+        return match resp_res {
+            .Ok { value } => lane_result_from_prepared(lane, "completed", value, ""),
+            .Err { error } => lane_result_from_prepared(lane, "failed", "", error.message),
+        }
+    }
+
+    lane_result_from_prepared(
+        lane,
+        "failed",
+        "",
+        "no executable transport prepared for lane '${lane.model_id}'",
+    )
+}
+
+/// Prepare a single lane before parallel execution (`Env` is read here on the main thread).
+priv fn prepare_lane(
+    lane_index: u64,
+    role: str,
+    chat_id: str,
+    provider_id: str,
+    model_name: str,
+    display_id: str,
+    system_prompt: str,
+    messages: Vec<rp_providers.ChatMessage>,
+    temperature: Option<f64>,
+    cwd: str,
+    provider_cfg: rp_providers.ProviderConfig,
+) -> PreparedLane needs { std.sys.Env, std.sys.Fs } {
+    if rp_providers.is_canonical_agent_kind(provider_id) {
+        let prompt = if messages.len() == 1 {
+            messages[0].content.clone()
+        } else {
+            let b = std.bytes.Bytes.new()
+            for i in 0..messages.len() {
+                if i > 0 { b.push_str("\n\n") }
+                b.push_str("[${messages[i].role}]\n")
+                b.push_str(messages[i].content)
+            }
+            b.into_str_lossy()
+        }
+        let cli_req = rp_providers.CliRunRequest {
+            agent: provider_id.clone(),
+            model: model_name.clone(),
+            prompt: move prompt,
+            system_prompt: system_prompt.clone(),
+            cwd: cwd.clone(),
+            sandbox: "read-only",
+            reasoning_effort: "",
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: 600,
+        }
+        return PreparedLane {
+            lane_index,
+            role: role.clone(),
+            chat_id: chat_id.clone(),
+            model_id: display_id.clone(),
+            provider_id: provider_id.clone(),
+            is_cli: true,
+            http_req: .None,
+            wire_mode: "",
+            cli_req: .Some(cli_req),
+            prep_error: "",
+            fallback_model: model_name.clone(),
+        }
+    }
+
+    let comp_req = rp_providers.CompletionRequest {
+        provider: provider_id.clone(),
+        model: model_name.clone(),
+        system_prompt: system_prompt.clone(),
+        messages: messages.clone(),
+        temperature: temperature,
+        max_tokens: .None,
+        reasoning_effort: "",
+        base_url_override: "",
+        api_key_override: "",
+        timeout_ms: 600_000,
+    }
+    let built = try rp_providers.build_http_client_request(comp_req, provider_cfg)
+    match built {
+        .Ok { value } => {
+            let (hreq, wmode) = value
+            PreparedLane {
+                lane_index,
+                role: role.clone(),
+                chat_id: chat_id.clone(),
+                model_id: display_id.clone(),
+                provider_id: provider_id.clone(),
+                is_cli: false,
+                http_req: .Some(hreq),
+                wire_mode: wmode,
+                cli_req: .None,
+                prep_error: "",
+                fallback_model: model_name.clone(),
+            }
+        },
+        .Err { error } => PreparedLane {
+            lane_index,
+            role: role.clone(),
+            chat_id: chat_id.clone(),
+            model_id: display_id.clone(),
+            provider_id: provider_id.clone(),
+            is_cli: false,
+            http_req: .None,
+            wire_mode: "",
+            cli_req: .None,
+            prep_error: error.message,
+            fallback_model: model_name.clone(),
+        },
+    }
+}
+
+/// Run a multi-lane Oracle group concurrently across `2..=5` lanes using `std.tasks.par_map`.
+/// - Returns `status = "completed"` when every lane succeeds.
+/// - Returns `status = "failed"` when the primary lane (lane 0) fails.
+/// - Returns `status = "partial_failure"` when the primary lane succeeds and >=1 secondary lane fails.
+pub fn run_multi_oracle_lanes(
+    oracle_group_id: str,
+    lanes: Vec<(str, str, str, str)>,
+    system_prompt: str,
+    messages: Vec<rp_providers.ChatMessage>,
+    temperature: Option<f64>,
+    cwd: str,
+) -> OracleGroupResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let provider_cfg = rp_providers.load_provider_config()
+    let prepared_http: Vec<PreparedLane> = []
+    let prepared_cli: Vec<PreparedLane> = []
+    let lane_is_cli: Vec<bool> = []
+
+    for i in 0..lanes.len() {
+        let (chat_id, prov, model_name, display_id) = lanes[i].clone()
+        let role = if i == 0 { "primary" } else { "secondary" }
+        let p = prepare_lane(
+            i,
+            role,
+            chat_id,
+            prov,
+            model_name,
+            display_id,
+            system_prompt,
+            messages,
+            temperature,
+            cwd,
+            provider_cfg,
+        )
+        if p.is_cli {
+            lane_is_cli.push(true)
+            prepared_cli.push(move p)
+        } else {
+            lane_is_cli.push(false)
+            prepared_http.push(move p)
+        }
+    }
+
+    // Dispatch all HTTP lanes concurrently via `std.tasks.par_map`.
+    let http_results: Vec<OracleGroupLaneResult> = if !prepared_http.is_empty() {
+        std.tasks.par_map(prepared_http.view_of(), |lane: PreparedLane| -> OracleGroupLaneResult {
+            execute_prepared_lane(lane)
+        })
+    } else {
+        []
+    }
+
+    // Execute any CLI lanes (which require non-shareable `Env`) sequentially.
+    let cli_results: Vec<OracleGroupLaneResult> = []
+    for i in 0..prepared_cli.len() {
+        let lane = prepared_cli[i]
+        if lane.cli_req is .Some(creq) {
+            let res = try rp_providers.run_cli_agent(creq)
+            match res {
+                .Ok { value } => {
+                    if value.exit_code != 0 && value.text.is_empty() {
+                        cli_results.push(OracleGroupLaneResult {
+                            lane_index: lane.lane_index,
+                            role: lane.role,
+                            chat_id: lane.chat_id,
+                            model_id: lane.model_id,
+                            provider_id: lane.provider_id,
+                            status: "failed",
+                            response: "",
+                            error: "CLI exited ${value.exit_code}: ${value.stderr}",
+                        })
+                    } else {
+                        cli_results.push(OracleGroupLaneResult {
+                            lane_index: lane.lane_index,
+                            role: lane.role,
+                            chat_id: lane.chat_id,
+                            model_id: lane.model_id,
+                            provider_id: lane.provider_id,
+                            status: "completed",
+                            response: value.text,
+                            error: "",
+                        })
+                    }
+                },
+                .Err { error } => {
+                    cli_results.push(OracleGroupLaneResult {
+                        lane_index: lane.lane_index,
+                        role: lane.role,
+                        chat_id: lane.chat_id,
+                        model_id: lane.model_id,
+                        provider_id: lane.provider_id,
+                        status: "failed",
+                        response: "",
+                        error: error.message,
+                    })
+                },
+            }
+        }
+    }
+
+    // Merge results back in original lane order (`lane_index` ascending).
+    let merged: Vec<OracleGroupLaneResult> = Vec.with_capacity(lanes.len())
+    let h_idx: u64 = 0
+    let c_idx: u64 = 0
+    for i in 0..lane_is_cli.len() {
+        if lane_is_cli[i] {
+            merged.push(cli_results[c_idx].clone())
+            c_idx += 1
+        } else {
+            merged.push(http_results[h_idx].clone())
+            h_idx += 1
+        }
+    }
+
+    let primary_ok = !merged.is_empty() && merged[0].status == "completed"
+    let any_failed = false
+    let warnings: Vec<str> = []
+    for i in 0..merged.len() {
+        if merged[i].status != "completed" {
+            any_failed = true
+            warnings.push("lane ${merged[i].lane_index} (${merged[i].model_id}) failed: ${merged[i].error}")
+        }
+    }
+
+    let status = if !primary_ok {
+        "failed"
+    } else if any_failed {
+        "partial_failure"
+    } else {
+        "completed"
+    }
+
+    OracleGroupResult {
+        oracle_group_id: oracle_group_id.clone(),
+        status: move status,
+        oracle_count: merged.len(),
+        lane_results: move merged,
+        warnings: move warnings,
+    }
+}
+
+/// Behavior when `chat_id` and `new_chat` are both omitted.
+@derive(Copy, std.Eq, std.Show)
+pub enum MissingChatIdPolicy {
+    /// `ask_oracle` default: start a fresh conversation.
+    StartNew
+    /// `oracle_send` default: resume the latest eligible session in the active tab/workspace (or start new if none exists).
+    ContinueCurrent
+}
+
+/// Parse optional `additional_oracles` JSON field:
+/// - omitted or `null` -> `.None` (use settings defaults)
+/// - array of strings -> `.Some(Vec<str>)` (empty array runs primary only)
+priv fn parse_additional_oracles_arg(args: std.json.Value) -> Option<Vec<str>> fails { rp_core.RpError } {
+    if args.get_view("additional_oracles") is .Some(v) {
+        if v.is_null() {
+            return .None
+        }
+        if !v.is_array() {
+            fail rp_core.RpError.invalid_params("additional_oracles must be an array of model strings or null")
+        }
+        let items: Vec<str> = []
+        let n = v.len()
+        if n > MAX_ADDITIONAL_ORACLES {
+            fail rp_core.RpError.invalid_params("additional_oracles accepts at most ${MAX_ADDITIONAL_ORACLES} entries (got $n)")
+        }
+        for i in 0..n {
+            if v.at_view(i) is .Some(elem) {
+                if elem.as_str() is .Some(s) {
+                    let trimmed = s.trim()
+                    if trimmed.is_empty() {
+                        fail rp_core.RpError.invalid_params("additional_oracles entries must be non-empty strings")
+                    }
+                    items.push(move trimmed)
+                } else {
+                    fail rp_core.RpError.invalid_params("additional_oracles entries must be strings")
+                }
+            }
+        }
+        return .Some(items)
+    }
+    .None
+}
+
+/// Derive a concise session name from the first user message.
+priv fn derive_session_name(mode: OracleMode, message: str) -> str {
+    let trimmed = message.trim()
+    if trimmed.is_empty() {
+        return "Oracle ${mode.as_str()}"
+    }
+    let first_line = match trimmed.lines().get_cloned(0) {
+        .Some(l) => l.trim(),
+        .None => trimmed,
+    }
+    if first_line.len() <= 60 {
+        return first_line
+    }
+    let end = first_line.floor_char_boundary(57)
+    let v: view str = first_line[0..end]
+    "${v}..."
+}
+
+/// Format combined markdown response for Multi-Oracle export.
+priv fn format_multi_oracle_export(group: OracleGroupResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("## Multi-Oracle Group `")
+    out.push_str(group.oracle_group_id)
+    out.push_str("` (status: `")
+    out.push_str(group.status)
+    out.push_str("`, lanes: ${group.oracle_count})\n")
+    for i in 0..group.lane_results.len() {
+        let lr = group.lane_results[i]
+        out.push_str("\n### Lane ${lr.lane_index} (${lr.role}): `")
+        out.push_str(lr.model_id)
+        out.push_str("` — ")
+        out.push_str(lr.status)
+        out.push_str("\n\n")
+        if lr.status == "completed" {
+            out.push_str(lr.response)
+            if !lr.response.ends_with("\n") { out.push_byte('\n') }
+        } else {
+            out.push_str("> Error: ")
+            out.push_str(lr.error)
+            out.push_byte('\n')
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Core Oracle turn executor shared by `ask_oracle`, `oracle_send`, and `context_builder` follow-ups.
+pub fn execute_oracle_turn_at(
+    args: std.json.Value,
+    store_path: str,
+    settings_path: str,
+    oracle_dir: str,
+    when_missing_chat_id: MissingChatIdPolicy,
+    context_pack_override: Option<str>,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+    // Reject `attachments` in direct headless mode.
+    if args.get_view("attachments") is .Some(av) && !av.is_null() {
+        if !av.is_array() || av.len() > 0 {
+            fail rp_core.RpError.unsupported("attachments are not supported in the direct headless backend")
+        }
+    }
+
+    let op_raw = rp_core.arg_opt_str(args, "op") ?? "send"
+    let op = std.text.ascii_lower_str(op_raw)
+    if op == "cancel" {
+        fail rp_core.RpError.unsupported("op='cancel' is not supported in the synchronous direct headless backend")
+    }
+    if op != "send" {
+        fail rp_core.RpError.invalid_params("unsupported oracle op '$op' (expected 'send')")
+    }
+
+    let message = rp_core.arg_opt_str(args, "message") ?? ""
+    if message.is_empty() {
+        fail rp_core.RpError.invalid_params("oracle turn requires a non-empty 'message'")
+    }
+
+    let explicit_mode_opt: Option<OracleMode> = match rp_core.arg_opt_str(args, "mode") {
+        .Some(raw) => .Some(parse_oracle_mode(raw)?)
+        .None => .None
+    }
+
+    let chat_id_arg = rp_core.arg_opt_str(args, "chat_id")
+    let new_chat_opt = rp_core.arg_opt_bool(args, "new_chat")
+    let export_response = rp_core.arg_opt_bool(args, "export_response") ?? false
+    let background = rp_core.arg_opt_bool(args, "background") ?? false
+    if background {
+        fail rp_core.RpError.unsupported("background=true is not supported in the synchronous direct headless backend")
+    }
+
+    let model_override = rp_core.arg_opt_str(args, "model")
+    let has_additional_arg = args.get_view("additional_oracles") is .Some(av) && !av.is_null()
+    let additional_override = parse_additional_oracles_arg(args)?
+
+    let settings = rp_settings.load_settings_at(settings_path)?
+    let store_snap = rp_context.load_workspace_store_at(store_path, true)?
+    let (snap_ws_id, snap_ctx_id): (str, str) = match store_snap.active_workspace() {
+        .Some(ws) => {
+            let cid = match ws.active_tab() {
+                .Some(t) => t.id.clone(),
+                .None => "",
+            }
+            (ws.id.clone(), cid)
+        },
+        .None => ("", ""),
+    }
+
+    // Determine whether this turn starts a new conversation or continues an existing one.
+    let explicit_new = new_chat_opt ?? false
+    let continue_session_opt: Option<OracleSession> = if explicit_new {
+        .None
+    } else if chat_id_arg is .Some(cid) {
+        .Some(load_oracle_session_at(oracle_dir, cid)?)
+    } else if when_missing_chat_id == .ContinueCurrent {
+        let ws_filter: Option<str> = if snap_ws_id.is_empty() { .None } else { .Some(snap_ws_id.clone()) }
+        let ctx_filter: Option<str> = if snap_ctx_id.is_empty() { .None } else { .Some(snap_ctx_id.clone()) }
+        let by_tab = latest_oracle_session_at(oracle_dir, ws_filter, ctx_filter)?
+        match by_tab {
+            .Some(s) => .Some(s),
+            .None => latest_oracle_session_at(oracle_dir, ws_filter, .None)?,
+        }
+    } else {
+        .None
+    }
+
+    // On continuation, preserve `existing.mode` when caller omitted `"mode"` (do not reset `plan`/`review` to `chat`).
+    let mode: OracleMode = match explicit_mode_opt {
+        .Some(m) => m
+        .None => match continue_session_opt {
+            .Some(existing) => (try parse_oracle_mode(existing.mode)).ok() ?? .Chat
+            .None => .Chat
+        }
+    }
+
+    let is_continuation = continue_session_opt.is_some()
+    if is_continuation {
+        if model_override.is_some() {
+            fail rp_core.RpError.invalid_params("'model' override is not allowed when continuing an existing oracle conversation; pass new_chat=true to start a new conversation")
+        }
+        if has_additional_arg {
+            fail rp_core.RpError.invalid_params("'additional_oracles' override is not allowed when continuing an existing oracle conversation; pass new_chat=true to start a new conversation")
+        }
+    }
+
+    let ctx = package_active_workspace_context(
+        store_path,
+        settings,
+        oracle_dir,
+        mode,
+        context_pack_override,
+    )?
+
+    let system_prompt = build_oracle_system_prompt(mode, settings)
+    let temperature = resolve_oracle_temperature(settings)
+    let cwd = if !ctx.roots.is_empty() { ctx.roots[0].clone() } else { "." }
+    let now = rp_core.now_rfc3339()
+
+    // --- Branch A: Continuation turn (always single-session on the continued session's primary model) ---
+    if continue_session_opt is .Some(existing) {
+        let (prov, model_name, display_id) = resolve_oracle_model_target(existing.primary_model, settings)?
+        let user_prompt = compose_user_turn_prompt(ctx.packaged_context, message, true)
+        let prov_msgs = build_provider_messages(existing.messages.view_of(), user_prompt)
+
+        let req = rp_providers.CompletionRequest {
+            provider: prov.clone(),
+            model: model_name.clone(),
+            system_prompt: system_prompt,
+            messages: move prov_msgs,
+            temperature: temperature,
+            max_tokens: .None,
+            reasoning_effort: "",
+            base_url_override: "",
+            api_key_override: "",
+            timeout_ms: 600_000,
+        }
+        let resp = rp_providers.dispatch_completion(req, cwd, "read-only")?
+
+        let updated_msgs = existing.messages.clone()
+        updated_msgs.push(OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() })
+        updated_msgs.push(OracleMessage { role: "assistant", text: resp.text.clone(), timestamp: rp_core.now_rfc3339() })
+
+        let updated_session = OracleSession {
+            id: existing.id.clone(),
+            short_id: existing.short_id.clone(),
+            workspace_id: existing.workspace_id.clone(),
+            context_id: existing.context_id.clone(),
+            name: existing.name.clone(),
+            mode: mode.as_str(),
+            primary_model: display_id.clone(),
+            additional_models: existing.additional_models.clone(),
+            lane_index: existing.lane_index,
+            messages: move updated_msgs,
+            created_at: existing.created_at.clone(),
+            updated_at: rp_core.now_rfc3339(),
+        }
+        save_oracle_session_at(oracle_dir, updated_session)?
+
+        let export_opt: Option<(str, str)> = .None
+        let export_err_opt: Option<str> = .None
+        if export_response {
+            let exp_res = try export_oracle_response_at(
+                ctx.export_base_dir,
+                mode,
+                updated_session.name,
+                display_id,
+                updated_session.id,
+                resp.text,
+            )
+            match exp_res {
+                .Ok { value } => { export_opt = .Some(value) },
+                .Err { error } => { export_err_opt = .Some(error.message) },
+            }
+        }
+
+        return encode_single_oracle_response(
+            updated_session.id,
+            updated_session.short_id,
+            true,
+            mode,
+            display_id,
+            prov,
+            ctx,
+            resp,
+            export_opt,
+            export_err_opt,
+        )
+    }
+
+    // --- Branch B: New Oracle conversation (single-Oracle or Multi-Oracle parallel group) ---
+    let (primary_prov, primary_model_name, primary_display) = resolve_primary_oracle_model(model_override, settings)?
+    let additional_targets = resolve_additional_oracle_models(additional_override, primary_display, settings)?
+    let user_prompt = compose_user_turn_prompt(ctx.packaged_context, message, false)
+    let session_name = derive_session_name(mode, message)
+
+    // Single-Oracle fast path
+    if additional_targets.is_empty() {
+        let req = rp_providers.CompletionRequest {
+            provider: primary_prov.clone(),
+            model: primary_model_name.clone(),
+            system_prompt: system_prompt,
+            messages: [rp_providers.ChatMessage { role: "user", content: user_prompt }],
+            temperature: temperature,
+            max_tokens: .None,
+            reasoning_effort: "",
+            base_url_override: "",
+            api_key_override: "",
+            timeout_ms: 600_000,
+        }
+        let resp = rp_providers.dispatch_completion(req, cwd, "read-only")?
+
+        let chat_id = rp_core.new_uuid()
+        let short_id = make_short_id(chat_id)
+        let finished_at = rp_core.now_rfc3339()
+        let session = OracleSession {
+            id: chat_id.clone(),
+            short_id: short_id.clone(),
+            workspace_id: ctx.workspace_id.clone(),
+            context_id: ctx.context_id.clone(),
+            name: session_name.clone(),
+            mode: mode.as_str(),
+            primary_model: primary_display.clone(),
+            additional_models: [],
+            lane_index: 0,
+            messages: [
+                OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() },
+                OracleMessage { role: "assistant", text: resp.text.clone(), timestamp: finished_at.clone() },
+            ],
+            created_at: now.clone(),
+            updated_at: finished_at,
+        }
+        save_oracle_session_at(oracle_dir, session)?
+
+        let export_opt: Option<(str, str)> = .None
+        let export_err_opt: Option<str> = .None
+        if export_response {
+            let exp_res = try export_oracle_response_at(
+                ctx.export_base_dir,
+                mode,
+                session_name,
+                primary_display,
+                chat_id,
+                resp.text,
+            )
+            match exp_res {
+                .Ok { value } => { export_opt = .Some(value) },
+                .Err { error } => { export_err_opt = .Some(error.message) },
+            }
+        }
+
+        return encode_single_oracle_response(
+            chat_id,
+            short_id,
+            false,
+            mode,
+            primary_display,
+            primary_prov,
+            ctx,
+            resp,
+            export_opt,
+            export_err_opt,
+        )
+    }
+
+    // Multi-Oracle concurrent lane execution (`2..=5` lanes)
+    let group_id = rp_core.new_uuid()
+    let lanes: Vec<(str, str, str, str)> = []
+    let primary_chat_id = rp_core.new_uuid()
+    lanes.push((primary_chat_id.clone(), primary_prov.clone(), primary_model_name.clone(), primary_display.clone()))
+
+    let add_display_list: Vec<str> = []
+    for i in 0..additional_targets.len() {
+        let (aprov, amodel, adisp) = additional_targets[i].clone()
+        let lane_chat_id = rp_core.new_uuid()
+        add_display_list.push(adisp.clone())
+        lanes.push((lane_chat_id, aprov, amodel, adisp))
+    }
+
+    let group_res = run_multi_oracle_lanes(
+        group_id,
+        lanes,
+        system_prompt,
+        [rp_providers.ChatMessage { role: "user", content: user_prompt }],
+        temperature,
+        cwd,
+    )
+
+    // Persist each completed lane as an OracleSession so callers can continue or read any lane.
+    // Record each lane's `lane_index` (0 = primary, 1.. = secondary) so `ContinueCurrent` prefers
+    // lane 0 on timestamp ties and never auto-selects a failed-primary group's secondary lane over
+    // a completed primary session.
+    let finished_at = rp_core.now_rfc3339()
+    for i in 0..group_res.lane_results.len() {
+        let lr = group_res.lane_results[i]
+        if lr.status == "completed" {
+            let lane_additional = if i == 0 { add_display_list.clone() } else { [] }
+            let lane_sess = OracleSession {
+                id: lr.chat_id.clone(),
+                short_id: make_short_id(lr.chat_id),
+                workspace_id: ctx.workspace_id.clone(),
+                context_id: ctx.context_id.clone(),
+                name: if i == 0 { session_name.clone() } else { "${session_name} [lane ${i}]" },
+                mode: mode.as_str(),
+                primary_model: lr.model_id.clone(),
+                additional_models: move lane_additional,
+                lane_index: lr.lane_index,
+                messages: [
+                    OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() },
+                    OracleMessage { role: "assistant", text: lr.response.clone(), timestamp: finished_at.clone() },
+                ],
+                created_at: now.clone(),
+                updated_at: finished_at.clone(),
+            }
+            save_oracle_session_at(oracle_dir, lane_sess)?
+        }
+    }
+    save_oracle_group_result_at(oracle_dir, group_res)?
+
+    let primary_resp = if !group_res.lane_results.is_empty() {
+        group_res.lane_results[0].response.clone()
+    } else {
+        ""
+    }
+
+    let export_opt: Option<(str, str)> = .None
+    let export_err_opt: Option<str> = .None
+    if export_response && group_res.status != "failed" {
+        let combined = format_multi_oracle_export(group_res)
+        let exp_res = try export_oracle_response_at(
+            ctx.export_base_dir,
+            mode,
+            session_name,
+            primary_display,
+            group_res.oracle_group_id,
+            combined,
+        )
+        match exp_res {
+            .Ok { value } => { export_opt = .Some(value) },
+            .Err { error } => { export_err_opt = .Some(error.message) },
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", group_res.status != "failed", true)
+    rp_core.json_push_str_field(mut out, "status", group_res.status, false)
+    rp_core.json_push_str_field(mut out, "oracle_group_id", group_res.oracle_group_id, false)
+    rp_core.json_push_str_field(mut out, "chat_id", primary_chat_id, false)
+    rp_core.json_push_str_field(mut out, "short_id", make_short_id(primary_chat_id), false)
+    rp_core.json_push_bool_field(mut out, "continued", false, false)
+    rp_core.json_push_str_field(mut out, "mode", mode.as_str(), false)
+    rp_core.json_push_str_field(mut out, "model", primary_display, false)
+    rp_core.json_push_u64_field(mut out, "oracle_count", group_res.oracle_count, false)
+    rp_core.json_push_bool_field(mut out, "included_git_diff", ctx.included_git_diff, false)
+    rp_core.json_push_u64_field(mut out, "context_tokens", ctx.packaged_tokens, false)
+    rp_core.json_push_str_field(mut out, "response", primary_resp, false)
+    rp_core.json_push_key(mut out, "lane_results", false)
+    out.push_byte('[')
+    for i in 0..group_res.lane_results.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode<OracleGroupLaneResult>(group_res.lane_results[i]))
+    }
+    out.push_byte(']')
+    rp_core.json_push_key(mut out, "warnings", false)
+    rp_core.json_push_str_list(mut out, group_res.warnings.view_of())
+    push_oracle_export_fields(mut out, export_opt, export_err_opt)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn push_oracle_export_fields(
+    mut out: std.bytes.Bytes,
+    export_opt: Option<(str, str)>,
+    export_err_opt: Option<str>,
+) {
+    if export_opt is .Some((epath, einstr)) {
+        rp_core.json_push_str_field(mut out, "oracle_export_path", epath, false)
+        rp_core.json_push_str_field(mut out, "oracle_export_instruction", einstr, false)
+    }
+    if export_err_opt is .Some(eerr) {
+        rp_core.json_push_str_field(mut out, "oracle_export_error", eerr, false)
+    }
+}
+
+priv fn encode_single_oracle_response(
+    chat_id: str,
+    short_id: str,
+    continued: bool,
+    mode: OracleMode,
+    display_id: str,
+    provider: str,
+    ctx: ResolvedOracleContext,
+    resp: rp_providers.CompletionResponse,
+    export_opt: Option<(str, str)>,
+    export_err_opt: Option<str>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "status", "completed", false)
+    rp_core.json_push_str_field(mut out, "chat_id", chat_id, false)
+    rp_core.json_push_str_field(mut out, "short_id", short_id, false)
+    rp_core.json_push_bool_field(mut out, "continued", continued, false)
+    rp_core.json_push_str_field(mut out, "mode", mode.as_str(), false)
+    rp_core.json_push_str_field(mut out, "model", display_id, false)
+    rp_core.json_push_str_field(mut out, "provider", provider, false)
+    rp_core.json_push_u64_field(mut out, "oracle_count", 1, false)
+    rp_core.json_push_bool_field(mut out, "included_git_diff", ctx.included_git_diff, false)
+    rp_core.json_push_u64_field(mut out, "context_tokens", ctx.packaged_tokens, false)
+    rp_core.json_push_u64_field(mut out, "input_tokens", resp.input_tokens, false)
+    rp_core.json_push_u64_field(mut out, "output_tokens", resp.output_tokens, false)
+    rp_core.json_push_str_field(mut out, "response", resp.text, false)
+    push_oracle_export_fields(mut out, export_opt, export_err_opt)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// `ask_oracle` handler with explicit store/settings/oracle paths (`when_missing_chat_id = StartNew`, supports `op=send|cancel`).
+pub fn handle_ask_oracle_at(
+    args: std.json.Value,
+    store_path: str,
+    settings_path: str,
+    oracle_dir: str,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+    execute_oracle_turn_at(args, store_path, settings_path, oracle_dir, .StartNew, .None)?
+}
+
+/// `oracle_send` handler with explicit store/settings/oracle paths (`when_missing_chat_id = ContinueCurrent`).
+pub fn handle_oracle_send_at(
+    args: std.json.Value,
+    store_path: str,
+    settings_path: str,
+    oracle_dir: str,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+    execute_oracle_turn_at(args, store_path, settings_path, oracle_dir, .ContinueCurrent, .None)?
+}

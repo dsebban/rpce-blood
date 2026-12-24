@@ -1,0 +1,850 @@
+namespace rp_context
+
+priv fn parse_json_test(raw: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(raw)?
+}
+
+priv fn write_file_test(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(pdir) && !pdir.is_empty() && pdir != "." {
+        std.sys.Fs.make_dir_all(pdir)?
+    }
+    let b: [u8] = text
+    std.sys.Fs.write_atomic(path, b)?
+}
+
+test "selection: inline range parser, JSON slices parser, normalize_and_merge_ranges, assemble_file_slices" {
+    // Inline `#L10-20,40`
+    let p1 = parse_inline_path_spec("src/main.rs#L10-20,40")?
+    assert p1.raw_path == "src/main.rs"
+    assert p1.has_ranges
+    assert p1.ranges.len() == 2
+    assert p1.ranges[0] == LineRange { start_line: 10, end_line: 20 }
+    assert p1.ranges[1] == LineRange { start_line: 40, end_line: 40 }
+
+    // Inline `path:10-20`
+    let p2 = parse_inline_path_spec("src/lib.rs:5-8,9-12")?
+    assert p2.raw_path == "src/lib.rs"
+    assert p2.has_ranges
+    // Adjacent ranges 5-8 and 9-12 merge to 5-12
+    assert p2.ranges.len() == 1
+    assert p2.ranges[0] == LineRange { start_line: 5, end_line: 12 }
+
+    // Plain path
+    let p3 = parse_inline_path_spec("README.md")?
+    assert p3.raw_path == "README.md"
+    assert !p3.has_ranges
+
+    // normalize_and_merge_ranges clamping + overlapping merge
+    let raw_ranges: [LineRange; 4] = [
+        LineRange { start_line: 10, end_line: 15 },
+        LineRange { start_line: 3, end_line: 5 },
+        LineRange { start_line: 6, end_line: 8 },
+        LineRange { start_line: 14, end_line: 99 },
+    ]
+    let merged = normalize_and_merge_ranges(raw_ranges, 20)
+    assert merged.len() == 2
+    assert merged[0] == LineRange { start_line: 3, end_line: 8 }
+    assert merged[1] == LineRange { start_line: 10, end_line: 20 }
+
+    // JSON slices array & object forms
+    let j_arr = parse_json_test("[{\"path\":\"a.rs\",\"ranges\":[{\"start_line\":1,\"end_line\":3},{\"start_line\":4,\"end_line\":6}]},{\"path\":\"b.rs\",\"lines\":\"10-12\"}]")?
+    let s_arr = parse_json_slices(j_arr)?
+    assert s_arr.len() == 2
+    assert s_arr[0].raw_path == "a.rs"
+    assert s_arr[0].ranges.len() == 1
+    assert s_arr[0].ranges[0] == LineRange { start_line: 1, end_line: 6 }
+    assert s_arr[1].raw_path == "b.rs"
+    assert s_arr[1].ranges[0] == LineRange { start_line: 10, end_line: 12 }
+
+    let j_obj = parse_json_test("{\"c.rs\":\"2-4,8\"}")?
+    let s_obj = parse_json_slices(j_obj)?
+    assert s_obj.len() == 1
+    assert s_obj[0].raw_path == "c.rs"
+    assert s_obj[0].ranges.len() == 2
+
+    // assemble_file_slices with omitted markers
+    let sample = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n"
+    let r2: [LineRange; 2] = [
+        LineRange { start_line: 2, end_line: 3 },
+        LineRange { start_line: 6, end_line: 7 },
+    ]
+    let assembled = assemble_file_slices(sample, r2)
+    assert assembled.contains("1 leading lines omitted")
+    assert assembled.contains("   2 | line2")
+    assert assembled.contains("   3 | line3")
+    assert assembled.contains("2 lines omitted")
+    assert assembled.contains("   6 | line6")
+    assert assembled.contains("   7 | line7")
+    assert assembled.contains("1 trailing lines omitted")
+}
+
+test "selection: manage_selection full lifecycle, folder expansion, slices, codemap_only, promote/demote, _git_data, strict" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-ctx-sel")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        write_file_test(std.path.join(repo, "src/model.rs"), "pub struct User {\n    pub id: u64,\n}\n")?
+        write_file_test(std.path.join(repo, "src/service.rs"), "pub fn load_user() -> User {\n    User { id: 1 }\n}\n// line 4\n// line 5\n// line 6\n")?
+        write_file_test(std.path.join(repo, "src/sub/util.rs"), "pub fn helper() -> u64 { 42 }\n")?
+        write_file_test(std.path.join(state, "_git_data/repos/r1/snap-1/MAP.txt"), "Repo: demo\nFiles: 1\n")?
+
+        let roots: [str; 1] = [repo.clone()]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let sel = StoredSelection.empty()
+
+        // 1. Add folder recursively via rp_fs.walk_files
+        let r1 = manage_selection(roots, state, ignore, mut sel, parse_json_test("{\"op\":\"add\",\"paths\":[\"src/sub\"]}")?)?
+        sel = r1.selection
+        assert r1.changed
+        assert sel.selected_paths.len() == 1
+        assert sel.selected_paths[0].ends_with("src/sub/util.rs")
+
+        // 2. Add sliced file via inline `#L1-3` and JSON `slices`
+        let r2 = manage_selection(roots, state, ignore, mut sel, parse_json_test("{\"op\":\"add\",\"paths\":[\"src/service.rs#L1-2\"],\"slices\":[{\"path\":\"src/service.rs\",\"ranges\":[{\"start_line\":3,\"end_line\":4}]}]}")?)?
+        sel = r2.selection
+        assert sel.selected_paths.len() == 2
+        let svc_canon = std.sys.Fs.resolve(std.path.join(repo, "src/service.rs"))?
+        assert sel.slices.lookup(svc_canon) is .Some(sr) && sr.len() == 1 && sr[0] == LineRange { start_line: 1, end_line: 4 }
+
+        // Auto codemap should discover `src/model.rs` referenced by `src/service.rs`
+        let r_cm = manage_selection(roots, state, ignore, mut sel, parse_json_test("{\"op\":\"get\",\"view\":\"codemaps\"}")?)?
+        assert r_cm.output.contains("src/model.rs")
+
+        // 3. Add `_git_data/...` alias
+        let r_gd = manage_selection(roots, state, ignore, mut sel, parse_json_test("{\"op\":\"add\",\"paths\":[\"_git_data/repos/r1/snap-1/MAP.txt\"]}")?)?
+        sel = r_gd.selection
+        assert sel.selected_paths.len() == 3
+        assert r_gd.output.contains("_git_data/repos/r1/snap-1/MAP.txt")
+
+        // 4. Preview content view with filename path_display
+        let r_prev = manage_selection(roots, state, ignore, mut sel, parse_json_test("{\"op\":\"preview\",\"view\":\"content\",\"path_display\":\"filename\"}")?)?
+        assert !r_prev.changed
+        assert r_prev.output.contains("=== service.rs [L1-4] ===")
+        assert r_prev.output.contains("   1 | pub fn load_user() -> User {")
+
+        // 5. Demote `src/service.rs` -> manual codemap-only, then promote back to full
+        let r_dem = manage_selection(roots, state, ignore, mut sel, parse_json_test("{\"op\":\"demote\",\"paths\":[\"src/service.rs\"]}")?)?
+        sel = r_dem.selection
+        assert !sel.selected_paths.contains(svc_canon)
+        assert sel.manual_codemap_paths.contains(svc_canon)
+        assert sel.slices.lookup(svc_canon).is_none()
+
+        let r_prom = manage_selection(roots, state, ignore, mut sel, parse_json_test("{\"op\":\"promote\",\"paths\":[\"src/service.rs\"]}")?)?
+        sel = r_prom.selection
+        assert sel.selected_paths.contains(svc_canon)
+        assert !sel.manual_codemap_paths.contains(svc_canon)
+
+        // 6. Strict mode rejects missing file; non-strict warns
+        let strict_args = parse_json_test("{\"op\":\"add\",\"paths\":[\"does/not/exist.rs\"],\"strict\":true}")?
+        let strict_failed = try {
+            let _ = manage_selection(roots, state, ignore, mut sel, strict_args)?
+            false
+        } catch {
+            rp_core.RpError { code, .. } => code == "not_found"
+        }
+        assert strict_failed
+
+        let r_warn = manage_selection(roots, state, ignore, mut sel, parse_json_test("{\"op\":\"add\",\"paths\":[\"does/not/exist.rs\"],\"strict\":false}")?)?
+        sel = r_warn.selection
+        assert r_warn.warnings.len() >= 1
+
+        // 7. Set & remove & clear
+        let r_set = manage_selection(roots, state, ignore, mut sel, parse_json_test("{\"op\":\"set\",\"mode\":\"codemap_only\",\"paths\":[\"src/model.rs\"]}")?)?
+        sel = r_set.selection
+        assert sel.selected_paths.is_empty()
+        assert sel.manual_codemap_paths.len() == 1
+
+        let r_rem = manage_selection(roots, state, ignore, mut sel, parse_json_test("{\"op\":\"remove\",\"paths\":[\"src/model.rs\"]}")?)?
+        sel = r_rem.selection
+        assert sel.manual_codemap_paths.is_empty()
+
+        let r_clr = manage_selection(roots, state, ignore, mut sel, parse_json_test("{\"op\":\"clear\"}")?)?
+        sel = r_clr.selection
+        assert sel.selected_paths.is_empty()
+    }
+}
+
+test "workspace: persistence, built-in presets, bind_context, manage_workspaces (tabs fork/blank, hide/unhide, folders)" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-ctx-ws")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let dir_a = std.path.join(base, "proj-a")
+        let dir_b = std.path.join(base, "proj-b")
+        std.sys.Fs.make_dir_all(dir_a)?
+        std.sys.Fs.make_dir_all(dir_b)?
+        let store_path = workspace_store_path_in(std.path.join(base, "state"))
+
+        // Built-in presets
+        let builtins = builtin_copy_presets()
+        assert builtins.len() == 4
+        assert find_copy_preset("standard", []).is_some()
+        assert find_copy_preset("compact", []).is_some()
+        assert find_copy_preset("full_with_tree", []).is_some()
+        assert find_copy_preset("review", []).is_some()
+
+        // parse_working_dirs_env
+        let parsed_env = parse_working_dirs_env("/a:/b;/c\n/a")
+        assert parsed_env.len() == 3
+
+        // Auto-bootstrap + bind_context via working_dirs
+        let b1_raw = bind_context_at(store_path, parse_json_test("{\"op\":\"bind\",\"working_dirs\":[\"${dir_a}\"],\"name\":\"Alpha\"}")?)?
+        let b1 = parse_json_test(b1_raw)?
+        assert b1.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert b1.get_view("created") is .Some(v) && v.as_bool() == .Some(true)
+        let alpha_id = match b1.get_view("context_id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        assert rp_core.is_valid_uuid(alpha_id)
+
+        // Status reflects bound workspace
+        let st_raw = bind_context_at(store_path, parse_json_test("{\"op\":\"status\"}")?)?
+        let st = parse_json_test(st_raw)?
+        assert st.get_view("context_id") is .Some(v) && v.as_str() == .Some(alpha_id)
+
+        // Create second workspace via manage_workspaces
+        let c_raw = manage_workspaces_at(store_path, parse_json_test("{\"action\":\"create\",\"name\":\"Beta\",\"folder\":\"${dir_b}\"}")?)?
+        let c_json = parse_json_test(c_raw)?
+        assert c_json.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+
+        // Hide Beta and verify list vs include_hidden
+        let _ = manage_workspaces_at(store_path, parse_json_test("{\"action\":\"hide\",\"workspace\":\"Beta\"}")?)?
+        let list_vis = parse_json_test(manage_workspaces_at(store_path, parse_json_test("{\"action\":\"list\"}")?)?)?
+        let list_all = parse_json_test(manage_workspaces_at(store_path, parse_json_test("{\"action\":\"list\",\"include_hidden\":true}")?)?)?
+        let vis_n = match list_vis.get_view("workspaces") { .Some(v) => v.len(), .None => 0 }
+        let all_n = match list_all.get_view("workspaces") { .Some(v) => v.len(), .None => 0 }
+        assert all_n == vis_n + 1
+
+        // Unhide and switch to Alpha
+        let _ = manage_workspaces_at(store_path, parse_json_test("{\"action\":\"unhide\",\"workspace\":\"Beta\"}")?)?
+        let _ = manage_workspaces_at(store_path, parse_json_test("{\"action\":\"switch\",\"workspace\":\"Alpha\"}")?)?
+
+        // Add & remove folder on Alpha
+        let _ = manage_workspaces_at(store_path, parse_json_test("{\"action\":\"add_folder\",\"folder\":\"${dir_b}\"}")?)?
+        let loaded1 = load_workspace_store_at(store_path, false)?
+        assert loaded1.active_workspace() is .Some(aws) && aws.folders.len() == 2
+
+        let _ = manage_workspaces_at(store_path, parse_json_test("{\"action\":\"remove_folder\",\"folder\":\"${dir_b}\"}")?)?
+        let loaded2 = load_workspace_store_at(store_path, false)?
+        assert loaded2.active_workspace() is .Some(aws2) && aws2.folders.len() == 1
+
+        // Seed prompt text on Main tab, then create forked tab and blank tab
+        let store_mod = load_workspace_store_at(store_path, false)?
+        if store_mod.active_workspace_index() is .Some(wi) {
+            store_mod.workspaces[wi].tabs[0].prompt_text = "Review auth middleware"
+            store_mod.workspaces[wi].tabs[0].selection.selected_paths.push("/tmp/fake.rs")
+            save_workspace_store_at(store_path, store_mod)?
+        }
+
+        let fork_raw = manage_workspaces_at(store_path, parse_json_test("{\"action\":\"create_tab\",\"name\":\"Forked\",\"mode\":\"fork\"}")?)?
+        let fork_json = parse_json_test(fork_raw)?
+        assert fork_json.get_view("mode") is .Some(v) && v.as_str() == .Some("fork")
+        let blank_raw = manage_workspaces_at(store_path, parse_json_test("{\"action\":\"create_tab\",\"name\":\"Scratch\",\"mode\":\"blank\"}")?)?
+        let _ = parse_json_test(blank_raw)?
+
+        let loaded3 = load_workspace_store_at(store_path, false)?
+        assert loaded3.active_workspace() is .Some(aws3) && aws3.tabs.len() == 3
+        if loaded3.active_workspace() is .Some(aws3) {
+            // Forked tab preserved prompt & selection; Scratch is blank
+            assert aws3.tabs[1].prompt_text == "Review auth middleware"
+            assert aws3.tabs[1].selection.selected_paths.len() == 1
+            assert aws3.tabs[2].prompt_text == ""
+            assert aws3.tabs[2].selection.selected_paths.is_empty()
+        }
+
+        // Select tab, list tabs, close tab, delete Beta
+        let _ = manage_workspaces_at(store_path, parse_json_test("{\"action\":\"select_tab\",\"tab\":\"Main\"}")?)?
+        let lt_json = parse_json_test(manage_workspaces_at(store_path, parse_json_test("{\"action\":\"list_tabs\"}")?)?)?
+        assert lt_json.get_view("tabs") is .Some(tv) && tv.len() == 3
+
+        let _ = manage_workspaces_at(store_path, parse_json_test("{\"action\":\"close_tab\",\"tab\":\"Scratch\"}")?)?
+        let _ = manage_workspaces_at(store_path, parse_json_test("{\"action\":\"delete\",\"workspace\":\"Beta\"}")?)?
+        let final_store = load_workspace_store_at(store_path, false)?
+        assert final_store.find_workspace_index("Beta").is_none()
+    }
+}
+
+test "tree: get_file_tree modes, markers (* and +), auto noise filtering, 5-step fallback ladder keeping selected items" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-ctx-tree")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "app")
+        write_file_test(std.path.join(repo, "src/core/engine.rs"), "pub struct Engine {}\n")?
+        write_file_test(std.path.join(repo, "src/core/runner.rs"), "pub fn run(e: Engine) {}\n")?
+        write_file_test(std.path.join(repo, "assets/logo.png"), "PNGDATA")?
+        write_file_test(std.path.join(repo, "docs/guide.md"), "# Guide\n")?
+
+        // Create many siblings in `generated/` to exercise the 5-step auto ladder under a tight token budget
+        for i in 0..45 {
+            write_file_test(std.path.join(repo, "generated/nested/deep/file_${i}.txt"), "x\n")?
+        }
+
+        let roots: [str; 1] = [repo.clone()]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let runner_canon = std.sys.Fs.resolve(std.path.join(repo, "src/core/runner.rs"))?
+        let engine_canon = std.sys.Fs.resolve(std.path.join(repo, "src/core/engine.rs"))?
+
+        let sel = StoredSelection.empty()
+        sel.selected_paths.push(runner_canon.clone())
+        sel.manual_codemap_paths.push(engine_canon.clone())
+
+        // 1. type=roots
+        let roots_out = get_file_tree(roots, sel, ignore, parse_json_test("{\"type\":\"roots\"}")?)?
+        assert roots_out.contains("Workspace roots:")
+        assert roots_out.contains("app:")
+
+        // 2. mode=auto filters `.png` while marking selected (` *`) and codemap (` +`)
+        let auto_out = get_file_tree(roots, sel, ignore, parse_json_test("{\"mode\":\"auto\"}")?)?
+        assert auto_out.contains("runner.rs *")
+        assert auto_out.contains("engine.rs +")
+        assert !auto_out.contains("logo.png")
+
+        // 3. mode=full includes `.png`
+        let full_out = get_file_tree(roots, sel, ignore, parse_json_test("{\"mode\":\"full\"}")?)?
+        assert full_out.contains("logo.png")
+        assert full_out.contains("runner.rs *")
+
+        // 4. mode=folders shows directories (+ selected/codemap preserved)
+        let folders_out = get_file_tree(roots, sel, ignore, parse_json_test("{\"mode\":\"folders\"}")?)?
+        assert folders_out.contains("docs/")
+        assert !folders_out.contains("guide.md")
+
+        // 5. mode=selected shows only selected/codemap paths
+        let sel_out = get_file_tree(roots, sel, ignore, parse_json_test("{\"mode\":\"selected\"}")?)?
+        assert sel_out.contains("runner.rs *")
+        assert sel_out.contains("engine.rs +")
+        assert !sel_out.contains("guide.md")
+
+        // 6. Tight budget forces fallback ladder step > 1 while NEVER dropping selected runner.rs
+        let tight_out = get_file_tree(roots, sel, ignore, parse_json_test("{\"mode\":\"auto\",\"token_budget\":80}")?)?
+        assert tight_out.contains("runner.rs *")
+        assert tight_out.contains("[tree trimmed:")
+
+        // 7. Subpath + max_depth
+        let sub_out = get_file_tree(roots, sel, ignore, parse_json_test("{\"mode\":\"full\",\"path\":\"src\",\"max_depth\":1}")?)?
+        assert sub_out.contains("core/")
+    }
+}
+
+test "packaging: XML & Markdown export, settings ordering, duplicate_user_instructions_at_top, datetime, sort, presets, prompt tool" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-ctx-pkg")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "demo")
+        let state = std.path.join(base, "state")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+
+        write_file_test(std.path.join(repo, "src/zeta.rs"), "pub struct Zeta {\n    pub val: u64,\n}\n")?
+        write_file_test(std.path.join(repo, "src/alpha.rs"), "pub fn use_zeta(z: Zeta) -> u64 {\n    z.val + 1\n}\n")?
+
+        // Bind workspace to `repo`
+        let _ = bind_context_at(store_path, parse_json_test("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"Demo\"}")?)?
+
+        // Select `src/alpha.rs` and `src/zeta.rs` on active tab
+        let store = load_workspace_store_at(store_path, false)?
+        let alpha_abs = std.sys.Fs.resolve(std.path.join(repo, "src/alpha.rs"))?
+        let zeta_abs = std.sys.Fs.resolve(std.path.join(repo, "src/zeta.rs"))?
+        if store.active_workspace_index() is .Some(wi) {
+            store.workspaces[wi].tabs[0].selection.selected_paths.push(zeta_abs.clone())
+            store.workspaces[wi].tabs[0].selection.selected_paths.push(alpha_abs.clone())
+            save_workspace_store_at(store_path, store)?
+        }
+
+        // Configure prompt_packaging settings: duplicate top, datetime, custom order, path sort
+        let doc = rp_settings.load_settings_at(settings_path)?
+        let _ = doc.set_value("prompt_packaging.duplicate_user_instructions_at_top", parse_json_test("true")?)?
+        let _ = doc.set_value("prompt_packaging.include_datetime_in_user_instructions", parse_json_test("true")?)?
+        let _ = doc.set_value("prompt_packaging.selected_files_sort_method", parse_json_test("\"path\"")?)?
+        let _ = doc.set_value("prompt_packaging.prompt_sections_order", parse_json_test("[\"file_tree\",\"file_contents\",\"codemaps\",\"git_diff\",\"system_prompt\",\"user_instructions\"]")?)?
+        let _ = rp_settings.save_settings_at(settings_path, mut doc)?
+
+        // Exercise prompt tool: set, append, get, list_presets, select_preset
+        let _ = prompt_tool_at(store_path, settings_path, state, parse_json_test("{\"op\":\"set\",\"title\":\"Auth Refactor\",\"text\":\"Explain the data flow.\",\"meta_prompts\":[\"Be concise.\"]}")?)?
+        let _ = prompt_tool_at(store_path, settings_path, state, parse_json_test("{\"op\":\"append\",\"text\":\"Include edge cases.\"}")?)?
+        let pget = parse_json_test(prompt_tool_at(store_path, settings_path, state, parse_json_test("{\"op\":\"get\"}")?)?)?
+        assert pget.get_view("text") is .Some(tv) && tv.as_str() == .Some("Explain the data flow.\nInclude edge cases.")
+        assert pget.get_view("title") is .Some(ttv) && ttv.as_str() == .Some("Auth Refactor")
+
+        let lp = parse_json_test(workspace_context_at(store_path, settings_path, state, parse_json_test("{\"op\":\"list_presets\"}")?)?)?
+        assert lp.get_view("presets") is .Some(pv) && pv.len() == 4
+
+        let sp = parse_json_test(workspace_context_at(store_path, settings_path, state, parse_json_test("{\"op\":\"select_preset\",\"preset\":\"compact\"}")?)?)?
+        assert sp.get_view("preset_id") is .Some(pid) && pid.as_str() == .Some("compact")
+
+        // Snapshot includes TokenBreakdown
+        let snap = parse_json_test(workspace_context_at(store_path, settings_path, state, parse_json_test("{\"op\":\"snapshot\"}")?)?)?
+        assert snap.get_view("selected_count") is .Some(sc) && sc.as_u64() == .Some(2)
+        assert snap.get_view("tokens") is .Some(tokv) && tokv.get_view("total") is .Some(totv) && (totv.as_u64() ?? 0) > 0
+
+        // Export XML to disk inside workspace root & inspect exact tags
+        let export_file = std.path.join(repo, "out/prompt.xml")
+        let exp_raw = workspace_context_at(store_path, settings_path, state, parse_json_test("{\"op\":\"export\",\"output_path\":\"${export_file}\"}")?)?
+        let exp_json = parse_json_test(exp_raw)?
+        let xml = match exp_json.get_view("content") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        assert xml.contains("<title>Auth Refactor</title>")
+        assert xml.contains("<file_map>")
+        assert xml.contains("<file_contents>")
+        assert xml.contains("<meta prompt 1 = \"Meta Prompt 1\">")
+        assert xml.contains("Be concise.")
+        assert xml.contains("<user_instructions date=\"")
+        assert xml.contains("Explain the data flow.\nInclude edge cases.")
+
+        // Verify duplicate_user_instructions_at_top emitted two `<user_instructions` blocks
+        let first_ui = xml.find("<user_instructions")?
+        let second_ui = xml.find_from("<user_instructions", first_ui + 1)?
+        assert second_ui > first_ui
+
+        // Verify `selected_files_sort_method = "path"` put `src/alpha.rs` before `src/zeta.rs`
+        let pos_alpha = xml.find("File: src/alpha.rs")?
+        let pos_zeta = xml.find("File: src/zeta.rs")?
+        assert pos_alpha < pos_zeta
+
+        // Export file written atomically to disk matches `content`
+        let on_disk = std.sys.Fs.read_text(export_file)?
+        assert on_disk == xml
+
+        // Export Markdown format override
+        let md_raw = workspace_context_at(store_path, settings_path, state, parse_json_test("{\"op\":\"export\",\"format\":\"markdown\",\"raw\":true}")?)?
+        assert md_raw.contains("# Auth Refactor")
+        assert md_raw.contains("## File Map")
+        assert md_raw.contains("## File Contents")
+        assert md_raw.contains("## User Instructions")
+
+        // Prompt clear
+        let clr = parse_json_test(prompt_tool_at(store_path, settings_path, state, parse_json_test("{\"op\":\"clear\",\"clear_all\":true}")?)?)?
+        assert clr.get_view("text") is .Some(cv) && cv.as_str() == .Some("")
+    }
+}
+
+test "packaging: git_diff section with review preset, sort tokens_asc/tokens_desc/manual, file_path_display_option" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-ctx-diff")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "gitdemo")
+        let state = std.path.join(base, "state")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+
+        std.sys.Fs.make_dir_all(repo)?
+        let _ = rp_vcs.run_git_checked(repo, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo, ["config", "user.name", "Test"], 5)?
+        let _ = rp_vcs.run_git_checked(repo, ["config", "user.email", "t@example.com"], 5)?
+        let _ = rp_vcs.run_git_checked(repo, ["config", "commit.gpgsign", "false"], 5)?
+
+        write_file_test(std.path.join(repo, "small.rs"), "pub fn a() {}\n")?
+        write_file_test(std.path.join(repo, "large.rs"), "pub fn big() {\n    let x = 1;\n    let y = 2;\n    let z = x + y;\n    let w = z * 2;\n}\n")?
+        let _ = rp_vcs.run_git_checked(repo, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo, ["commit", "--no-gpg-sign", "-m", "init"], 10)?
+
+        // Modify `small.rs` so `<git_diff>` is non-empty under `review` preset
+        write_file_test(std.path.join(repo, "small.rs"), "pub fn a() -> u64 { 42 }\n")?
+
+        let _ = bind_context_at(store_path, parse_json_test("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"GitDemo\"}")?)?
+        let store = load_workspace_store_at(store_path, false)?
+        let small_abs = std.sys.Fs.resolve(std.path.join(repo, "small.rs"))?
+        let large_abs = std.sys.Fs.resolve(std.path.join(repo, "large.rs"))?
+        if store.active_workspace_index() is .Some(wi) {
+            store.workspaces[wi].tabs[0].selection.selected_paths.push(large_abs.clone())
+            store.workspaces[wi].tabs[0].selection.selected_paths.push(small_abs.clone())
+            store.workspaces[wi].tabs[0].prompt_text = "Review this change."
+            save_workspace_store_at(store_path, store)?
+        }
+
+        // Test `tokens_asc` + `review` preset (includes `<git_diff>`)
+        let doc = rp_settings.load_settings_at(settings_path)?
+        let _ = doc.set_value("prompt_packaging.selected_files_sort_method", parse_json_test("\"tokens_asc\"")?)?
+        let _ = doc.set_value("prompt_packaging.file_path_display_option", parse_json_test("\"full\"")?)?
+        let _ = rp_settings.save_settings_at(settings_path, mut doc)?
+
+        let exp_raw = workspace_context_at(store_path, settings_path, state, parse_json_test("{\"op\":\"export\",\"preset\":\"review\"}")?)?
+        let exp_json = parse_json_test(exp_raw)?
+        let xml = match exp_json.get_view("content") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        assert xml.contains("<git_diff>")
+        assert xml.contains("pub fn a() -> u64 { 42 }")
+        assert xml.contains("File: ${small_abs}")
+        assert xml.contains("File: ${large_abs}")
+        // `tokens_asc` places smaller file first
+        let p_small = xml.find("File: ${small_abs}")?
+        let p_large = xml.find("File: ${large_abs}")?
+        assert p_small < p_large
+        assert exp_json.get_view("tokens") is .Some(tv) && tv.get_view("git_diff") is .Some(gd) && (gd.as_u64() ?? 0) > 0
+
+        // `tokens_desc` flips order
+        let doc2 = rp_settings.load_settings_at(settings_path)?
+        let _ = doc2.set_value("prompt_packaging.selected_files_sort_method", parse_json_test("\"tokens_desc\"")?)?
+        let _ = rp_settings.save_settings_at(settings_path, mut doc2)?
+        let xml2 = workspace_context_at(store_path, settings_path, state, parse_json_test("{\"op\":\"export\",\"preset\":\"review\",\"raw\":true}")?)?
+        let p2_small = xml2.find("File: ${small_abs}")?
+        let p2_large = xml2.find("File: ${large_abs}")?
+        assert p2_large < p2_small
+    }
+}
+
+test "tree: auto ladder hits all 5 fallback steps progressively and preserves selected deep file" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-ctx-ladder")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "big")
+        write_file_test(std.path.join(repo, "keep/very/deep/target.rs"), "pub fn keep_me() {}\n")?
+        for d in 0..8 {
+            for f in 0..15 {
+                write_file_test(std.path.join(repo, "dir_${d}/sub_${d}/leaf_${f}.rs"), "pub fn f() {}\n")?
+            }
+        }
+
+        let roots: [str; 1] = [repo.clone()]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let keep_abs = std.sys.Fs.resolve(std.path.join(repo, "keep/very/deep/target.rs"))?
+        let sel = StoredSelection.empty()
+        sel.selected_paths.push(keep_abs)
+
+        // Step 1 with generous budget
+        let out_large = get_file_tree(roots, sel, ignore, parse_json_test("{\"mode\":\"auto\",\"token_budget\":6000}")?)?
+        assert out_large.contains("target.rs *")
+        assert !out_large.contains("[tree trimmed:")
+
+        // Step 5 with extreme tight budget still keeps `target.rs *`
+        let out_tiny = get_file_tree(roots, sel, ignore, parse_json_test("{\"mode\":\"auto\",\"token_budget\":30}")?)?
+        assert out_tiny.contains("target.rs *")
+        assert out_tiny.contains("auto step 5")
+    }
+}
+
+test "packaging security: write_export_if_requested denies escapes, root dir, and directory overwrite" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-ctx-sec")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+
+        write_file_test(std.path.join(repo, "src/main.rs"), "pub fn main() {}\n")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "existing_dir"))?
+
+        let _ = bind_context_at(store_path, parse_json_test("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"Sec\"}")?)?
+
+        // 1. Relative traversal escape `../escape.md` is denied
+        let esc_rel_args = parse_json_test("{\"op\":\"export\",\"output_path\":\"../escape.md\"}")?
+        let esc_rel = try {
+            let _ = workspace_context_at(store_path, settings_path, state, esc_rel_args)?
+            ""
+        } catch {
+            rp_core.RpError { code, .. } => code
+        }
+        assert esc_rel == "denied"
+        let escaped_exists = (try std.sys.Fs.exists(std.path.join(base, "escape.md"))).ok() ?? true
+        assert !escaped_exists
+
+        // 2. Absolute path outside roots `/etc/passwd` is denied
+        let esc_abs_args = parse_json_test("{\"op\":\"export\",\"output_path\":\"/etc/passwd\"}")?
+        let esc_abs = try {
+            let _ = workspace_context_at(store_path, settings_path, state, esc_abs_args)?
+            ""
+        } catch {
+            rp_core.RpError { code, .. } => code
+        }
+        assert esc_abs == "denied"
+
+        // 3. Workspace root directory itself is rejected
+        let root_args = parse_json_test("{\"op\":\"export\",\"output_path\":\".\"}")?
+        let root_err = try {
+            let _ = workspace_context_at(store_path, settings_path, state, root_args)?
+            ""
+        } catch {
+            rp_core.RpError { code, .. } => code
+        }
+        assert root_err == "invalid_params"
+
+        // 4. Overwriting an existing directory is refused
+        let dir_args = parse_json_test("{\"op\":\"export\",\"output_path\":\"existing_dir\"}")?
+        let dir_err = try {
+            let _ = workspace_context_at(store_path, settings_path, state, dir_args)?
+            ""
+        } catch {
+            rp_core.RpError { code, .. } => code
+        }
+        assert dir_err == "conflict"
+
+        // 5. Confined relative path inside workspace root succeeds
+        let ok_raw = workspace_context_at(store_path, settings_path, state, parse_json_test("{\"op\":\"export\",\"output_path\":\"exports/out.xml\"}")?)?
+        let ok_json = parse_json_test(ok_raw)?
+        assert ok_json.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert std.sys.Fs.exists(std.path.join(repo, "exports/out.xml"))?
+    }
+}
+
+test "packaging: render_file_contents_block re-verifies selected_paths, dynamic safe_code_fence, multi-root git_diff scoping" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-ctx-pkg-reg")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo_a = std.path.join(base, "repo_a")
+        let repo_b = std.path.join(base, "repo_b")
+        let outside = std.path.join(base, "outside_secret.txt")
+        let state = std.path.join(base, "state")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+
+        write_file_test(outside, "TOP_SECRET_OUTSIDE_ROOT\n")?
+        write_file_test(std.path.join(state, "_git_data/snap/MAP.txt"), "GIT_DATA_ARTIFACT\n")?
+
+        // Initialize two git repos
+        std.sys.Fs.make_dir_all(repo_a)?
+        std.sys.Fs.make_dir_all(repo_b)?
+        for r in [repo_a.clone(), repo_b.clone()] {
+            let _ = rp_vcs.run_git_checked(r, ["init", "-b", "main"], 10)?
+            let _ = rp_vcs.run_git_checked(r, ["config", "user.name", "Test"], 5)?
+            let _ = rp_vcs.run_git_checked(r, ["config", "user.email", "t@example.com"], 5)?
+            let _ = rp_vcs.run_git_checked(r, ["config", "commit.gpgsign", "false"], 5)?
+        }
+
+        // Put a 6-backtick fence inside a file in repo_a to test dynamic safe_code_fence
+        write_file_test(std.path.join(repo_a, "doc.md"), "before\n``````\ninside\n``````\n")?
+        write_file_test(std.path.join(repo_b, "other.rs"), "pub fn b() -> u64 { 1 }\n")?
+        let _ = rp_vcs.run_git_checked(repo_a, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_a, ["commit", "--no-gpg-sign", "-m", "init a"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_b, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_b, ["commit", "--no-gpg-sign", "-m", "init b"], 10)?
+
+        // Dirty BOTH repos
+        write_file_test(std.path.join(repo_a, "doc.md"), "before\n``````\ninside_changed\n``````\n")?
+        write_file_test(std.path.join(repo_b, "other.rs"), "pub fn b() -> u64 { 999 }\n")?
+
+        let _ = bind_context_at(store_path, parse_json_test("{\"op\":\"bind\",\"working_dirs\":[\"${repo_a}\",\"${repo_b}\"],\"name\":\"Multi\"}")?)?
+
+        // Manually inject: valid repo_a file, valid _git_data artifact, and an outside-root path
+        let store = load_workspace_store_at(store_path, false)?
+        let doc_abs = std.sys.Fs.resolve(std.path.join(repo_a, "doc.md"))?
+        let gd_abs = std.sys.Fs.resolve(std.path.join(state, "_git_data/snap/MAP.txt"))?
+        let out_abs = std.sys.Fs.resolve(outside)?
+        if store.active_workspace_index() is .Some(wi) {
+            store.workspaces[wi].tabs[0].selection.selected_paths.push(doc_abs.clone())
+            store.workspaces[wi].tabs[0].selection.selected_paths.push(gd_abs.clone())
+            store.workspaces[wi].tabs[0].selection.selected_paths.push(out_abs.clone())
+            save_workspace_store_at(store_path, store)?
+        }
+
+        let xml = workspace_context_at(store_path, settings_path, state, parse_json_test("{\"op\":\"export\",\"preset\":\"review\",\"raw\":true}")?)?
+        // Outside-root file must NOT be read or leaked
+        assert !xml.contains("TOP_SECRET_OUTSIDE_ROOT")
+        // Valid workspace file and `_git_data/` artifact are included
+        assert xml.contains("inside_changed")
+        assert xml.contains("GIT_DATA_ARTIFACT")
+        // Dynamic fence has 7 backticks (`max(3, 6 + 1)`) for doc.md
+        assert xml.contains("```````markdown\n")
+        // Multi-root git diff only includes repo_a (which has selected files), NOT repo_b
+        assert xml.contains("inside_changed")
+        assert !xml.contains("pub fn b() -> u64 { 999 }")
+    }
+}
+
+test "workspace regressions: bootstrap persists UUIDs, remove_folder prunes selections, version check & 0-tab normalization" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-ctx-ws-reg")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let store_path = workspace_store_path_in(std.path.join(base, "state"))
+
+        // 1. Auto-bootstrap persists store so repeated loads return identical workspace & tab UUIDs
+        let s1 = load_workspace_store_at(store_path, true)?
+        assert std.sys.Fs.exists(store_path)?
+        let s2 = load_workspace_store_at(store_path, true)?
+        assert s1.active_workspace_id == s2.active_workspace_id
+        assert s1.workspaces[0].id == s2.workspaces[0].id
+        assert s1.workspaces[0].tabs[0].id == s2.workspaces[0].tabs[0].id
+
+        // 2. parse_workspace_store refuses future schema version > WORKSPACE_STORE_VERSION
+        let future_res = try parse_workspace_store("{\"version\":999,\"workspaces\":[]}")
+        assert future_res.is_err()
+        if future_res is .Err(e) {
+            assert e.code == "unsupported"
+        }
+
+        // 3. parse_workspace_store normalizes 0-tab workspace to have a default Main tab
+        let zero_tabs = parse_workspace_store("{\"version\":1,\"workspaces\":[{\"id\":\"ws-1\",\"name\":\"EmptyTabs\",\"folders\":[],\"tabs\":[],\"active_tab_id\":\"\"}]}")?
+        assert zero_tabs.workspaces.len() == 1
+        assert zero_tabs.workspaces[0].tabs.len() == 1
+        assert zero_tabs.workspaces[0].tabs[0].name == "Main"
+        assert zero_tabs.workspaces[0].active_tab_id == zero_tabs.workspaces[0].tabs[0].id
+
+        // 4. remove_folder prunes selected_paths, manual_codemap_paths, and slices across all tabs
+        let dir_a = std.path.join(base, "root_a")
+        let dir_b = std.path.join(base, "root_b")
+        write_file_test(std.path.join(dir_a, "a.rs"), "pub fn a() {}\n")?
+        write_file_test(std.path.join(dir_b, "b.rs"), "pub fn b() {}\n")?
+        write_file_test(std.path.join(dir_b, "cm.rs"), "pub struct Cm {}\n")?
+
+        let ws_store_path = workspace_store_path_in(std.path.join(base, "state2"))
+        let _ = bind_context_at(ws_store_path, parse_json_test("{\"op\":\"bind\",\"working_dirs\":[\"${dir_a}\",\"${dir_b}\"],\"name\":\"Prune\"}")?)?
+        let a_abs = std.sys.Fs.resolve(std.path.join(dir_a, "a.rs"))?
+        let b_abs = std.sys.Fs.resolve(std.path.join(dir_b, "b.rs"))?
+        let cm_abs = std.sys.Fs.resolve(std.path.join(dir_b, "cm.rs"))?
+
+        let st_mod = load_workspace_store_at(ws_store_path, false)?
+        if st_mod.active_workspace_index() is .Some(wi) {
+            st_mod.workspaces[wi].tabs[0].selection.selected_paths.push(a_abs.clone())
+            st_mod.workspaces[wi].tabs[0].selection.selected_paths.push(b_abs.clone())
+            st_mod.workspaces[wi].tabs[0].selection.manual_codemap_paths.push(cm_abs.clone())
+            st_mod.workspaces[wi].tabs[0].selection.slices.insert(b_abs.clone(), [LineRange { start_line: 1, end_line: 1 }])
+            st_mod.workspaces[wi].tabs[0].selection.slices.insert(a_abs.clone(), [LineRange { start_line: 1, end_line: 1 }])
+            save_workspace_store_at(ws_store_path, st_mod)?
+        }
+        // Fork into a second tab so both tabs contain dir_b references
+        let _ = manage_workspaces_at(ws_store_path, parse_json_test("{\"action\":\"create_tab\",\"name\":\"Second\",\"mode\":\"fork\"}")?)?
+
+        // Remove dir_b and verify both tabs were pruned cleanly while keeping dir_a entries
+        let _ = manage_workspaces_at(ws_store_path, parse_json_test("{\"action\":\"remove_folder\",\"folder\":\"${dir_b}\"}")?)?
+        let after = load_workspace_store_at(ws_store_path, false)?
+        assert after.active_workspace() is .Some(ws_after) && ws_after.tabs.len() == 2
+        if after.active_workspace() is .Some(ws_after) {
+            for t in 0..ws_after.tabs.len() {
+                let sel = ws_after.tabs[t].selection
+                assert sel.selected_paths.contains(a_abs)
+                assert !sel.selected_paths.contains(b_abs)
+                assert !sel.manual_codemap_paths.contains(cm_abs)
+                assert sel.slices.lookup(b_abs).is_none()
+                assert sel.slices.lookup(a_abs).is_some()
+            }
+        }
+    }
+}
+
+test "context r2 regressions: confinement everywhere, git_diff fallback, slice remove subtraction, switch_to_created, u64.MAX range merge" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-ctx-r2-")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        // 1. L14: normalize_and_merge_ranges does not overflow when end_line == std.u64.MAX
+        let max_ranges: [LineRange; 2] = [
+            LineRange { start_line: 10, end_line: std.u64.MAX },
+            LineRange { start_line: 20, end_line: std.u64.MAX },
+        ]
+        let merged_max = normalize_and_merge_ranges(max_ranges, 0)
+        assert merged_max.len() == 1
+        assert merged_max[0] == LineRange { start_line: 10, end_line: std.u64.MAX }
+
+        let repo = std.path.join(base, "repo")
+        let outside_rs = std.path.join(base, "outside_secret.rs")
+        let state = std.path.join(base, "state")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+
+        write_file_test(outside_rs, "pub fn secret_fn() -> u64 { 1337 }\n// OUTSIDE_SECRET_TOKEN\n")?
+        std.sys.Fs.make_dir_all(repo)?
+        let _ = rp_vcs.run_git_checked(repo, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo, ["config", "user.name", "Test"], 5)?
+        let _ = rp_vcs.run_git_checked(repo, ["config", "user.email", "t@example.com"], 5)?
+        let _ = rp_vcs.run_git_checked(repo, ["config", "commit.gpgsign", "false"], 5)?
+        write_file_test(std.path.join(repo, "src/lib.rs"), "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n")?
+        let _ = rp_vcs.run_git_checked(repo, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo, ["commit", "--no-gpg-sign", "-m", "init"], 10)?
+        write_file_test(std.path.join(repo, "src/lib.rs"), "line1\nline2_mod\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n")?
+
+        let roots_raw: [str; 1] = [repo.clone()]
+        let ws_roots = build_workspace_roots(roots_raw)
+        let ignore = rp_fs.IgnoreSettings.default()
+        let out_abs = std.sys.Fs.resolve(outside_rs)?
+        let lib_abs = std.sys.Fs.resolve(std.path.join(repo, "src/lib.rs"))?
+
+        // 2. M7: Confinement enforced in estimate_selected_file_tokens, render_selection_view (content/codemaps/summary),
+        //    sort_selected_files, and render_codemaps_block
+        assert estimate_selected_file_tokens(ws_roots.view_of(), state, out_abs, .None) == 0
+        assert estimate_codemap_file_tokens(ws_roots.view_of(), state, out_abs) == 0
+
+        let bad_sel = StoredSelection.empty()
+        bad_sel.selected_paths.push(out_abs.clone())
+        bad_sel.manual_codemap_paths.push(out_abs.clone())
+
+        let content_view = render_selection_view(ws_roots.view_of(), state, ignore, bad_sel, "content", "relative", [])?
+        assert !content_view.contains("OUTSIDE_SECRET_TOKEN")
+        assert !content_view.contains("secret_fn")
+
+        let cm_view = render_selection_view(ws_roots.view_of(), state, ignore, bad_sel, "codemaps", "relative", [])?
+        assert !cm_view.contains("secret_fn")
+
+        let _ = bind_context_at(store_path, parse_json_test("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"R2\"}")?)?
+        let st_tampered = load_workspace_store_at(store_path, false)?
+        if st_tampered.active_workspace_index() is .Some(wi) {
+            st_tampered.workspaces[wi].tabs[0].selection.selected_paths.push(lib_abs.clone())
+            st_tampered.workspaces[wi].tabs[0].selection.selected_paths.push(out_abs.clone())
+            st_tampered.workspaces[wi].tabs[0].selection.manual_codemap_paths.push(out_abs.clone())
+            save_workspace_store_at(store_path, st_tampered)?
+        }
+
+        // 3. M6: Custom prompt_sections_order omitting "git_diff" still emits <git_diff> when include_git_diff=true
+        let doc = rp_settings.load_settings_at(settings_path)?
+        let _ = doc.set_value("prompt_packaging.prompt_sections_order", parse_json_test("[\"file_tree\",\"file_contents\",\"user_instructions\"]")?)?
+        let _ = doc.set_value("prompt_packaging.selected_files_sort_method", parse_json_test("\"tokens_asc\"")?)?
+        let _ = rp_settings.save_settings_at(settings_path, mut doc)?
+
+        let exp_xml = workspace_context_at(store_path, settings_path, state, parse_json_test("{\"op\":\"export\",\"preset\":\"review\",\"raw\":true}")?)?
+        assert exp_xml.contains("<git_diff>")
+        assert exp_xml.contains("line2_mod")
+        assert !exp_xml.contains("OUTSIDE_SECRET_TOKEN")
+        assert !exp_xml.contains("secret_fn")
+
+        // 4. L2: apply_remove_specs subtracts explicit ranges from slices and only removes file when empty
+        let s_sel = StoredSelection.empty()
+        let r_add = manage_selection(roots_raw, state, ignore, mut s_sel, parse_json_test("{\"op\":\"add\",\"paths\":[\"src/lib.rs#L1-10\"]}")?)?
+        s_sel = r_add.selection
+        assert s_sel.slices.lookup(lib_abs) is .Some(r0) && r0.len() == 1 && r0[0] == LineRange { start_line: 1, end_line: 10 }
+
+        // Remove middle range L4-6 -> leaves L1-3 and L7-10, file stays selected
+        let r_sub = manage_selection(roots_raw, state, ignore, mut s_sel, parse_json_test("{\"op\":\"remove\",\"paths\":[\"src/lib.rs#L4-6\"]}")?)?
+        s_sel = r_sub.selection
+        assert r_sub.changed
+        assert s_sel.selected_paths.contains(lib_abs)
+        assert s_sel.slices.lookup(lib_abs) is .Some(r1)
+            && r1.len() == 2
+            && r1[0] == LineRange { start_line: 1, end_line: 3 }
+            && r1[1] == LineRange { start_line: 7, end_line: 10 }
+
+        // Remove remaining ranges -> removes file completely
+        let r_sub2 = manage_selection(roots_raw, state, ignore, mut s_sel, parse_json_test("{\"op\":\"remove\",\"paths\":[\"src/lib.rs#L1-10\"]}")?)?
+        s_sel = r_sub2.selection
+        assert !s_sel.selected_paths.contains(lib_abs)
+        assert s_sel.slices.lookup(lib_abs).is_none()
+
+        // 5. L3: manage_workspaces create honors `switch_to_created: false`
+        let before_ws = load_workspace_store_at(store_path, false)?
+        let orig_active = before_ws.active_workspace_id.clone()
+        let dir2 = std.path.join(base, "repo2")
+        std.sys.Fs.make_dir_all(dir2)?
+        let created_raw = manage_workspaces_at(store_path, parse_json_test("{\"action\":\"create\",\"name\":\"NoSwitch\",\"folder\":\"${dir2}\",\"switch_to_created\":false}")?)?
+        let created_json = parse_json_test(created_raw)?
+        assert created_json.get_view("workspace") is .Some(wv) && wv.get_view("active") is .Some(av) && av.as_bool() == .Some(false)
+        let after_ws = load_workspace_store_at(store_path, false)?
+        assert after_ws.active_workspace_id == orig_active
+    }
+}

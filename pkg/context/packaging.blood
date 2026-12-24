@@ -1,0 +1,1155 @@
+namespace rp_context
+
+/// Per-section and total token breakdown computed during prompt packaging and snapshots.
+@derive(std.Eq, std.Show, Copy)
+pub struct TokenBreakdown {
+    pub title_tokens: u64
+    pub file_tree_tokens: u64
+    pub codemaps_tokens: u64
+    pub file_contents_tokens: u64
+    pub git_diff_tokens: u64
+    pub meta_prompts_tokens: u64
+    pub user_instructions_tokens: u64
+    pub total_tokens: u64
+}
+
+/// Packaging options derived from `rp_settings.SettingsDocument` + active `CopyPreset`.
+@derive(std.Eq, std.Show)
+pub struct PackagingConfig {
+    pub format: str
+    pub sections_order: Vec<str>
+    pub duplicate_user_instructions_at_top: bool
+    pub file_path_display_option: str
+    pub selected_files_sort_method: str
+    pub include_datetime_in_user_instructions: bool
+    pub include_file_tree: bool
+    pub tree_mode: str
+    pub include_codemaps: bool
+    pub include_file_contents: bool
+    pub include_git_diff: bool
+    pub include_user_instructions: bool
+}
+
+/// Build `PackagingConfig` by combining a `SettingsDocument` with a `CopyPreset`.
+pub fn packaging_config_from_settings(
+    doc: rp_settings.SettingsDocument,
+    preset: CopyPreset,
+) -> PackagingConfig {
+    let order = doc.get_str_list("prompt_packaging.prompt_sections_order")
+    let eff_order: Vec<str> = if order.is_empty() {
+        ["file_tree", "codemaps", "file_contents", "git_diff", "user_instructions"]
+    } else {
+        order
+    }
+    PackagingConfig {
+        format: preset.format.clone(),
+        sections_order: move eff_order,
+        duplicate_user_instructions_at_top: doc.get_bool("prompt_packaging.duplicate_user_instructions_at_top", false),
+        file_path_display_option: doc.get_str("prompt_packaging.file_path_display_option", "relative"),
+        selected_files_sort_method: doc.get_str("prompt_packaging.selected_files_sort_method", "name"),
+        include_datetime_in_user_instructions: doc.get_bool("prompt_packaging.include_datetime_in_user_instructions", false),
+        include_file_tree: preset.include_file_tree,
+        tree_mode: preset.tree_mode.clone(),
+        include_codemaps: preset.include_codemaps,
+        include_file_contents: preset.include_file_contents,
+        include_git_diff: preset.include_git_diff,
+        include_user_instructions: preset.include_user_instructions,
+    }
+}
+
+/// Derive `rp_fs.IgnoreSettings` from a `rp_settings.SettingsDocument`.
+pub fn ignore_settings_from_doc(doc: rp_settings.SettingsDocument) -> rp_fs.IgnoreSettings {
+    rp_fs.IgnoreSettings {
+        respect_gitignore: doc.get_bool("file_system.respect_gitignore", true),
+        respect_repo_ignore: doc.get_bool("file_system.respect_repo_ignore", true),
+        respect_cursorignore: doc.get_bool("file_system.respect_cursorignore", true),
+        enable_hierarchical_ignores: doc.get_bool("file_system.enable_hierarchical_ignores", true),
+        global_ignore_defaults: doc.get_bool("file_system.global_ignore_defaults", true),
+        skip_symlinks: doc.get_bool("file_system.skip_symlinks", true),
+        show_empty_folders: doc.get_bool("file_system.show_empty_folders", false),
+    }
+}
+
+/// Packaged export output alongside its exact `TokenBreakdown`.
+@derive(std.Eq, std.Show)
+pub struct PackagedContext {
+    pub content: str
+    pub breakdown: TokenBreakdown
+    pub selected_count: u64
+    pub codemap_count: u64
+}
+
+/// Sort metadata for ordering selected files according to `selected_files_sort_method`.
+priv struct SortableFile {
+    pub full_path: str
+    pub display_path: str
+    pub basename: str
+    pub tokens: u64
+    pub modified_ns: i64
+}
+
+/// Sort selected files by `name | path | tokens_asc | tokens_desc | modified | manual`.
+/// Enforces root confinement via `is_allowed_selected_path` so stale/tampered out-of-root
+/// entries are never stat'd or read during sorting.
+priv fn sort_selected_files(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    sel: StoredSelection,
+    path_display: str,
+    sort_method: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let allowed: Vec<str> = Vec.with_capacity(sel.selected_paths.len())
+    for i in 0..sel.selected_paths.len() {
+        let p = sel.selected_paths[i]
+        if is_allowed_selected_path(roots, state_dir, p).is_some() {
+            allowed.push(p.clone())
+        }
+    }
+
+    let method = std.text.ascii_lower_str(sort_method.trim())
+    if method == "manual" || allowed.len() <= 1 {
+        return allowed
+    }
+
+    let items: Vec<SortableFile> = Vec.with_capacity(allowed.len())
+    for i in 0..allowed.len() {
+        let p = allowed[i]
+        let verified = is_allowed_selected_path(roots, state_dir, p) ?? p.clone()
+        let disp = format_display_path(roots, state_dir, verified, path_display)
+        let base = (try std.path.file_name(verified)).ok() ?? disp.clone()
+        let toks = if method == "tokens_asc" || method == "tokens_desc" {
+            estimate_selected_file_tokens(roots, state_dir, verified, sel.slices.lookup(p))
+        } else {
+            0u64
+        }
+        let mtime: i64 = if method == "modified" {
+            try {
+                let st = std.sys.Fs.stat(verified)?
+                st.modified.ns
+            } catch {
+                std.sys.IoError { .. } => 0i64
+            }
+        } else {
+            0i64
+        }
+        items.push(SortableFile {
+            full_path: p.clone(),
+            display_path: move disp,
+            basename: move base,
+            tokens: toks,
+            modified_ns: mtime,
+        })
+    }
+
+    if method == "path" {
+        items.sort_by { a, b => std.text.cmp(a.display_path, b.display_path) }
+    } else if method == "tokens_asc" {
+        items.sort_by { a, b => {
+            if a.tokens != b.tokens {
+                return if a.tokens < b.tokens { Ordering.Less } else { Ordering.Greater }
+            }
+            std.text.cmp(a.display_path, b.display_path)
+        } }
+    } else if method == "tokens_desc" {
+        items.sort_by { a, b => {
+            if a.tokens != b.tokens {
+                return if a.tokens > b.tokens { Ordering.Less } else { Ordering.Greater }
+            }
+            std.text.cmp(a.display_path, b.display_path)
+        } }
+    } else if method == "modified" {
+        items.sort_by { a, b => {
+            if a.modified_ns != b.modified_ns {
+                return if a.modified_ns > b.modified_ns { Ordering.Less } else { Ordering.Greater }
+            }
+            std.text.cmp(a.display_path, b.display_path)
+        } }
+    } else {
+        // Default: `"name"` (basename lexicographic, tie-break by display path)
+        items.sort_by { a, b => {
+            let c = std.text.cmp(a.basename, b.basename)
+            if c != Ordering.Equal { return c }
+            std.text.cmp(a.display_path, b.display_path)
+        } }
+    }
+
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(items[i].full_path.clone())
+    }
+    out
+}
+
+/// Render a fenced language hint for Markdown/XML file blocks from file extension.
+priv fn fence_lang_for_path(path: str) -> str {
+    let ext = rp_fs.extract_extension(path)
+    if ext == "rs" { return "rust" }
+    if ext == "ts" || ext == "mts" || ext == "cts" { return "typescript" }
+    if ext == "tsx" { return "tsx" }
+    if ext == "js" || ext == "mjs" || ext == "cjs" { return "javascript" }
+    if ext == "jsx" { return "jsx" }
+    if ext == "py" || ext == "pyi" { return "python" }
+    if ext == "swift" { return "swift" }
+    if ext == "go" { return "go" }
+    if ext == "blood" { return "blood" }
+    if ext == "json" { return "json" }
+    if ext == "toml" { return "toml" }
+    if ext == "yaml" || ext == "yml" { return "yaml" }
+    if ext == "md" { return "markdown" }
+    if ext == "sh" || ext == "bash" { return "bash" }
+    if ext == "c" || ext == "h" { return "c" }
+    if ext == "cpp" || ext == "cc" || ext == "cxx" || ext == "hpp" { return "cpp" }
+    if ext == "java" { return "java" }
+    if ext == "rb" { return "ruby" }
+    if ext == "php" { return "php" }
+    if ext == "cs" { return "csharp" }
+    if ext == "sql" { return "sql" }
+    if ext == "xml" || ext == "html" { return ext }
+    ""
+}
+
+/// Compute a fence of at least 3 backticks strictly longer than any backtick run in `body`.
+priv fn safe_code_fence(body: str) -> str {
+    let raw: [u8] = body
+    let longest: u64 = 0
+    let cur: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] == '`' {
+            cur += 1
+            if cur > longest {
+                longest = cur
+            }
+        } else {
+            cur = 0
+        }
+    }
+    let fence_len = if longest + 1 > 3 { longest + 1 } else { 3 }
+    let out = std.bytes.Bytes.with_capacity(fence_len)
+    for _ in 0..fence_len {
+        out.push_byte('`')
+    }
+    out.into_str_lossy()
+}
+
+/// Build the `<user_instructions [date="..."]>` XML block or Markdown section.
+priv fn render_user_instructions_block(
+    prompt_text: str,
+    is_markdown: bool,
+    include_datetime: bool,
+    now_iso: str,
+) -> str {
+    if prompt_text.trim().is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(prompt_text.len() + 96)
+    if is_markdown {
+        if include_datetime {
+            out.push_str("## User Instructions (")
+            out.push_str(now_iso)
+            out.push_str(")\n\n")
+        } else {
+            out.push_str("## User Instructions\n\n")
+        }
+        out.push_str(prompt_text)
+        if !prompt_text.ends_with("\n") { out.push_byte('\n') }
+        return out.into_str_lossy()
+    }
+    if include_datetime {
+        out.push_str("<user_instructions date=\"")
+        rp_core.push_xml_escaped(mut out, now_iso)
+        out.push_str("\">\n")
+    } else {
+        out.push_str("<user_instructions>\n")
+    }
+    out.push_str(prompt_text)
+    if !prompt_text.ends_with("\n") { out.push_byte('\n') }
+    out.push_str("</user_instructions>\n")
+    out.into_str_lossy()
+}
+
+/// Build `<meta prompt N = "...">...</meta>` blocks for all non-empty meta prompts.
+priv fn render_meta_prompts_block(
+    meta_prompts: [str],
+    is_markdown: bool,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let idx: u64 = 0
+    for i in 0..meta_prompts.len() {
+        let mp = meta_prompts[i].trim()
+        if mp.is_empty() { continue }
+        idx += 1
+        if idx > 1 { out.push_byte('\n') }
+        if is_markdown {
+            out.push_str("## Meta Prompt ")
+            out.push_u64(idx)
+            out.push_str("\n\n")
+            out.push_str(mp)
+            out.push_byte('\n')
+        } else {
+            out.push_str("<meta prompt ")
+            out.push_u64(idx)
+            out.push_str(" = \"Meta Prompt ")
+            out.push_u64(idx)
+            out.push_str("\">\n")
+            out.push_str(mp)
+            out.push_str("\n</meta>\n")
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Build the `<file_map>` (file tree) section.
+priv fn render_file_map_block(
+    tree_text: str,
+    is_markdown: bool,
+) -> str {
+    if tree_text.trim().is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(tree_text.len() + 48)
+    if is_markdown {
+        out.push_str("## File Map\n\n```\n")
+        out.push_str(tree_text)
+        if !tree_text.ends_with("\n") { out.push_byte('\n') }
+        out.push_str("```\n")
+    } else {
+        out.push_str("<file_map>\n")
+        out.push_str(tree_text)
+        if !tree_text.ends_with("\n") { out.push_byte('\n') }
+        out.push_str("</file_map>\n")
+    }
+    out.into_str_lossy()
+}
+
+/// Verify a stored selection path is either a `_git_data/` artifact under `state_dir`
+/// or confined within one of the active workspace `roots`.
+priv fn is_allowed_selected_path(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    stored_path: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = stored_path.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if !state_dir.is_empty() {
+        let git_base = std.path.join(state_dir, "_git_data")
+        let gd_ok: Option<str> = try {
+            let res = rp_fs.resolve_confined_path(git_base, trimmed)?
+            .Some(res.full_path)
+        } catch {
+            rp_core.RpError { .. } => .None
+        }
+        if gd_ok is .Some(full) {
+            return .Some(full)
+        }
+    }
+    if roots.len() == 0 {
+        return .None
+    }
+    try {
+        let res = rp_fs.resolve_in_roots(roots, trimmed)?
+        .Some(res.full_path)
+    } catch {
+        rp_core.RpError { .. } => .None
+    }
+}
+
+/// Append a single formatted file entry (Markdown or XML style) to `inner`.
+priv fn push_packaged_file_entry(
+    mut inner: std.bytes.Bytes,
+    disp: str,
+    rng_opt: Option<Vec<LineRange>>,
+    fence: str,
+    lang: str,
+    body: str,
+    is_markdown: bool,
+) {
+    if is_markdown {
+        inner.push_str("\n### ")
+    } else {
+        inner.push_str("File: ")
+    }
+    inner.push_str(disp)
+    if rng_opt is .Some(rngs) && !rngs.is_empty() {
+        inner.push_str(" (")
+        inner.push_str(format_ranges_summary(rngs.view_of()))
+        inner.push_byte(')')
+    }
+    inner.push_byte('\n')
+    inner.push_str(fence)
+    inner.push_str(lang)
+    inner.push_byte('\n')
+    inner.push_str(body)
+    if !body.ends_with("\n") { inner.push_byte('\n') }
+    inner.push_str(fence)
+    if is_markdown {
+        inner.push_byte('\n')
+    } else {
+        inner.push_str("\n\n")
+    }
+}
+
+/// Build the `<file_contents>` section for selected files (full or sliced).
+priv fn render_file_contents_block(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    sorted_paths: [str],
+    sel: StoredSelection,
+    path_display: str,
+    is_markdown: bool,
+) -> str needs { std.sys.Fs } {
+    if sorted_paths.len() == 0 {
+        return ""
+    }
+    let inner = std.bytes.Bytes.with_capacity(1024)
+    let emitted: u64 = 0
+
+    for i in 0..sorted_paths.len() {
+        let p = sorted_paths[i]
+        let .Some(verified_path) = is_allowed_selected_path(roots, state_dir, p) else {
+            continue
+        }
+        let disp = format_display_path(roots, state_dir, verified_path, path_display)
+        let rng_opt = sel.slices.lookup(p)
+        let body = try {
+            let raw = std.sys.Fs.read_regular_bounded(verified_path, rp_fs.MAX_READ_FILE_BYTES)?
+            let text = raw.into_str_lossy()
+            match rng_opt {
+                .Some(rngs) => {
+                    if !rngs.is_empty() {
+                        assemble_file_slices(text, rngs.view_of())
+                    } else {
+                        text
+                    }
+                },
+                .None => text,
+            }
+        } catch {
+            std.sys.IoError { .. } => "[unable to read file]\n"
+        }
+
+        let lang = fence_lang_for_path(verified_path)
+        let fence = safe_code_fence(body)
+
+        push_packaged_file_entry(mut inner, disp, rng_opt, fence, lang, body, is_markdown)
+        emitted += 1
+    }
+
+    if emitted == 0 {
+        return ""
+    }
+    let body_text = inner.into_str_lossy()
+    let out = std.bytes.Bytes.with_capacity(body_text.len() + 48)
+    if is_markdown {
+        out.push_str("## File Contents\n")
+        out.push_str(body_text)
+    } else {
+        out.push_str("<file_contents>\n")
+        out.push_str(body_text)
+        out.push_str("</file_contents>\n")
+    }
+    out.into_str_lossy()
+}
+
+/// Build the codemaps section (`<codemaps>` in XML or `## Codemaps` in Markdown).
+priv fn render_codemaps_block(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    codemap_paths: [str],
+    path_display: str,
+    is_markdown: bool,
+) -> str needs { std.sys.Fs } {
+    if codemap_paths.len() == 0 {
+        return ""
+    }
+    let inner = std.bytes.Bytes.with_capacity(512)
+    let emitted: u64 = 0
+    for i in 0..codemap_paths.len() {
+        let p = codemap_paths[i]
+        let .Some(verified_path) = is_allowed_selected_path(roots, state_dir, p) else {
+            continue
+        }
+        if !rp_codemap.supports_codemap(verified_path) {
+            continue
+        }
+        let art = rp_codemap.extract_codemap_from_disk(verified_path)
+        if art.api_description.is_empty() {
+            continue
+        }
+        let disp = format_display_path(roots, state_dir, verified_path, path_display)
+        if emitted > 0 { inner.push_byte('\n') }
+        if is_markdown {
+            inner.push_str("### ")
+            inner.push_str(disp)
+            inner.push_str("\n```yaml\n")
+            inner.push_str(art.api_description)
+            if !art.api_description.ends_with("\n") { inner.push_byte('\n') }
+            inner.push_str("```\n")
+        } else {
+            inner.push_str("File: ")
+            inner.push_str(disp)
+            inner.push_str("\n```yaml\n")
+            inner.push_str(art.api_description)
+            if !art.api_description.ends_with("\n") { inner.push_byte('\n') }
+            inner.push_str("```\n")
+        }
+        emitted += 1
+    }
+    if emitted == 0 {
+        return ""
+    }
+    let body = inner.into_str_lossy()
+    let out = std.bytes.Bytes.with_capacity(body.len() + 48)
+    if is_markdown {
+        out.push_str("## Codemaps\n\n")
+        out.push_str(body)
+    } else {
+        out.push_str("<codemaps>\n")
+        out.push_str(body)
+        out.push_str("</codemaps>\n")
+    }
+    out.into_str_lossy()
+}
+
+/// Collect git diff across git-backed roots scoped to `selected_paths` when non-empty.
+priv fn collect_workspace_git_diff(
+    roots: [rp_fs.WorkspaceRoot],
+    selected_paths: [str],
+) -> str needs { std.sys.Process, std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let emitted: u64 = 0
+    for i in 0..roots.len() {
+        let r = roots[i]
+        if !rp_vcs.is_git_repo(r.path) {
+            continue
+        }
+        let scoped: Vec<str> = []
+        for k in 0..selected_paths.len() {
+            if rp_fs.is_path_within_root(r.path, selected_paths[k]) {
+                scoped.push(selected_paths[k].clone())
+            }
+        }
+        if selected_paths.len() > 0 && scoped.is_empty() {
+            continue
+        }
+        let diff_opt: Option<str> = try {
+            .Some(rp_vcs.get_review_git_diff(r.path, scoped.view_of())?)
+        } catch {
+            rp_core.RpError { .. } => .None
+        }
+        if diff_opt is .Some(d) && !d.trim().is_empty() {
+            if emitted > 0 { out.push_byte('\n') }
+            if roots.len() > 1 {
+                out.push_str("# Repo: ")
+                out.push_str(r.alias)
+                out.push_byte('\n')
+            }
+            out.push_str(d)
+            if !d.ends_with("\n") { out.push_byte('\n') }
+            emitted += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Build the `<git_diff>` XML block or Markdown section.
+priv fn render_git_diff_block(diff_text: str, is_markdown: bool) -> str {
+    if diff_text.trim().is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(diff_text.len() + 48)
+    if is_markdown {
+        out.push_str("## Git Diff\n\n```diff\n")
+        out.push_str(diff_text)
+        if !diff_text.ends_with("\n") { out.push_byte('\n') }
+        out.push_str("```\n")
+    } else {
+        out.push_str("<git_diff>\n")
+        out.push_str(diff_text)
+        if !diff_text.ends_with("\n") { out.push_byte('\n') }
+        out.push_str("</git_diff>\n")
+    }
+    out.into_str_lossy()
+}
+
+/// Package a `WorkspaceRecord` + `ComposeTab` into exact RepoPrompt XML or Markdown format
+/// honoring `PackagingConfig` (section order, duplicate instructions at top, path display, sorting, datetime)
+/// and computing the exact `TokenBreakdown`.
+pub fn package_context(
+    roots_raw: [str],
+    state_dir: str,
+    tab: ComposeTab,
+    config: PackagingConfig,
+    ignore: rp_fs.IgnoreSettings,
+    codemaps_globally_disabled: bool,
+) -> PackagedContext needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { rp_core.RpError } {
+    let is_md = std.text.ascii_lower_str(config.format.trim()) == "markdown"
+    let roots = build_workspace_roots(roots_raw)
+    let now_iso = rp_core.now_rfc3339()
+
+    // Compute auto + manual codemaps
+    let auto_cm = if codemaps_globally_disabled || !config.include_codemaps {
+        []
+    } else {
+        compute_auto_codemap_paths(roots.view_of(), tab.selection, ignore)
+    }
+    let all_codemaps: Vec<str> = []
+    if !codemaps_globally_disabled && config.include_codemaps {
+        for i in 0..tab.selection.manual_codemap_paths.len() {
+            let p = tab.selection.manual_codemap_paths[i]
+            if !all_codemaps.contains(p) { all_codemaps.push(p.clone()) }
+        }
+        for i in 0..auto_cm.len() {
+            let p = auto_cm[i]
+            if !all_codemaps.contains(p) { all_codemaps.push(p.clone()) }
+        }
+    }
+
+    let sorted_files = sort_selected_files(
+        roots.view_of(),
+        state_dir,
+        tab.selection,
+        config.file_path_display_option,
+        config.selected_files_sort_method,
+    )
+
+    // Pre-render each candidate section so token breakdown is exact and section order is respected.
+    let title_block = if tab.title.trim().is_empty() {
+        ""
+    } else if is_md {
+        "# ${tab.title.trim()}\n"
+    } else {
+        "<title>${rp_core.xml_escape(tab.title.trim())}</title>\n"
+    }
+
+    let file_tree_block = if config.include_file_tree && !roots.is_empty() {
+        let tree_txt = build_file_tree_text(
+            roots_raw,
+            tab.selection,
+            auto_cm.view_of(),
+            ignore,
+            "files",
+            config.tree_mode,
+            .None,
+            .None,
+            AUTO_TOKEN_BUDGET,
+        )?
+        render_file_map_block(tree_txt, is_md)
+    } else {
+        ""
+    }
+
+    let codemaps_block = if config.include_codemaps && !codemaps_globally_disabled {
+        render_codemaps_block(
+            roots.view_of(),
+            state_dir,
+            all_codemaps.view_of(),
+            config.file_path_display_option,
+            is_md,
+        )
+    } else {
+        ""
+    }
+
+    let file_contents_block = if config.include_file_contents {
+        render_file_contents_block(
+            roots.view_of(),
+            state_dir,
+            sorted_files.view_of(),
+            tab.selection,
+            config.file_path_display_option,
+            is_md,
+        )
+    } else {
+        ""
+    }
+
+    let git_diff_block = if config.include_git_diff && !roots.is_empty() {
+        let diff_txt = collect_workspace_git_diff(roots.view_of(), sorted_files.view_of())
+        render_git_diff_block(diff_txt, is_md)
+    } else {
+        ""
+    }
+
+    let meta_prompts_block = render_meta_prompts_block(tab.meta_prompts.view_of(), is_md)
+
+    let user_inst_block = if config.include_user_instructions {
+        render_user_instructions_block(
+            tab.prompt_text,
+            is_md,
+            config.include_datetime_in_user_instructions,
+            now_iso,
+        )
+    } else {
+        ""
+    }
+
+    // Assemble final output honoring `sections_order` and `duplicate_user_instructions_at_top`
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let emitted_any = false
+
+    if !title_block.is_empty() {
+        out.push_str(title_block)
+        emitted_any = true
+    }
+
+    let user_inst_occurrences: u64 = 0
+    if config.duplicate_user_instructions_at_top && !user_inst_block.is_empty() {
+        if emitted_any { out.push_byte('\n') }
+        out.push_str(user_inst_block)
+        emitted_any = true
+        user_inst_occurrences += 1
+    }
+
+    let emitted_meta = false
+    let emitted_git_diff = false
+    for i in 0..config.sections_order.len() {
+        let sec = config.sections_order[i]
+        if sec == "file_tree" && !file_tree_block.is_empty() {
+            if emitted_any { out.push_byte('\n') }
+            out.push_str(file_tree_block)
+            emitted_any = true
+        } else if sec == "codemaps" && !codemaps_block.is_empty() {
+            if emitted_any { out.push_byte('\n') }
+            out.push_str(codemaps_block)
+            emitted_any = true
+        } else if sec == "file_contents" && !file_contents_block.is_empty() {
+            if emitted_any { out.push_byte('\n') }
+            out.push_str(file_contents_block)
+            emitted_any = true
+        } else if sec == "git_diff" {
+            emitted_git_diff = true
+            if !git_diff_block.is_empty() {
+                if emitted_any { out.push_byte('\n') }
+                out.push_str(git_diff_block)
+                emitted_any = true
+            }
+        } else if sec == "system_prompt" {
+            emitted_meta = true
+            if !meta_prompts_block.is_empty() {
+                if emitted_any { out.push_byte('\n') }
+                out.push_str(meta_prompts_block)
+                emitted_any = true
+            }
+        } else if sec == "user_instructions" && !user_inst_block.is_empty() {
+            user_inst_occurrences += 1
+            if emitted_any { out.push_byte('\n') }
+            out.push_str(user_inst_block)
+            emitted_any = true
+        }
+    }
+
+    // Emit git diff even if a custom `prompt_sections_order` omitted `"git_diff"`
+    if config.include_git_diff && !emitted_git_diff && !git_diff_block.is_empty() {
+        if emitted_any { out.push_byte('\n') }
+        out.push_str(git_diff_block)
+        emitted_any = true
+    }
+
+    // Emit meta prompts even if `system_prompt` was omitted from `sections_order`
+    if !emitted_meta && !meta_prompts_block.is_empty() {
+        if emitted_any { out.push_byte('\n') }
+        out.push_str(meta_prompts_block)
+        emitted_any = true
+    }
+
+    let final_content = out.into_str_lossy()
+    let title_toks = rp_core.estimate_tokens_str(title_block)
+    let tree_toks = rp_core.estimate_tokens_str(file_tree_block)
+    let cm_toks = rp_core.estimate_tokens_str(codemaps_block)
+    let fc_toks = rp_core.estimate_tokens_str(file_contents_block)
+    let diff_toks = rp_core.estimate_tokens_str(git_diff_block)
+    let meta_toks = rp_core.estimate_tokens_str(meta_prompts_block)
+    let ui_single = rp_core.estimate_tokens_str(user_inst_block)
+    let ui_toks = ui_single * user_inst_occurrences
+    let total_toks = rp_core.estimate_tokens_str(final_content)
+
+    PackagedContext {
+        content: move final_content,
+        breakdown: TokenBreakdown {
+            title_tokens: title_toks,
+            file_tree_tokens: tree_toks,
+            codemaps_tokens: cm_toks,
+            file_contents_tokens: fc_toks,
+            git_diff_tokens: diff_toks,
+            meta_prompts_tokens: meta_toks,
+            user_instructions_tokens: ui_toks,
+            total_tokens: total_toks,
+        },
+        selected_count: sorted_files.len(),
+        codemap_count: all_codemaps.len(),
+    }
+}
+
+priv fn pkg_arg_raw_str_any(args: std.json.Value, k1: str, k2: str) -> Option<str> {
+    if rp_core.arg_raw_str(args, k1) is .Some(s) { return .Some(s) }
+    if !k2.is_empty() {
+        if rp_core.arg_raw_str(args, k2) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn push_token_breakdown_json(mut out: std.bytes.Bytes, b: TokenBreakdown) {
+    out.push_byte('{')
+    rp_core.json_push_u64_field(mut out, "title", b.title_tokens, true)
+    rp_core.json_push_u64_field(mut out, "file_tree", b.file_tree_tokens, false)
+    rp_core.json_push_u64_field(mut out, "codemaps", b.codemaps_tokens, false)
+    rp_core.json_push_u64_field(mut out, "file_contents", b.file_contents_tokens, false)
+    rp_core.json_push_u64_field(mut out, "git_diff", b.git_diff_tokens, false)
+    rp_core.json_push_u64_field(mut out, "meta_prompts", b.meta_prompts_tokens, false)
+    rp_core.json_push_u64_field(mut out, "user_instructions", b.user_instructions_tokens, false)
+    rp_core.json_push_u64_field(mut out, "total", b.total_tokens, false)
+    out.push_byte('}')
+}
+
+priv fn render_presets_list_json(
+    op_name: str,
+    active_preset_id: str,
+    custom_presets: [CopyPreset],
+) -> str {
+    let builtins = builtin_copy_presets()
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", op_name, false)
+    rp_core.json_push_str_field(mut out, "active_preset", active_preset_id, false)
+    rp_core.json_push_key(mut out, "presets", false)
+    out.push_byte('[')
+    let emitted: u64 = 0
+    for i in 0..builtins.len() {
+        if emitted > 0 { out.push_byte(',') }
+        push_preset_json(mut out, builtins[i])
+        emitted += 1
+    }
+    for i in 0..custom_presets.len() {
+        if emitted > 0 { out.push_byte(',') }
+        push_preset_json(mut out, custom_presets[i])
+        emitted += 1
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Apply optional per-call overrides (`format`, `include_file_tree`, `include_codemaps`, `include_file_contents`, `include_git_diff`, `tree_mode`, `path_display`) to `cfg`.
+priv fn apply_packaging_overrides(mut cfg: PackagingConfig, args: std.json.Value) {
+    if rp_core.arg_opt_str(args, "format") is .Some(f) {
+        let low = std.text.ascii_lower_str(f)
+        if low == "xml" || low == "markdown" || low == "md" {
+            cfg.format = if low == "md" { "markdown" } else { low }
+        }
+    }
+    if rp_core.arg_opt_bool(args, "include_file_tree") is .Some(v) { cfg.include_file_tree = v }
+    if rp_core.arg_opt_bool(args, "include_codemaps") is .Some(v) { cfg.include_codemaps = v }
+    if rp_core.arg_opt_bool(args, "include_file_contents") is .Some(v) { cfg.include_file_contents = v }
+    if rp_core.arg_opt_bool(args, "include_git_diff") is .Some(v) { cfg.include_git_diff = v }
+    if rp_core.arg_opt_bool(args, "include_user_instructions") is .Some(v) { cfg.include_user_instructions = v }
+    if rp_core.arg_opt_str(args, "tree_mode") is .Some(tm) { cfg.tree_mode = tm }
+    if rp_core.arg_opt_str(args, "path_display") is .Some(pd) { cfg.file_path_display_option = pd }
+}
+
+/// Write exported context to `path` if `output_path` / `path` is supplied,
+/// strictly confined within active workspace `ws_roots`.
+priv fn write_export_if_requested(
+    ws_roots: [rp_fs.WorkspaceRoot],
+    content: str,
+    args: std.json.Value,
+) -> Option<str> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let dest_opt = ws_arg_str_any(args, "output_path", "path", "")
+    let .Some(dest) = dest_opt else { return .None }
+    let resolved = rp_fs.resolve_in_roots(ws_roots, dest)?
+    if resolved.rel_path.is_empty() {
+        fail rp_core.RpError.invalid_params("cannot export context to workspace root directory: $dest")
+    }
+    let exists = try {
+        std.sys.Fs.exists(resolved.full_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if exists {
+        let st = try {
+            std.sys.Fs.stat(resolved.full_path)?
+        } catch {
+            std.sys.IoError { .. } => fail rp_core.RpError.io("cannot stat export target '$dest'")
+        }
+        if st.kind == std.sys.FileKind.Dir {
+            fail rp_core.RpError.conflict("cannot overwrite directory with export file: $dest")
+        }
+    }
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(resolved.full_path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(pdir) && !pdir.is_empty() && pdir != "." {
+        try {
+            std.sys.Fs.make_dir_all(pdir)?
+        } catch {
+            std.sys.IoError { .. } => fail rp_core.RpError.io("failed to create export directory '$pdir'")
+        }
+    }
+    let raw: [u8] = content
+    try {
+        std.sys.Fs.write_atomic(resolved.full_path, raw)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.io("failed to write export file '$dest'")
+    }
+    .Some(resolved.full_path)
+}
+
+/// Resolve the active workspace index and active tab index, failing with `not_found` if absent.
+priv fn resolve_active_ws_and_tab(store: WorkspaceStore) -> (u64, u64) fails { rp_core.RpError } {
+    let .Some(ws_idx) = store.active_workspace_index() else {
+        fail rp_core.RpError.not_found("no active workspace")
+    }
+    let .Some(tab_idx) = store.workspaces[ws_idx].active_tab_index() else {
+        fail rp_core.RpError.not_found("no active tab in workspace")
+    }
+    (ws_idx, tab_idx)
+}
+
+// =============================================================================
+// `workspace_context` tool handler (`snapshot | export | list_presets | select_preset`)
+// =============================================================================
+
+/// Handle `workspace_context` against explicit `store_path`, `settings_path`, and `state_dir`.
+/// Supported `op`:
+/// - `snapshot` (default): structured JSON snapshot of workspace, active tab, selection, prompt, preset, and `TokenBreakdown`
+/// - `export`: full packaged XML/Markdown prompt export (plus optional file write via `output_path`/`path`)
+/// - `list_presets`: list built-in and custom `CopyPreset`s
+/// - `select_preset`: switch active tab's `preset_id` and persist
+pub fn workspace_context_at(
+    store_path: str,
+    settings_path: str,
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
+    if !args.is_object() {
+        fail rp_core.RpError.invalid_params("workspace_context arguments must be a JSON object")
+    }
+    let op = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "snapshot")
+    let store = load_workspace_store_at(store_path, true)?
+    let doc = rp_settings.load_settings_at(settings_path)?
+    let (ws_idx, tab_idx) = resolve_active_ws_and_tab(store)?
+
+    if op == "list_presets" {
+        let active_pid = store.workspaces[ws_idx].tabs[tab_idx].preset_id.clone()
+        return render_presets_list_json("list_presets", active_pid, store.custom_presets.view_of())
+    }
+
+    if op == "select_preset" {
+        let target = ws_arg_str_any(args, "preset", "preset_id", "id")
+        let .Some(needle) = target else {
+            fail rp_core.RpError.invalid_params("op='select_preset' requires 'preset' or 'preset_id'")
+        }
+        let .Some(preset) = find_copy_preset(needle, store.custom_presets.view_of()) else {
+            fail rp_core.RpError.not_found("unknown copy preset '$needle'")
+        }
+        store.workspaces[ws_idx].tabs[tab_idx].preset_id = preset.id.clone()
+        store.workspaces[ws_idx].tabs[tab_idx].updated_at = rp_core.now_rfc3339()
+        store.workspaces[ws_idx].updated_at = rp_core.now_rfc3339()
+        save_workspace_store_at(store_path, store)?
+
+        let out = start_ok_json("op", "select_preset")
+        rp_core.json_push_str_field(mut out, "preset_id", preset.id, false)
+        rp_core.json_push_key(mut out, "preset", false)
+        push_preset_json(mut out, preset)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    let ws = store.workspaces[ws_idx].clone()
+    let tab = ws.tabs[tab_idx].clone()
+    let preset_name = rp_core.arg_opt_str(args, "preset") ?? tab.preset_id.clone()
+    let preset = find_copy_preset(preset_name, store.custom_presets.view_of()) ?? default_copy_preset()
+    let cfg = packaging_config_from_settings(doc, preset)
+    apply_packaging_overrides(mut cfg, args)
+    let ignore = ignore_settings_from_doc(doc)
+    let cm_disabled = doc.get_bool("code_maps.globally_disabled", false)
+
+    let packaged = package_context(
+        ws.folders.view_of(),
+        state_dir,
+        tab,
+        cfg,
+        ignore,
+        cm_disabled,
+    )?
+
+    if op == "snapshot" {
+        let out = std.bytes.Bytes.with_capacity(1024)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "snapshot", false)
+        rp_core.json_push_key(mut out, "workspace", false)
+        push_workspace_summary_json(mut out, ws, true)
+        rp_core.json_push_key(mut out, "tab", false)
+        push_tab_summary_json(mut out, tab, true)
+        rp_core.json_push_str_field(mut out, "preset_id", preset.id, false)
+        rp_core.json_push_str_field(mut out, "format", cfg.format, false)
+        rp_core.json_push_u64_field(mut out, "selected_count", packaged.selected_count, false)
+        rp_core.json_push_u64_field(mut out, "codemap_count", packaged.codemap_count, false)
+        rp_core.json_push_str_field(mut out, "prompt_text", tab.prompt_text, false)
+        rp_core.json_push_key(mut out, "tokens", false)
+        push_token_breakdown_json(mut out, packaged.breakdown)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "export" {
+        let ws_roots = build_workspace_roots(ws.folders.view_of())
+        let written_path = write_export_if_requested(ws_roots.view_of(), packaged.content, args)?
+        let include_raw = rp_core.arg_opt_bool(args, "raw") ?? false
+        if include_raw && written_path.is_none() {
+            return packaged.content
+        }
+        let out = std.bytes.Bytes.with_capacity(packaged.content.len() + 256)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "export", false)
+        rp_core.json_push_str_field(mut out, "preset_id", preset.id, false)
+        rp_core.json_push_str_field(mut out, "format", cfg.format, false)
+        if written_path is .Some(wp) {
+            rp_core.json_push_str_field(mut out, "output_path", wp, false)
+        }
+        rp_core.json_push_key(mut out, "tokens", false)
+        push_token_breakdown_json(mut out, packaged.breakdown)
+        rp_core.json_push_str_field(mut out, "content", packaged.content, false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail rp_core.RpError.invalid_params("unknown workspace_context op '$op'; expected snapshot|export|list_presets|select_preset")
+}
+
+// =============================================================================
+// `prompt` tool handler (`get | set | append | clear | export | list_presets | select_preset`)
+// =============================================================================
+
+/// Handle `prompt` against explicit `store_path`, `settings_path`, and `state_dir`.
+/// Supported `op`:
+/// - `get` (default): return active tab's prompt text, title, meta prompts, preset, and token count
+/// - `set`: replace prompt text (`text`/`prompt`) and optional `title` / `meta_prompts`
+/// - `append`: append `text`/`prompt` (with newline separator when non-empty)
+/// - `clear`: clear prompt text (and optionally `title`/`meta_prompts` when `clear_all=true`)
+/// - `export`: package full XML/Markdown prompt (delegating to `package_context`, optional `output_path`/`path`)
+/// - `list_presets`: list available copy presets
+/// - `select_preset`: set active tab's `preset_id`
+pub fn prompt_tool_at(
+    store_path: str,
+    settings_path: str,
+    state_dir: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
+    if !args.is_object() {
+        fail rp_core.RpError.invalid_params("prompt arguments must be a JSON object")
+    }
+    let op = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "get")
+
+    if op == "list_presets" || op == "select_preset" || op == "export" {
+        return workspace_context_at(store_path, settings_path, state_dir, args)?
+    }
+
+    let store = load_workspace_store_at(store_path, true)?
+    let (ws_idx, tab_idx) = resolve_active_ws_and_tab(store)?
+
+    if op == "get" {
+        let tab = store.workspaces[ws_idx].tabs[tab_idx].clone()
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "get", false)
+        rp_core.json_push_str_field(mut out, "tab_id", tab.id, false)
+        rp_core.json_push_str_field(mut out, "preset_id", tab.preset_id, false)
+        rp_core.json_push_str_field(mut out, "title", tab.title, false)
+        rp_core.json_push_str_field(mut out, "text", tab.prompt_text, false)
+        rp_core.json_push_key(mut out, "meta_prompts", false)
+        rp_core.json_push_str_list(mut out, tab.meta_prompts.view_of())
+        rp_core.json_push_u64_field(mut out, "estimated_tokens", rp_core.estimate_tokens_str(tab.prompt_text), false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "set" {
+        let text_in = pkg_arg_raw_str_any(args, "text", "prompt")
+        let .Some(txt) = text_in else {
+            fail rp_core.RpError.invalid_params("prompt op='set' requires 'text' or 'prompt'")
+        }
+        store.workspaces[ws_idx].tabs[tab_idx].prompt_text = txt.clone()
+        if rp_core.arg_raw_str(args, "title") is .Some(t) {
+            store.workspaces[ws_idx].tabs[tab_idx].title = t
+        }
+        if args.get_view("meta_prompts") is .Some(mv) {
+            store.workspaces[ws_idx].tabs[tab_idx].meta_prompts = rp_core.json_value_as_str_vec(mv.clone())
+        }
+        let now = rp_core.now_rfc3339()
+        store.workspaces[ws_idx].tabs[tab_idx].updated_at = now.clone()
+        store.workspaces[ws_idx].updated_at = now
+        save_workspace_store_at(store_path, store)?
+
+        let tab = store.workspaces[ws_idx].tabs[tab_idx].clone()
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "set", false)
+        rp_core.json_push_str_field(mut out, "text", tab.prompt_text, false)
+        rp_core.json_push_str_field(mut out, "title", tab.title, false)
+        rp_core.json_push_u64_field(mut out, "estimated_tokens", rp_core.estimate_tokens_str(tab.prompt_text), false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "append" {
+        let text_in = pkg_arg_raw_str_any(args, "text", "prompt")
+        let .Some(add) = text_in else {
+            fail rp_core.RpError.invalid_params("prompt op='append' requires 'text' or 'prompt'")
+        }
+        let cur = store.workspaces[ws_idx].tabs[tab_idx].prompt_text.clone()
+        let next = if cur.is_empty() {
+            add
+        } else if cur.ends_with("\n") || add.starts_with("\n") {
+            "${cur}${add}"
+        } else {
+            "${cur}\n${add}"
+        }
+        store.workspaces[ws_idx].tabs[tab_idx].prompt_text = next.clone()
+        let now = rp_core.now_rfc3339()
+        store.workspaces[ws_idx].tabs[tab_idx].updated_at = now.clone()
+        store.workspaces[ws_idx].updated_at = now
+        save_workspace_store_at(store_path, store)?
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "append", false)
+        rp_core.json_push_str_field(mut out, "text", next, false)
+        rp_core.json_push_u64_field(mut out, "estimated_tokens", rp_core.estimate_tokens_str(next), false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if op == "clear" {
+        let clear_all = rp_core.arg_opt_bool(args, "clear_all") ?? false
+        store.workspaces[ws_idx].tabs[tab_idx].prompt_text = ""
+        if clear_all {
+            store.workspaces[ws_idx].tabs[tab_idx].title = ""
+            store.workspaces[ws_idx].tabs[tab_idx].meta_prompts = []
+        }
+        let now = rp_core.now_rfc3339()
+        store.workspaces[ws_idx].tabs[tab_idx].updated_at = now.clone()
+        store.workspaces[ws_idx].updated_at = now
+        save_workspace_store_at(store_path, store)?
+
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "clear", false)
+        rp_core.json_push_str_field(mut out, "text", "", false)
+        rp_core.json_push_u64_field(mut out, "estimated_tokens", 0, false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail rp_core.RpError.invalid_params("unknown prompt op '$op'; expected get|set|append|clear|export|list_presets|select_preset")
+}

@@ -1,0 +1,910 @@
+namespace rp_codemap
+
+/// Budget limits for `get_code_structure` size tiers.
+pub const BUDGET_SMALL_TOKENS: u64 = 2_000
+pub const BUDGET_MEDIUM_TOKENS: u64 = 6_000
+pub const BUDGET_LARGE_TOKENS: u64 = 25_000
+
+pub const MAX_NODES_SMALL: u64 = 40
+pub const MAX_NODES_MEDIUM: u64 = 120
+pub const MAX_NODES_LARGE: u64 = 200
+
+/// Directed type-reference edge from `from_path` (consumer) to `to_path` (definition).
+@derive(std.Eq, std.Show)
+pub struct GraphEdge {
+    pub from_path: str
+    pub to_path: str
+    pub symbols: Vec<str>
+    pub ambiguous_symbols: Vec<str>
+    pub ambiguous: bool
+}
+
+/// One discovered node in a `CodeMapGraph` BFS traversal.
+@derive(std.Eq, std.Show)
+pub struct GraphNode {
+    pub path: str
+    pub depth: u64
+    pub is_seed: bool
+    pub artifact: CodeMapArtifact
+}
+
+/// Per-root codemap dependency graph mapping relative paths to extracted artifacts,
+/// type names to defining files, and directed `uses` / `used_by` edges.
+pub struct CodeMapGraph {
+    pub root: str
+    pub artifacts: Map<str, CodeMapArtifact>
+    pub type_defs: Map<str, Vec<str>>
+    pub uses: Map<str, Vec<GraphEdge>>
+    pub used_by: Map<str, Vec<GraphEdge>>
+}
+
+/// Query parameters for `query_code_structure`.
+@derive(std.Eq, std.Show)
+pub struct CodeStructureQuery {
+    /// Relative paths (or folder prefixes) acting as BFS seeds.
+    pub seeds: Vec<str>
+    /// Traversal direction: `""`, `"uses"`, `"used_by"`, or `"both"`.
+    pub expand: str = ""
+    /// Expansion hop depth clamped to `1..=4`.
+    pub depth: u64 = 1
+    /// When `true`, reserve 1/4 token budget for graph + 3/4 for YAML API signatures.
+    pub signatures: bool = true
+    /// Budget tier: `"small"`, `"medium"`, or `"large"`.
+    pub size: str = "medium"
+}
+
+pub fn CodeStructureQuery.new(seeds: Vec<str>) -> CodeStructureQuery {
+    CodeStructureQuery { seeds: seeds.clone() }
+}
+
+/// Pair produced by file extraction workers prior to deterministic graph assembly.
+priv struct ExtractedFile {
+    pub rel_path: str
+    pub artifact: CodeMapArtifact
+}
+
+priv fn build_graph_from_extracted(root: str, items: [ExtractedFile]) -> CodeMapGraph {
+    let artifacts: Map<str, CodeMapArtifact> = Map.new()
+    let type_defs: Map<str, Vec<str>> = Map.new()
+
+    // Collect and sort entries deterministically by UTF-8 `rel_path`
+    let sorted: Vec<ExtractedFile> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        sorted.push(items[i].clone())
+    }
+    sorted.sort_by { a, b => std.text.cmp(a.rel_path, b.rel_path) }
+
+    // Populate `artifacts` and `type_defs` (`type_name -> sorted unique Vec<rel_path>`)
+    for i in 0..sorted.len() {
+        let rel = sorted[i].rel_path.clone()
+        let art = sorted[i].artifact.clone()
+        for k in 0..art.defined_types.len() {
+            let tname = art.defined_types[k]
+            let existing: Vec<str> = match type_defs.lookup(tname) {
+                .Some(list) => list
+                .None => []
+            }
+            if !existing.contains(rel) {
+                existing.push(rel.clone())
+                type_defs.insert(tname.clone(), move existing)
+            }
+        }
+        artifacts.insert(rel, move art)
+    }
+
+    // Build outgoing `uses` and incoming `used_by` adjacency lists deterministically
+    let uses: Map<str, Vec<GraphEdge>> = Map.new()
+    let used_by: Map<str, Vec<GraphEdge>> = Map.new()
+
+    for i in 0..sorted.len() {
+        let from_path = sorted[i].rel_path
+        let art = sorted[i].artifact
+        if art.referenced_types.is_empty() {
+            continue
+        }
+
+        // Accumulate symbols and per-symbol ambiguity per target file
+        let target_syms: Map<str, Vec<str>> = Map.new()
+        let target_ambig_syms: Map<str, Vec<str>> = Map.new()
+
+        for r in 0..art.referenced_types.len() {
+            let sym = art.referenced_types[r]
+            if type_defs.lookup(sym) is .Some(defs) {
+                let is_ambig = defs.len() > 1
+                for d in 0..defs.len() {
+                    let target = defs[d]
+                    if target == from_path {
+                        continue
+                    }
+                    let syms: Vec<str> = match target_syms.lookup(target) {
+                        .Some(prev) => prev
+                        .None => []
+                    }
+                    if !syms.contains(sym) {
+                        syms.push(sym.clone())
+                    }
+                    target_syms.insert(target.clone(), move syms)
+                    if is_ambig {
+                        let asyms: Vec<str> = match target_ambig_syms.lookup(target) {
+                            .Some(prev) => prev
+                            .None => []
+                        }
+                        if !asyms.contains(sym) {
+                            asyms.push(sym.clone())
+                        }
+                        target_ambig_syms.insert(target.clone(), move asyms)
+                    }
+                }
+            }
+        }
+
+        // Materialize edges sorted by `to_path`
+        let targets: Vec<str> = []
+        let tkeys = target_syms.keys_view()
+        for t in 0..tkeys.len() {
+            targets.push(tkeys[t].clone())
+        }
+        targets.sort_by { a, b => std.text.cmp(a, b) }
+
+        if !targets.is_empty() {
+            let out_edges: Vec<GraphEdge> = Vec.with_capacity(targets.len())
+            for t in 0..targets.len() {
+                let to_path = targets[t]
+                let syms = target_syms.lookup(to_path) ?? []
+                syms.sort_by { a, b => std.text.cmp(a, b) }
+                let asyms = target_ambig_syms.lookup(to_path) ?? []
+                asyms.sort_by { a, b => std.text.cmp(a, b) }
+                let is_edge_ambig = !asyms.is_empty()
+                let edge = GraphEdge {
+                    from_path: from_path.clone(),
+                    to_path: to_path.clone(),
+                    symbols: syms,
+                    ambiguous_symbols: asyms,
+                    ambiguous: is_edge_ambig,
+                }
+                let inc: Vec<GraphEdge> = match used_by.lookup(to_path) {
+                    .Some(prev) => prev
+                    .None => []
+                }
+                inc.push(edge.clone())
+                used_by.insert(to_path.clone(), move inc)
+                out_edges.push(move edge)
+            }
+            uses.insert(from_path.clone(), move out_edges)
+        }
+    }
+
+    // Ensure `used_by` lists are deterministically sorted by `from_path`
+    let ukeys = used_by.keys_view()
+    let ukey_copy: Vec<str> = Vec.with_capacity(ukeys.len())
+    for i in 0..ukeys.len() {
+        ukey_copy.push(ukeys[i].clone())
+    }
+    for i in 0..ukey_copy.len() {
+        let k = ukey_copy[i]
+        if used_by.lookup(k) is .Some(edges) {
+            edges.sort_by { a, b => std.text.cmp(a.from_path, b.from_path) }
+            used_by.insert(k.clone(), move edges)
+        }
+    }
+
+    CodeMapGraph {
+        root: root.clone(),
+        artifacts: artifacts,
+        type_defs: type_defs,
+        uses: uses,
+        used_by: used_by,
+    }
+}
+
+/// Build a `CodeMapGraph` directly from pre-extracted `(rel_path, content)` pairs (useful for pure tests and in-memory analysis).
+priv fn build_graph_from_memory(root: str, files: [(str, str)]) -> CodeMapGraph {
+    let extracted: Vec<ExtractedFile> = Vec.with_capacity(files.len())
+    for i in 0..files.len() {
+        let (rel, content) = files[i]
+        if !supports_codemap(rel) {
+            continue
+        }
+        let art = extract_codemap(rel, content)
+        extracted.push(ExtractedFile { rel_path: rel.clone(), artifact: art })
+    }
+    build_graph_from_extracted(root, extracted.view_of())
+}
+
+/// Sequential `CodeMapGraph` builder needing only `std.sys.Fs`.
+pub fn build_graph_seq(root: str, files: [rp_fs.FileEntry]) -> CodeMapGraph needs { std.sys.Fs } {
+    let extracted: Vec<ExtractedFile> = []
+    for i in 0..files.len() {
+        let entry = files[i]
+        if entry.is_dir || !supports_codemap(entry.rel_path) {
+            continue
+        }
+        let art = extract_codemap_from_disk(entry.full_path)
+        art.path = entry.rel_path.clone()
+        extracted.push(ExtractedFile { rel_path: entry.rel_path.clone(), artifact: art })
+    }
+    build_graph_from_extracted(root, extracted.view_of())
+}
+
+/// Parallel `CodeMapGraph` builder using `std.tasks.par_map` across supported source files.
+pub fn build_graph(
+    root: str,
+    files: [rp_fs.FileEntry],
+) -> CodeMapGraph needs { std.sys.Fs, std.tasks.Tasks } {
+    let supported: Vec<rp_fs.FileEntry> = []
+    for i in 0..files.len() {
+        let entry = files[i]
+        if !entry.is_dir && supports_codemap(entry.rel_path) {
+            supported.push(entry.clone())
+        }
+    }
+
+    let extracted = std.tasks.par_map(supported.view_of(), |entry: rp_fs.FileEntry| -> ExtractedFile {
+        let art = extract_codemap_from_disk(entry.full_path)
+        art.path = entry.rel_path.clone()
+        ExtractedFile { rel_path: entry.rel_path.clone(), artifact: art }
+    })
+
+    build_graph_from_extracted(root, extracted.view_of())
+}
+
+/// Resolve 1-hop outgoing referenced definition targets for `selected_rel_paths`,
+/// excluding files that are already selected. Returned paths are unique and sorted by UTF-8 path.
+pub fn resolve_auto_codemap_targets(g: CodeMapGraph, selected_rel_paths: [str]) -> Vec<str> {
+    let selected_set: Set<str> = Set.new()
+    for i in 0..selected_rel_paths.len() {
+        selected_set.insert(normalize_rel_path(selected_rel_paths[i]))
+    }
+
+    let targets_set: Set<str> = Set.new()
+    for i in 0..selected_rel_paths.len() {
+        let src = normalize_rel_path(selected_rel_paths[i])
+        if g.uses.lookup(src) is .Some(edges) {
+            for e in 0..edges.len() {
+                let dst = edges[e].to_path
+                if !selected_set.contains(dst) {
+                    targets_set.insert(dst.clone())
+                }
+            }
+        }
+    }
+
+    let out: Vec<str> = []
+    let items = targets_set.items_view()
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+priv fn normalize_rel_path(p: str) -> str {
+    let s = p.trim()
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && s.byte(start) == '/' { start += 1 }
+    if start + 1 < end && s.byte(start) == '.' && s.byte(start + 1) == '/' {
+        start += 2
+        while start < end && s.byte(start) == '/' { start += 1 }
+    }
+    while end > start && s.byte(end - 1) == '/' { end -= 1 }
+    if start >= end { return "" }
+    let v: view str = s[start..end]
+    v.to_owned()
+}
+
+/// Return `(token_budget, max_nodes)` for `size` (`"small"`, `"medium"`, `"large"`).
+pub fn resolve_budget_limits(size: str) -> (u64, u64) {
+    let lower = std.text.ascii_lower_str(size.trim())
+    if lower == "small" {
+        return (BUDGET_SMALL_TOKENS, MAX_NODES_SMALL)
+    }
+    if lower == "large" {
+        return (BUDGET_LARGE_TOKENS, MAX_NODES_LARGE)
+    }
+    (BUDGET_MEDIUM_TOKENS, MAX_NODES_MEDIUM)
+}
+
+/// Normalize `expand` mode (`""`, `"uses"`, `"used_by"`, `"both"`).
+priv fn normalize_expand(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "uses" || lower == "used_by" || lower == "both" {
+        return lower
+    }
+    ""
+}
+
+/// Expand seed inputs (exact file paths or folder prefixes) against the indexed files in `g`,
+/// returning unique sorted seed relative paths.
+priv fn match_graph_seeds(g: CodeMapGraph, raw_seeds: [str]) -> Vec<str> {
+    let all_keys = g.artifacts.keys_view()
+    let all_paths: Vec<str> = Vec.with_capacity(all_keys.len())
+    for i in 0..all_keys.len() {
+        all_paths.push(all_keys[i].clone())
+    }
+    all_paths.sort_by { a, b => std.text.cmp(a, b) }
+
+    if raw_seeds.len() == 0 {
+        return all_paths
+    }
+
+    let seed_set: Set<str> = Set.new()
+    for s in 0..raw_seeds.len() {
+        let norm = normalize_rel_path(raw_seeds[s])
+        if norm.is_empty() || norm == "." {
+            for k in 0..all_paths.len() {
+                seed_set.insert(all_paths[k].clone())
+            }
+            continue
+        }
+        if g.artifacts.contains(norm) {
+            seed_set.insert(norm)
+            continue
+        }
+        // Prefix / folder match (`src/core` matches `src/core/foo.blood`)
+        let prefix = "${norm}/"
+        for k in 0..all_paths.len() {
+            let p = all_paths[k]
+            if p.starts_with(prefix) {
+                seed_set.insert(p.clone())
+            }
+        }
+    }
+
+    let out: Vec<str> = []
+    let items = seed_set.items_view()
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+/// Perform deterministic UTF-8 path BFS traversal from `seed_paths` according to `expand`, `depth`, and `max_nodes`.
+/// Returns `(nodes, truncated_by_nodes)`.
+pub fn traverse_graph_bfs(
+    g: CodeMapGraph,
+    seed_paths: [str],
+    expand: str,
+    depth: u64,
+    max_nodes: u64,
+) -> (Vec<GraphNode>, bool) {
+    let eff_expand = normalize_expand(expand)
+    let eff_depth = if depth < 1 { 1 } else if depth > 4 { 4 } else { depth }
+
+    let visited: Set<str> = Set.new()
+    let nodes: Vec<GraphNode> = []
+    let queue_paths: Vec<str> = []
+    let queue_depths: Vec<u64> = []
+    let truncated = false
+
+    // Sort seeds deterministically by UTF-8 path and enqueue at depth 0
+    let sorted_seeds: Vec<str> = Vec.with_capacity(seed_paths.len())
+    for i in 0..seed_paths.len() {
+        sorted_seeds.push(seed_paths[i].clone())
+    }
+    sorted_seeds.sort_by { a, b => std.text.cmp(a, b) }
+
+    for i in 0..sorted_seeds.len() {
+        let p = sorted_seeds[i]
+        if visited.contains(p) { continue }
+        if g.artifacts.lookup(p) is .Some(art) {
+            if nodes.len() >= max_nodes {
+                truncated = true
+                break
+            }
+            visited.insert(p.clone())
+            nodes.push(GraphNode { path: p.clone(), depth: 0, is_seed: true, artifact: art })
+            queue_paths.push(p.clone())
+            queue_depths.push(0)
+        }
+    }
+
+    if eff_expand.is_empty() {
+        return (nodes, truncated)
+    }
+
+    let head: u64 = 0
+    while head < queue_paths.len() {
+        let cur = queue_paths[head].clone()
+        let cur_depth = queue_depths[head]
+        head += 1
+
+        if cur_depth >= eff_depth {
+            continue
+        }
+
+        // Collect 1-hop neighbors according to `expand`, then sort deterministically by UTF-8 path
+        let neighbors_set: Set<str> = Set.new()
+        if eff_expand == "uses" || eff_expand == "both" {
+            if g.uses.lookup(cur) is .Some(out_edges) {
+                for e in 0..out_edges.len() {
+                    let nxt = out_edges[e].to_path
+                    if !visited.contains(nxt) {
+                        neighbors_set.insert(nxt.clone())
+                    }
+                }
+            }
+        }
+        if eff_expand == "used_by" || eff_expand == "both" {
+            if g.used_by.lookup(cur) is .Some(in_edges) {
+                for e in 0..in_edges.len() {
+                    let nxt = in_edges[e].from_path
+                    if !visited.contains(nxt) {
+                        neighbors_set.insert(nxt.clone())
+                    }
+                }
+            }
+        }
+
+        let neighbors: Vec<str> = []
+        let n_items = neighbors_set.items_view()
+        for k in 0..n_items.len() {
+            neighbors.push(n_items[k].clone())
+        }
+        neighbors.sort_by { a, b => std.text.cmp(a, b) }
+
+        for k in 0..neighbors.len() {
+            let nxt = neighbors[k]
+            if visited.contains(nxt) { continue }
+            if g.artifacts.lookup(nxt) is .Some(art) {
+                if nodes.len() >= max_nodes {
+                    truncated = true
+                    break
+                }
+                visited.insert(nxt.clone())
+                nodes.push(GraphNode { path: nxt.clone(), depth: cur_depth + 1, is_seed: false, artifact: art })
+                queue_paths.push(nxt.clone())
+                queue_depths.push(cur_depth + 1)
+            }
+        }
+        if truncated {
+            break
+        }
+    }
+
+    (nodes, truncated)
+}
+
+/// Format an edge summary list like `a.swift (Foo, Bar), b.swift (Baz?)`.
+priv fn format_edges_line(edges: [GraphEdge], is_outgoing: bool, included_set: Set<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    let first = true
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let peer = if is_outgoing { e.to_path } else { e.from_path }
+        if !included_set.contains(peer) {
+            continue
+        }
+        if !first {
+            out.push_str(", ")
+        }
+        first = false
+        out.push_str(peer)
+        if !e.symbols.is_empty() {
+            out.push_str(" (")
+            let cap = if e.symbols.len() > 6 { 6 } else { e.symbols.len() }
+            for s in 0..cap {
+                if s > 0 { out.push_str(", ") }
+                let sym = e.symbols[s]
+                out.push_str(sym)
+                if e.ambiguous_symbols.contains(sym) {
+                    out.push_str("?")
+                }
+            }
+            if e.symbols.len() > cap {
+                out.push_str(", +")
+                out.push_u64(e.symbols.len() - cap)
+            }
+            out.push_byte(')')
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Render human-readable + structured code structure graph & API signatures enforcing exact RepoPrompt budgets:
+/// - `small=2000` tokens (40 nodes), `medium=6000` tokens (120 nodes), `large=25000` tokens (200 nodes)
+/// - When `signatures=true`: 1/4 token budget for graph + 3/4 token budget for signatures
+/// - Seeds always render before related (expanded) files, in deterministic UTF-8 path order.
+pub fn query_code_structure(g: CodeMapGraph, q: CodeStructureQuery) -> str {
+    let (total_budget, max_nodes) = resolve_budget_limits(q.size)
+    let eff_expand = normalize_expand(q.expand)
+    let eff_depth = if q.depth < 1 { 1 } else if q.depth > 4 { 4 } else { q.depth }
+
+    let seeds = match_graph_seeds(g, q.seeds.view_of())
+    if seeds.is_empty() {
+        return "No matching codemap-supported files found."
+    }
+
+    let (nodes, truncated_nodes) = traverse_graph_bfs(g, seeds.view_of(), eff_expand, eff_depth, max_nodes)
+    if nodes.is_empty() {
+        return "No codemap symbols found for the requested paths."
+    }
+
+    // Separate seeds from related nodes, each sorted deterministically (seeds before related)
+    let seed_nodes: Vec<GraphNode> = []
+    let rel_nodes: Vec<GraphNode> = []
+    let included_set: Set<str> = Set.new()
+    for i in 0..nodes.len() {
+        included_set.insert(nodes[i].path.clone())
+        if nodes[i].is_seed {
+            seed_nodes.push(nodes[i].clone())
+        } else {
+            rel_nodes.push(nodes[i].clone())
+        }
+    }
+    seed_nodes.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    rel_nodes.sort_by { a, b => {
+        if a.depth != b.depth {
+            return if a.depth < b.depth { Ordering.Less } else { Ordering.Greater }
+        }
+        std.text.cmp(a.path, b.path)
+    } }
+
+    let ordered_nodes: Vec<GraphNode> = Vec.with_capacity(seed_nodes.len() + rel_nodes.len())
+    for i in 0..seed_nodes.len() { ordered_nodes.push(seed_nodes[i].clone()) }
+    for i in 0..rel_nodes.len() { ordered_nodes.push(rel_nodes[i].clone()) }
+
+    let graph_budget = if q.signatures { total_budget / 4 } else { total_budget }
+    let sig_budget = if q.signatures { total_budget - graph_budget } else { 0 }
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("# Code Structure")
+    if !eff_expand.is_empty() {
+        out.push_str(" (expand=")
+        out.push_str(eff_expand)
+        out.push_str(", depth=")
+        out.push_u64(eff_depth)
+        out.push_str(")")
+    }
+    out.push_str("\n")
+    out.push_str("Nodes: ")
+    out.push_u64(ordered_nodes.len())
+    out.push_str(" (")
+    out.push_u64(seed_nodes.len())
+    out.push_str(" seeds, ")
+    out.push_u64(rel_nodes.len())
+    out.push_str(" related)")
+    if truncated_nodes {
+        out.push_str(" [truncated at max ")
+        out.push_u64(max_nodes)
+        out.push_str(" nodes]")
+    }
+    out.push_str("\n\n")
+
+    // Section 1: Graph section (bounded by `graph_budget` tokens)
+    let graph_buf = std.bytes.Bytes.with_capacity(512)
+    graph_buf.push_str("## Dependency Graph\n")
+    let graph_truncated = false
+    let graph_emitted: u64 = 0
+
+    for i in 0..ordered_nodes.len() {
+        let nd = ordered_nodes[i]
+        let entry_buf = std.bytes.Bytes.with_capacity(128)
+        entry_buf.push_str("- ")
+        entry_buf.push_str(nd.path)
+        entry_buf.push_str(" [")
+        if nd.is_seed {
+            entry_buf.push_str("seed")
+        } else {
+            entry_buf.push_str("depth=")
+            entry_buf.push_u64(nd.depth)
+        }
+        entry_buf.push_str(", ")
+        entry_buf.push_str(language_name(nd.artifact.language))
+        if nd.artifact.status != "ready" {
+            entry_buf.push_str(", ")
+            entry_buf.push_str(nd.artifact.status)
+        }
+        entry_buf.push_str("]\n")
+
+        if g.uses.lookup(nd.path) is .Some(out_edges) {
+            let line = format_edges_line(out_edges.view_of(), true, included_set)
+            if !line.is_empty() {
+                entry_buf.push_str("  uses -> ")
+                entry_buf.push_str(line)
+                entry_buf.push_byte('\n')
+            }
+        }
+        if g.used_by.lookup(nd.path) is .Some(in_edges) {
+            let line = format_edges_line(in_edges.view_of(), false, included_set)
+            if !line.is_empty() {
+                entry_buf.push_str("  used_by <- ")
+                entry_buf.push_str(line)
+                entry_buf.push_byte('\n')
+            }
+        }
+
+        let entry_str = entry_buf.into_str_lossy()
+        let next_tokens = rp_core.estimate_tokens(graph_buf.len() + entry_str.len())
+        if graph_emitted > 0 && next_tokens > graph_budget {
+            graph_truncated = true
+            break
+        }
+        graph_buf.push_str(entry_str)
+        graph_emitted += 1
+    }
+
+    if graph_truncated {
+        let omitted = ordered_nodes.len() - graph_emitted
+        graph_buf.push_str("... [graph truncated at ")
+        graph_buf.push_u64(graph_budget)
+        graph_buf.push_str(" token budget; ")
+        graph_buf.push_u64(omitted)
+        graph_buf.push_str(" nodes omitted]\n")
+    }
+    out.push_str(graph_buf.into_str_lossy())
+
+    // Section 2: Signatures section (when `signatures=true`, bounded by `sig_budget` tokens, seeds first)
+    if q.signatures && sig_budget > 0 {
+        let sig_buf = std.bytes.Bytes.with_capacity(1024)
+        sig_buf.push_str("\n## Signatures\n")
+        let sig_truncated = false
+        let sig_emitted: u64 = 0
+
+        for i in 0..ordered_nodes.len() {
+            let nd = ordered_nodes[i]
+            let block = std.bytes.Bytes.with_capacity(256)
+            block.push_str("\n### ")
+            block.push_str(nd.path)
+            if nd.is_seed {
+                block.push_str(" (seed)")
+            } else {
+                block.push_str(" (depth=")
+                block.push_u64(nd.depth)
+                block.push_str(")")
+            }
+            block.push_byte('\n')
+            if nd.artifact.status == "oversize" {
+                block.push_str("[skipped: file exceeds codemap parse limit]\n")
+            } else if nd.artifact.status == "error" {
+                block.push_str("[error: could not parse file]\n")
+            } else if nd.artifact.api_description.is_empty() {
+                block.push_str("[no exported/extractable symbols]\n")
+            } else {
+                block.push_str(nd.artifact.api_description)
+                block.push_byte('\n')
+            }
+
+            let block_str = block.into_str_lossy()
+            let cur_tokens = rp_core.estimate_tokens(sig_buf.len())
+            let next_tokens = rp_core.estimate_tokens(sig_buf.len() + block_str.len())
+            if next_tokens > sig_budget {
+                if sig_emitted == 0 {
+                    // Always emit at least the first seed, truncated to fit `sig_budget`
+                    let avail = if sig_budget > cur_tokens + 20 { sig_budget - cur_tokens } else { 40 }
+                    sig_buf.push_str(rp_core.middle_truncate(block_str, avail, "\n... [signature truncated] ...\n"))
+                    sig_emitted += 1
+                }
+                sig_truncated = true
+                break
+            }
+            sig_buf.push_str(block_str)
+            sig_emitted += 1
+        }
+
+        if sig_truncated {
+            let remaining = if ordered_nodes.len() > sig_emitted { ordered_nodes.len() - sig_emitted } else { 0 }
+            sig_buf.push_str("\n... [signatures truncated at ")
+            sig_buf.push_u64(sig_budget)
+            sig_buf.push_str(" token budget; ")
+            sig_buf.push_u64(remaining)
+            sig_buf.push_str(" files omitted]\n")
+        }
+        out.push_str(sig_buf.into_str_lossy())
+    }
+
+    out.into_str_lossy()
+}
+
+// =============================================================================
+// MCP / CLI tool handler: `handle_get_code_structure`
+// =============================================================================
+
+/// Parse tool arguments and execute `get_code_structure` across one or more workspace `roots`.
+/// Supported JSON args:
+/// - `paths`: `Vec<str>` (or single `str`, or `path`) — seed files/folders (defaults to `selected_paths` when `scope == "selected"` or omitted & `selected_paths` non-empty)
+/// - `scope`: `"paths" | "selected" | "workspace"`
+/// - `expand`: `"" | "uses" | "used_by" | "both"`
+/// - `depth`: `1..4` (default `1`)
+priv fn append_seed_for_root(mut seeds_by_root: Map<str, Vec<str>>, root_path: str, rel_path: str) {
+    let list: Vec<str> = match seeds_by_root.lookup(root_path) {
+        .Some(prev) => prev
+        .None => []
+    }
+    list.push(rel_path.clone())
+    seeds_by_root.insert(root_path.clone(), move list)
+}
+
+/// - `signatures`: `bool` (default `true`)
+/// - `size`: `"small" | "medium" | "large"` (default `"medium"`)
+/// - `max_results`: optional node cap override (clamped by size tier)
+pub fn handle_get_code_structure(
+    roots: [str],
+    selected_paths: [str],
+    ignore: rp_fs.IgnoreSettings,
+    globally_disabled: bool,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+    if globally_disabled {
+        fail rp_core.RpError.denied("code maps are disabled by workspace configuration")
+    }
+    if roots.len() == 0 {
+        fail rp_core.RpError.invalid_params("no workspace roots configured")
+    }
+
+    // Parse args
+    let raw_paths: Vec<str> = []
+    if args.get_view("paths") is .Some(pv) {
+        let parsed = rp_core.json_value_as_str_vec(pv.clone())
+        for i in 0..parsed.len() { raw_paths.push(parsed[i].clone()) }
+    }
+    if raw_paths.is_empty() {
+        if args.get_view("path") is .Some(pv) {
+            let parsed = rp_core.json_value_as_str_vec(pv.clone())
+            for i in 0..parsed.len() { raw_paths.push(parsed[i].clone()) }
+        }
+    }
+
+    let scope = ""
+    if args.get_view("scope") is .Some(sv) {
+        if sv.as_str() is .Some(s) {
+            scope = std.text.ascii_lower_str(s.trim())
+        }
+    }
+
+    let expand = ""
+    if args.get_view("expand") is .Some(ev) {
+        if ev.as_str() is .Some(s) {
+            let lower = std.text.ascii_lower_str(s.trim())
+            if !lower.is_empty() && lower != "none" && lower != "uses" && lower != "used_by" && lower != "both" {
+                fail rp_core.RpError.invalid_params("invalid expand value '$s' (expected 'uses', 'used_by', or 'both')")
+            }
+            expand = if lower == "none" { "" } else { lower }
+        }
+    }
+
+    let depth: u64 = 1
+    if args.get_view("depth") is .Some(dv) {
+        if rp_core.json_value_as_u64(dv.clone()) is .Some(d) {
+            if d < 1 || d > 4 {
+                fail rp_core.RpError.invalid_params("depth must be between 1 and 4")
+            }
+            depth = d
+        }
+    }
+
+    let signatures = true
+    if args.get_view("signatures") is .Some(sv) {
+        if rp_core.json_value_as_bool(sv.clone()) is .Some(b) {
+            signatures = b
+        }
+    }
+
+    let size = "medium"
+    if args.get_view("size") is .Some(szv) {
+        if szv.as_str() is .Some(s) {
+            let lower = std.text.ascii_lower_str(s.trim())
+            if lower != "small" && lower != "medium" && lower != "large" {
+                fail rp_core.RpError.invalid_params("invalid size '$s' (expected 'small', 'medium', or 'large')")
+            }
+            size = lower
+        }
+    }
+
+    // Build WorkspaceRoot wrappers for multi-root resolution
+    let ws_roots: Vec<rp_fs.WorkspaceRoot> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() {
+        let canon = try {
+            std.sys.Fs.resolve(roots[i])?
+        } catch {
+            std.sys.IoError { .. } => fail rp_core.RpError.not_found("workspace root not found: ${roots[i]}")
+        }
+        let alias = (try std.path.file_name(canon)).ok() ?? canon.clone()
+        ws_roots.push(rp_fs.WorkspaceRoot { alias: alias, path: canon })
+    }
+
+    // Determine effective requested seed strings
+    let input_seeds: Vec<str> = []
+    let seeds_from_selection = false
+    if !raw_paths.is_empty() {
+        for i in 0..raw_paths.len() { input_seeds.push(raw_paths[i].clone()) }
+    } else if scope == "workspace" {
+        // Explicit whole-workspace query
+    } else {
+        // Default / `scope == "selected"`: use active selection; return empty-selection message if none selected
+        if selected_paths.len() == 0 {
+            return "No files are currently selected. Select files or pass explicit 'paths' (or scope='workspace') to inspect code structure."
+        }
+        seeds_from_selection = true
+        for i in 0..selected_paths.len() { input_seeds.push(selected_paths[i].clone()) }
+    }
+
+    // Map resolved seeds per root (`root_path -> Vec<rel_path>`)
+    let seeds_by_root: Map<str, Vec<str>> = Map.new()
+    let has_explicit_seeds = !input_seeds.is_empty()
+    let warnings: Vec<str> = []
+
+    if has_explicit_seeds {
+        for i in 0..input_seeds.len() {
+            let seed = input_seeds[i]
+            if seeds_from_selection {
+                let res_opt: Option<rp_fs.ResolvedPath> = try {
+                    let r = rp_fs.resolve_in_roots(ws_roots.view_of(), seed)?
+                    let exists = try {
+                        std.sys.Fs.exists(r.full_path)?
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if exists { .Some(r) } else { .None }
+                } catch {
+                    rp_core.RpError { .. } => .None
+                }
+                match res_opt {
+                    .Some(resolved) => {
+                        append_seed_for_root(mut seeds_by_root, resolved.root_path, resolved.rel_path)
+                    },
+                    .None => {
+                        warnings.push("Warning: skipped unresolvable or stale selected path: ${seed}")
+                    },
+                }
+            } else {
+                let resolved = rp_fs.resolve_in_roots(ws_roots.view_of(), seed)?
+                append_seed_for_root(mut seeds_by_root, resolved.root_path, resolved.rel_path)
+            }
+        }
+    }
+
+    // Build graphs and run queries for each relevant root
+    let out = std.bytes.Bytes.with_capacity(1024)
+    if !warnings.is_empty() {
+        for w in 0..warnings.len() {
+            out.push_str(warnings[w])
+            out.push_byte('\n')
+        }
+        out.push_byte('\n')
+    }
+    let multi_root = ws_roots.len() > 1
+    let emitted_roots: u64 = 0
+
+    for i in 0..ws_roots.len() {
+        let wr = ws_roots[i]
+        let root_seeds: Vec<str> = []
+        if has_explicit_seeds {
+            match seeds_by_root.lookup(wr.path) {
+                .Some(list) => { root_seeds = list }
+                .None => continue
+            }
+        }
+
+        let files = rp_fs.walk_files(wr.path, ignore)?
+        let g = build_graph(wr.path, files.view_of())
+        let q = CodeStructureQuery {
+            seeds: root_seeds,
+            expand: expand.clone(),
+            depth: depth,
+            signatures: signatures,
+            size: size.clone(),
+        }
+        let section = query_code_structure(g, q)
+        if emitted_roots > 0 {
+            out.push_str("\n\n")
+        }
+        if multi_root {
+            out.push_str("== Root: ")
+            out.push_str(wr.alias)
+            out.push_str(" ==\n")
+        }
+        out.push_str(section)
+        emitted_roots += 1
+    }
+
+    if emitted_roots == 0 {
+        if !warnings.is_empty() {
+            out.push_str("No matching files found in configured workspace roots.")
+            return out.into_str_lossy()
+        }
+        return "No matching files found in configured workspace roots."
+    }
+    out.into_str_lossy()
+}
