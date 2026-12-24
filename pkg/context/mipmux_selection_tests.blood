@@ -1,0 +1,1579 @@
+/// Behavioral and reference ports from w-winter/mipmux at commit
+/// 2587b858e48b48b4ff9baa78074e15d43f705a40:
+/// - test/reference-slice-ranges.test.ts
+/// - test/reference-selection-input-parsing.test.ts
+/// - test/reference-selection-path-mutations.test.ts
+/// - test/reference-selection-transitions.test.ts
+/// - test/reference-selection-preparation.test.ts
+/// - test/reference-selection-reply.test.ts
+/// - test/reference-selection-hints.test.ts
+/// - test/reference-selection-candidates.test.ts
+/// - test/manage-selection.test.ts
+/// - test/initial-selection.test.ts
+/// - test/selection-root-partial.test.ts
+///
+/// Every test calls the real `rp_context` / `rp_fs` / `rp_codemap` production
+/// functions and asserts only supported contract projections (no mocks). Upstream
+/// expectations that diverge from rpce-blood (slice descriptions, catalog/fuzzy
+/// resolution, structured selection replies, draft initial-selection/required-
+/// source lifecycle, root-change currentness, etc.) are listed in the divergence
+/// manifest at the end of this file instead of being pinned as expected behavior.
+namespace rp_context
+
+priv fn mm_json(raw: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(raw)?
+}
+
+priv fn mm_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(pdir) && !pdir.is_empty() && pdir != "." {
+        std.sys.Fs.make_dir_all(pdir)?
+    }
+    let bytes: [u8] = text
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+priv fn mm_ranges_eq(actual: [LineRange], expected: [LineRange]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0..actual.len() {
+        if actual[i].start_line != expected[i].start_line
+            || actual[i].end_line != expected[i].end_line {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mm_strs_eq(actual: [str], expected: [str]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0..actual.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mm_contains_str(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mm_index_of(list: [str], needle: str) -> u64 {
+    for i in 0..list.len() {
+        if list[i] == needle {
+            return i
+        }
+    }
+    1_000_000u64
+}
+
+/// Create the MemFs workspace matching mipmux's `rpce-selection-*` catalog:
+/// `Sources/{Zebra.SWIFT,A.swift,Sub/B.swift,readme.md,hidden.swift}`,
+/// `OnlyText/note.txt`, `Managed/secret.swift`, and empty `Empty/`.
+priv fn mm_project_workspace() needs { std.sys.Fs } fails { std.sys.IoError } {
+    mm_write("/reference/project/Sources/Zebra.SWIFT", "struct Zebra { let value: Int }\n")?
+    mm_write("/reference/project/Sources/A.swift", "struct A { let value: Int }\n")?
+    mm_write("/reference/project/Sources/Sub/B.swift", "struct B { let value: Int }\n")?
+    mm_write("/reference/project/Sources/readme.md", "# readme\n")?
+    mm_write("/reference/project/Sources/hidden.swift", "struct Hidden { let value: Int }\n")?
+    mm_write("/reference/project/OnlyText/note.txt", "note\n")?
+    mm_write("/reference/project/Managed/secret.swift", "struct Secret { let value: Int }\n")?
+    std.sys.Fs.make_dir_all("/reference/project/Empty")?
+}
+
+/// Initial selection shared by the rpce-selection-path-mutations fixture
+/// (`:2-4` description "Implementation" is unrepresentable in rpce-blood).
+priv fn mm_project_sel() -> StoredSelection {
+    let sel = StoredSelection.empty()
+    sel.selected_paths.push("/reference/project/Sources/A.swift")
+    sel.selected_paths.push("/reference/project/OnlyText/note.txt")
+    sel.manual_codemap_paths.push("/reference/project/Sources/Zebra.SWIFT")
+    sel.slices.insert("/reference/project/Sources/A.swift", [LineRange { start_line: 2, end_line: 4 }])
+    sel
+}
+
+// ---------------------------------------------------------------------------
+// Reference fixture: test/fixtures/rpce-selection-path-mutations/cases.json
+// Supported projections only (supported membership, ordering, promotion,
+// demotion and empty-folder behavior). Divergent expectations are recorded in
+// the divergence manifest at the end of this file, not asserted as behavior.
+// ---------------------------------------------------------------------------
+
+test "mipmux reference selection-path-mutations: supported projections" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_project_workspace()?
+        let roots: [str; 1] = ["/reference/project"]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let p_a = "/reference/project/Sources/A.swift"
+        let p_zebra = "/reference/project/Sources/Zebra.SWIFT"
+        let p_b = "/reference/project/Sources/Sub/B.swift"
+        let p_note = "/reference/project/OnlyText/note.txt"
+        let p_readme = "/reference/project/Sources/readme.md"
+
+        // 1. ordinary add selects the requested files and removes promoted manual codemap.
+        let mut1 = mm_project_sel()
+        let r1 = manage_selection(roots, "", ignore, mut mut1, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"Sources/A.swift\",\"Sources/Zebra.SWIFT\"]}")?)?
+        assert r1.changed
+        assert mm_strs_eq(r1.selection.selected_paths.view_of(), [p_a.clone(), p_note.clone(), p_zebra.clone()])
+        assert r1.selection.manual_codemap_paths.is_empty()
+
+        // 2. directory add expands Sources in deterministic path order and dedups.
+        let mut2 = mm_project_sel()
+        let r2 = manage_selection(roots, "", ignore, mut mut2, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"Sources\",\"Sources/Sub\"]}")?)?
+        assert r2.changed
+        let sel2 = r2.selection.selected_paths.view_of()
+        assert sel2.len() >= 5
+        assert mm_index_of(sel2, p_a.clone()) < mm_index_of(sel2, p_note.clone())
+        assert mm_index_of(sel2, p_note.clone()) < mm_index_of(sel2, p_b.clone())
+        assert mm_index_of(sel2, p_b.clone()) < mm_index_of(sel2, p_zebra.clone())
+        assert mm_index_of(sel2, p_zebra.clone()) < mm_index_of(sel2, p_readme.clone())
+        assert r2.selection.manual_codemap_paths.is_empty()
+
+        // 3. full remove of Sources removes selected A and its slice, keeping OnlyText.
+        let mut3 = mm_project_sel()
+        let r3 = manage_selection(roots, "", ignore, mut mut3, mm_json("{\"op\":\"remove\",\"mode\":\"full\",\"paths\":[\"Sources\"]}")?)?
+        assert r3.changed
+        assert mm_strs_eq(r3.selection.selected_paths.view_of(), [p_note.clone()])
+        assert r3.selection.slices.lookup(p_a.clone()).is_none()
+
+        // 4. codemap-only remove clears manual codemap membership.
+        let mut4 = mm_project_sel()
+        let r4 = manage_selection(roots, "", ignore, mut mut4, mm_json("{\"op\":\"remove\",\"mode\":\"codemap_only\",\"paths\":[\"Sources\"]}")?)?
+        assert r4.changed
+        assert r4.selection.manual_codemap_paths.is_empty()
+
+        // 5. promote clears slices and moves manual codemap to selected.
+        let mut5 = mm_project_sel()
+        let r5 = manage_selection(roots, "", ignore, mut mut5, mm_json("{\"op\":\"promote\",\"paths\":[\"Sources/A.swift\",\"Sources/Zebra.SWIFT\"]}")?)?
+        assert r5.changed
+        assert mm_strs_eq(r5.selection.selected_paths.view_of(), [p_a.clone(), p_note.clone(), p_zebra.clone()])
+        assert r5.selection.manual_codemap_paths.is_empty()
+        assert r5.selection.slices.lookup(p_a.clone()).is_none()
+
+        // 6. promote preserves manual mode (codemap_auto_enabled=false).
+        let mut6 = mm_project_sel()
+        mut6.codemap_auto_enabled = false
+        let r6 = manage_selection(roots, "", ignore, mut mut6, mm_json("{\"op\":\"promote\",\"paths\":[\"Sources/Zebra.SWIFT\"]}")?)?
+        assert r6.changed
+        assert mm_strs_eq(r6.selection.selected_paths.view_of(), [p_a.clone(), p_note.clone(), p_zebra.clone()])
+        assert r6.selection.manual_codemap_paths.is_empty()
+        assert !r6.selection.codemap_auto_enabled
+        assert r6.selection.slices.lookup(p_a.clone()) is .Some(rs6) && mm_ranges_eq(rs6.view_of(), [LineRange { start_line: 2, end_line: 4 }])
+
+        // 7. promote of a not-previously-selected file adds it full and keeps others.
+        let mut7 = mm_project_sel()
+        let r7 = manage_selection(roots, "", ignore, mut mut7, mm_json("{\"op\":\"promote\",\"paths\":[\"Sources/Sub/B.swift\"]}")?)?
+        assert r7.changed
+        assert mm_strs_eq(r7.selection.selected_paths.view_of(), [p_a.clone(), p_note.clone(), p_b.clone()])
+        assert mm_strs_eq(r7.selection.manual_codemap_paths.view_of(), [p_zebra.clone()])
+        assert r7.selection.slices.lookup(p_a.clone()) is .Some(rs7) && mm_ranges_eq(rs7.view_of(), [LineRange { start_line: 2, end_line: 4 }])
+
+        // 9. demote clears full membership and slices, adds manual codemap.
+        let mut9 = mm_project_sel()
+        let r9 = manage_selection(roots, "", ignore, mut mut9, mm_json("{\"op\":\"demote\",\"paths\":[\"Sources/A.swift\"]}")?)?
+        assert r9.changed
+        assert mm_strs_eq(r9.selection.selected_paths.view_of(), [p_note.clone()])
+        assert mm_strs_eq(r9.selection.manual_codemap_paths.view_of(), [p_zebra.clone(), p_a.clone()])
+        assert r9.selection.slices.lookup(p_a.clone()).is_none()
+        assert r9.selection.codemap_auto_enabled
+
+        // 12. codemap_only add clears full/slice membership and adds manual codemaps.
+        let mut12 = mm_project_sel()
+        let r12 = manage_selection(roots, "", ignore, mut mut12, mm_json("{\"op\":\"add\",\"mode\":\"codemap_only\",\"paths\":[\"Sources/A.swift\",\"Sources/Zebra.SWIFT\"]}")?)?
+        assert r12.changed
+        assert mm_strs_eq(r12.selection.selected_paths.view_of(), [p_note.clone()])
+        assert mm_strs_eq(r12.selection.manual_codemap_paths.view_of(), [p_zebra.clone(), p_a.clone()])
+        assert r12.selection.slices.lookup(p_a.clone()).is_none()
+        assert r12.selection.codemap_auto_enabled
+
+        // 14. missing add is a no-op leaving selection, manual membership and slices intact.
+        let mut14 = mm_project_sel()
+        let r14 = manage_selection(roots, "", ignore, mut mut14, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"Missing\"]}")?)?
+        assert !r14.changed
+        assert mm_strs_eq(r14.selection.selected_paths.view_of(), [p_a.clone(), p_note.clone()])
+        assert mm_strs_eq(r14.selection.manual_codemap_paths.view_of(), [p_zebra.clone()])
+        assert r14.selection.slices.lookup(p_a.clone()) is .Some(rs14) && mm_ranges_eq(rs14.view_of(), [LineRange { start_line: 2, end_line: 4 }])
+
+        // 15. removing an empty folder resolves but mutates nothing.
+        let mut15 = mm_project_sel()
+        let r15 = manage_selection(roots, "", ignore, mut mut15, mm_json("{\"op\":\"remove\",\"mode\":\"full\",\"paths\":[\"Empty\"]}")?)?
+        assert !r15.changed
+        assert mm_strs_eq(r15.selection.selected_paths.view_of(), [p_a.clone(), p_note.clone()])
+        assert mm_strs_eq(r15.selection.manual_codemap_paths.view_of(), [p_zebra.clone()])
+        assert r15.selection.slices.lookup(p_a.clone()) is .Some(rs15) && mm_ranges_eq(rs15.view_of(), [LineRange { start_line: 2, end_line: 4 }])
+
+        // 2/3/4 supported subsets use `p_readme`/`p_b`; keep them referenced.
+        assert mm_contains_str(r2.selection.selected_paths.view_of(), p_readme.clone())
+        assert mm_contains_str(r3.selection.selected_paths.view_of(), p_note.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reference fixture: test/fixtures/rpce-slice-ranges/cases.json (7 cases)
+// ---------------------------------------------------------------------------
+
+test "mipmux reference slice-ranges: 7/7 normalize/coalesce/subtract range cases match production; descriptions unsupported" {
+    // 1. unsorted-overlap: normalize([5-8(Second), 2-5(First), 10-10]) -> [2-8, 10-10]
+    let c1 = normalize_and_merge_ranges([
+        LineRange { start_line: 5, end_line: 8 },
+        LineRange { start_line: 2, end_line: 5 },
+        LineRange { start_line: 10, end_line: 10 },
+    ], 0)
+    assert mm_ranges_eq(c1.view_of(), [
+        LineRange { start_line: 2, end_line: 8 },
+        LineRange { start_line: 10, end_line: 10 },
+    ])
+
+    // 2. adjacent-distinct-descriptions: coalesce([2-4], [5-6]) -> [2-6]
+    let c2 = normalize_and_merge_ranges([
+        LineRange { start_line: 2, end_line: 4 },
+        LineRange { start_line: 5, end_line: 6 },
+    ], 0)
+    assert mm_ranges_eq(c2.view_of(), [LineRange { start_line: 2, end_line: 6 }])
+
+    // 3. equal-description: coalesce([2-4], [4-7]) -> [2-7]
+    let c3 = normalize_and_merge_ranges([
+        LineRange { start_line: 2, end_line: 4 },
+        LineRange { start_line: 4, end_line: 7 },
+    ], 0)
+    assert mm_ranges_eq(c3.view_of(), [LineRange { start_line: 2, end_line: 7 }])
+
+    // 4. remove-middle: subtract([2-9], [4-6]) -> [2-3, 7-9]
+    let c4 = subtract_ranges([LineRange { start_line: 2, end_line: 9 }], [
+        LineRange { start_line: 4, end_line: 6 },
+    ])
+    assert mm_ranges_eq(c4.view_of(), [
+        LineRange { start_line: 2, end_line: 3 },
+        LineRange { start_line: 7, end_line: 9 },
+    ])
+
+    // 5. remove-all: subtract([2-4], [1-10]) -> []
+    let c5 = subtract_ranges([LineRange { start_line: 2, end_line: 4 }], [
+        LineRange { start_line: 1, end_line: 10 },
+    ])
+    assert c5.is_empty()
+
+    // 6. empty-removal: subtract([2-4], []) -> [2-4]
+    let c6 = subtract_ranges([LineRange { start_line: 2, end_line: 4 }], [])
+    assert mm_ranges_eq(c6.view_of(), [LineRange { start_line: 2, end_line: 4 }])
+
+    // 7. multi-removal: subtract([2-15, 20-25], [1-3, 8-9, 13-22]) -> [4-7, 10-12, 23-25]
+    let c7 = subtract_ranges([
+        LineRange { start_line: 2, end_line: 15 },
+        LineRange { start_line: 20, end_line: 25 },
+    ], [
+        LineRange { start_line: 1, end_line: 3 },
+        LineRange { start_line: 8, end_line: 9 },
+        LineRange { start_line: 13, end_line: 22 },
+    ])
+    assert mm_ranges_eq(c7.view_of(), [
+        LineRange { start_line: 4, end_line: 7 },
+        LineRange { start_line: 10, end_line: 12 },
+        LineRange { start_line: 23, end_line: 25 },
+    ])
+    // Upstream slice-description expectations ("First; Second", "Implementation",
+    // "Caller") diverge on `LineRange` lacking a description field; listed in the
+    // divergence manifest below rather than asserted here.
+}
+
+priv fn mm_gen_range_list(mut t: std.Tape) -> Vec<LineRange> {
+    let count = t.uint_span(0u64, 4u64)
+    let out: Vec<LineRange> = []
+    for _ in 0..count {
+        let s = t.uint_span(0u64, 14u64)
+        let e = t.uint_span(0u64, 14u64)
+        out.push(LineRange { start_line: s, end_line: e })
+    }
+    out
+}
+
+priv fn mm_oracle_apply(
+    base: [LineRange],
+    ranges: [LineRange],
+    total: u64,
+    subtract: bool,
+) -> Vec<LineRange> {
+    let max_line: u64 = if total > 0u64 { total } else { 0u64 }
+    if !subtract {
+        for i in 0..ranges.len() {
+            let r = ranges[i]
+            let s = if r.start_line == 0u64 { 1u64 } else { r.start_line }
+            let e = if r.end_line < s { s } else { r.end_line }
+            if e > max_line { max_line = e }
+        }
+    } else {
+        for i in 0..base.len() {
+            let r = base[i]
+            let s = if r.start_line == 0u64 { 1u64 } else { r.start_line }
+            let e = if r.end_line < s { s } else { r.end_line }
+            if e > max_line { max_line = e }
+        }
+        for i in 0..ranges.len() {
+            let r = ranges[i]
+            let s = if r.start_line == 0u64 { 1u64 } else { r.start_line }
+            let e = if r.end_line < s { s } else { r.end_line }
+            if e > max_line { max_line = e }
+        }
+    }
+    if max_line == 0u64 {
+        return []
+    }
+    let marks: Vec<u8> = []
+    for _ in 0..(max_line + 1u64) {
+        marks.push(0u8)
+    }
+
+    if subtract {
+        for i in 0..base.len() {
+            let r = base[i]
+            let s = if r.start_line == 0u64 { 1u64 } else { r.start_line }
+            let e = if r.end_line < s { s } else { r.end_line }
+            let hi = if e > max_line { max_line } else { e }
+            if s <= hi {
+                let ln = s
+                while ln <= hi {
+                    marks[ln] = 1u8
+                    ln += 1u64
+                }
+            }
+        }
+        for i in 0..ranges.len() {
+            let r = ranges[i]
+            let s = if r.start_line == 0u64 { 1u64 } else { r.start_line }
+            let e = if r.end_line < s { s } else { r.end_line }
+            let hi = if e > max_line { max_line } else { e }
+            if s <= hi {
+                let ln = s
+                while ln <= hi {
+                    marks[ln] = 0u8
+                    ln += 1u64
+                }
+            }
+        }
+    } else {
+        for i in 0..ranges.len() {
+            let r = ranges[i]
+            let s = if r.start_line == 0u64 { 1u64 } else { r.start_line }
+            let e = if r.end_line < s { s } else { r.end_line }
+            if total > 0u64 {
+                if s > total { continue }
+                let hi = if e > total { total } else { e }
+                let ln = s
+                while ln <= hi {
+                    marks[ln] = 1u8
+                    ln += 1u64
+                }
+            } else {
+                let ln = s
+                while ln <= e {
+                    marks[ln] = 1u8
+                    ln += 1u64
+                }
+            }
+        }
+    }
+
+    let out: Vec<LineRange> = []
+    let ln = 1u64
+    while ln <= max_line {
+        if marks[ln] == 1u8 {
+            let start = ln
+            let next = ln
+            while next <= max_line && marks[next] == 1u8 {
+                next += 1u64
+            }
+            out.push(LineRange { start_line: start, end_line: next - 1u64 })
+            ln = next
+        } else {
+            ln += 1u64
+        }
+    }
+    out
+}
+
+priv fn mm_ranges_well_formed(ranges: [LineRange], total: u64) -> bool {
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        if r.start_line == 0u64 || r.end_line < r.start_line {
+            return false
+        }
+        if total > 0u64 && r.end_line > total {
+            return false
+        }
+        if i > 0u64 {
+            let prev = ranges[i - 1u64]
+            if r.start_line <= prev.end_line || r.start_line == prev.end_line + 1u64 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+@derive(std.Show)
+priv struct MmRangeCompare {
+    base: Vec<LineRange>
+    ranges: Vec<LineRange>
+    total: u64
+    subtract: bool
+}
+
+test "verify: normalize_and_merge_ranges and subtract_ranges match line-set oracle via verify.compare" {
+    verify.compare<MmRangeCompare, Vec<LineRange>>(
+        .{ name: "selection_range_math_oracle", seed: 9101u64, trials: 350u64, shrink_replays: 128u64 },
+        { mut t: std.Tape =>
+            let subtract = t.bool()
+            let base = mm_gen_range_list(mut t)
+            let ranges = mm_gen_range_list(mut t)
+            let total = if subtract { 0u64 } else { t.uint_span(0u64, 16u64) }
+            MmRangeCompare { base: base, ranges: ranges, total: total, subtract: subtract }
+        },
+        { c: MmRangeCompare =>
+            if c.subtract {
+                subtract_ranges(c.base.view_of(), c.ranges.view_of())
+            } else {
+                normalize_and_merge_ranges(c.ranges.view_of(), c.total)
+            }
+        },
+        { c: MmRangeCompare => mm_oracle_apply(c.base.view_of(), c.ranges.view_of(), c.total, c.subtract) },
+    )
+}
+
+test "verify: selection range normalization is idempotent, sorted, disjoint/adjacent-merged and clamped" {
+    verify.property(.{ name: "selection_range_normalize_laws", seed: 9102u64, trials: 250u64 }) { mut t =>
+        let ranges = mm_gen_range_list(mut t)
+        let total = t.uint_span(0u64, 16u64)
+        let normalized = normalize_and_merge_ranges(ranges.view_of(), total)
+        let well_formed = mm_ranges_well_formed(normalized.view_of(), total)
+        let idempotent = mm_ranges_eq(
+            normalize_and_merge_ranges(normalized.view_of(), total).view_of(),
+            normalized.view_of(),
+        )
+        let base = mm_gen_range_list(mut t)
+        let removed = subtract_ranges(base.view_of(), ranges.view_of())
+        let subtract_ok = mm_ranges_well_formed(removed.view_of(), 0u64)
+            && mm_ranges_eq(removed.view_of(), mm_oracle_apply(
+                base.view_of(),
+                ranges.view_of(),
+                0u64,
+                true,
+            ).view_of())
+        well_formed && idempotent && subtract_ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reference fixture: test/fixtures/rpce-selection-input-parsing/cases.json
+// Supported parser contract projections only; divergent upstream expectations
+// (semicolon tokens, dedup wrapper, clamping, diagnostics lists, descriptions,
+// data-URL handling, slice-object edge cases) are listed in the divergence
+// manifest rather than pinned as behavior.
+// ---------------------------------------------------------------------------
+
+test "mipmux reference selection-input-parsing: supported parser projections" {
+    // Case 1 (supported projection): comma-separated hash range suffix + lowercase l.
+    let c1 = parse_inline_path_spec("Sources/A.swift#L2-4,8")?
+    assert c1.raw_path == "Sources/A.swift" && c1.has_ranges
+    assert mm_ranges_eq(c1.ranges.view_of(), [
+        LineRange { start_line: 2, end_line: 4 },
+        LineRange { start_line: 8, end_line: 8 },
+    ])
+    let c1_third = parse_inline_path_spec(" Sources/A.swift#l3 ")?
+    assert c1_third.raw_path == "Sources/A.swift" && c1_third.has_ranges
+    assert mm_ranges_eq(c1_third.ranges.view_of(), [LineRange { start_line: 3, end_line: 3 }])
+
+    // Case 2: literal hashes are not ranges; only trailing #L<range> is sliced.
+    let lit_inputs = ["file#Label", "file#Lx", "file#L", "file#L1x", "file#L1#L2"]
+    let lit_paths = ["file#Label", "file#Lx", "file#L", "file#L1x", "file#L1"]
+    for i in 0..lit_inputs.len() {
+        let spec = parse_inline_path_spec(lit_inputs[i])?
+        assert spec.raw_path == lit_paths[i]
+        if i == 4u64 {
+            assert spec.has_ranges
+            assert mm_ranges_eq(spec.ranges.view_of(), [LineRange { start_line: 2, end_line: 2 }])
+        } else {
+            assert !spec.has_ranges && spec.ranges.is_empty()
+        }
+    }
+
+    // Case 4 (supported projection): whitespace around a single L range is trimmed.
+    let c4 = parse_inline_path_spec("a#L 1 - 3")?
+    assert c4.raw_path == "a" && c4.has_ranges
+    assert mm_ranges_eq(c4.ranges.view_of(), [LineRange { start_line: 1, end_line: 3 }])
+
+    // Case 5: blank entries are skipped and repeated paths deduplicate at the
+    // public manage_selection boundary.
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_write("/reference/project/a", "a\n")?
+        mm_write("/reference/project/b", "b\n")?
+        let roots: [str; 1] = ["/reference/project"]
+        let sel = StoredSelection.empty()
+        let args = mm_json("{\"op\":\"add\",\"paths\":[\" \",\"\\n\",\"a\",\" a \",\"b\"]}")?
+        let res = manage_selection(roots, "", rp_fs.IgnoreSettings.default(), mut sel, args)?
+        assert res.changed
+        assert res.selection.selected_paths.len() == 2
+        assert res.selection.selected_paths[0] == "/reference/project/a"
+        assert res.selection.selected_paths[1] == "/reference/project/b"
+        assert res.selection.slices.len() == 0
+        assert res.warnings.len() == 0
+    }
+
+    // Case 6 (supported projection): numeric-string start_line/end_line take
+    // precedence over start/end aliases.
+    let c6 = parse_json_slices(mm_json("""
+[{"path":"a","ranges":[{"description":"  bodies  ","end":10,"end_line":"4","start":9,"start_line":"2"}]}]
+""")?)?
+    assert c6.len() == 1 && c6[0].raw_path == "a" && c6[0].has_ranges
+    assert mm_ranges_eq(c6[0].ranges.view_of(), [LineRange { start_line: 2, end_line: 4 }])
+
+    // Case 7 (supported projection): valid start alias with invalid end_line falls
+    // back to single-line range and ignores label whitespace.
+    let c7 = parse_json_slices(mm_json("""
+[{"path":"a","ranges":[{"end_line":"bad","label":" label ","start":"7"}]}]
+""")?)?
+    assert c7.len() == 1 && c7[0].raw_path == "a"
+    assert mm_ranges_eq(c7[0].ranges.view_of(), [LineRange { start_line: 7, end_line: 7 }])
+
+    // Case 8 (supported projection): comma-separated `lines` shorthand when no
+    // `ranges` key is supplied.
+    let c8 = parse_json_slices(mm_json("[{\"lines\":\"L1-2, 7\",\"path\":\" a \"}]")?)?
+    assert c8.len() == 1 && c8[0].raw_path == "a"
+    assert mm_ranges_eq(c8[0].ranges.view_of(), [
+        LineRange { start_line: 1, end_line: 2 },
+        LineRange { start_line: 7, end_line: 7 },
+    ])
+
+    // Case 9 (supported projection): an explicit empty ranges array is preserved.
+    let c9 = parse_json_slices(mm_json("[{\"path\":\"empty\",\"ranges\":[]}]")?)?
+    assert c9.len() == 1 && c9[0].raw_path == "empty" && c9[0].has_ranges
+    assert c9[0].ranges.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Reference fixture: test/fixtures/rpce-selection-transitions/cases.json
+// (13 cases). Production exposes these pre-resolved transitions through
+// `manage_selection` on an existing root; no separate pre-resolved API exists.
+// ---------------------------------------------------------------------------
+
+priv fn mm_trans_sel(auto_enabled: bool) -> StoredSelection {
+    let sel = StoredSelection.empty()
+    sel.selected_paths.push("/r/a.swift")
+    sel.selected_paths.push("/r/b.txt")
+    sel.manual_codemap_paths.push("/r/c.swift")
+    sel.slices.insert("/r/a.swift", [LineRange { start_line: 2, end_line: 4 }])
+    sel.codemap_auto_enabled = auto_enabled
+    sel
+}
+
+test "mipmux reference selection-transitions: 13 cases against production manage_selection" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_write("/r/a.swift", "struct A {}\n")?
+        mm_write("/r/b.txt", "b\n")?
+        mm_write("/r/c.swift", "struct C {}\n")?
+        mm_write("/r/new.swift", "struct New {}\n")?
+        let roots: [str; 1] = ["/r"]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let p_a = "/r/a.swift"
+        let p_b = "/r/b.txt"
+        let p_c = "/r/c.swift"
+        let p_new = "/r/new.swift"
+
+        // 1. full-files-add-a.swift — production add mode=full clears A's slice and keeps C manual.
+        let t1 = mm_trans_sel(true)
+        let s1 = manage_selection(roots, "", ignore, mut t1, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"/r/a.swift\"]}")?)?
+        assert mm_strs_eq(s1.selection.selected_paths.view_of(), [p_a.clone(), p_b.clone()])
+        assert mm_strs_eq(s1.selection.manual_codemap_paths.view_of(), [p_c.clone()])
+        assert s1.selection.slices.lookup(p_a.clone()).is_none()
+        assert s1.selection.codemap_auto_enabled
+
+        // 2. full-files-add-c.swift — C moves from manual codemap to full selection.
+        let t2 = mm_trans_sel(true)
+        let s2 = manage_selection(roots, "", ignore, mut t2, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"/r/c.swift\"]}")?)?
+        assert mm_strs_eq(s2.selection.selected_paths.view_of(), [p_a.clone(), p_b.clone(), p_c.clone()])
+        assert s2.selection.manual_codemap_paths.is_empty()
+        assert s2.selection.slices.lookup(p_a.clone()) is .Some(rs2) && mm_ranges_eq(rs2.view_of(), [LineRange { start_line: 2, end_line: 4 }])
+
+        // 3. full-files-add-new.swift
+        let t3 = mm_trans_sel(true)
+        let s3 = manage_selection(roots, "", ignore, mut t3, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"/r/new.swift\"]}")?)?
+        assert mm_strs_eq(s3.selection.selected_paths.view_of(), [p_a.clone(), p_b.clone(), p_new.clone()])
+        assert mm_strs_eq(s3.selection.manual_codemap_paths.view_of(), [p_c.clone()])
+        assert s3.selection.slices.lookup(p_a.clone()) is .Some(rs3) && mm_ranges_eq(rs3.view_of(), [LineRange { start_line: 2, end_line: 4 }])
+
+        // 4. full-files-remove-a.swift — removes A and its slice; keeps C manual.
+        let t4 = mm_trans_sel(true)
+        let s4 = manage_selection(roots, "", ignore, mut t4, mm_json("{\"op\":\"remove\",\"mode\":\"full\",\"paths\":[\"/r/a.swift\"]}")?)?
+        assert mm_strs_eq(s4.selection.selected_paths.view_of(), [p_b.clone()])
+        assert mm_strs_eq(s4.selection.manual_codemap_paths.view_of(), [p_c.clone()])
+        assert s4.selection.slices.lookup(p_a.clone()).is_none()
+
+        // 5. full-files-remove-c.swift — supported projection: selected membership
+        // and A's slice stay intact. (Manual C clearing diverges; see manifest.)
+        let t5 = mm_trans_sel(true)
+        let s5 = manage_selection(roots, "", ignore, mut t5, mm_json("{\"op\":\"remove\",\"mode\":\"full\",\"paths\":[\"/r/c.swift\"]}")?)?
+        assert mm_strs_eq(s5.selection.selected_paths.view_of(), [p_a.clone(), p_b.clone()])
+        assert s5.selection.slices.lookup(p_a.clone()) is .Some(rs5) && mm_ranges_eq(rs5.view_of(), [LineRange { start_line: 2, end_line: 4 }])
+
+        // 6. full-files-remove-new.swift — no-op.
+        let t6 = mm_trans_sel(true)
+        let s6 = manage_selection(roots, "", ignore, mut t6, mm_json("{\"op\":\"remove\",\"mode\":\"full\",\"paths\":[\"/r/new.swift\"]}")?)?
+        assert !s6.changed
+        assert mm_strs_eq(s6.selection.selected_paths.view_of(), [p_a.clone(), p_b.clone()])
+        assert mm_strs_eq(s6.selection.manual_codemap_paths.view_of(), [p_c.clone()])
+        assert s6.selection.slices.lookup(p_a.clone()) is .Some(rs6) && mm_ranges_eq(rs6.view_of(), [LineRange { start_line: 2, end_line: 4 }])
+
+        // 7. full-mixed — representation target full over [A,C,new,new].
+        let t7 = mm_trans_sel(true)
+        let s7 = manage_selection(roots, "", ignore, mut t7, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"/r/a.swift\",\"/r/c.swift\",\"/r/new.swift\",\"/r/new.swift\"]}")?)?
+        assert s7.changed
+        assert mm_strs_eq(s7.selection.selected_paths.view_of(), [p_a.clone(), p_b.clone(), p_c.clone(), p_new.clone()])
+        assert s7.selection.manual_codemap_paths.is_empty()
+        assert s7.selection.slices.lookup(p_a.clone()).is_none()
+        assert s7.selection.codemap_auto_enabled
+
+        // 8. full-empty — no-op keeps manual/slices.
+        let t8 = mm_trans_sel(true)
+        let s8 = manage_selection(roots, "", ignore, mut t8, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[]}")?)?
+        assert !s8.changed
+        assert mm_strs_eq(s8.selection.selected_paths.view_of(), [p_a.clone(), p_b.clone()])
+        assert mm_strs_eq(s8.selection.manual_codemap_paths.view_of(), [p_c.clone()])
+        assert s8.selection.slices.lookup(p_a.clone()) is .Some(rs8) && mm_ranges_eq(rs8.view_of(), [LineRange { start_line: 2, end_line: 4 }])
+
+        // 9. codemapOnly-mixed — target codemapOnly over [A,C,new,new];
+        // mipmux test expects auto mode preserved (input true), matching production.
+        let t9 = mm_trans_sel(true)
+        let s9 = manage_selection(roots, "", ignore, mut t9, mm_json("{\"op\":\"add\",\"mode\":\"codemap_only\",\"paths\":[\"/r/a.swift\",\"/r/c.swift\",\"/r/new.swift\",\"/r/new.swift\"]}")?)?
+        assert s9.changed
+        assert mm_strs_eq(s9.selection.selected_paths.view_of(), [p_b.clone()])
+        assert mm_strs_eq(s9.selection.manual_codemap_paths.view_of(), [p_c.clone(), p_a.clone(), p_new.clone()])
+        assert s9.selection.slices.lookup(p_a.clone()).is_none()
+        assert s9.selection.codemap_auto_enabled
+
+        // 10. codemapOnly-empty — no-op.
+        let t10 = mm_trans_sel(true)
+        let s10 = manage_selection(roots, "", ignore, mut t10, mm_json("{\"op\":\"add\",\"mode\":\"codemap_only\",\"paths\":[]}")?)?
+        assert !s10.changed
+        assert mm_strs_eq(s10.selection.selected_paths.view_of(), [p_a.clone(), p_b.clone()])
+        assert mm_strs_eq(s10.selection.manual_codemap_paths.view_of(), [p_c.clone()])
+        assert s10.selection.slices.lookup(p_a.clone()) is .Some(rs10) && mm_ranges_eq(rs10.view_of(), [LineRange { start_line: 2, end_line: 4 }])
+
+        // 11. unselected-mixed — remove membership for [A,C,new,new].
+        let t11 = mm_trans_sel(true)
+        let s11 = manage_selection(roots, "", ignore, mut t11, mm_json("{\"op\":\"remove\",\"mode\":\"full\",\"paths\":[\"/r/a.swift\",\"/r/c.swift\",\"/r/new.swift\",\"/r/new.swift\"]}")?)?
+        assert s11.changed
+        assert mm_strs_eq(s11.selection.selected_paths.view_of(), [p_b.clone()])
+        assert s11.selection.manual_codemap_paths.is_empty()
+        assert s11.selection.slices.lookup(p_a.clone()).is_none()
+        assert s11.selection.codemap_auto_enabled
+
+        // 12. unselected-empty — no-op.
+        let t12 = mm_trans_sel(true)
+        let s12 = manage_selection(roots, "", ignore, mut t12, mm_json("{\"op\":\"remove\",\"mode\":\"full\",\"paths\":[]}")?)?
+        assert !s12.changed
+        assert mm_strs_eq(s12.selection.selected_paths.view_of(), [p_a.clone(), p_b.clone()])
+        assert mm_strs_eq(s12.selection.manual_codemap_paths.view_of(), [p_c.clone()])
+        assert s12.selection.slices.lookup(p_a.clone()) is .Some(rs12) && mm_ranges_eq(rs12.view_of(), [LineRange { start_line: 2, end_line: 4 }])
+
+        // 13. manual-promotion-preserves-mode — auto=false preserved when C becomes full.
+        let t13 = mm_trans_sel(false)
+        let s13 = manage_selection(roots, "", ignore, mut t13, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"/r/c.swift\"]}")?)?
+        assert s13.changed
+        assert mm_strs_eq(s13.selection.selected_paths.view_of(), [p_a.clone(), p_b.clone(), p_c.clone()])
+        assert s13.selection.manual_codemap_paths.is_empty()
+        assert s13.selection.slices.lookup(p_a.clone()) is Some(rs13) && mm_ranges_eq(rs13.view_of(), [LineRange { start_line: 2, end_line: 4 }])
+        assert !s13.selection.codemap_auto_enabled
+        // Slice descriptions ("Selected implementation") diverge; see manifest.
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reference fixture: test/fixtures/rpce-selection-preparation/cases.json
+// Supported projections only (full/codemap replacement, mixed set with slices,
+// artifact replacement, slice add/remove/setPaths, partial-lookup result).
+// Divergent slice-scoped set and empty-slice cases are listed in the manifest.
+// ---------------------------------------------------------------------------
+
+test "mipmux reference selection-preparation: supported projections" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_project_workspace()?
+        let roots: [str; 1] = ["/reference/project"]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let p_a = "/reference/project/Sources/A.swift"
+        let p_zebra = "/reference/project/Sources/Zebra.SWIFT"
+        let p_b = "/reference/project/Sources/Sub/B.swift"
+        let p_note = "/reference/project/OnlyText/note.txt"
+
+        // 1. full replacement discards previous manual codemaps and slices.
+        let s1 = mm_project_sel()
+        let r1 = manage_selection(roots, "", ignore, mut s1, mm_json("{\"op\":\"set\",\"mode\":\"full\",\"paths\":[\"Sources/Zebra.SWIFT\"]}")?)?
+        assert mm_strs_eq(r1.selection.selected_paths.view_of(), [p_zebra.clone()])
+        assert r1.selection.manual_codemap_paths.is_empty()
+        assert r1.selection.slices.len() == 0
+        assert r1.selection.codemap_auto_enabled
+        assert r1.warnings.is_empty()
+
+        // 2. full replacement preserves codemap_auto_enabled=false.
+        let s2 = mm_project_sel()
+        s2.codemap_auto_enabled = false
+        let r2 = manage_selection(roots, "", ignore, mut s2, mm_json("{\"op\":\"set\",\"mode\":\"full\",\"paths\":[\"Sources/Sub/B.swift\"]}")?)?
+        assert mm_strs_eq(r2.selection.selected_paths.view_of(), [p_b.clone()])
+        assert r2.selection.manual_codemap_paths.is_empty()
+        assert r2.selection.slices.len() == 0
+        assert !r2.selection.codemap_auto_enabled
+
+        // 3. codemap replacement populates supported manual codemaps and clears full.
+        // (Unsupported extensions/hidden discoverability diagnostics diverge; manifest.)
+        let s3 = mm_project_sel()
+        let r3 = manage_selection(roots, "", ignore, mut s3, mm_json("{\"op\":\"set\",\"mode\":\"codemap_only\",\"paths\":[\"Sources\"]}")?)?
+        assert r3.selection.selected_paths.is_empty()
+        assert r3.selection.slices.len() == 0
+        assert r3.selection.codemap_auto_enabled
+        let man3 = r3.selection.manual_codemap_paths.view_of()
+        assert mm_contains_str(man3, p_a.clone())
+        assert mm_contains_str(man3, p_b.clone())
+        assert mm_contains_str(man3, p_zebra.clone())
+
+        // 4. empty codemap replacement still clears selection and keeps mode.
+        let s4 = mm_project_sel()
+        let r4 = manage_selection(roots, "", ignore, mut s4, mm_json("{\"op\":\"set\",\"mode\":\"codemap_only\",\"paths\":[]}")?)?
+        assert r4.selection.selected_paths.is_empty()
+        assert r4.selection.manual_codemap_paths.is_empty()
+        assert r4.selection.slices.len() == 0
+        assert r4.selection.codemap_auto_enabled
+
+        // 5. full mixed paths and slices preserve input order and normalized ranges.
+        let s5 = mm_project_sel()
+        let r5 = manage_selection(roots, "", ignore, mut s5, mm_json("""
+{"op":"set","mode":"full","paths":["Sources/Sub/B.swift","Sources/A.swift"],
+ "slices":[{"path":"Sources/A.swift","ranges":[{"description":"body","end":10,"start":8},{"description":"init","end":4,"start":2}]},
+           {"path":"Sources/Sub/B.swift","ranges":[{"description":null,"end":2,"start":1}]}]}
+""")?)?
+        assert mm_strs_eq(r5.selection.selected_paths.view_of(), [p_b.clone(), p_a.clone()])
+        assert r5.selection.manual_codemap_paths.is_empty()
+        assert r5.selection.slices.lookup(p_a.clone()) is .Some(rs5a) && mm_ranges_eq(rs5a.view_of(), [
+            LineRange { start_line: 2, end_line: 4 },
+            LineRange { start_line: 8, end_line: 10 },
+        ])
+        assert r5.selection.slices.lookup(p_b.clone()) is .Some(rs5b) && mm_ranges_eq(rs5b.view_of(), [
+            LineRange { start_line: 1, end_line: 2 },
+        ])
+        assert r5.selection.codemap_auto_enabled
+
+        // 7. whole replacement with slices builds only B with its slice.
+        let s7 = mm_project_sel()
+        let r7 = manage_selection(roots, "", ignore, mut s7, mm_json("""
+{"op":"set","mode":"full","slices":[{"path":"Sources/Sub/B.swift","ranges":[{"description":null,"end":5,"start":3}]}]}
+""")?)?
+        assert mm_strs_eq(r7.selection.selected_paths.view_of(), [p_b.clone()])
+        assert r7.selection.manual_codemap_paths.is_empty()
+        assert r7.selection.slices.lookup(p_b.clone()) is Some(rs7) && mm_ranges_eq(rs7.view_of(), [
+            LineRange { start_line: 3, end_line: 5 },
+        ])
+        assert r7.selection.codemap_auto_enabled
+
+        // 13. set keeps valid lookup result when another path is missing.
+        // (Diagnostics shape diverges; manifest.)
+        let s13 = mm_project_sel()
+        let r13 = manage_selection(roots, "", ignore, mut s13, mm_json("{\"op\":\"set\",\"mode\":\"full\",\"paths\":[\"Missing\",\"Sources/Sub/B.swift\"]}")?)?
+        assert mm_strs_eq(r13.selection.selected_paths.view_of(), [p_b.clone()])
+        assert r13.selection.manual_codemap_paths.is_empty()
+        assert r13.selection.slices.len() == 0
+
+        // 16. batch remove subtracts a middle line into two fragments.
+        let s16 = mm_project_sel()
+        let r16 = manage_selection(roots, "", ignore, mut s16, mm_json("""
+{"op":"remove","slices":[{"path":"Sources/A.swift","ranges":[{"description":null,"end":3,"start":3}]}]}
+""")?)?
+        assert r16.changed
+        assert mm_strs_eq(r16.selection.selected_paths.view_of(), [p_a.clone(), p_note.clone()])
+        assert mm_strs_eq(r16.selection.manual_codemap_paths.view_of(), [p_zebra.clone()])
+        assert r16.selection.slices.lookup(p_a.clone()) is .Some(rs16) && mm_ranges_eq(rs16.view_of(), [
+            LineRange { start_line: 2, end_line: 2 },
+            LineRange { start_line: 4, end_line: 4 },
+        ])
+
+        // 17. removing a slice from an unselected/un-sliced file is a no-op.
+        let s17 = mm_project_sel()
+        let r17 = manage_selection(roots, "", ignore, mut s17, mm_json("""
+{"op":"remove","slices":[{"path":"Sources/Sub/B.swift","ranges":[]}]}
+""")?)?
+        assert !r17.changed
+        assert mm_strs_eq(r17.selection.selected_paths.view_of(), [p_a.clone(), p_note.clone()])
+        assert mm_strs_eq(r17.selection.manual_codemap_paths.view_of(), [p_zebra.clone()])
+        assert r17.selection.slices.lookup(p_a.clone()) is Some(rs17) && mm_ranges_eq(rs17.view_of(), [
+            LineRange { start_line: 2, end_line: 4 },
+        ])
+
+        // 18. slice add over repeated entries normalizes to one contiguous range and
+        // preserves unrelated slice keys.
+        let s18 = mm_project_sel()
+        let r18 = manage_selection(roots, "", ignore, mut s18, mm_json("""
+{"op":"add","slices":[
+ {"path":"Sources/Sub/B.swift","ranges":[{"description":null,"end":3,"start":1}]},
+ {"path":"Sources/Sub/B.swift","ranges":[{"description":null,"end":7,"start":3}]}]}
+""")?)?
+        assert r18.changed
+        assert mm_strs_eq(r18.selection.selected_paths.view_of(), [p_a.clone(), p_note.clone(), p_b.clone()])
+        assert mm_strs_eq(r18.selection.manual_codemap_paths.view_of(), [p_zebra.clone()])
+        assert r18.selection.slices.lookup(p_a.clone()) is .Some(rs18a) && mm_ranges_eq(rs18a.view_of(), [
+            LineRange { start_line: 2, end_line: 4 },
+        ])
+        assert r18.selection.slices.lookup(p_b.clone()) is .Some(rs18b) && mm_ranges_eq(rs18b.view_of(), [
+            LineRange { start_line: 1, end_line: 7 },
+        ])
+
+        // 20. a missing batch entry does not prevent valid slice additions.
+        let s20 = mm_project_sel()
+        let r20 = manage_selection(roots, "", ignore, mut s20, mm_json("""
+{"op":"add","slices":[
+ {"path":"Missing","ranges":[{"description":null,"end":2,"start":1}]},
+ {"path":"Sources/Sub/B.swift","ranges":[{"description":null,"end":6,"start":5}]}]}
+""")?)?
+        assert r20.changed
+        assert mm_strs_eq(r20.selection.selected_paths.view_of(), [p_a.clone(), p_note.clone(), p_b.clone()])
+        assert mm_strs_eq(r20.selection.manual_codemap_paths.view_of(), [p_zebra.clone()])
+        assert r20.selection.slices.lookup(p_a.clone()) is .Some(rs20a) && mm_ranges_eq(rs20a.view_of(), [
+            LineRange { start_line: 2, end_line: 4 },
+        ])
+        assert r20.selection.slices.lookup(p_b.clone()) is .Some(rs20b) && mm_ranges_eq(rs20b.view_of(), [
+            LineRange { start_line: 5, end_line: 6 },
+        ])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reference fixture: test/fixtures/rpce-selection-reply/cases.json (5 cases)
+// Production renders text via `render_selection_view`; the structured
+// renderSelectionReply DTO (files/summary/file_slices/code_structure/
+// invalid_paths/pending_paths/blocks/measurement) does not exist in Blood.
+// ---------------------------------------------------------------------------
+
+test "mipmux reference selection-reply: 5 cases against production render_selection_view (DTO unsupported)" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_write("/review/Main.swift", "struct Main {}\n")?
+        mm_write("/review/notes.txt", "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n")?
+        mm_write("/review/src/Peer.swift", "struct Peer { let value: Int }\n")?
+        let roots_raw: [str; 1] = ["/review"]
+        let roots = build_workspace_roots(roots_raw)
+        let ignore = rp_fs.IgnoreSettings.default()
+
+        // 1. empty-summary — production text summary matches zero counts/tokens.
+        let empty_sel = StoredSelection.empty()
+        let empty_out = render_selection_view(roots.view_of(), "", ignore, empty_sel, "summary", "relative", [])?
+        assert empty_out == "Selection: 0 file(s), 0 manual codemap(s), 0 auto codemap(s)\n\nTotal estimated tokens: 0 (files: 0, codemaps: 0)\n"
+        // Divergent upstream DTO fields: status, files, summary object, code_map_usage, codemap_auto_enabled.
+
+        // 2. mixed-slices-and-codemaps
+        let mixed = StoredSelection.empty()
+        mixed.selected_paths.push("/review/Main.swift")
+        mixed.selected_paths.push("/review/notes.txt")
+        mixed.slices.insert("/review/notes.txt", [
+            LineRange { start_line: 2, end_line: 4 },
+            LineRange { start_line: 8, end_line: 9 },
+        ])
+        mixed.manual_codemap_paths.push("/review/src/Peer.swift")
+        mixed.codemap_auto_enabled = false
+        let warnings: [str; 1] = ["Missing.swift"]
+        let summary_out = render_selection_view(roots.view_of(), "", ignore, mixed, "summary", "relative", warnings)?
+        assert summary_out.contains("Selection: 2 file(s), 1 manual codemap(s), 0 auto codemap(s)")
+        assert summary_out.contains("  - Main.swift (~")
+        assert summary_out.contains("  - notes.txt [slices: L2-4, L8-9] (~")
+        assert summary_out.contains("Manual codemaps:\n  + src/Peer.swift (~")
+        assert summary_out.contains("Total estimated tokens:")
+        assert summary_out.contains("Warnings:\n  ! Missing.swift\n")
+
+        let content_out = render_selection_view(roots.view_of(), "", ignore, mixed, "content", "relative", warnings)?
+        assert content_out.contains("=== Main.swift ===\nstruct Main {}\n")
+        assert content_out.contains("=== notes.txt [L2-4, L8-9] ===\n")
+        assert content_out.contains("1 leading lines omitted")
+        assert content_out.contains("   2 | line2\n")
+        assert content_out.contains("3 lines omitted")
+        assert content_out.contains("   9 | line9\n")
+        assert content_out.contains("Warnings:\n  ! Missing.swift\n")
+        // Divergent upstream DTO fields: blocks array, slice descriptions ("Read notes"),
+        // per-file tokens, summary object, file_slices, code_structure/unmapped_paths/invalid_paths/status.
+
+        // 3. codemaps-view-retains-diagnostics — production codemaps view shows only
+        // codemap entries and retains warnings, but has no auto/manual origin DTO,
+        // unmapped_paths, invalid_paths, summary or code_structure.
+        let cm_sel = StoredSelection.empty()
+        cm_sel.selected_paths.push("/review/notes.txt")
+        cm_sel.slices.insert("/review/notes.txt", [LineRange { start_line: 2, end_line: 4 }])
+        cm_sel.manual_codemap_paths.push("/review/src/Peer.swift")
+        cm_sel.codemap_auto_enabled = true
+        let cm_warnings: [str; 2] = ["Missing.swift", "Empty.swift"]
+        let cm_out = render_selection_view(roots.view_of(), "", ignore, cm_sel, "codemaps", "relative", cm_warnings)?
+        assert cm_out.contains("--- src/Peer.swift ---\n")
+        assert !cm_out.contains("=== notes.txt")
+        assert !cm_out.contains("Main.swift")
+        assert cm_out.contains("Warnings:\n  ! Missing.swift\n  ! Empty.swift\n")
+        // Divergent upstream DTO fields: codemap_origin/is_auto, file_slices [], summary counts,
+        // invalid_paths/unmapped_paths, code_structure, measurement, blocks nil in structured reply.
+
+        // 4. pending-only-codemaps — production has no pendingPaths/metrics; an
+        // empty codemaps view renders "(no codemaps active)" and warnings.
+        let pending_out = render_selection_view(roots.view_of(), "", ignore, StoredSelection.empty(), "codemaps", "relative", ["private/Hidden.swift"])?
+        assert pending_out.contains("(no codemaps active)")
+        assert pending_out.contains("Warnings:\n  ! private/Hidden.swift\n")
+        // Divergent upstream DTO fields: pending_paths, code_structure {file_count, content, pending_paths},
+        // measurement.complete=false, summary/codemap_auto_enabled.
+
+        // 5. pending-and-terminal-diagnostics — production appends both to warnings;
+        // there are no structured pending/unmapped diagnostics.
+        let pending_summary = render_selection_view(roots.view_of(), "", ignore, StoredSelection.empty(), "summary", "relative", [
+            "private/Hidden.swift",
+            "Empty.swift",
+        ])?
+        assert pending_summary.contains("Selection: 0 file(s), 0 manual codemap(s), 0 auto codemap(s)")
+        assert pending_summary.contains("Warnings:\n  ! private/Hidden.swift\n  ! Empty.swift\n")
+        // Divergent upstream DTO fields: code_structure {pending_paths, unmapped_paths}, summary.
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reference fixture: test/fixtures/rpce-selection-hints/cases.json
+// Supported projection: unmatched outside-root inputs do not mutate selection;
+// non-strict returns warnings, strict fails. Exact selectionHint formatting and
+// the remaining four fixture formats are listed in the divergence manifest.
+// ---------------------------------------------------------------------------
+
+test "mipmux reference selection-hints: unmatched-path rejection contract" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/repo/a")?
+        std.sys.Fs.make_dir_all("/repo/b")?
+        let ignore = rp_fs.IgnoreSettings.default()
+        let roots1: [str; 1] = ["/repo/a"]
+
+        // Case 1: outside paths are skipped (non-strict) or fail (strict), with no
+        // selection mutation.
+        let s1 = StoredSelection.empty()
+        let r1 = manage_selection(roots1, "", ignore, mut s1, mm_json("{\"op\":\"add\",\"paths\":[\" /outside/one \",\"\\n\",\"/outside/two\",\"/outside/three\"]}")?)?
+        assert !r1.changed
+        assert r1.selection.selected_paths.is_empty()
+        assert r1.warnings.len() > 0
+        let s1s = StoredSelection.empty()
+        let args1s = mm_json("{\"op\":\"add\",\"strict\":true,\"paths\":[\" /outside/one \",\"\\n\",\"/outside/two\",\"/outside/three\"]}")?
+        let strict_failed = try {
+            let _ = manage_selection(roots1, "", ignore, mut s1s, args1s)?
+            false
+        } catch {
+            rp_core.RpError { .. } => true
+        }
+        assert strict_failed
+        assert s1s.selected_paths.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reference fixture: test/fixtures/rpce-selection-candidates/cases.json
+// Supported projections only (exact/folder/absolute resolution, ordering,
+// dedup, explicit lowercase alias, blank filtering). Catalog/fuzzy/discoverability/
+// extension-eligibility/diagnostic divergences are listed in the manifest.
+// ---------------------------------------------------------------------------
+
+test "mipmux reference selection-candidates: supported resolution projections" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_project_workspace()?
+        mm_write("/reference/other/Sources/A.swift", "struct OtherA {}\n")?
+        let ignore = rp_fs.IgnoreSettings.default()
+        let roots_one: [str; 1] = ["/reference/project"]
+        let roots_two: [str; 2] = ["/reference/project", "/reference/other"]
+        let p_a = "/reference/project/Sources/A.swift"
+        let p_zebra = "/reference/project/Sources/Zebra.SWIFT"
+        let p_b = "/reference/project/Sources/Sub/B.swift"
+        let p_hidden = "/reference/project/Sources/hidden.swift"
+        let p_readme = "/reference/project/Sources/readme.md"
+        let p_secret = "/reference/project/Managed/secret.swift"
+
+        // 1. ordered overlap: explicit file first, then folder expansion order,
+        // with duplicates collapsed.
+        let c1 = StoredSelection.empty()
+        let r1 = manage_selection(roots_one, "", ignore, mut c1, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"Sources/Zebra.SWIFT\",\"Sources\",\"Sources/Sub\",\" Sources/A.swift \",\"Sources\"]}")?)?
+        assert r1.changed && r1.warnings.is_empty()
+        let sel1 = r1.selection.selected_paths.view_of()
+        assert mm_contains_str(sel1, p_zebra.clone())
+        assert mm_contains_str(sel1, p_a.clone())
+        assert mm_contains_str(sel1, p_b.clone())
+        assert mm_contains_str(sel1, p_readme.clone())
+        assert mm_index_of(sel1, p_zebra.clone()) < mm_index_of(sel1, p_a.clone())
+        assert mm_index_of(sel1, p_a.clone()) < mm_index_of(sel1, p_b.clone())
+        assert mm_index_of(sel1, p_b.clone()) < mm_index_of(sel1, p_readme.clone())
+
+        // 2. empty folder add does not mutate selection.
+        let c2 = StoredSelection.empty()
+        let r2 = manage_selection(roots_one, "", ignore, mut c2, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"Empty\"]}")?)?
+        assert !r2.changed && r2.selection.selected_paths.is_empty()
+
+        // 3. empty folder removal is a no-op with no diagnostics.
+        let c3 = StoredSelection.empty()
+        let r3 = manage_selection(roots_one, "", ignore, mut c3, mm_json("{\"op\":\"remove\",\"mode\":\"full\",\"paths\":[\"Empty\"]}")?)?
+        assert !r3.changed && r3.warnings.is_empty() && r3.selection.selected_paths.is_empty()
+
+        // 4. codemap mixed folders add supported source files as manual codemaps.
+        let c4 = StoredSelection.empty()
+        let r4 = manage_selection(roots_one, "", ignore, mut c4, mm_json("{\"op\":\"add\",\"mode\":\"codemap_only\",\"paths\":[\"Sources\",\"Sources/Sub\",\"OnlyText\"]}")?)?
+        assert r4.changed && r4.selection.selected_paths.is_empty()
+        assert r4.selection.slices.len() == 0
+        let man4 = r4.selection.manual_codemap_paths.view_of()
+        assert mm_contains_str(man4, p_a.clone())
+        assert mm_contains_str(man4, p_b.clone())
+        assert mm_contains_str(man4, p_zebra.clone())
+
+        // 5. codemap unsupported explicit + supported explicit includes the supported file.
+        let c5 = StoredSelection.empty()
+        let r5 = manage_selection(roots_one, "", ignore, mut c5, mm_json("{\"op\":\"add\",\"mode\":\"codemap_only\",\"paths\":[\"OnlyText/note.txt\",\"Sources/Zebra.SWIFT\"]}")?)?
+        assert r5.changed && r5.selection.selected_paths.is_empty()
+        assert mm_contains_str(r5.selection.manual_codemap_paths.view_of(), p_zebra.clone())
+
+        // 6. codemap empty folder is a no-op.
+        let c6 = StoredSelection.empty()
+        let r6 = manage_selection(roots_one, "", ignore, mut c6, mm_json("{\"op\":\"add\",\"mode\":\"codemap_only\",\"paths\":[\"Empty\"]}")?)?
+        assert !r6.changed && r6.selection.manual_codemap_paths.is_empty()
+
+        // 7. supported file resolution projection (file-only directory rejection diverges).
+        let resolved_file = resolve_selection_path(build_workspace_roots(roots_one).view_of(), "", "Sources/A.swift")?
+        assert resolved_file == p_a.clone()
+        let c7 = StoredSelection.empty()
+        let r7 = manage_selection(roots_one, "", ignore, mut c7, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"Sources/A.swift\"]}")?)?
+        assert r7.changed && mm_strs_eq(r7.selection.selected_paths.view_of(), [p_a.clone()])
+
+        // 8. managed exact access: exact hidden/managed files plus Sources expansion.
+        let c8 = StoredSelection.empty()
+        let r8 = manage_selection(roots_one, "", ignore, mut c8, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"Sources/hidden.swift\",\"Managed/secret.swift\",\"Sources\"]}")?)?
+        assert r8.changed
+        assert mm_strs_eq(r8.selection.selected_paths.view_of(), [p_hidden, p_secret, p_a.clone(), p_b.clone(), p_zebra.clone(), p_readme.clone()])
+
+        // 9. managed name is not resolved by fuzzy lookup (upstream also yields no candidates).
+        let c9 = StoredSelection.empty()
+        let r9 = manage_selection(roots_one, "", ignore, mut c9, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"secret.swift\"]}")?)?
+        assert !r9.changed && r9.selection.selected_paths.is_empty()
+
+        // 11. absolute inside root selects A; outside paths are skipped without mutation.
+        let c11 = StoredSelection.empty()
+        let r11 = manage_selection(roots_one, "", ignore, mut c11, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"/reference/project/Sources/A.swift\",\"/reference/outside/A.swift\",\"/Project/Sources/A.swift\"]}")?)?
+        assert r11.changed && mm_strs_eq(r11.selection.selected_paths.view_of(), [p_a.clone()])
+
+        // 12. absolute missing inside root selects nothing.
+        let c12 = StoredSelection.empty()
+        let r12 = manage_selection(roots_one, "", ignore, mut c12, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"/reference/project/missing.swift\"]}")?)?
+        assert !r12.changed && r12.selection.selected_paths.is_empty()
+
+        // 13/14. batch with one valid path and one missing selects the valid candidate.
+        let c13 = StoredSelection.empty()
+        let r13 = manage_selection(roots_one, "", ignore, mut c13, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"Sources/A.swift\",\"Missing\"]}")?)?
+        assert r13.changed && mm_strs_eq(r13.selection.selected_paths.view_of(), [p_a.clone()])
+        let c14 = StoredSelection.empty()
+        let r14 = manage_selection(roots_one, "", ignore, mut c14, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"Sources/A.swift\",\"Missing\"]}")?)?
+        assert r14.changed && mm_strs_eq(r14.selection.selected_paths.view_of(), [p_a.clone()])
+
+        // 15. ambiguous relative path across roots plus invalid inputs selects nothing.
+        let c15 = StoredSelection.empty()
+        let args15 = mm_json("""
+{"op":"add","mode":"full","paths":["Missing","Sources/A.swift","Bad\\u0000Path"]}
+""")?
+        let r15 = manage_selection(roots_two, "", ignore, mut c15, args15)?
+        assert !r15.changed && r15.selection.selected_paths.is_empty()
+
+        // 16 (supported projection): lowercase explicit root alias resolves to its root.
+        let resolved_alias = resolve_selection_path(build_workspace_roots(roots_two).view_of(), "", "project/Sources/A.swift")?
+        assert resolved_alias == p_a.clone()
+
+        // 20. blank and duplicate inputs collapse to one selected file with no diagnostics.
+        let c20 = StoredSelection.empty()
+        let r20 = manage_selection(roots_one, "", ignore, mut c20, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\" \",\"Sources/A.swift\",\" Sources/A.swift \",\"\\n\"]}")?)?
+        assert r20.changed && r20.warnings.is_empty()
+        assert mm_strs_eq(r20.selection.selected_paths.view_of(), [p_a.clone()])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Behavioral ports: test/manage-selection.test.ts (supported projections)
+// ---------------------------------------------------------------------------
+
+test "mipmux manage-selection: slice coalesce/subtract coinsides and promotes to full" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_write("/r/zone/notes.txt", "First\nSecond\nThird\n")?
+        let roots: [str; 1] = ["/r"]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let sel = StoredSelection.empty()
+
+        let r1 = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"add\",\"mode\":\"slices\",\"slices\":[{\"path\":\"zone/notes.txt\",\"ranges\":[{\"start_line\":1,\"end_line\":2}]}]}")?)?
+        assert r1.changed
+        assert mm_strs_eq(r1.selection.selected_paths.view_of(), ["/r/zone/notes.txt"])
+        assert r1.selection.slices.lookup("/r/zone/notes.txt") is .Some(rr1) && mm_ranges_eq(rr1.view_of(), [LineRange { start_line: 1, end_line: 2 }])
+
+        let r2 = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"add\",\"mode\":\"slices\",\"slices\":[{\"path\":\"zone/notes.txt\",\"ranges\":[{\"start_line\":2,\"end_line\":3}]}]}")?)?
+        assert r2.changed
+        assert r2.selection.slices.lookup("/r/zone/notes.txt") is .Some(rr2) && mm_ranges_eq(rr2.view_of(), [LineRange { start_line: 1, end_line: 3 }])
+
+        let r3 = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"remove\",\"mode\":\"slices\",\"slices\":[{\"path\":\"zone/notes.txt\",\"ranges\":[{\"start_line\":2,\"end_line\":2}]}]}")?)?
+        assert r3.changed
+        assert r3.selection.slices.lookup("/r/zone/notes.txt") is .Some(rr3) && mm_ranges_eq(rr3.view_of(), [
+            LineRange { start_line: 1, end_line: 1 },
+            LineRange { start_line: 3, end_line: 3 },
+        ])
+
+        let r4 = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"promote\",\"paths\":[\"zone/notes.txt\"]}")?)?
+        assert r4.changed
+        assert mm_strs_eq(r4.selection.selected_paths.view_of(), ["/r/zone/notes.txt"])
+        assert r4.selection.slices.lookup("/r/zone/notes.txt").is_none()
+    }
+}
+
+test "mipmux manage-selection: folder add and demote/promote keep automatic codemaps" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_write("/r/zone/notes.txt", "First\nSecond\nThird\n")?
+        mm_write("/r/zone/Peer.swift", "struct Peer { let title: String }\n")?
+        let roots: [str; 1] = ["/r"]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let sel = StoredSelection.empty()
+
+        let s0 = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"set\",\"mode\":\"slices\",\"slices\":[{\"path\":\"zone/notes.txt\",\"ranges\":[{\"start_line\":2,\"end_line\":2}]}]}")?)?
+        assert s0.changed && s0.selection.codemap_auto_enabled
+        assert mm_strs_eq(s0.selection.selected_paths.view_of(), ["/r/zone/notes.txt"])
+
+        let added = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"zone\"],\"strict\":true}")?)?
+        assert added.changed && added.selection.codemap_auto_enabled
+        let selected_added = added.selection.selected_paths.view_of()
+        assert mm_contains_str(selected_added, "/r/zone/notes.txt")
+        assert mm_contains_str(selected_added, "/r/zone/Peer.swift")
+
+        let demoted = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"demote\",\"paths\":[\"zone/Peer.swift\"]}")?)?
+        assert demoted.changed && demoted.selection.codemap_auto_enabled
+        assert !mm_contains_str(demoted.selection.selected_paths.view_of(), "/r/zone/Peer.swift")
+        assert mm_contains_str(demoted.selection.manual_codemap_paths.view_of(), "/r/zone/Peer.swift")
+        assert mm_contains_str(demoted.selection.selected_paths.view_of(), "/r/zone/notes.txt")
+
+        let promoted = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"promote\",\"paths\":[\"zone/Peer.swift\"]}")?)?
+        assert promoted.changed && promoted.selection.codemap_auto_enabled
+        assert mm_contains_str(promoted.selection.selected_paths.view_of(), "/r/zone/Peer.swift")
+        assert !mm_contains_str(promoted.selection.manual_codemap_paths.view_of(), "/r/zone/Peer.swift")
+    }
+}
+
+test "mipmux manage-selection: summary, files, content and codemap views" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_write("/r/Main.swift", "struct Main {}\n")?
+        mm_write("/r/zone/notes.txt", "First\nSecond\nThird\n")?
+        mm_write("/r/zone/Peer.swift", "struct Peer { let value: Int }\n")?
+        let roots: [str; 1] = ["/r"]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let sel = StoredSelection.empty()
+
+        let seeded = manage_selection(roots, "", ignore, mut sel, mm_json("""
+{"op":"set","paths":["Main.swift"],"slices":[{"path":"zone/notes.txt","ranges":[{"start_line":2,"end_line":3}]}]}
+""")?)?
+        assert seeded.changed
+        assert mm_strs_eq(seeded.selection.selected_paths.view_of(), ["/r/Main.swift", "/r/zone/notes.txt"])
+        assert seeded.selection.slices.lookup("/r/zone/notes.txt") is .Some(seed_slices) && mm_ranges_eq(seed_slices.view_of(), [LineRange { start_line: 2, end_line: 3 }])
+
+        let added = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"add\",\"mode\":\"codemap_only\",\"paths\":[\"zone/Peer.swift\"],\"view\":\"files\"}")?)?
+        assert added.changed
+        assert added.output.contains("Selection: 2 file(s), 1 manual codemap(s), 0 auto codemap(s)")
+        assert added.output.contains("  - Main.swift (~")
+        assert added.output.contains("  - zone/notes.txt [slices: L2-3] (~")
+        assert added.output.contains("Manual codemaps:\n  + zone/Peer.swift (~")
+
+        let before = added.selection.clone()
+        let summary = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"get\",\"view\":\"summary\"}")?)?
+        assert summary.selection == before
+        assert summary.output.contains("Selection: 2 file(s), 1 manual codemap(s), 0 auto codemap(s)")
+        assert summary.output.contains("  - zone/notes.txt [slices: L2-3] (~")
+        assert summary.output.contains("Manual codemaps:\n  + zone/Peer.swift (~")
+
+        let content = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"get\",\"view\":\"content\"}")?)?
+        assert content.selection == before
+        assert content.output.contains("=== Main.swift ===\nstruct Main {}\n")
+        assert content.output.contains("=== zone/notes.txt [L2-3] ===\n")
+        assert content.output.contains("   2 | Second\n   3 | Third\n")
+
+        let codemaps = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"get\",\"view\":\"codemaps\"}")?)?
+        assert codemaps.selection == before
+        assert codemaps.output.contains("--- zone/Peer.swift ---")
+        assert !codemaps.output.contains("notes.txt")
+    }
+}
+
+test "mipmux manage-selection: preview and rejected strict mutations leave selection unchanged" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_write("/r/Main.swift", "struct Main {}\n")?
+        mm_write("/r/zone/notes.txt", "First\nSecond\nThird\n")?
+        let roots: [str; 1] = ["/r"]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let sel = StoredSelection.empty()
+        let seeded = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"add\",\"paths\":[\"Main.swift\"]}")?)?
+        assert seeded.changed && mm_strs_eq(seeded.selection.selected_paths.view_of(), ["/r/Main.swift"])
+        let before = sel.clone()
+
+        let preview = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"preview\",\"view\":\"summary\",\"paths\":[\"zone\"],\"strict\":true}")?)?
+        assert !preview.changed
+        assert preview.selection == before
+        assert preview.output.contains("Selection: 1 file(s)")
+        assert sel == before
+
+        let outside_args = mm_json("{\"op\":\"add\",\"paths\":[\" /outside-one/File.swift \"],\"strict\":true}")?
+        let outside_rejected = try {
+            let _ = manage_selection(roots, "", ignore, mut sel, outside_args)?
+            false
+        } catch {
+            rp_core.RpError { .. } => true
+        }
+        assert outside_rejected
+        assert sel == before
+
+        let bad_slices_args = mm_json("{\"op\":\"add\",\"paths\":[\"Main.swift\"],\"slices\":[null],\"strict\":true}")?
+        let slices_rejected = try {
+            let _ = manage_selection(roots, "", ignore, mut sel, bad_slices_args)?
+            false
+        } catch {
+            rp_core.RpError { .. } => true
+        }
+        assert slices_rejected
+        assert sel == before
+    }
+}
+
+test "mipmux manage-selection: codemap-only empty file membership lifecycle" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_write("/r/Empty.swift", "")?
+        let roots: [str; 1] = ["/r"]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let sel = StoredSelection.empty()
+
+        let cm = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"set\",\"mode\":\"codemap_only\",\"paths\":[\"Empty.swift\"],\"view\":\"content\"}")?)?
+        assert cm.changed
+        assert cm.selection.selected_paths.is_empty()
+        assert mm_strs_eq(cm.selection.manual_codemap_paths.view_of(), ["/r/Empty.swift"])
+        assert cm.selection.codemap_auto_enabled
+        assert cm.output.contains("(no files selected)")
+
+        let promoted = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"promote\",\"paths\":[\"Empty.swift\"]}")?)?
+        assert promoted.changed
+        assert mm_strs_eq(promoted.selection.selected_paths.view_of(), ["/r/Empty.swift"])
+        assert promoted.selection.manual_codemap_paths.is_empty()
+        assert promoted.selection.slices.len() == 0
+
+        let demoted = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"demote\",\"paths\":[\"Empty.swift\"]}")?)?
+        assert demoted.changed
+        assert demoted.selection.selected_paths.is_empty()
+        assert mm_strs_eq(demoted.selection.manual_codemap_paths.view_of(), ["/r/Empty.swift"])
+        assert demoted.selection.codemap_auto_enabled
+
+        let codemaps = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"get\",\"view\":\"codemaps\"}")?)?
+        assert codemaps.output.contains("--- Empty.swift ---")
+        assert codemaps.output.contains("[no codemap symbols]")
+    }
+}
+
+test "mipmux manage-selection: undecodable codemap-only membership retained without decoding" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/r")?
+        let raw: [u8] = [0xFFu8, 0xFEu8, 0x4Au8, 0x2Au8]
+        std.sys.Fs.write_atomic("/r/Undecodable.swift", raw)?
+        let roots: [str; 1] = ["/r"]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let sel = StoredSelection.empty()
+        let cm = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"set\",\"mode\":\"codemap_only\",\"paths\":[\"Undecodable.swift\"],\"view\":\"content\"}")?)?
+        assert cm.changed
+        assert cm.selection.selected_paths.is_empty()
+        assert mm_strs_eq(cm.selection.manual_codemap_paths.view_of(), ["/r/Undecodable.swift"])
+        assert cm.output.contains("(no files selected)")
+    }
+}
+
+test "mipmux manage-selection: absolute explicit selection admits ignored source" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_write("/r/.repo_ignore", "private/\n")?
+        mm_write("/r/private/Hidden.swift", "struct ExplicitlyManaged { let value: Int }\n")?
+        let roots: [str; 1] = ["/r"]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let sel = StoredSelection.empty()
+        let res = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"add\",\"paths\":[\"/r/private/Hidden.swift\"],\"strict\":true}")?)?
+        assert res.changed
+        assert mm_strs_eq(res.selection.selected_paths.view_of(), ["/r/private/Hidden.swift"])
+        assert res.selection.manual_codemap_paths.is_empty()
+        assert res.warnings.is_empty()
+    }
+}
+
+test "mipmux manage-selection: get codemap view reflects current file content" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_write("/r/Cache.swift", "struct First { let value: Int }\n")?
+        let roots: [str; 1] = ["/r"]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let sel = StoredSelection.empty()
+        let selected = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"set\",\"mode\":\"codemap_only\",\"paths\":[\"Cache.swift\"],\"view\":\"content\"}")?)?
+        assert selected.changed
+        let first = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"get\",\"view\":\"codemaps\"}")?)?
+        assert first.output.contains("First")
+        mm_write("/r/Cache.swift", "struct Replaced { let title: String }\n")?
+        let replaced = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"get\",\"view\":\"codemaps\"}")?)?
+        assert replaced.output.contains("Replaced")
+        assert !replaced.output.contains("First")
+        mm_write("/r/Cache.swift", "struct First { let value: Int }\n")?
+        let restored = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"get\",\"view\":\"codemaps\"}")?)?
+        assert restored.output.contains("First")
+        assert !restored.output.contains("Replaced")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Behavioral port: test/initial-selection.test.ts (supported projections)
+// ---------------------------------------------------------------------------
+
+test "mipmux initial-selection: mutable sources and automatic/manual modes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_write("/r/seed.txt", "MUTABLE INITIAL EVIDENCE\n")?
+        mm_write("/r/required.txt", "REQUIRED EVIDENCE\n")?
+        let roots: [str; 1] = ["/r"]
+        let ignore = rp_fs.IgnoreSettings.default()
+
+        // Automatic mode: seed + required full selection, remove mutable seed.
+        let auto_sel = StoredSelection.empty()
+        let auto_args = mm_json("{\"op\":\"add\",\"paths\":[\"seed.txt\",\"required.txt\"],\"codemap_auto_enabled\":true}")?
+        let auto_added = manage_selection(roots, "", ignore, mut auto_sel, auto_args)?
+        assert auto_added.changed && auto_added.selection.codemap_auto_enabled
+        assert mm_strs_eq(auto_added.selection.selected_paths.view_of(), ["/r/seed.txt", "/r/required.txt"])
+        let auto_removed = manage_selection(roots, "", ignore, mut auto_sel, mm_json("{\"op\":\"remove\",\"paths\":[\"seed.txt\"]}")?)?
+        assert auto_removed.changed && auto_removed.selection.codemap_auto_enabled
+        assert mm_strs_eq(auto_removed.selection.selected_paths.view_of(), ["/r/required.txt"])
+        let auto_content = manage_selection(roots, "", ignore, mut auto_sel, mm_json("{\"op\":\"get\",\"view\":\"content\"}")?)?
+        assert auto_content.output.contains("REQUIRED EVIDENCE")
+        assert !auto_content.output.contains("MUTABLE INITIAL EVIDENCE")
+
+        // Manual mode: initial codemap mode false survives add/remove lifecycle.
+        let manual_sel = StoredSelection.empty()
+        let manual_args = mm_json("{\"op\":\"add\",\"paths\":[\"seed.txt\",\"required.txt\"],\"codemap_auto_enabled\":false}")?
+        let manual_added = manage_selection(roots, "", ignore, mut manual_sel, manual_args)?
+        assert manual_added.changed && !manual_added.selection.codemap_auto_enabled
+        assert mm_strs_eq(manual_added.selection.selected_paths.view_of(), ["/r/seed.txt", "/r/required.txt"])
+        let manual_removed = manage_selection(roots, "", ignore, mut manual_sel, mm_json("{\"op\":\"remove\",\"paths\":[\"seed.txt\"]}")?)?
+        assert manual_removed.changed && !manual_removed.selection.codemap_auto_enabled
+        assert mm_strs_eq(manual_removed.selection.selected_paths.view_of(), ["/r/required.txt"])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Behavioral port: test/selection-root-partial.test.ts (supported projections)
+// ---------------------------------------------------------------------------
+
+test "mipmux selection-root-partial: content view keeps healthy siblings and recovers leaves" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_write("/a/Seed.swift", "UnavailableSeed content\n")?
+        mm_write("/a/slice.txt", "first\nselected missing-root line\nthird\n")?
+        mm_write("/b/Seed.swift", "HealthySeed content\n")?
+        let roots: [str; 2] = ["/a", "/b"]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let sel = StoredSelection.empty()
+        let seeded = manage_selection(roots, "", ignore, mut sel, mm_json("""
+{"op":"add","paths":["/a/Seed.swift","/a/slice.txt","/b/Seed.swift"],
+ "slices":[{"path":"/a/slice.txt","ranges":[{"start_line":2,"end_line":2}]}]}
+""")?)?
+        assert seeded.changed
+        assert mm_strs_eq(seeded.selection.selected_paths.view_of(), ["/a/Seed.swift", "/a/slice.txt", "/b/Seed.swift"])
+        let before = seeded.selection.clone()
+
+        let full_view = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"get\",\"view\":\"content\"}")?)?
+        assert full_view.selection == before
+        assert full_view.output.contains("UnavailableSeed content")
+        assert full_view.output.contains("selected missing-root line")
+        assert full_view.output.contains("HealthySeed content")
+
+        // Unreadable leaves are withheld without hiding the healthy sibling.
+        std.sys.Fs.remove("/a/Seed.swift")?
+        std.sys.Fs.remove("/a/slice.txt")?
+        let unavailable = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"get\",\"view\":\"content\"}")?)?
+        assert unavailable.selection == before
+        assert unavailable.output.contains("HealthySeed content")
+        assert !unavailable.output.contains("UnavailableSeed content")
+        assert !unavailable.output.contains("selected missing-root line")
+        assert mm_strs_eq(unavailable.selection.selected_paths.view_of(), ["/a/Seed.swift", "/a/slice.txt", "/b/Seed.swift"])
+
+        // Restoring leaves restores their content without changing selection.
+        mm_write("/a/Seed.swift", "UnavailableSeed content\n")?
+        mm_write("/a/slice.txt", "first\nselected missing-root line\nthird\n")?
+        let recovered = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"get\",\"view\":\"content\"}")?)?
+        assert recovered.selection == before
+        assert recovered.output.contains("UnavailableSeed content")
+        assert recovered.output.contains("selected missing-root line")
+        assert recovered.output.contains("HealthySeed content")
+
+        // Replacing the root directory keeps healthy sibling rendering and selection
+        // membership (root-change diagnostics/token metrics diverge; see manifest).
+        std.sys.Fs.rename("/a", "/a-old")?
+        std.sys.Fs.make_dir_all("/a")?
+        mm_write("/a/Seed.swift", "Replacement content\n")?
+        mm_write("/a/slice.txt", "replacement slice\n")?
+        let replaced = manage_selection(roots, "", ignore, mut sel, mm_json("{\"op\":\"get\",\"view\":\"content\"}")?)?
+        assert replaced.selection == before
+        assert replaced.output.contains("HealthySeed content")
+        assert mm_strs_eq(replaced.selection.selected_paths.view_of(), ["/a/Seed.swift", "/a/slice.txt", "/b/Seed.swift"])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// verify.property: real manage_selection mutations preserve stored invariants
+// ---------------------------------------------------------------------------
+
+priv fn mm_unique_paths(list: [str]) -> bool {
+    let i = 0u64
+    while i < list.len() {
+        let j = i + 1u64
+        while j < list.len() {
+            if list[i] == list[j] {
+                return false
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mm_selection_invariants_ok(sel: StoredSelection) -> bool {
+    let selected = sel.selected_paths.view_of()
+    let manual = sel.manual_codemap_paths.view_of()
+    if !mm_unique_paths(selected) || !mm_unique_paths(manual) {
+        return false
+    }
+    for i in 0..manual.len() {
+        if mm_contains_str(selected, manual[i]) {
+            return false
+        }
+    }
+    let keys = sel.slices.keys()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !mm_contains_str(selected, key) {
+            return false
+        }
+        if sel.slices.lookup(key) is .Some(ranges) {
+            if ranges.is_empty() || !mm_ranges_well_formed(ranges.view_of(), 0u64) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "verify: manage_selection mutations preserve stored-selection invariants" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        mm_project_workspace()?
+        let roots: [str; 1] = ["/reference/project"]
+        let ignore = rp_fs.IgnoreSettings.default()
+        verify.property(.{ name: "selection_stored_invariants", seed: 9103u64, trials: 80u64 }) { mut t =>
+            let sel = StoredSelection.empty()
+            let choice = t.pick(8u64)
+            let raw = if choice == 0u64 {
+                "{\"op\":\"add\",\"mode\":\"full\",\"paths\":[\"Sources/A.swift\"]}"
+            } else if choice == 1u64 {
+                "{\"op\":\"add\",\"mode\":\"codemap_only\",\"paths\":[\"Sources/Zebra.SWIFT\"]}"
+            } else if choice == 2u64 {
+                "{\"op\":\"add\",\"mode\":\"slices\",\"slices\":[{\"path\":\"Sources/A.swift\",\"ranges\":[{\"start_line\":1,\"end_line\":3}]}]}"
+            } else if choice == 3u64 {
+                "{\"op\":\"remove\",\"slices\":[{\"path\":\"Sources/A.swift\",\"ranges\":[{\"start_line\":2,\"end_line\":2}]}]}"
+            } else if choice == 4u64 {
+                "{\"op\":\"promote\",\"paths\":[\"Sources/Zebra.SWIFT\"]}"
+            } else if choice == 5u64 {
+                "{\"op\":\"demote\",\"paths\":[\"Sources/A.swift\"]}"
+            } else if choice == 6u64 {
+                "{\"op\":\"clear\"}"
+            } else {
+                "{\"op\":\"preview\",\"view\":\"summary\",\"paths\":[\"Sources\"]}"
+            }
+            let args_opt: Option<std.json.Value> = try {
+                .Some(mm_json(raw)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            let .Some(args) = args_opt else { return true }
+            let res_opt: Option<ManageSelectionResult> = try {
+                .Some(manage_selection(roots, "", ignore, mut sel, args)?)
+            } catch {
+                rp_core.RpError { .. } => .None
+            }
+            match res_opt {
+                .Some(res) => mm_selection_invariants_ok(res.selection) && mm_selection_invariants_ok(sel),
+                .None => mm_selection_invariants_ok(sel),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Upstream expectations that diverge from rpce-blood (not asserted as behavior)
+// ---------------------------------------------------------------------------
+//
+// Reference fixtures (w-winter/mipmux @ 2587b858):
+// - rpce-slice-ranges: descriptions ("First; Second", "Implementation", "Caller")
+//   are not representable on LineRange; range arithmetic matches for all 7 cases.
+// - rpce-selection-input-parsing (14 cases): semicolons in range suffixes and
+//   `lines` tokens, parseSelectionInputs dedup/diagnostic aggregation and error
+//   messages, clamping reversed/zero/open ranges, descriptions, SDK data-URL path
+//   filtering/description decoding, ignoring non-object/non-array slice entries,
+//   numeric-string/negative handling, and raw-entry preservation before normalize.
+// - rpce-selection-path-mutations (17 cases): full add preserving slices
+//   (ordinary add keeps slices, directory add, ordinary repeat no-op), full
+//   remove preserving manual codemaps, codemap_only remove preserving selected
+//   slices/full, promote directory rejection, demote codemap-extension gating
+//   and mixed-candidate diagnostics, codemap add extension filtering/no-supported
+//   handling, diagnostics metadata (resolvedMap/invalidPaths/codemapUnavailable/
+//   validCandidateCount), and slice descriptions.
+// - rpce-selection-transitions (13 cases): pre-resolved full-file remove keeps
+//   manual codemaps (full-files-remove-c.swift), descriptions, and the pre-resolved
+//   transition API itself (no separate mutation entry point).
+// - rpce-selection-preparation (22 cases): slice-scoped set semantics (implicit
+//   slice-only set, explicit local slice replacement, preserving unrelated
+//   selection/manual), mode=slices missing/empty range diagnostics and unchanged
+//   state, codemap_only+slices rejection and retained parser errors, batch slice
+//   `set` clearing all slice annotations while preserving full/manual, empty
+//   normalized slice removal, single-root "Project/..." alias prefixes,
+//   descriptions, resolvedMap/invalidPaths diagnostics.
+// - rpce-selection-reply (5 cases): structured renderSelectionReply DTO (files,
+//   summary, file_slices, code_structure, blocks, invalid_paths, pending_paths,
+//   unmapped_paths, status, code_map_usage, codemap_auto_enabled, token/measurement
+//   accounting), slice descriptions, auto/manual codemap origin metadata, and
+//   pending/unmapped diagnostics. Production exposes text render_selection_view.
+// - rpce-selection-hints (5 cases): selectionHint formatter, root summaries,
+//   outside-path sampling, descendant boundary message, standardized-absolute
+//   missing hint, blank-input hint; production warnings/per-path strict errors,
+//   preview ignoring incoming paths, and strict remove silently no-oping.
+// - rpce-selection-candidates (20 cases): catalog root ids/digests, discoverable
+//   flags (hidden.swift/Managed), codemap extension eligibility, fuzzy matching
+//   and managed-file exclusion, materialization/unavailable handling, rawPaths
+//   resolvedMap mapping, detailed preflight/resolver invalidPaths messages,
+//   case-insensitive/named/generated/duplicate root aliases, per-root duplicate
+//   candidates, and lexical-overlap candidate dedup.
+//
+// Behavioral TS tests:
+// - test/manage-selection.test.ts (17 tests): slice descriptions and full-add
+//   slice preservation, full-remove manual preservation, JSON selection receipts
+//   and content block DTOs, reply-size budget/revision, reply-render commit order
+//   and cancellation/failure lifecycle, codemap extraction readiness/deadline/
+//   pending_paths/measurement/token_accounting, stale codemap currentness and
+//   get revalidation metadata, required-source/transactional set rejection,
+//   strict hint text, workspace refresh/inventory registration/acquire behavior,
+//   packet/bundle saved/current verification, and undecodable promote rejection.
+// - test/initial-selection.test.ts (automatic + manual): workspace_declare,
+//   draft_create initialSelection, requiredSources protection and blocked removal,
+//   draft_inspect metadata/revision, draft_finalize bundle verification, and
+//   codemapMode separation from required evidence.
+// - test/selection-root-partial.test.ts (manual/automatic x standard/codeReview,
+//   unavailable required source, unreadable leaves): rootChanged/unavailable_
+//   sources diagnostics, token-zero unavailable files, measurement/incomplete_
+//   components/revision/selectionProjection APIs, root replacement rejection of
+//   replacement content, required-source finalize blocking, workspace refresh
+//   invalidation, and [unable to read file] text-marker differences.

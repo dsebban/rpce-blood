@@ -238,6 +238,9 @@ pub fn resolve_compare_spec(
     }
 
     // Arbitrary revspec (e.g., `HEAD~1..HEAD`, `v1...v2`, `<sha>`)
+    if spec.starts_with("-") {
+        fail rp_core.RpError.invalid_params("invalid compare spec '${spec}'")
+    }
     let args: Vec<str> = [spec.clone()]
     CompareSpec {
         label: spec.clone(),
@@ -248,13 +251,20 @@ pub fn resolve_compare_spec(
 }
 
 priv fn resolve_merge_base_or_ref(repo_dir: str, target: str) -> str needs { std.sys.Process } fails { rp_core.RpError } {
-    let out = run_git(repo_dir, ["merge-base", target.clone(), "HEAD"], 10)?
+    let ref = target.trim()
+    if ref.is_empty() {
+        fail rp_core.RpError.not_found("could not resolve base ref or merge-base for: ${target}")
+    }
+    if ref.starts_with("-") {
+        fail rp_core.RpError.invalid_params("invalid git ref '${ref}'")
+    }
+    let out = run_git(repo_dir, ["merge-base", ref.clone(), "HEAD"], 10)?
     if out.ok() {
         let mb = out.stdout.trim()
         if !mb.is_empty() { return mb }
     }
-    if git_ref_exists(repo_dir, target) {
-        return target.clone()
+    if git_ref_exists(repo_dir, ref) {
+        return ref.clone()
     }
     fail rp_core.RpError.not_found("could not resolve base ref or merge-base for: ${target}")
 }
@@ -267,7 +277,7 @@ pub fn collect_diff_file_stats(
     paths: [str],
 ) -> Vec<DiffFileStat> needs { std.sys.Process } fails { rp_core.RpError } {
     // 1. --name-status
-    let ns_args: Vec<str> = ["diff", "--name-status"]
+    let ns_args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--name-status"]
     if detect_renames { ns_args.push("-M") } else { ns_args.push("--no-renames") }
     for i in 0..spec.args.len() { ns_args.push(spec.args[i].clone()) }
     if paths.len() > 0 {
@@ -277,7 +287,7 @@ pub fn collect_diff_file_stats(
     let ns_out = run_git_checked(repo_dir, ns_args.view_of(), 15)?
 
     // 2. --numstat
-    let num_args: Vec<str> = ["diff", "--numstat"]
+    let num_args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--numstat"]
     if detect_renames { num_args.push("-M") } else { num_args.push("--no-renames") }
     for i in 0..spec.args.len() { num_args.push(spec.args[i].clone()) }
     if paths.len() > 0 {
@@ -386,16 +396,30 @@ priv fn normalize_rename_path(raw: str) -> str {
 }
 
 /// Collect untracked files when diffing uncommitted/unstaged changes (restricted by `paths` if given).
+/// Uses NUL-delimited output so quotes, tabs and newlines in filenames stay raw.
 priv fn collect_untracked_files(
     repo_dir: str,
     paths: [str],
 ) -> Vec<str> needs { std.sys.Process } {
-    let args: Vec<str> = ["ls-files", "--others", "--exclude-standard"]
+    let args: Vec<str> = ["ls-files", "--others", "--exclude-standard", "-z"]
     if paths.len() > 0 {
         args.push("--")
         for i in 0..paths.len() { args.push(paths[i].clone()) }
     }
-    run_git_lines_quiet(repo_dir, args.view_of(), 10)
+    let out = try {
+        run_git(repo_dir, args.view_of(), 10)?
+    } catch {
+        rp_core.RpError { .. } => return []
+    }
+    if !out.ok() { return [] }
+    let records = out.stdout.split("\x00")
+    let res: Vec<str> = Vec.with_capacity(records.len())
+    for i in 0..records.len() {
+        if !records[i].is_empty() {
+            res.push(records[i].clone())
+        }
+    }
+    res
 }
 
 /// Truncate patch text to at most `max_lines` lines, returning `(text, truncated, total_lines)`.
@@ -588,8 +612,8 @@ priv fn render_review_diff_for_spec(
     root: str,
     spec: CompareSpec,
     rel_paths: [str],
-) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
-    let args: Vec<str> = ["diff", "--no-ext-diff", "--unified=3", "-M"]
+) -> str needs { std.sys.Process } fails { rp_core.RpError } {
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--unified=3", "-M"]
     for i in 0..spec.args.len() { args.push(spec.args[i].clone()) }
     if rel_paths.len() > 0 {
         args.push("--")
@@ -609,27 +633,29 @@ priv fn render_review_diff_for_spec(
     }
     let buf = std.bytes.Bytes.with_capacity(patch.len() + 256)
     buf.push_str(patch)
-    if !patch.is_empty() && !patch.ends_with("\n") {
-        buf.push_byte('\n')
-    }
+    let need_sep = !patch.is_empty() && !patch.ends_with("\n")
     for i in 0..untracked.len() {
         let up = untracked[i]
-        let abs = std.path.join(root, up)
-        let content_opt: Option<str> = try {
-            .Some(std.sys.Fs.read_text(abs)?)
-        } catch {
-            std.sys.IoError { .. } => .None
-            std.Malformed { .. } => .Some("[binary or non-UTF8 untracked file]")
+        // Ask Git itself for each new-file patch so quoted paths, binary files, and
+        // missing-final-newline markers match `git apply` byte-for-byte.
+        let uargs: Vec<str> = ["diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--", "/dev/null", up.clone()]
+        let uout = run_git(root, uargs.view_of(), 20)?
+        if uout.timed_out {
+            fail rp_core.RpError.io("git diff --no-index timed out for ${up}")
         }
-        buf.push_str("diff --git a/${up} b/${up}\nnew file mode 100644\n--- /dev/null\n+++ b/${up}\n")
-        if content_opt is .Some(content) && !content.is_empty() {
-            let lines = content.lines()
-            buf.push_str("@@ -0,0 +1,${lines.len()} @@\n")
-            for j in 0..lines.len() {
-                buf.push_byte('+')
-                buf.push_str(lines[j])
-                buf.push_byte('\n')
-            }
+        if uout.exit_code != 0 && uout.exit_code != 1 {
+            let detail = uout.stderr.trim()
+            fail rp_core.RpError.internal("git diff --no-index failed for ${up}: ${detail}")
+        }
+        if uout.stdout.is_empty() {
+            continue
+        }
+        if need_sep {
+            buf.push_byte('\n')
+        }
+        buf.push_str(uout.stdout)
+        if !uout.stdout.ends_with("\n") {
+            buf.push_byte('\n')
         }
     }
     buf.into_str_lossy()
@@ -704,7 +730,7 @@ priv fn changed_rel_paths_for_spec(root: str, spec: CompareSpec) -> Vec<str> nee
     if include_untracked {
         let untracked = collect_untracked_files(root, [])
         for i in 0..untracked.len() {
-            let u = untracked[i].trim()
+            let u = untracked[i].clone()
             if !u.is_empty() && !seen.contains(u) {
                 seen.insert(u.clone())
                 out.push(move u)
@@ -775,80 +801,132 @@ priv fn get_review_git_diff(
     get_review_git_diff_with_state(repo_dir, "", selected_paths, .None)?
 }
 
+/// Accumulated branch header fields from `git status --porcelain=v2 --branch`.
+priv struct GitStatusBranch {
+    head: str
+    oid: str
+    upstream: str
+    ahead: u64
+    behind: u64
+}
+
+priv fn parse_status_branch_record(line: str, mut br: GitStatusBranch) -> bool {
+    if line.starts_with("# branch.head ") {
+        let v: view str = line[14..]
+        br.head = v.trim().clone()
+        return true
+    }
+    if line.starts_with("# branch.oid ") {
+        let v: view str = line[13..]
+        br.oid = v.trim().clone()
+        return true
+    }
+    if line.starts_with("# branch.upstream ") {
+        let v: view str = line[18..]
+        br.upstream = v.trim().clone()
+        return true
+    }
+    if line.starts_with("# branch.ab ") {
+        let v: view str = line[12..]
+        let parts = v.trim().split(" ")
+        for j in 0..parts.len() {
+            let tok = parts[j]
+            if tok.starts_with("+") {
+                let ns: view str = tok[1..]
+                br.ahead = parse_u64_or(ns.to_owned(), 0u64)
+            } else if tok.starts_with("-") {
+                let ns: view str = tok[1..]
+                br.behind = parse_u64_or(ns.to_owned(), 0u64)
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn parse_status_untracked_unmerged(
+    line: str,
+    mut untracked: Vec<str>,
+    mut unmerged: Vec<str>,
+) -> bool {
+    if line.starts_with("? ") {
+        let p: view str = line[2..]
+        untracked.push(p.to_owned())
+        return true
+    }
+    if line.starts_with("u ") {
+        // `u <xy> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
+        let parts = std.text.splitn(line, " ", 11)
+        if parts.len() >= 11 {
+            unmerged.push(parts[10].clone())
+        }
+        return true
+    }
+    false
+}
+
+priv fn status_push_xy(xy: str, path: str, mut staged: Vec<str>, mut unstaged: Vec<str>) {
+    if xy.len() < 2 { return }
+    let x = xy.byte(0)
+    let y = xy.byte(1)
+    if x != '.' { staged.push("${xy[0..1]} ${path}") }
+    if y != '.' { unstaged.push("${xy[1..2]} ${path}") }
+}
+
+priv fn parse_status_tracked(
+    line: str,
+    orig: str,
+    mut staged: Vec<str>,
+    mut unstaged: Vec<str>,
+) -> bool {
+    if line.starts_with("1 ") {
+        // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>`
+        let parts = std.text.splitn(line, " ", 9)
+        if parts.len() >= 9 {
+            status_push_xy(parts[1], parts[8], mut staged, mut unstaged)
+        }
+        return true
+    }
+    if line.starts_with("2 ") {
+        // `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>` then `<origPath>`
+        let parts = std.text.splitn(line, " ", 10)
+        if parts.len() >= 10 {
+            let pair = if orig.is_empty() {
+                parts[9].clone()
+            } else {
+                "${parts[9]} <- ${orig}"
+            }
+            status_push_xy(parts[1], pair, mut staged, mut unstaged)
+        }
+        return true
+    }
+    false
+}
+
 /// Handle `git` MCP tool `op=status`.
 priv fn handle_git_status(repo_root: str) -> str needs { std.sys.Process } fails { rp_core.RpError } {
-    let out = run_git_checked(repo_root, ["status", "--porcelain=v2", "--branch"], 10)?
-    let branch_head = ""
-    let branch_oid = ""
-    let branch_upstream = ""
-    let ahead: u64 = 0
-    let behind: u64 = 0
+    let out = run_git_checked(repo_root, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"], 10)?
+    let br = GitStatusBranch { head: "", oid: "", upstream: "", ahead: 0u64, behind: 0u64 }
     let staged: Vec<str> = []
     let unstaged: Vec<str> = []
     let untracked: Vec<str> = []
     let unmerged: Vec<str> = []
 
-    let lines = out.stdout.lines()
-    for i in 0..lines.len() {
-        let line = lines[i]
-        if line.starts_with("# branch.head ") {
-            let v: view str = line[14..]
-            branch_head = v.trim()
-        } else if line.starts_with("# branch.oid ") {
-            let v: view str = line[13..]
-            branch_oid = v.trim()
-        } else if line.starts_with("# branch.upstream ") {
-            let v: view str = line[18..]
-            branch_upstream = v.trim()
-        } else if line.starts_with("# branch.ab ") {
-            let v: view str = line[12..]
-            let parts = v.trim().split(" ")
-            for j in 0..parts.len() {
-                let tok = parts[j]
-                if tok.starts_with("+") {
-                    let ns: view str = tok[1..]
-                    ahead = parse_u64_or(ns.to_owned(), 0u64)
-                } else if tok.starts_with("-") {
-                    let ns: view str = tok[1..]
-                    behind = parse_u64_or(ns.to_owned(), 0u64)
-                }
-            }
-        } else if line.starts_with("? ") {
-            let p: view str = line[2..]
-            untracked.push(p.to_owned())
-        } else if line.starts_with("u ") {
-            // `u <xy> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
-            let parts = std.text.splitn(line, " ", 11)
-            if parts.len() >= 11 {
-                unmerged.push(parts[10].clone())
-            }
-        } else if line.starts_with("1 ") {
-            // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>`
-            let parts = std.text.splitn(line, " ", 9)
-            if parts.len() >= 9 {
-                let xy = parts[1]
-                let path = parts[8]
-                if xy.len() >= 2 {
-                    let x = xy.byte(0)
-                    let y = xy.byte(1)
-                    if x != '.' { staged.push("${xy[0..1]} ${path}") }
-                    if y != '.' { unstaged.push("${xy[1..2]} ${path}") }
-                }
-            }
-        } else if line.starts_with("2 ") {
-            // `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\t<origPath>`
-            let parts = std.text.splitn(line, " ", 10)
-            if parts.len() >= 10 {
-                let xy = parts[1]
-                let path_pair = parts[9].replace("\t", " <- ")
-                if xy.len() >= 2 {
-                    let x = xy.byte(0)
-                    let y = xy.byte(1)
-                    if x != '.' { staged.push("${xy[0..1]} ${path_pair}") }
-                    if y != '.' { unstaged.push("${xy[1..2]} ${path_pair}") }
-                }
+    let records = out.stdout.split("\x00")
+    let ri: u64 = 0u64
+    while ri < records.len() {
+        let line = records[ri]
+        if parse_status_branch_record(line, mut br) {
+        } else if parse_status_untracked_unmerged(line, mut untracked, mut unmerged) {
+        } else {
+            let is_rename = line.starts_with("2 ")
+            let orig = if is_rename && ri + 1u64 < records.len() { records[ri + 1u64] } else { "" }
+            let handled = parse_status_tracked(line, orig, mut staged, mut unstaged)
+            if handled && is_rename && ri + 1u64 < records.len() {
+                ri += 1u64
             }
         }
+        ri += 1u64
     }
 
     let clean = staged.is_empty() && unstaged.is_empty() && untracked.is_empty() && unmerged.is_empty()
@@ -856,11 +934,11 @@ priv fn handle_git_status(repo_root: str) -> str needs { std.sys.Process } fails
     jb.push_byte('{')
     rp_core.json_push_str_field(mut jb, "op", "status", true)
     rp_core.json_push_str_field(mut jb, "repo_root", repo_root, false)
-    rp_core.json_push_str_field(mut jb, "branch", branch_head, false)
-    rp_core.json_push_str_field(mut jb, "head", branch_oid, false)
-    rp_core.json_push_str_field(mut jb, "upstream", branch_upstream, false)
-    rp_core.json_push_u64_field(mut jb, "ahead", ahead, false)
-    rp_core.json_push_u64_field(mut jb, "behind", behind, false)
+    rp_core.json_push_str_field(mut jb, "branch", br.head, false)
+    rp_core.json_push_str_field(mut jb, "head", br.oid, false)
+    rp_core.json_push_str_field(mut jb, "upstream", br.upstream, false)
+    rp_core.json_push_u64_field(mut jb, "ahead", br.ahead, false)
+    rp_core.json_push_u64_field(mut jb, "behind", br.behind, false)
     rp_core.json_push_bool_field(mut jb, "clean", clean, false)
     rp_core.json_push_key(mut jb, "staged", false)
     rp_core.json_push_str_list(mut jb, staged.view_of())
@@ -912,7 +990,7 @@ priv fn handle_git_diff(
     let need_patch = detail_in == "patches" || detail_in == "full" || emit_artifacts
     let full_patch = ""
     if need_patch {
-        let pargs: Vec<str> = ["diff", "--no-ext-diff", "--unified=${context_lines}"]
+        let pargs: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--unified=${context_lines}"]
         if detect_renames { pargs.push("-M") } else { pargs.push("--no-renames") }
         for i in 0..spec.args.len() { pargs.push(spec.args[i].clone()) }
         if paths.len() > 0 {
@@ -1021,11 +1099,26 @@ priv fn handle_git_diff(
     jb.into_str_lossy()
 }
 
+/// Reject empty or option-like ref arguments before they reach Git's argument parser.
+priv fn validate_ref_arg(raw: str, label: str) -> str fails { rp_core.RpError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail rp_core.RpError.invalid_params("empty ${label}")
+    }
+    if trimmed.starts_with("-") {
+        fail rp_core.RpError.invalid_params("invalid ${label} '${trimmed}'")
+    }
+    trimmed.clone()
+}
+
 /// Handle `git` MCP tool `op=log` (`count`, optional `ref`/`compare`, optional `path`/`paths`).
 priv fn handle_git_log(repo_root: str, args: std.json.Value) -> str needs { std.sys.Process } fails { rp_core.RpError } {
     let count_raw = rp_core.arg_opt_u64(args, "count") ?? DEFAULT_LOG_COUNT
     let count = if count_raw == 0 { 1u64 } else if count_raw > 200 { 200u64 } else { count_raw }
-    let ref_opt = rp_core.arg_opt_str(args, "ref")
+    let ref_opt: Option<str> = match rp_core.arg_opt_str(args, "ref") {
+        .Some(raw) => .Some(validate_ref_arg(raw, "log ref")?)
+        .None => .None
+    }
     let paths = arg_paths(args)
 
     // Use unit-separator (\x1f) and record-separator (\x1e) for unambiguous parsing
@@ -1074,7 +1167,7 @@ priv fn handle_git_log(repo_root: str, args: std.json.Value) -> str needs { std.
 
 /// Handle `git` MCP tool `op=show` (`ref`, optional `detail`, `context_lines`, `path`/`paths`).
 priv fn handle_git_show(repo_root: str, args: std.json.Value) -> str needs { std.sys.Process } fails { rp_core.RpError } {
-    let ref_name = rp_core.arg_opt_str(args, "ref") ?? "HEAD"
+    let ref_name = validate_ref_arg(rp_core.arg_opt_str(args, "ref") ?? "HEAD", "show ref")?
     let detail_in = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "detail") ?? "patches")
     let context_lines = rp_core.arg_opt_u64(args, "context_lines") ?? DEFAULT_CONTEXT_LINES
     let paths = arg_paths(args)
@@ -1095,7 +1188,7 @@ priv fn handle_git_show(repo_root: str, args: std.json.Value) -> str needs { std
     let message = if fields.len() > 6 { fields[6].trim() } else { "" }
 
     // Stat summary
-    let stat_args: Vec<str> = ["show", "--stat", "--format=", ref_name.clone()]
+    let stat_args: Vec<str> = ["show", "--stat", "--no-ext-diff", "--no-textconv", "--format=", ref_name.clone()]
     if paths.len() > 0 {
         stat_args.push("--")
         for i in 0..paths.len() { stat_args.push(paths[i].clone()) }
@@ -1106,8 +1199,9 @@ priv fn handle_git_show(repo_root: str, args: std.json.Value) -> str needs { std
     let patch_text = ""
     let truncated = false
     let total_lines: u64 = 0
-    if detail_in != "summary" && detail_in != "files" {
-        let pargs: Vec<str> = ["show", "--no-ext-diff", "--format=", "--unified=${context_lines}", ref_name.clone()]
+    let include_patch = detail_in == "patches" || detail_in == "full"
+    if include_patch {
+        let pargs: Vec<str> = ["show", "--no-ext-diff", "--no-textconv", "--binary", "--format=", "--unified=${context_lines}", ref_name.clone()]
         if paths.len() > 0 {
             pargs.push("--")
             for i in 0..paths.len() { pargs.push(paths[i].clone()) }
@@ -1138,7 +1232,7 @@ priv fn handle_git_show(repo_root: str, args: std.json.Value) -> str needs { std
     rp_core.json_push_str_field(mut jb, "parents", parents_raw, false)
     rp_core.json_push_str_field(mut jb, "message", message, false)
     rp_core.json_push_str_field(mut jb, "stat", stat_out.stdout.trim(), false)
-    if detail_in != "summary" && detail_in != "files" {
+    if include_patch {
         rp_core.json_push_str_field(mut jb, "patch", patch_text, false)
         rp_core.json_push_bool_field(mut jb, "truncated", truncated, false)
         rp_core.json_push_u64_field(mut jb, "patch_lines", total_lines, false)
@@ -1193,7 +1287,7 @@ priv fn handle_git_blame(repo_root: str, args: std.json.Value) -> str needs { st
         .Some(p) => p
         .None => fail rp_core.RpError.invalid_params("blame requires 'path'")
     }
-    let gargs: Vec<str> = ["blame", "--line-porcelain"]
+    let gargs: Vec<str> = ["blame", "--no-textconv", "--line-porcelain"]
     let lines_label = ""
     if rp_core.arg_opt_str(args, "lines") is .Some(lspec) {
         let (s, e) = parse_line_range(lspec)?
@@ -1201,8 +1295,9 @@ priv fn handle_git_blame(repo_root: str, args: std.json.Value) -> str needs { st
         gargs.push("${s},${e}")
         lines_label = "${s}-${e}"
     }
-    if rp_core.arg_opt_str(args, "ref") is .Some(r) {
-        gargs.push(r)
+    if rp_core.arg_opt_str(args, "ref") is .Some(raw_ref) {
+        let valid_ref = validate_ref_arg(raw_ref, "blame ref")?
+        gargs.push(valid_ref)
     }
     gargs.push("--")
     gargs.push(path.clone())

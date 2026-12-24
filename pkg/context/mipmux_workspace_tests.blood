@@ -1,0 +1,579 @@
+/// Reference-case port of the `tree`, `path`, and `workspace` parts of `w-winter/mipmux` at commit
+/// `2587b858e48b48b4ff9baa78074e15d43f705a40` into real Blood tests against production `rp_context`
+/// (no mock implementations).
+///
+/// Source areas: test/reference-tree.test.ts + fixtures/rpce-tree/cases.json (23 cases),
+/// test/file-tree-port.test.ts, test/reference-path-match.test.ts + fixtures/rpce-path-match/cases.json
+/// (20 cases), test/path-contract.test.ts, test/workspace-index.test.ts,
+/// test/workspace-lifecycle.test.ts, test/workspace-ignore-parity.test.ts,
+/// test/root-policy.test.ts, test/root-scoped-access.test.ts, and test/selection-root-partial.test.ts.
+///
+/// This file asserts positive production contracts and confinement safety only.
+/// Unsupported reference expectations (reported separately, deliberately not frozen as passing tests):
+/// - exact RPCE tree bytes: trailing `/` on root/directory labels, `alpha/zone` scope labels,
+///   `...` depth elision, legends (`(* denotes selected files)`, `(+ denotes code-map available)`),
+///   `showCodeMapMarkers` / `showFullPaths` / `onlyIncludeRootsWithSelectedFiles` options, negative
+///   depth semantics, selected/folders mode exclusion of codemap entries, "No files are selected."
+///   empty message, and startup byte-boundary / `Config:` annotations (production uses a token-budget
+///   ladder and per-root `(no selected or codemap files)` message).
+/// - fuzzy selection path matching: case-insensitive basename, typo correction, root-name prefix
+///   stripping, extra-segment/head-trim matching, Unicode case/width normalization, en-dash/fullwidth
+///   slash normalization, and root alias selection by basename for an explicitly scoped query when
+///   multiple roots match.
+/// - RelativePath validator dot-component rejection at the selection layer (production trims outer
+///   whitespace and normalizes `..` while confined).
+/// - root identity pinning and policy digests: `rootChanged`, `sourceChanged`, `policyChanged`,
+///   `unavailableSource`/`pathDenied` diagnostics, withheld unavailable roots in drafts, token-zero
+///   unavailable entries, selection revisions, `validateRoots`, and rejecting required unavailable
+///   sources at finalize time. Production re-resolves roots and files fresh on each call.
+/// - excluded parent/containing-root sets, nested-root exclusion inheritance, host/credential denies
+///   (`.env`, credentials), `.repo_ignore`/`.mipmux_ignore` filenames, custom global ignore text, and
+///   `requiresTraversal` negation through ignored parents.
+/// - workspace operation leases (`workspaceClosed`, `openOperation`), inventory digests, persistent
+///   content reuse/cache bindings, cancellation barriers, and Git snapshot maintenance
+///   (age-based pruning, `CURRENT` symlink update, queued mutation ordering).
+namespace rp_context
+
+// =============================================================================
+// Helpers
+// =============================================================================
+
+priv fn mipmux_write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(pdir) && !pdir.is_empty() && pdir != "." {
+        std.sys.Fs.make_dir_all(pdir)?
+    }
+    let data: [u8] = text
+    std.sys.Fs.write_atomic(path, data)?
+}
+
+priv fn mipmux_json(raw: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(raw)?
+}
+
+priv fn mipmux_tree(
+    roots: [str],
+    sel: StoredSelection,
+    codemaps: [str],
+    ignore: rp_fs.IgnoreSettings,
+    mode: str,
+    subpath: Option<str>,
+    depth: Option<u64>,
+    budget: u64,
+) -> str needs { std.sys.Fs } {
+    match (try build_file_tree_text(roots, sel, codemaps, ignore, "files", mode, subpath, depth, budget)) {
+        .Ok(text) => text
+        .Err(err) => "error:${err.code}",
+    }
+}
+
+priv fn mipmux_selection(paths: [str]) -> StoredSelection {
+    let sel = StoredSelection.empty()
+    for i in 0..paths.len() {
+        sel.selected_paths.push(paths[i].clone())
+    }
+    sel
+}
+
+priv fn mipmux_walk_names(root: str, settings: rp_fs.IgnoreSettings) -> Vec<str> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let files = rp_fs.walk_files(root, settings)?
+    let names: Vec<str> = Vec.with_capacity(files.len())
+    for i in 0..files.len() {
+        names.push(files[i].rel_path.clone())
+    }
+    names.sort()
+    names
+}
+
+priv fn mipmux_has(names: [str], target: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == target { return true }
+    }
+    false
+}
+
+// =============================================================================
+// reference-tree positive contracts
+// =============================================================================
+
+test "mipmux reference-tree: full/folders/selected/auto/scoped/depth markers and roots" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("mipmux-tree-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let alpha = std.path.join(base, "alpha")
+        let beta = std.path.join(base, "beta")
+        mipmux_write_file(std.path.join(alpha, "zone/child/deep.txt"), "deep\n")?
+        mipmux_write_file(std.path.join(alpha, "zone/Shared.swift"), "struct Shared {}\n")?
+        mipmux_write_file(std.path.join(alpha, "zone/direct.txt"), "direct\n")?
+        mipmux_write_file(std.path.join(beta, "wrong-root.txt"), "wrong\n")?
+
+        let roots: [str] = [alpha.clone(), beta.clone()]
+        let ignore = rp_fs.IgnoreSettings { global_ignore_defaults: false }
+        let deep_abs = std.sys.Fs.resolve(std.path.join(alpha, "zone/child/deep.txt"))?
+        let shared_abs = std.sys.Fs.resolve(std.path.join(alpha, "zone/Shared.swift"))?
+        let empty_sel = StoredSelection.empty()
+        let sel_deep = mipmux_selection([deep_abs])
+        let cm: [str] = [shared_abs]
+
+        // Full mode: both roots, nested directories and files, codemap `+` marker for Shared.swift.
+        let full = mipmux_tree(roots, empty_sel.clone(), cm, ignore, "full", .None, .None, 0u64)
+        assert full.contains("alpha/\n")
+        assert full.contains("beta/\n")
+        assert full.contains("zone/\n")
+        assert full.contains("child/\n")
+        assert full.contains("deep.txt\n")
+        assert full.contains("Shared.swift +\n")
+        assert full.contains("direct.txt\n")
+        assert full.contains("wrong-root.txt\n")
+
+        // Auto mode preserves the same visible entries when no noise filters apply.
+        let auto = mipmux_tree(roots, empty_sel.clone(), cm, ignore, "auto", .None, .None, 0u64)
+        assert auto.contains("alpha/\n")
+        assert auto.contains("zone/\n")
+        assert auto.contains("deep.txt\n")
+        assert auto.contains("Shared.swift +\n")
+        assert auto.contains("direct.txt\n")
+
+        // Selected mode preserves the selected descendant chain and marks it with `*`.
+        let selected = mipmux_tree(roots, sel_deep.clone(), [], ignore, "selected", .None, .None, 0u64)
+        assert selected.contains("zone/\n")
+        assert selected.contains("child/\n")
+        assert selected.contains("deep.txt *\n")
+        assert !selected.contains("direct.txt")
+        assert !selected.contains("wrong-root.txt")
+
+        // Folders mode shows directories plus selected descendants, hiding unselected files.
+        let folders = mipmux_tree(roots, sel_deep.clone(), [], ignore, "folders", .None, .None, 0u64)
+        assert folders.contains("alpha/\n")
+        assert folders.contains("zone/\n")
+        assert folders.contains("child/\n")
+        assert folders.contains("deep.txt *\n")
+        assert !folders.contains("direct.txt")
+        assert !folders.contains("Shared.swift")
+
+        // Scoped subtree rendering stays anchored to the scoped directory.
+        let scoped = mipmux_tree(roots, empty_sel.clone(), [], ignore, "full", .Some("zone"), .None, 0u64)
+        assert scoped.starts_with("zone/\n")
+        assert scoped.contains("child/\n")
+        assert scoped.contains("deep.txt\n")
+        assert scoped.contains("direct.txt\n")
+        assert !scoped.contains("wrong-root.txt")
+
+        // Depth cap never drops a selected descendant chain.
+        let capped = mipmux_tree(roots, sel_deep.clone(), [], ignore, "full", .None, .Some(0u64), 0u64)
+        assert capped.contains("deep.txt *\n")
+        assert !capped.contains("direct.txt")
+
+        // Selected mode with no selection/codemap reports the per-root empty state.
+        let none_selected = mipmux_tree(roots, empty_sel.clone(), [], ignore, "selected", .None, .None, 0u64)
+        assert none_selected.contains("(no selected or codemap files)")
+
+        // Roots listing renders each workspace alias and canonical path.
+        let roots_out = match (try build_file_tree_text(roots, empty_sel, [], ignore, "roots", "auto", .None, .None, 0u64)) {
+            .Ok(s) => s
+            .Err(e) => "error:${e.code}",
+        }
+        assert roots_out.starts_with("Workspace roots:\n")
+        assert roots_out.contains("- alpha: ")
+        assert roots_out.contains("- beta: ")
+    }
+}
+
+test "mipmux reference-tree: auto ladder preserves selected/codemap entries and filters noise" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("mipmux-tree-auto-")?
+        defer tmp.close_quiet()
+        let app = std.path.join(tmp.path(), "app")
+        mipmux_write_file(std.path.join(app, "src/core/engine.rs"), "pub struct Engine {}\n")?
+        mipmux_write_file(std.path.join(app, "src/core/runner.rs"), "pub fn run() {}\n")?
+        mipmux_write_file(std.path.join(app, "docs/guide.md"), "# Guide\n")?
+        mipmux_write_file(std.path.join(app, "assets/logo.png"), "PNGDATA")?
+        mipmux_write_file(std.path.join(app, "node_modules/vendor.js"), "vendor")?
+        let engine_abs = std.sys.Fs.resolve(std.path.join(app, "src/core/engine.rs"))?
+        let runner_abs = std.sys.Fs.resolve(std.path.join(app, "src/core/runner.rs"))?
+        let guide_abs = std.sys.Fs.resolve(std.path.join(app, "docs/guide.md"))?
+        let logo_abs = std.sys.Fs.resolve(std.path.join(app, "assets/logo.png"))?
+        let roots: [str] = [app.clone()]
+        let ignore = rp_fs.IgnoreSettings { global_ignore_defaults: false }
+        let cm: [str] = [engine_abs]
+
+        verify.property(.{ name: "mipmux_tree_auto_invariants", seed: 25874u64, trials: 60u64 }) { mut t =>
+            let paths: Vec<str> = []
+            if t.bool() { paths.push(runner_abs.clone()) }
+            if t.bool() { paths.push(guide_abs.clone()) }
+            if t.pick(3u64) == 0u64 { paths.push(logo_abs.clone()) }
+            let sel = mipmux_selection(paths.view_of())
+            let modes: [str; 4] = ["full", "folders", "selected", "auto"]
+            let mode = modes[t.pick(4u64)]
+            let depth: Option<u64> = match t.pick(3u64) {
+                0u64 => .None
+                1u64 => .Some(0u64)
+                _ => .Some(2u64),
+            }
+            let budgets: [u64; 4] = [0u64, 40u64, 150u64, 6000u64]
+            let budget = budgets[t.pick(4u64)]
+            let out = mipmux_tree(roots, sel, cm, ignore, mode, .None, depth, budget)
+            if out.starts_with("error:") { return false }
+            // Codemap entries are pinned in every mode.
+            if !out.contains("engine.rs +") { return false }
+            // Selected entries are pinned with `*` in every mode.
+            for i in 0..paths.len() {
+                let base = (try std.path.file_name(paths[i])).ok() ?? ""
+                if !out.contains("${base} *") { return false }
+            }
+            if mode == "auto" {
+                // Noisy directory/extension are filtered unless selected; only logo.png is selectable noise.
+                if out.contains("node_modules") { return false }
+                let logo_selected = sel.selected_paths.contains(logo_abs)
+                if !logo_selected && out.contains("logo.png") { return false }
+                if logo_selected && !out.contains("logo.png *") { return false }
+            }
+            true
+        }
+
+        // Many siblings under a tight token budget trigger the auto ladder while keeping the selected
+        // sibling visible with its marker.
+        let many_dir = std.path.join(tmp.path(), "many_files")
+        let first_path = std.path.join(many_dir, "file_0.swift")
+        for i in 0..88u64 {
+            let p = std.path.join(many_dir, "file_${i}.swift")
+            mipmux_write_file(p, "x\n")?
+        }
+        let first_abs = std.sys.Fs.resolve(first_path)?
+        let many_roots: [str] = [many_dir.clone()]
+        let many_sel = mipmux_selection([first_abs])
+        let trimmed = mipmux_tree(many_roots, many_sel, [], ignore, "auto", .None, .None, 80u64)
+        assert trimmed.contains("file_0.swift *\n")
+        assert trimmed.contains("[tree trimmed:")
+    }
+}
+
+// =============================================================================
+// reference-path-match positive contracts
+// =============================================================================
+
+test "mipmux reference-path-match: exact, trimmed, aliased, absolute, and shallow-basename matches resolve inside roots" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("mipmux-path-match-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let proj = std.path.join(base, "project")
+        mipmux_write_file(std.path.join(proj, "src/AppController.swift"), "x")?
+        mipmux_write_file(std.path.join(proj, "src/Ångström.swift"), "x")?
+        mipmux_write_file(std.path.join(proj, "src/文件.swift"), "x")?
+        mipmux_write_file(std.path.join(proj, "src/user-profile.ts"), "x")?
+        mipmux_write_file(std.path.join(proj, "deep/src/ParserFactory.swift"), "x")?
+        mipmux_write_file(std.path.join(proj, "Project/src/Inside.swift"), "x")?
+        let proot = std.sys.Fs.resolve(proj)?
+        let proots: [rp_fs.WorkspaceRoot] = [rp_fs.WorkspaceRoot { alias: "Project", path: proot.clone() }]
+
+        let exact = resolve_selection_path(proots, "", "src/AppController.swift")?
+        assert exact == std.sys.Fs.resolve(std.path.join(proot, "src/AppController.swift"))?
+        let trimmed = resolve_selection_path(proots, "", "  src/AppController.swift  ")?
+        assert trimmed == exact
+        let unicode_abs = resolve_selection_path(proots, "", "${proot}/src/文件.swift")?
+        assert unicode_abs == std.sys.Fs.resolve(std.path.join(proot, "src/文件.swift"))?
+        let alias = resolve_selection_path(proots, "", "Project//src/Inside.swift")?
+        assert alias == std.sys.Fs.resolve(std.path.join(proot, "src/Inside.swift"))?
+
+        // Multi-root alias scoping and absolute paths select the owning root.
+        let web = std.path.join(base, "web")
+        let mobile = std.path.join(base, "mobile")
+        mipmux_write_file(std.path.join(web, "src/App.swift"), "x")?
+        mipmux_write_file(std.path.join(web, "src/OnlyWeb.swift"), "x")?
+        mipmux_write_file(std.path.join(web, "App.swift"), "x")?
+        mipmux_write_file(std.path.join(web, "src/deep/App.swift"), "x")?
+        mipmux_write_file(std.path.join(mobile, "src/App.swift"), "x")?
+        let wroot = std.sys.Fs.resolve(web)?
+        let mroot = std.sys.Fs.resolve(mobile)?
+        let wmroots: [rp_fs.WorkspaceRoot] = [
+            rp_fs.WorkspaceRoot { alias: "web", path: wroot.clone() },
+            rp_fs.WorkspaceRoot { alias: "mobile", path: mroot.clone() },
+        ]
+        let scoped_mobile = resolve_selection_path(wmroots, "", "mobile/src/App.swift")?
+        assert scoped_mobile == std.sys.Fs.resolve(std.path.join(mroot, "src/App.swift"))?
+        let abs_mobile = resolve_selection_path(wmroots, "", "${mroot}/src/App.swift")?
+        assert abs_mobile == scoped_mobile
+        let shallow = resolve_selection_path(wmroots, "", "App.swift")?
+        assert shallow == std.sys.Fs.resolve(std.path.join(wroot, "App.swift"))?
+
+        // Positive validation/confinement at the selection layer.
+        let empty_err = try resolve_selection_path(proots, "", "")
+        assert empty_err.is_err()
+        let escape_err = try resolve_selection_path(proots, "", "../outside.swift")
+        assert escape_err.is_err()
+        if escape_err is .Err(e) {
+            assert e.code == "denied" || e.code == "invalid_params"
+        }
+
+        verify.property(.{ name: "mipmux_path_literal_resolution", seed: 25875u64, trials: 90u64 }) { mut t =>
+            let files: [str; 6] = [
+                "src/AppController.swift",
+                "src/Ångström.swift",
+                "src/文件.swift",
+                "src/user-profile.ts",
+                "deep/src/ParserFactory.swift",
+                "Project/src/Inside.swift",
+            ]
+            let rel = files[t.pick(6u64)]
+            let query = if t.bool() { "  ${rel}  " } else { rel.clone() }
+            match (try resolve_selection_path(proots, "", query)) {
+                .Ok(full) => {
+                    let expected = try std.sys.Fs.resolve(std.path.join(proot, rel))
+                    match expected {
+                        .Ok(exp) => full == exp && rp_fs.is_path_within_root(proot, full),
+                        .Err(_) => false,
+                    }
+                }
+                .Err(_) => false,
+            }
+        }
+    }
+}
+
+// =============================================================================
+// workspace lifecycle, persistence, policy freshness
+// =============================================================================
+
+test "mipmux workspace-lifecycle: bind reuse, folders/tabs persistence, selection prune on remove_folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("mipmux-workspace-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let repo_a = std.path.join(base, "repo_a")
+        let repo_b = std.path.join(base, "repo_b")
+        mipmux_write_file(std.path.join(repo_a, "a.rs"), "pub fn a() {}\n")?
+        mipmux_write_file(std.path.join(repo_b, "b.rs"), "pub fn b() {}\n")?
+        mipmux_write_file(std.path.join(repo_b, "cm.rs"), "pub struct Cm {}\n")?
+
+        let state_dir = std.path.join(base, "state")
+        let store_path = workspace_store_path_in(state_dir)
+        let canonical_a = std.sys.Fs.resolve(repo_a)?
+        let canonical_b = std.sys.Fs.resolve(repo_b)?
+        let a_abs = std.sys.Fs.resolve(std.path.join(canonical_a, "a.rs"))?
+        let b_abs = std.sys.Fs.resolve(std.path.join(canonical_b, "b.rs"))?
+
+        // Seed a persisted workspace so bind reuse is tested without bootstrap adding a cwd workspace.
+        let seed_ws = create_workspace_record("Seed", [canonical_a.clone()])
+        let seed_id = seed_ws.id.clone()
+        let seed_store = WorkspaceStore {
+            version: WORKSPACE_STORE_VERSION,
+            active_workspace_id: .Some(seed_id.clone()),
+            workspaces: [seed_ws],
+            custom_presets: [],
+        }
+        save_workspace_store_at(store_path, seed_store)?
+
+        // Re-binding existing roots reuses the workspace and context id (does not create a duplicate).
+        let bind_existing = mipmux_json(bind_context_at(store_path, mipmux_json("{\"op\":\"bind\",\"working_dirs\":[\"${canonical_a}\"],\"name\":\"Renamed\"}")?)?)?
+        assert bind_existing.get_view("created") is .Some(v) && v.as_bool() == .Some(false)
+        assert bind_existing.get_view("context_id") is .Some(v) && v.as_str() == .Some(seed_id.clone())
+
+        // Binding new roots creates a new active workspace with one tab.
+        let bind_new = mipmux_json(bind_context_at(store_path, mipmux_json("{\"op\":\"bind\",\"working_dirs\":[\"${canonical_b}\"],\"name\":\"Beta\"}")?)?)?
+        assert bind_new.get_view("created") is .Some(v) && v.as_bool() == .Some(true)
+        let beta_id = match bind_new.get_view("context_id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        assert !beta_id.is_empty() && beta_id != seed_id.clone()
+        assert bind_new.get_view("workspace") is .Some(wv) && wv.get_view("tab_count") is .Some(tc) && tc.as_u64() == .Some(1)
+        let after_bind = load_workspace_store_at(store_path, false)?
+        assert after_bind.workspaces.len() == 2u64
+        assert after_bind.active_workspace_id is .Some(active) && active == beta_id
+
+        // Switch back to the original workspace by folders; store remains at two workspaces.
+        let rebind = mipmux_json(bind_context_at(store_path, mipmux_json("{\"op\":\"bind\",\"working_dirs\":[\"${canonical_a}\"]}")?)?)?
+        assert rebind.get_view("created") is .Some(v) && v.as_bool() == .Some(false)
+        assert rebind.get_view("context_id") is .Some(v) && v.as_str() == .Some(seed_id.clone())
+        assert (load_workspace_store_at(store_path, false)?).workspaces.len() == 2u64
+
+        // Attach repo_b to the active seed workspace and select files from both roots.
+        let _ = manage_workspaces_at(store_path, mipmux_json("{\"action\":\"add_folder\",\"folder\":\"${canonical_b}\"}")?)?
+        let ignore = rp_fs.IgnoreSettings { global_ignore_defaults: false }
+        let add_res = manage_selection_at(
+            store_path,
+            state_dir,
+            "",
+            ignore,
+            mipmux_json("{\"op\":\"add\",\"paths\":[\"${a_abs}\",\"${b_abs}#L1-1\"]}")?,
+        )?
+        assert add_res.selection.selected_paths.len() == 2u64
+        let add_slice_ok = match add_res.selection.slices.lookup(b_abs) {
+            .Some(ranges) => ranges.len() == 1u64,
+            .None => false,
+        }
+        assert add_slice_ok
+
+        // Fork copies selection into a second tab; blank tab starts empty, then gets a b.rs selection.
+        let fork_raw = manage_workspaces_at(store_path, mipmux_json("{\"action\":\"create_tab\",\"name\":\"Forked\",\"mode\":\"fork\"}")?)?
+        let fork_json = mipmux_json(fork_raw)?
+        assert fork_json.get_view("mode") is .Some(v) && v.as_str() == .Some("fork")
+        let blank_raw = manage_workspaces_at(store_path, mipmux_json("{\"action\":\"create_tab\",\"name\":\"Blank\",\"mode\":\"blank\"}")?)?
+        let _ = mipmux_json(blank_raw)?
+        let _ = manage_selection_at(
+            store_path,
+            state_dir,
+            "",
+            ignore,
+            mipmux_json("{\"op\":\"add\",\"paths\":[\"${b_abs}\"]}")?,
+        )?
+        let mid = load_workspace_store_at(store_path, false)?
+        assert mid.active_workspace() is .Some(ws_mid) && ws_mid.tabs.len() == 3u64
+        if mid.active_workspace() is .Some(ws_mid) {
+            assert ws_mid.tabs[0].selection.selected_paths.contains(a_abs)
+            assert ws_mid.tabs[0].selection.selected_paths.contains(b_abs)
+            assert ws_mid.tabs[1].selection.selected_paths.contains(a_abs)
+            assert ws_mid.tabs[1].selection.selected_paths.contains(b_abs)
+            assert ws_mid.tabs[2].selection.selected_paths.contains(b_abs)
+            assert !ws_mid.tabs[2].selection.selected_paths.contains(a_abs)
+        }
+
+        // Removing repo_b prunes selected_paths and slices referencing it across every tab.
+        let _ = manage_workspaces_at(store_path, mipmux_json("{\"action\":\"remove_folder\",\"folder\":\"${canonical_b}\"}")?)?
+        let after_prune = load_workspace_store_at(store_path, false)?
+        assert after_prune.active_workspace() is .Some(ws_pruned) && ws_pruned.tabs.len() == 3u64
+        if after_prune.active_workspace() is .Some(ws_pruned) {
+            assert !ws_pruned.folders.contains(canonical_b)
+            assert ws_pruned.folders.contains(canonical_a)
+            for t in 0..ws_pruned.tabs.len() {
+                let sel = ws_pruned.tabs[t].selection
+                assert !sel.selected_paths.contains(b_abs)
+                assert sel.slices.lookup(b_abs).is_none()
+            }
+            assert ws_pruned.tabs[0].selection.selected_paths.contains(a_abs)
+            assert ws_pruned.tabs[1].selection.selected_paths.contains(a_abs)
+            assert ws_pruned.tabs[2].selection.selected_paths.is_empty()
+        }
+
+        // Persistence across reload: workspace ids, folder list, and tab count remain stable.
+        let reloaded1 = load_workspace_store_at(store_path, false)?
+        let reloaded2 = load_workspace_store_at(store_path, false)?
+        assert reloaded1.workspaces.len() == reloaded2.workspaces.len()
+        assert reloaded1.active_workspace_id == reloaded2.active_workspace_id
+        if reloaded1.active_workspace() is .Some(ws1) && reloaded2.active_workspace() is .Some(ws2) {
+            assert ws1.id == ws2.id
+            assert ws1.folders == ws2.folders
+            assert ws1.tabs.len() == ws2.tabs.len()
+        }
+    }
+}
+
+test "mipmux workspace-lifecycle: control-file edits are applied on the next walk and reads preserve bounds" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("mipmux-workspace-policy-")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "root")
+        mipmux_write_file(std.path.join(root, ".gitignore"), "*.tmp\nignored/\n")?
+        mipmux_write_file(std.path.join(root, "nested/.gitignore"), "*.secret\n!visible.secret\n")?
+        mipmux_write_file(std.path.join(root, "file.swift"), "struct First {}\n")?
+        mipmux_write_file(std.path.join(root, "note.txt"), "first\r\nsecond\rthird")?
+        mipmux_write_file(std.path.join(root, "junk.tmp"), "excluded")?
+        mipmux_write_file(std.path.join(root, "ignored/drop.txt"), "excluded")?
+        mipmux_write_file(std.path.join(root, "nested/no.secret"), "excluded")?
+        mipmux_write_file(std.path.join(root, "nested/visible.secret"), "visible")?
+        let ignore = rp_fs.IgnoreSettings { global_ignore_defaults: false }
+
+        let first = mipmux_walk_names(root, ignore)?
+        assert mipmux_has(first.view_of(), "file.swift")
+        assert mipmux_has(first.view_of(), "nested/visible.secret")
+        assert mipmux_has(first.view_of(), "note.txt")
+        assert !mipmux_has(first.view_of(), "junk.tmp")
+        assert !mipmux_has(first.view_of(), "ignored/drop.txt")
+        assert !mipmux_has(first.view_of(), "nested/no.secret")
+
+        // Read bounds: line 2 of CRLF+lone-CR text preserves the lone CR inside returned line content.
+        let read = rp_fs.read_file_slice(std.path.join(root, "note.txt"), .Some(2i64), .Some(2u64))?
+        assert read.total_lines == 2u64
+        assert read.start_line == 2u64
+        assert read.end_line == 2u64
+        assert std.text.join(read.lines, "") == "second\rthird"
+
+        // Control edits take effect immediately on the next walk (fresh policy per call).
+        mipmux_write_file(std.path.join(root, ".gitignore"), "*.txt\n")?
+        let second = mipmux_walk_names(root, ignore)?
+        assert !mipmux_has(second.view_of(), "note.txt")
+        assert mipmux_has(second.view_of(), "file.swift")
+        assert mipmux_has(second.view_of(), "nested/visible.secret")
+    }
+}
+
+// =============================================================================
+// selection-root-partial positive contracts
+// =============================================================================
+
+test "mipmux selection-root-partial: content view loads full files and slices, keeps healthy siblings, and recovers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("mipmux-selection-content-")?
+        defer tmp.close_quiet()
+        let base = tmp.path()
+        let root = std.path.join(base, "root")
+        mipmux_write_file(std.path.join(root, "full.txt"), "captured full content\n")?
+        mipmux_write_file(std.path.join(root, "slice.txt"), "first\ncaptured slice content\nlast\n")?
+        mipmux_write_file(std.path.join(root, "healthy.txt"), "healthy sibling content\n")?
+        let ignore = rp_fs.IgnoreSettings { global_ignore_defaults: false }
+        let roots: [str] = [root.clone()]
+        let state_dir = std.path.join(base, "state")
+
+        let sel = StoredSelection.empty()
+        let added = manage_selection(
+            roots,
+            state_dir,
+            ignore,
+            mut sel,
+            mipmux_json("{\"op\":\"add\",\"paths\":[\"full.txt\",\"slice.txt#L2\",\"healthy.txt\"]}")?,
+        )?
+        sel = added.selection
+        assert sel.selected_paths.len() == 3u64
+        let slice_abs = std.sys.Fs.resolve(std.path.join(root, "slice.txt"))?
+        let slice_ok = match sel.slices.lookup(slice_abs) {
+            .Some(ranges) => ranges.len() == 1u64 && ranges[0] == LineRange { start_line: 2, end_line: 2 },
+            .None => false,
+        }
+        assert slice_ok
+
+        let full_view = manage_selection(
+            roots,
+            state_dir,
+            ignore,
+            mut sel,
+            mipmux_json("{\"op\":\"get\",\"view\":\"content\"}")?,
+        )?
+        assert full_view.output.contains("captured full content")
+        assert full_view.output.contains("captured slice content")
+        assert full_view.output.contains("healthy sibling content")
+
+        // Moving two leaves away keeps the healthy sibling readable and emits no stale content.
+        std.sys.Fs.rename(std.path.join(root, "full.txt"), std.path.join(base, "full.txt"))?
+        std.sys.Fs.rename(std.path.join(root, "slice.txt"), std.path.join(base, "slice.txt"))?
+        let partial = manage_selection(
+            roots,
+            state_dir,
+            ignore,
+            mut sel,
+            mipmux_json("{\"op\":\"get\",\"view\":\"content\"}")?,
+        )?
+        assert partial.output.contains("healthy sibling content")
+        assert !partial.output.contains("captured full content")
+        assert !partial.output.contains("captured slice content")
+
+        // Restoring the leaves restores their content on the next content view.
+        std.sys.Fs.rename(std.path.join(base, "full.txt"), std.path.join(root, "full.txt"))?
+        std.sys.Fs.rename(std.path.join(base, "slice.txt"), std.path.join(root, "slice.txt"))?
+        let recovered = manage_selection(
+            roots,
+            state_dir,
+            ignore,
+            mut sel,
+            mipmux_json("{\"op\":\"get\",\"view\":\"content\"}")?,
+        )?
+        assert recovered.output.contains("captured full content")
+        assert recovered.output.contains("captured slice content")
+        assert recovered.output.contains("healthy sibling content")
+    }
+}

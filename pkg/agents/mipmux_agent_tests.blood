@@ -1,0 +1,1108 @@
+/// Ported mipmux (w-winter/mipmux @ 2587b858) agent, jobs, runner, process, workflow and budget
+/// reference cases as real Blood tests over `rp_agents`, `rp_providers` and `rp_workflows`
+/// production entry points using `verify`.
+///
+/// Unsupported mipmux-only behavior is intentionally not mocked here (see the thread report):
+/// process supervisor ownership/held-child settlement and shutdown joining, Pi/Claude Code SDK
+/// workers (isolated scoped tools, credential/OAuth rotation, untrusted worker generations,
+/// codemode, MCP allowlists, thinking levels, served-model identity, clarification conversations),
+/// editable prompt-file snapshots and admission, client job deduplication/cancellation/
+/// publication/wait diagnostics, credential store creation/locked validation and fail-closed
+/// executable rejection, and per-job discovery model selection/receipts.
+namespace rp_agents
+
+// ---------------------------------------------------------------------------
+// Test helpers and deterministic generators
+// ---------------------------------------------------------------------------
+
+priv fn mipmux_parse_json(raw: str) -> std.json.Value {
+    try {
+        rp_core.parse_json_repaired(raw)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+}
+
+/// Generate arbitrary text containing JSON-significant escapes, CRLF, Unicode and template-looking
+/// placeholders, for literal-bytes checks.
+priv fn mipmux_gen_special_text(mut t: std.Tape) -> str {
+    let toks: [str; 16] = [
+        "alpha",
+        "beta_gamma",
+        " ",
+        "\t",
+        "\n",
+        "\r\n",
+        "quote\"and\\slash",
+        "$",
+        "$$",
+        "{{mipmux:token_budget}}",
+        "e\u{0301}",
+        "🙂",
+        "a&b<c>",
+        "line one\nline two",
+        "",
+        "trailing ",
+    ]
+    let count = t.uint_span(0u64, 8u64)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..count {
+        buf.push_str(toks[t.pick(16u64)])
+    }
+    buf.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Agent job/session lifecycle: verify.Model + real handler conformance
+// ---------------------------------------------------------------------------
+
+/// Model state: `status` is the wire status code
+/// (0 Running, 1 WaitingForInput, 2 Idle, 3 Cancelled) and `pending` is
+/// 0 None, 1 ask_user, 2 user_instruction.
+@derive(std.Eq, std.Hash, Copy)
+priv struct MipmuxJobState {
+    status: u8
+    pending: u8
+}
+
+@derive(std.Eq, std.Hash, Copy)
+priv enum MipmuxJobAct {
+    AskUser
+    WaitInstruction
+    Respond
+    Steer
+    Cancel
+    Stop
+    Resume
+    Poll
+    WaitPoll
+}
+
+@derive(Copy)
+priv enum MipmuxJobBug {
+    None
+    KeepPendingOnCancel
+    DropPendingOnAsk
+    KeepPendingAfterRespond
+}
+
+@derive(Copy)
+priv struct MipmuxJobModel {
+    bug: MipmuxJobBug
+}
+
+priv fn mipmux_job_status_active(status: u8) -> bool {
+    status == 0u8 || status == 1u8
+}
+
+impl verify.Model<MipmuxJobState, MipmuxJobAct> for MipmuxJobModel {
+    fn init(_m: Self, mut out: Vec<MipmuxJobState>) {
+        out.push(MipmuxJobState { status: 0u8, pending: 0u8 })
+    }
+
+    fn actions(_m: Self, _s: MipmuxJobState, mut out: Vec<MipmuxJobAct>) {
+        out.push(.AskUser)
+        out.push(.WaitInstruction)
+        out.push(.Respond)
+        out.push(.Steer)
+        out.push(.Cancel)
+        out.push(.Stop)
+        out.push(.Resume)
+        out.push(.Poll)
+        out.push(.WaitPoll)
+    }
+
+    fn step(m: Self, s: MipmuxJobState, a: MipmuxJobAct) -> Option<MipmuxJobState> {
+        match a {
+            .AskUser => {
+                let pending = if m.bug is .DropPendingOnAsk { 0u8 } else { 1u8 }
+                .Some(MipmuxJobState { status: 1u8, pending })
+            }
+            .WaitInstruction => .Some(MipmuxJobState { status: 1u8, pending: 2u8 }),
+            .Respond => {
+                if s.pending == 0u8 { return .None }
+                let pending = if m.bug is .KeepPendingAfterRespond { s.pending } else { 0u8 }
+                .Some(MipmuxJobState { status: 0u8, pending })
+            }
+            .Steer => {
+                if s.status == 1u8 || s.pending != 0u8 { return .None }
+                .Some(MipmuxJobState { status: 0u8, pending: 0u8 })
+            }
+            .Cancel => {
+                if !mipmux_job_status_active(s.status) { return .None }
+                let pending = if m.bug is .KeepPendingOnCancel { s.pending } else { 0u8 }
+                .Some(MipmuxJobState { status: 3u8, pending })
+            }
+            .Stop => .Some(MipmuxJobState { status: 3u8, pending: 0u8 }),
+            .Resume => {
+                let next_status = if mipmux_job_status_active(s.status) { s.status } else { 2u8 }
+                .Some(MipmuxJobState { status: next_status, pending: s.pending })
+            }
+            .Poll => .Some(s),
+            .WaitPoll => .Some(s),
+        }
+    }
+
+    fn check(_m: Self, s: MipmuxJobState, mut out: Vec<verify.FailureId>) {
+        if s.status == 1u8 && s.pending == 0u8 {
+            out.push(verify.FailureId.invariant("pending", .Custom("waiting_without_interaction")))
+        }
+        if s.status != 1u8 && s.pending != 0u8 {
+            out.push(verify.FailureId.invariant("pending", .Custom("pending_while_not_waiting")))
+        }
+    }
+}
+
+impl verify.Named<MipmuxJobAct> for MipmuxJobModel {
+    fn action_name(_m: Self, a: MipmuxJobAct) -> str {
+        match a {
+            .AskUser => "ask_user"
+            .WaitInstruction => "wait_for_next_user_instruction"
+            .Respond => "respond"
+            .Steer => "steer"
+            .Cancel => "cancel"
+            .Stop => "stop_session"
+            .Resume => "resume_session"
+            .Poll => "poll"
+            .WaitPoll => "wait(0)"
+        }
+    }
+}
+
+priv fn mipmux_explore_job_model(bug: MipmuxJobBug) -> verify.Proof<MipmuxJobAct> {
+    verify.spec<MipmuxJobModel, MipmuxJobState, MipmuxJobAct>(MipmuxJobModel { bug })
+        .try_explore(.{ name: "agent_job_lifecycle", deadlock: true })
+        .verdict
+}
+
+priv const MIPMUX_JOB_SID: str = "99999999-9999-4999-8999-999999999999"
+priv const MIPMUX_JOB_STATE: str = "/state"
+
+priv fn mipmux_job_initial_raw() -> str {
+    let rec = AgentSessionRecord.new(
+        MIPMUX_JOB_SID,
+        "/work/repo",
+        "Mipmux Job Session",
+        "claudeCode",
+        "claudeCode:claude-sonnet-4-6",
+        true,
+        "2026-01-01T00:00:00Z",
+    )
+    rec.status = .Running
+    encode_session_record(rec)
+}
+
+priv fn mipmux_job_status_code(state: SessionRunState) -> u8 {
+    match state {
+        .Running => 0u8
+        .WaitingForInput => 1u8
+        .Idle => 2u8
+        .Cancelled => 3u8
+        .Completed => 4u8
+        .Failed => 5u8
+        .Expired => 6u8
+    }
+}
+
+@derive(std.Eq)
+priv struct MipmuxJobSut {
+    raw: str
+}
+
+priv fn mipmux_job_sut_observe(r: MipmuxJobSut) -> MipmuxJobState {
+    match (try decode_session_record(r.raw)) {
+        .Ok(rec) => {
+            let pending = match rec.pending_interaction {
+                .Some(pi) => {
+                    if pi.kind == "ask_user" {
+                        1u8
+                    } else if pi.kind == "user_instruction" {
+                        2u8
+                    } else {
+                        3u8
+                    }
+                }
+                .None => 0u8,
+            }
+            MipmuxJobState {
+                status: mipmux_job_status_code(rec.status),
+                pending,
+            }
+        }
+        .Err(_) => MipmuxJobState { status: 6u8, pending: 3u8 },
+    }
+}
+
+priv fn mipmux_job_apply_inner(
+    mut r: MipmuxJobSut,
+    a: MipmuxJobAct,
+) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+} {
+    let rec0 = match (try decode_session_record(r.raw)) {
+        .Ok(rec) => rec
+        .Err(_) => return false
+    }
+    let sid = rec0.id.clone()
+    let pending_id = match rec0.pending_interaction {
+        .Some(pi) => pi.interaction_id.clone(),
+        .None => "",
+    }
+    if (try save_session_at(MIPMUX_JOB_STATE, rec0)).is_err() { return false }
+
+    let ok = match a {
+        .AskUser => {
+            let args = mipmux_parse_json("{\"session_id\":\"${sid}\",\"title\":\"Check\",\"questions\":[{\"id\":\"q1\",\"question\":\"Proceed?\",\"options\":[\"Yes\",\"No\"]}]}")
+            (try handle_ask_user(args, MIPMUX_JOB_STATE)).is_ok()
+        }
+        .WaitInstruction => {
+            let args = mipmux_parse_json("{\"session_id\":\"${sid}\",\"prompt\":\"Ready for next step\",\"timeout_seconds\":0}")
+            (try handle_wait_for_next_user_instruction(args, MIPMUX_JOB_STATE)).is_ok()
+        }
+        .Respond => {
+            let args = mipmux_parse_json("{\"op\":\"respond\",\"session_id\":\"${sid}\",\"interaction_id\":\"${pending_id}\",\"response\":\"accept\"}")
+            (try handle_agent_run(args, MIPMUX_JOB_STATE, "", "/work/repo")).is_ok()
+        }
+        .Steer => {
+            let args = mipmux_parse_json("{\"op\":\"steer\",\"session_id\":\"${sid}\",\"message\":\"Continue with next step\",\"wait\":false}")
+            (try handle_agent_run(args, MIPMUX_JOB_STATE, "", "/work/repo")).is_ok()
+        }
+        .Cancel => {
+            let args = mipmux_parse_json("{\"op\":\"cancel\",\"session_id\":\"${sid}\"}")
+            (try handle_agent_run(args, MIPMUX_JOB_STATE, "", "/work/repo")).is_ok()
+        }
+        .Stop => {
+            let args = mipmux_parse_json("{\"op\":\"stop_session\",\"session_id\":\"${sid}\"}")
+            (try handle_agent_manage(args, MIPMUX_JOB_STATE, "", "/work/repo")).is_ok()
+        }
+        .Resume => {
+            let args = mipmux_parse_json("{\"op\":\"resume_session\",\"session_id\":\"${sid}\"}")
+            (try handle_agent_manage(args, MIPMUX_JOB_STATE, "", "/work/repo")).is_ok()
+        }
+        .Poll => {
+            let args = mipmux_parse_json("{\"op\":\"poll\",\"session_id\":\"${sid}\"}")
+            (try handle_agent_run(args, MIPMUX_JOB_STATE, "", "/work/repo")).is_ok()
+        }
+        .WaitPoll => {
+            let args = mipmux_parse_json("{\"op\":\"wait\",\"session_id\":\"${sid}\",\"timeout\":0}")
+            (try handle_agent_run(args, MIPMUX_JOB_STATE, "", "/work/repo")).is_ok()
+        }
+    }
+    if !ok { return false }
+
+    match (try load_session_at(MIPMUX_JOB_STATE, sid)) {
+        .Ok(.Some(rec)) => {
+            r.raw = encode_session_record(rec)
+            true
+        }
+        _ => false,
+    }
+}
+
+impl verify.Sut<MipmuxJobState, MipmuxJobAct> for MipmuxJobSut {
+    fn reset(mut r: Self) {
+        r.raw = mipmux_job_initial_raw()
+    }
+
+    fn apply(mut r: Self, a: MipmuxJobAct) fails { verify.Refused } {
+        let ok = provide {
+            std.sys.Env.Test,
+            std.sys.MemFs,
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+            std.sys.Process.Test,
+        } {
+            mipmux_job_apply_inner(mut r, a)
+        }
+        if !ok {
+            fail verify.Refused {}
+        }
+    }
+
+    fn observe(r: Self) -> MipmuxJobState {
+        mipmux_job_sut_observe(r)
+    }
+}
+
+test "mipmux jobs model: agent session lifecycle invariants proved and real handlers conform" {
+    let m = MipmuxJobModel { bug: .None }
+    let sp = verify.spec<MipmuxJobModel, MipmuxJobState, MipmuxJobAct>(m)
+    let found = sp.try_explore(.{ name: "agent_job_lifecycle", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.states_len() == 5u64
+
+    verify.assert_all_break([
+        verify.breaks(
+            "DropPendingOnAsk",
+            mipmux_explore_job_model(.DropPendingOnAsk),
+            op: .Some("pending"),
+            kind: .Some(.Custom("waiting_without_interaction")),
+        ),
+        verify.breaks(
+            "KeepPendingOnCancel",
+            mipmux_explore_job_model(.KeepPendingOnCancel),
+            op: .Some("pending"),
+            kind: .Some(.Custom("pending_while_not_waiting")),
+        ),
+        verify.breaks(
+            "KeepPendingAfterRespond",
+            mipmux_explore_job_model(.KeepPendingAfterRespond),
+            op: .Some("pending"),
+            kind: .Some(.Custom("pending_while_not_waiting")),
+        ),
+    ])
+
+    // Drive the real handlers across every reachable edge and refused action.
+    let space = sp.explore(.{ name: "agent_job_lifecycle", deadlock: true })
+    let sut = MipmuxJobSut { raw: mipmux_job_initial_raw() }
+    sp.conform(space, mut sut, .{ name: "agent_job_lifecycle_conform" })
+}
+
+// ---------------------------------------------------------------------------
+// 2. Handoff budget: clamping, pruning, dropped rows, literal XML metadata
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+priv struct MipmuxHandoffCase {
+    rec: AgentSessionRecord
+    options: HandoffOptions
+}
+
+priv fn mipmux_gen_handoff_case(mut t: std.Tape) -> MipmuxHandoffCase {
+    let rec = AgentSessionRecord.new(
+        "88888888-8888-4888-8888-888888888888",
+        "/work/repo",
+        "Handoff Budget Session",
+        "codexExec",
+        "codexExec:gpt-5.3-codex",
+        true,
+        "2026-01-01T00:00:00Z",
+    )
+    let count = t.uint_span(2u64, 10u64)
+    for i in 0..count {
+        let role = if i == 0u64 {
+            "user"
+        } else {
+            match t.pick(7u64) {
+                0u64 => "user"
+                1u64 => "assistant"
+                2u64 => "tool"
+                3u64 => "summary"
+                4u64 => "system"
+                5u64 => "thinking"
+                _ => "error"
+            }
+        }
+        let text = if role == "thinking" {
+            "THINKING_SECRET_${i}"
+        } else if role == "error" {
+            if t.bool() { "[ede_diagnostic] EDE_SECRET_${i}" } else { "ERR_TEXT_${i}" }
+        } else {
+            "${role}_TEXT_${i}"
+        }
+        let tool_name = if role == "tool" { "read_file" } else { "" }
+        let tool_args = if role == "tool" {
+            if t.bool() { "{\"path\":\"src/main.blood\",\"note\":\"ARGS_PAYLOAD_${i}\"}" } else { "" }
+        } else {
+            ""
+        }
+        let is_error = role == "error" || (role == "tool" && t.bool())
+        rec.append_activity(TranscriptActivity.new(
+            "act_${i}",
+            i + 1u64,
+            role,
+            text,
+            tool_name,
+            tool_args,
+            "2026-01-01T00:00:0${i}Z",
+            is_error,
+        ))
+    }
+    let max_items = match t.pick(7u64) {
+        0u64 => 0u64
+        1u64 => 1u64
+        2u64 => 2u64
+        3u64 => 3u64
+        4u64 => 5u64
+        5u64 => 20u64
+        _ => 2500u64
+    }
+    let max_args = match t.pick(6u64) {
+        0u64 => 0u64
+        1u64 => 1u64
+        2u64 => 5u64
+        3u64 => 20u64
+        4u64 => 20000u64
+        _ => 25000u64
+    }
+    let options = HandoffOptions {
+        source_label: "Source <X> & \"Y\"",
+        delivery_id: "delivery-1",
+        up_to_item_id: .None,
+        max_transcript_items: max_items,
+        max_tool_args_characters: max_args,
+        include_file_contents: false,
+    }
+    MipmuxHandoffCase { rec, options }
+}
+
+test "mipmux budget: handoff pruning honors clamped item/tool-arg budgets and drops thinking/ede rows" {
+    verify.property(.{ name: "handoff_budget_contract", seed: 5109u64, trials: 200u64 }) { mut t =>
+        let c = mipmux_gen_handoff_case(mut t)
+        let res = build_handoff_xml_detailed(c.rec, c.options)
+        let want_items = clamp_handoff_max_items(c.options.max_transcript_items)
+        let want_args = clamp_handoff_max_tool_args(c.options.max_tool_args_characters)
+        if res.max_transcript_items != want_items { return false }
+        if res.max_tool_args_characters != want_args { return false }
+        if res.included_items > res.max_transcript_items { return false }
+        if res.included_items == 0u64 { return false }
+        if res.included_items + res.omitted_items > c.rec.activities.len() { return false }
+        if !res.xml.starts_with("<forked_session source=\"Source &lt;X&gt; &amp; &quot;Y&quot;\" delivery_id=\"delivery-1\">") { return false }
+        if !res.xml.ends_with("</forked_session>") { return false }
+        if res.xml.contains("THINKING_SECRET_") { return false }
+        if res.xml.contains("EDE_SECRET_") { return false }
+        if res.max_tool_args_characters == 0u64 && res.xml.contains("<args>") { return false }
+        true
+    }
+
+    // Clamp bounds and exact tool-arg truncation reference case.
+    assert clamp_handoff_max_items(0u64) == 1u64
+    assert clamp_handoff_max_items(5000u64) == 1000u64
+    assert clamp_handoff_max_tool_args(99999u64) == 20000u64
+    let rec = AgentSessionRecord.new(
+        "77777777-7777-4777-8777-777777777777",
+        "/work/repo",
+        "Tool Args",
+        "claudeCode",
+        "claudeCode:claude-sonnet-4-6",
+        true,
+        "2026-01-01T00:00:00Z",
+    )
+    rec.append_activity(TranscriptActivity.new(
+        "t1",
+        1u64,
+        "tool",
+        "ok",
+        "read_file",
+        "abcdefghijklmnopqrstuvwxyz",
+        "2026-01-01T00:00:01Z",
+        false,
+    ))
+    let opts = HandoffOptions {
+        source_label: "Tool Args",
+        delivery_id: "delivery-2",
+        up_to_item_id: .None,
+        max_transcript_items: 200u64,
+        max_tool_args_characters: 5u64,
+        include_file_contents: false,
+    }
+    let res = build_handoff_xml_detailed(rec, opts)
+    assert res.xml.contains("<args>abcde...</args>")
+}
+
+// ---------------------------------------------------------------------------
+// 3. Workflows: shared coordinator/subagent instructions across client surfaces
+// ---------------------------------------------------------------------------
+
+test "mipmux workflows: client variants and install surfaces carry identical shared instructions" {
+    let workflows = rp_workflows.all_workflows()
+    assert workflows.len() == 9u64
+    let variants: [rp_workflows.WorkflowVariant; 3] = [.Mcp, .Cli, .Agent]
+    let hk = rp_workflows.HousekeepingOptions.default()
+    for wi in 0..workflows.len() {
+        let wf = workflows[wi].clone()
+        for vi in 0..3u64 {
+            let v = variants[vi]
+            let rendered = rp_workflows.render_workflow(wf.id, v, hk)
+            let meta = rp_workflows.parse_managed_skill_meta(rendered)
+            assert meta.repoprompt_managed
+            assert meta.repoprompt_skills_version == .Some(rp_workflows.SKILLS_VERSION)
+            assert meta.repoprompt_variant == .Some(v.frontmatter_name())
+            let body = rp_workflows.strip_yaml_frontmatter(rendered)
+            assert !body.is_empty()
+            if wf.id != .Reminder {
+                assert body.contains("$$ARGUMENTS")
+            }
+
+            let bundle = rp_workflows.render_skill_bundle(wf.id, v, "rpce-blood")
+            assert bundle.base_name == wf.skill_name
+            let want_suffix = if v == .Cli { "-cli" } else { "" }
+            assert bundle.dir_name == "${wf.skill_name}${want_suffix}"
+            let bundle_meta = rp_workflows.parse_managed_skill_meta(bundle.skill_md)
+            assert bundle_meta.repoprompt_managed
+            assert bundle_meta.repoprompt_skills_version == .Some(rp_workflows.SKILLS_VERSION)
+            assert bundle_meta.repoprompt_variant == .Some(v.frontmatter_name())
+            let want_implicit = wf.id == .Reminder && v == .Mcp
+            assert bundle.openai_yaml == if want_implicit {
+                "policy:\n  allow_implicit_invocation: true"
+            } else {
+                "policy:\n  allow_implicit_invocation: false"
+            }
+
+            let (flat_name, flat_md) = rp_workflows.render_codex_flat_prompt(wf.id, v, "rpce-blood")
+            let want_flat_name = if v == .Cli { "${wf.skill_name}-cli.md" } else { "${wf.skill_name}.md" }
+            assert flat_name == want_flat_name
+            // The skill bundle and flat Codex prompt expose the same instructions; only the CLI
+            // bundle frontmatter name differs.
+            assert rp_workflows.strip_yaml_frontmatter(bundle.skill_md) == rp_workflows.strip_yaml_frontmatter(flat_md)
+            assert flat_md.contains("##") || flat_md.contains("# ")
+
+            // Shared coordinator/subagent guidance stays present in every client variant.
+            let shared_body = rp_workflows.strip_yaml_frontmatter(bundle.skill_md)
+            if wf.id == .Orchestrate {
+                assert shared_body.contains("Choose the control path before acting")
+                assert shared_body.contains("Pending interactions and outcome gates")
+                assert shared_body.contains("cleanup_sessions")
+            } else if wf.id == .DeepPlan {
+                assert shared_body.contains("Phase 1: User Involvement Decision")
+                assert shared_body.contains("Phase 6: Bounded Completeness and Design Critique")
+                assert shared_body.contains("Phase 7.5: Final Fidelity Check and Cleanup")
+            } else if wf.id == .Optimize {
+                assert shared_body.contains("Surface Mapping & Bottleneck Scouting")
+            } else if wf.id == .Review {
+                assert shared_body.contains("Step 2: Determine Comparison Scope")
+            } else if wf.id == .OracleExport {
+                assert shared_body.contains("Review Scope Confirmation")
+            }
+        }
+        // CLI command substitution only applies to CLI surfaces.
+        let cli_custom = rp_workflows.render_workflow_skill_with_cmd(wf.id, .Cli, hk, "custom-cli")
+        assert !cli_custom.contains("rpce-cli")
+        let mcp_custom = rp_workflows.render_workflow_skill_with_cmd(wf.id, .Mcp, hk, "custom-cli")
+        assert !mcp_custom.contains("custom-cli")
+        let agent_custom = rp_workflows.render_workflow_skill_with_cmd(wf.id, .Agent, hk, "custom-cli")
+        assert !agent_custom.contains("custom-cli")
+    }
+}
+
+test "mipmux template literals: workflow user text is substituted literally" {
+    verify.property(.{ name: "workflow_wrap_literal_text", seed: 5210u64, trials: 250u64 }) { mut t =>
+        let text = mipmux_gen_special_text(mut t)
+        let template = "---\nname: \"demo\"\ndescription: \"demo\"\nrepoprompt_managed: true\n---\n\n# Demo\n\nTask: $$ARGUMENTS\nAgain: $$ARGUMENTS\nLiteral {{mipmux:token_budget}}"
+        let wrapped = rp_workflows.wrap_user_text(template, text)
+        let expected = "# Demo\n\nTask: ${text}\nAgain: ${text}\nLiteral {{mipmux:token_budget}}"
+        wrapped == expected
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. CLI runner: argv construction reference cases (Claude, Codex)
+// ---------------------------------------------------------------------------
+
+priv fn mipmux_ref_codex_sandbox(sandbox: str) -> str {
+    let low = std.text.ascii_lower_str(sandbox.trim())
+    if low == "workspace-write" || low == "workspace_write" || low == "write" || low == "edit" || low == "danger-full-access" {
+        return "workspace-write"
+    }
+    "read-only"
+}
+
+priv fn mipmux_ref_effort_valid(effort: str) -> bool {
+    let low = std.text.ascii_lower_str(effort.trim())
+    low == "minimal" || low == "low" || low == "medium" || low == "high" || low == "xhigh" || low == "max"
+}
+
+priv fn mipmux_ref_codex_args(r: rp_providers.CliRunRequest) -> str {
+    let args: Vec<str> = []
+    if !r.model.trim().is_empty() && r.model != "default" {
+        args.push("--model")
+        args.push(r.model.trim().clone())
+    }
+    args.push("exec")
+    args.push("--skip-git-repo-check")
+    args.push("--sandbox")
+    args.push(mipmux_ref_codex_sandbox(r.sandbox))
+    args.push("--json")
+    let effort = std.text.ascii_lower_str(r.reasoning_effort.trim())
+    if mipmux_ref_effort_valid(effort) {
+        args.push("-c")
+        args.push("model_reasoning_effort=\"${effort}\"")
+    }
+    if !r.resume_session_id.trim().is_empty() {
+        args.push("resume")
+        args.push(r.resume_session_id.trim().clone())
+    }
+    args.push("-")
+    std.text.join(args, "|")
+}
+
+priv fn mipmux_ref_claude_args(r: rp_providers.CliRunRequest) -> str {
+    let args: Vec<str> = ["-p", "--output-format", "stream-json", "--verbose"]
+    if std.text.ascii_lower_str(r.sandbox.trim()) == "read-only" {
+        args.push("--permission-mode")
+        args.push("plan")
+    }
+    if !r.model.trim().is_empty() && r.model != "default" {
+        args.push("--model")
+        args.push(r.model.trim().clone())
+    }
+    if !r.system_prompt.trim().is_empty() {
+        args.push("--system-prompt")
+        args.push(r.system_prompt.clone())
+    }
+    if !r.resume_session_id.trim().is_empty() {
+        args.push("--resume")
+        args.push(r.resume_session_id.trim().clone())
+    }
+    if !r.mcp_config_path.trim().is_empty() {
+        args.push("--mcp-config")
+        args.push(r.mcp_config_path.trim().clone())
+        args.push("--strict-mcp-config")
+    }
+    std.text.join(args, "|")
+}
+
+priv fn mipmux_gen_cli_case(mut t: std.Tape) -> rp_providers.CliRunRequest {
+    let models: [str; 6] = ["", "default", "gpt-5.3-codex", " claude-sonnet-4-6 ", "default ", " model "]
+    let sandboxes: [str; 10] = [
+        "",
+        "read-only",
+        "READ-ONLY",
+        "workspace-write",
+        "workspace_write",
+        "write",
+        "edit",
+        "danger-full-access",
+        "bogus",
+        "  read-only  ",
+    ]
+    let efforts: [str; 9] = [
+        "",
+        "low",
+        "HIGH",
+        "minimal",
+        "xhigh",
+        "max",
+        "none",
+        "invalid",
+        " medium ",
+    ]
+    let systems: [str; 4] = ["", "sys", "  ", "sys with \"quotes\"\nand newline"]
+    let resumes: [str; 3] = ["", "sess-1", " sess-2 "]
+    let mcps: [str; 3] = ["", "/tmp/mcp.json", "  "]
+    rp_providers.CliRunRequest {
+        agent: "claudeCode",
+        model: models[t.pick(6u64)].clone(),
+        prompt: "prompt",
+        system_prompt: systems[t.pick(4u64)].clone(),
+        cwd: "/",
+        sandbox: sandboxes[t.pick(10u64)].clone(),
+        reasoning_effort: efforts[t.pick(9u64)].clone(),
+        mcp_config_path: mcps[t.pick(3u64)].clone(),
+        resume_session_id: resumes[t.pick(3u64)].clone(),
+        timeout_sec: 60u64,
+    }
+}
+
+test "mipmux runner: Claude and Codex argv construction matches reference cases" {
+    verify.compare<rp_providers.CliRunRequest, str>(
+        .{ name: "codex_cli_args_reference", seed: 5311u64, trials: 300u64, shrink_replays: 128u64 },
+        { mut t: std.Tape => mipmux_gen_cli_case(mut t) },
+        { r: rp_providers.CliRunRequest => std.text.join(rp_providers.build_codex_args(r), "|") },
+        { r: rp_providers.CliRunRequest => mipmux_ref_codex_args(r) },
+    )
+    verify.compare<rp_providers.CliRunRequest, str>(
+        .{ name: "claude_cli_args_reference", seed: 5412u64, trials: 300u64, shrink_replays: 128u64 },
+        { mut t: std.Tape => mipmux_gen_cli_case(mut t) },
+        { r: rp_providers.CliRunRequest => std.text.join(rp_providers.build_claude_args(r), "|") },
+        { r: rp_providers.CliRunRequest => mipmux_ref_claude_args(r) },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 5. Runner streams: JSON escaping/UTF-8 fidelity and event precedence
+// ---------------------------------------------------------------------------
+
+priv fn mipmux_claude_result_line(sid: str, text: str, is_error: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    rp_core.json_push_str_field(mut b, "type", "result", true)
+    if !sid.is_empty() {
+        rp_core.json_push_str_field(mut b, "session_id", sid, false)
+    }
+    rp_core.json_push_bool_field(mut b, "is_error", is_error, false)
+    rp_core.json_push_str_field(mut b, "result", text, false)
+    b.push_byte('}')
+    b.into_str_lossy()
+}
+
+priv fn mipmux_claude_assistant_array_line(sid: str, text1: str, text2: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    rp_core.json_push_str_field(mut b, "type", "assistant", true)
+    if !sid.is_empty() {
+        rp_core.json_push_str_field(mut b, "session_id", sid, false)
+    }
+    rp_core.json_push_key(mut b, "message", false)
+    b.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut b, text1)
+    b.push_str("},{\"type\":\"thinking\",\"text\":\"IGNORED_THINKING\"},{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut b, text2)
+    b.push_str("}]}}")
+    b.into_str_lossy()
+}
+
+priv fn mipmux_claude_delta_line(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    rp_core.json_push_str_field(mut b, "type", "content_block_delta", true)
+    rp_core.json_push_key(mut b, "delta", false)
+    b.push_byte('{')
+    rp_core.json_push_str_field(mut b, "type", "text_delta", true)
+    rp_core.json_push_str_field(mut b, "text", text, false)
+    b.push_str("}}")
+    b.into_str_lossy()
+}
+
+priv fn mipmux_codex_message_line(sid: str, text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    rp_core.json_push_str_field(mut b, "type", "agent_message", true)
+    if !sid.is_empty() {
+        rp_core.json_push_str_field(mut b, "thread_id", sid, false)
+    }
+    rp_core.json_push_key(mut b, "content", false)
+    b.push_str("[{\"type\":\"output_text\",\"text\":")
+    std.json.push_str(mut b, text)
+    b.push_str("}]}")
+    b.into_str_lossy()
+}
+
+priv fn mipmux_codex_delta_line(sid: str, text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    rp_core.json_push_str_field(mut b, "type", "response.output_text.delta", true)
+    if !sid.is_empty() {
+        rp_core.json_push_str_field(mut b, "thread_id", sid, false)
+    }
+    rp_core.json_push_str_field(mut b, "delta", text, false)
+    b.push_byte('}')
+    b.into_str_lossy()
+}
+
+priv fn mipmux_acp_result_line(sid: str, text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    rp_core.json_push_str_field(mut b, "jsonrpc", "2.0", true)
+    rp_core.json_push_u64_field(mut b, "id", 1u64, false)
+    rp_core.json_push_key(mut b, "result", false)
+    b.push_byte('{')
+    rp_core.json_push_str_field(mut b, "sessionId", sid, true)
+    rp_core.json_push_str_field(mut b, "text", text, false)
+    b.push_str("}}")
+    b.into_str_lossy()
+}
+
+priv fn mipmux_acp_chunk_line(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    rp_core.json_push_str_field(mut b, "jsonrpc", "2.0", true)
+    rp_core.json_push_str_field(mut b, "method", "session/update", false)
+    rp_core.json_push_key(mut b, "params", false)
+    b.push_str("{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut b, text)
+    b.push_str("}}}}")
+    b.into_str_lossy()
+}
+
+test "mipmux runner streams: arbitrary UTF-8 text round-trips through Claude, Codex and ACP parsers" {
+    verify.property(.{ name: "runner_stream_text_fidelity", seed: 5513u64, trials: 200u64 }) { mut t =>
+        let text = mipmux_gen_special_text(mut t)
+        let sid = if t.bool() { "session-1" } else { "" }
+
+        // Claude result event.
+        let raw_result = mipmux_claude_result_line(sid, text, false)
+        let (got_r, sid_r, ev_r) = rp_providers.parse_claude_stream_json_detailed(raw_result)
+        if got_r != text || sid_r != sid || ev_r != 1u64 { return false }
+
+        // Claude assistant content array concatenates text blocks and skips thinking blocks.
+        let text2 = mipmux_gen_special_text(mut t)
+        let raw_assistant = mipmux_claude_assistant_array_line(sid, text, text2)
+        let (got_a, sid_a, ev_a) = rp_providers.parse_claude_stream_json_detailed(raw_assistant)
+        if got_a != "${text}${text2}" || sid_a != sid || ev_a != 1u64 { return false }
+        if got_a.contains("IGNORED_THINKING") { return false }
+
+        // Claude delta event.
+        let raw_delta = mipmux_claude_delta_line(text)
+        let (got_d, _, ev_d) = rp_providers.parse_claude_stream_json_detailed(raw_delta)
+        if got_d != text || ev_d != 1u64 { return false }
+
+        // Codex agent_message content array.
+        let raw_msg = mipmux_codex_message_line(sid, text)
+        let (got_m, sid_m, ev_m) = rp_providers.parse_codex_jsonl_detailed(raw_msg)
+        if got_m != text || sid_m != sid || ev_m != 1u64 { return false }
+
+        // Codex output_text deltas accumulate across lines and capture a later thread_id.
+        let raw_deltas = "${mipmux_codex_delta_line("", text)}\n${mipmux_codex_delta_line(sid, text2)}"
+        let (got_cd, sid_cd, ev_cd) = rp_providers.parse_codex_jsonl_detailed(raw_deltas)
+        if got_cd != "${text}${text2}" || sid_cd != sid || ev_cd != 2u64 { return false }
+
+        // ACP notification chunk text wins when non-empty; an empty chunk is ignored and the
+        // response result text is used instead.
+        let raw_acp = "${mipmux_acp_result_line("acp-session", text)}\n${mipmux_acp_chunk_line(text2)}"
+        let (got_acp, sid_acp, ev_acp) = rp_providers.parse_acp_ndjson(raw_acp)
+        let want_acp = if text2.is_empty() { text.clone() } else { text2.clone() }
+        if got_acp != want_acp || sid_acp != "acp-session" || ev_acp != 2u64 { return false }
+        let (got_acp_res, _, _) = rp_providers.parse_acp_ndjson(mipmux_acp_result_line("acp-session", text))
+        got_acp_res == text
+    }
+}
+
+test "mipmux runner streams: result/error/session precedence matches reference cases" {
+    // Claude: result event wins over assistant and delta; delta wins over assistant.
+    let with_result = "${mipmux_claude_assistant_array_line("sid-1", "A", "B")}\n${mipmux_claude_delta_line("D")}\n${mipmux_claude_result_line("", "R", false)}"
+    let (text_r, sid_r, ev_r) = rp_providers.parse_claude_stream_json_detailed(with_result)
+    assert text_r == "R"
+    assert sid_r == "sid-1"
+    assert ev_r == 3u64
+
+    let no_result = "${mipmux_claude_assistant_array_line("sid-2", "A", "B")}\n${mipmux_claude_delta_line("D")}"
+    let (text_d, sid_d, ev_d) = rp_providers.parse_claude_stream_json_detailed(no_result)
+    assert text_d == "D"
+    assert sid_d == "sid-2"
+    assert ev_d == 2u64
+
+    // Malformed and blank lines are skipped without counting events.
+    let noisy = "{not json\n\n   \n${mipmux_claude_result_line("sid-3", "OK", false)}\n[]\n"
+    let (text_n, sid_n, ev_n) = rp_providers.parse_claude_stream_json_detailed(noisy)
+    assert text_n == "OK"
+    assert sid_n == "sid-3"
+    assert ev_n == 1u64
+
+    // Claude stream error extraction.
+    assert rp_providers.claude_stream_error(mipmux_claude_result_line("s", "boom", true)) == .Some("boom")
+    assert rp_providers.claude_stream_error("{\"type\":\"result\",\"is_error\":true}") == .Some("claude CLI reported is_error=true")
+    assert rp_providers.claude_stream_error("{\"type\":\"result\",\"is_error\":true,\"error\":\"bad\"}") == .Some("bad")
+    assert rp_providers.claude_stream_error(mipmux_claude_result_line("s", "fine", false)).is_none()
+
+    // Codex: multiple agent messages join with a blank line; deltas concatenate.
+    let codex_msgs = "${mipmux_codex_message_line("t-1", "first")}\n${mipmux_codex_message_line("", "second")}"
+    let (text_m, sid_m, ev_m) = rp_providers.parse_codex_jsonl_detailed(codex_msgs)
+    assert text_m == "first\n\nsecond"
+    assert sid_m == "t-1"
+    assert ev_m == 2u64
+
+    let codex_deltas = "${mipmux_codex_delta_line("t-2", "one")}\n${mipmux_codex_delta_line("", "two")}"
+    let (text_cd, sid_cd, ev_cd) = rp_providers.parse_codex_jsonl_detailed(codex_deltas)
+    assert text_cd == "onetwo"
+    assert sid_cd == "t-2"
+    assert ev_cd == 2u64
+
+    // ACP chunk output wins over result text; result text is used with no chunks.
+    let acp_both = "${mipmux_acp_result_line("s", "result-text")}\n${mipmux_acp_chunk_line("chunk-text")}"
+    let (text_ab, sid_ab, ev_ab) = rp_providers.parse_acp_ndjson(acp_both)
+    assert text_ab == "chunk-text"
+    assert sid_ab == "s"
+    assert ev_ab == 2u64
+    let (text_ar, sid_ar, ev_ar) = rp_providers.parse_acp_ndjson(mipmux_acp_result_line("s", "result-text"))
+    assert text_ar == "result-text"
+    assert sid_ar == "s"
+    assert ev_ar == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. Runner security: child env isolation, literal values, preflight rejection
+// ---------------------------------------------------------------------------
+
+priv fn mipmux_env_value(entries: [str], key: str) -> Option<str> {
+    let prefix = "${key}="
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.starts_with(prefix) {
+            let v: view str = e[prefix.len()..]
+            return .Some(v.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn mipmux_env_count(entries: [str], key: str) -> u64 {
+    let prefix = "${key}="
+    let count: u64 = 0u64
+    for i in 0..entries.len() {
+        if entries[i].starts_with(prefix) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+test "mipmux runner security: child environment replaces inherited credentials and keeps literal values" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", "/state/rp")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "parent-secret")
+        std.sys.Env.Test.set("ANTHROPIC_AUTH_TOKEN", "parent-token")
+        std.sys.Env.Test.set("ZAI_ANTHROPIC_BASE_URL", "https://fixture.invalid")
+        std.sys.Env.Test.set("KIMI_ANTHROPIC_BASE_URL", "https://kimi.invalid")
+        std.sys.Env.Test.set("REPOPROMPT_CUSTOM_BASE_URL", "https://custom.invalid/v1")
+        std.sys.Env.Test.set("PARENT_KEEP", "keepme=with=equals")
+        std.sys.Env.Test.set("LITERAL_KEY", "!touch '/tmp/never'; $$HOME {{x}}")
+
+        let glm_req = rp_providers.CliRunRequest {
+            agent: "claudeCodeGLM",
+            model: "glm-4.7",
+            prompt: "p",
+            system_prompt: "",
+            cwd: "/",
+            sandbox: "read-only",
+            reasoning_effort: "high",
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: 30u64,
+        }
+        let glm_ov = rp_providers.claude_env_overrides(glm_req)
+        let .Some(glm_child) = rp_providers.build_child_env(glm_ov.view_of()) else { assert false; return }
+        assert mipmux_env_value(glm_child.view_of(), "ANTHROPIC_BASE_URL") == .Some("https://fixture.invalid")
+        assert mipmux_env_value(glm_child.view_of(), "ANTHROPIC_API_KEY") == .Some("")
+        assert mipmux_env_value(glm_child.view_of(), "ANTHROPIC_AUTH_TOKEN") == .Some("")
+        assert mipmux_env_value(glm_child.view_of(), "CLAUDE_CODE_EFFORT_LEVEL") == .Some("high")
+        assert mipmux_env_value(glm_child.view_of(), "PARENT_KEEP") == .Some("keepme=with=equals")
+        assert mipmux_env_value(glm_child.view_of(), "LITERAL_KEY") == .Some("!touch '/tmp/never'; $$HOME {{x}}")
+        assert mipmux_env_count(glm_child.view_of(), "ANTHROPIC_API_KEY") == 1u64
+        for i in 0..glm_child.len() {
+            assert !glm_child[i].contains("parent-secret")
+            assert !glm_child[i].contains("parent-token")
+        }
+
+        // With a provider key set, both Anthropic variables carry that key, never the parent's.
+        std.sys.Env.Test.set("ZAI_API_KEY", "zai-key")
+        let glm_ov_keyed = rp_providers.claude_env_overrides(glm_req)
+        let .Some(glm_child_keyed) = rp_providers.build_child_env(glm_ov_keyed.view_of()) else { assert false; return }
+        assert mipmux_env_value(glm_child_keyed.view_of(), "ANTHROPIC_API_KEY") == .Some("zai-key")
+        assert mipmux_env_value(glm_child_keyed.view_of(), "ANTHROPIC_AUTH_TOKEN") == .Some("zai-key")
+
+        // Kimi blanks inherited Anthropic credentials until KIMI_API_KEY is available.
+        let kimi_req = rp_providers.CliRunRequest {
+            agent: "kimiCode",
+            model: "kimi-k2",
+            prompt: "p",
+            system_prompt: "",
+            cwd: "/",
+            sandbox: "read-only",
+            reasoning_effort: "",
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: 30u64,
+        }
+        let kimi_ov = rp_providers.claude_env_overrides(kimi_req)
+        let .Some(kimi_child) = rp_providers.build_child_env(kimi_ov.view_of()) else { assert false; return }
+        assert mipmux_env_value(kimi_child.view_of(), "ANTHROPIC_BASE_URL") == .Some("https://kimi.invalid")
+        assert mipmux_env_value(kimi_child.view_of(), "ANTHROPIC_API_KEY") == .Some("")
+        std.sys.Env.Test.set("KIMI_API_KEY", "kimi-key")
+        let kimi_ov_keyed = rp_providers.claude_env_overrides(kimi_req)
+        let .Some(kimi_child_keyed) = rp_providers.build_child_env(kimi_ov_keyed.view_of()) else { assert false; return }
+        assert mipmux_env_value(kimi_child_keyed.view_of(), "ANTHROPIC_API_KEY") == .Some("kimi-key")
+
+        // Custom Claude-compatible base URL + key are forwarded and parent credentials blanked.
+        let custom_req = rp_providers.CliRunRequest {
+            agent: "customClaudeCompatible",
+            model: "custom-model",
+            prompt: "p",
+            system_prompt: "",
+            cwd: "/",
+            sandbox: "read-only",
+            reasoning_effort: "",
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: 30u64,
+        }
+        let custom_ov = rp_providers.claude_env_overrides(custom_req)
+        let .Some(custom_child) = rp_providers.build_child_env(custom_ov.view_of()) else { assert false; return }
+        assert mipmux_env_value(custom_child.view_of(), "ANTHROPIC_BASE_URL") == .Some("https://custom.invalid/v1")
+        assert mipmux_env_value(custom_child.view_of(), "ANTHROPIC_API_KEY") == .Some("")
+        std.sys.Env.Test.set("REPOPROMPT_CUSTOM_API_KEY", "custom-key")
+        let custom_ov_keyed = rp_providers.claude_env_overrides(custom_req)
+        let .Some(custom_child_keyed) = rp_providers.build_child_env(custom_ov_keyed.view_of()) else { assert false; return }
+        assert mipmux_env_value(custom_child_keyed.view_of(), "ANTHROPIC_API_KEY") == .Some("custom-key")
+
+        // Plain Claude retains inherited Anthropic credentials and only adds effort.
+        let plain_req = rp_providers.CliRunRequest {
+            agent: "claudeCode",
+            model: "claude-sonnet-4-6",
+            prompt: "p",
+            system_prompt: "",
+            cwd: "/",
+            sandbox: "read-only",
+            reasoning_effort: "medium",
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: 30u64,
+        }
+        let plain_ov = rp_providers.claude_env_overrides(plain_req)
+        assert plain_ov.len() == 1u64
+        let .Some(plain_child) = rp_providers.build_child_env(plain_ov.view_of()) else { assert false; return }
+        assert mipmux_env_value(plain_child.view_of(), "CLAUDE_CODE_EFFORT_LEVEL") == .Some("medium")
+        assert mipmux_env_value(plain_child.view_of(), "ANTHROPIC_API_KEY") == .Some("parent-secret")
+    }
+}
+
+test "mipmux runner preflight: missing third-party key and non-canonical agent fail before spawn" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", "/state/rp")
+        std.sys.Env.Test.unset("ZAI_API_KEY")
+        let glm_req = rp_providers.CliRunRequest {
+            agent: "claudeCodeGLM",
+            model: "glm-4.7",
+            prompt: "p",
+            system_prompt: "",
+            cwd: "/",
+            sandbox: "read-only",
+            reasoning_effort: "",
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: 30u64,
+        }
+        match (try rp_providers.run_claude_cli(glm_req)) {
+            .Ok(_) => assert false
+            .Err(err) => {
+                assert err.code == "denied"
+                assert err.message.contains("ZAI_API_KEY")
+            }
+        }
+        let unknown_req = rp_providers.CliRunRequest {
+            agent: "notAnAgent",
+            model: "m",
+            prompt: "p",
+            system_prompt: "",
+            cwd: "/",
+            sandbox: "read-only",
+            reasoning_effort: "",
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: 30u64,
+        }
+        match (try rp_providers.run_cli_agent(unknown_req)) {
+            .Ok(_) => assert false
+            .Err(err) => assert err.code == "unsupported"
+        }
+    }
+}
+
+test "mipmux credentials: env precedence, literal stored values, and fail-open malformed JSON" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        // No `std.sys.Process` layer is provided: stored credential strings are data and cannot
+        // execute commands here.
+        std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", "/state/rp")
+        std.sys.Fs.make_dir_all("/state/rp")?
+        let cred_body: [u8] = "{\"api_keys\":{\"openai\":\"stored-openai\",\"deepseek\":\"!touch '/tmp/never-executed'; printf synthetic\"}}"
+        std.sys.Fs.write_atomic("/state/rp/credentials.json", cred_body)?
+        assert rp_providers.resolve_api_key("openai") == .Some("stored-openai")
+        assert rp_providers.resolve_api_key("deepseek") == .Some("!touch '/tmp/never-executed'; printf synthetic")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "env-openai")
+        assert rp_providers.resolve_api_key("openai") == .Some("env-openai")
+        assert !(std.sys.Fs.exists("/tmp/never-executed")?)
+
+        // Malformed credentials JSON fails open to an empty map (reported as a behavioral
+        // mismatch with mipmux's locked credential boundary, which rejects the file).
+        let broken_body: [u8] = "{ broken"
+        std.sys.Fs.write_atomic("/state/rp/credentials.json", broken_body)?
+        let malformed = rp_providers.load_credentials_file("/state/rp/credentials.json")
+        assert malformed.len() == 0u64
+        std.sys.Env.Test.unset("OPENAI_API_KEY")
+        assert rp_providers.resolve_api_key("openai").is_none()
+    }
+}

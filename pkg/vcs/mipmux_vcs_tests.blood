@@ -1,0 +1,2159 @@
+/// Ported verification suite for the git / git-reference / VCS / worktree slice of
+/// `w-winter/mipmux` (revision 2587b858e48b48b4ff9baa78074e15d43f705a40).
+///
+/// The upstream TypeScript tests and reference fixtures are ported here against the REAL
+/// `rp_vcs` production functions (no mocks or stubbed git):
+/// - `rpce-git-diff/cases.json`: comparison parsing, pathspec filtering, diff projection semantics.
+/// - `rpce-git-read/cases.json` + `rpce-git-status/cases.json`: status/log/blame behavior.
+/// - `rpce-git-show/cases.json`: show metadata, stats, patches and option-injection rejection.
+/// - `rpce-git-patch/cases.json` + `git-patches.test.ts`: byte-exact patch application.
+/// - `rpce-git-snapshot/cases.json` + publication/retention/fingerprint/current suites:
+///   only the rp_vcs diff artifact bundle is implemented; full snapshot publication is
+///   reported as unsupported in the parity report instead of mocked here.
+/// - `git-worktree-publication.test.ts`, `git-subroot.test.ts`, `complete-git-target.test.ts`,
+///   `git-target.test.ts`, `selected-path-vcs.test.ts`: worktree metadata, metadata-directory
+///   roots, subroot owning-checkout resolution, and the boundaries where jj/pub pipelines are
+///   absent from rp_vcs.
+namespace rp_vcs
+
+// ---------------------------------------------------------------------------
+// Shared test helpers
+// ---------------------------------------------------------------------------
+
+priv fn parse_test_json(raw: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(raw)?
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn jbool(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? false
+        .None => false
+    }
+}
+
+priv fn ju64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64() ?? 0u64
+        .None => 0u64
+    }
+}
+
+priv fn init_fixture_repo(repo_dir: str) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    try {
+        std.sys.Fs.make_dir_all(repo_dir)?
+    } catch {
+        std.sys.IoError { kind, path } => fail rp_core.RpError.io("mkdir ${path}: ${std.text.show(kind)}")
+    }
+    let _ = run_git_checked(repo_dir, ["init", "-b", "main"], 20)?
+    let _ = run_git_checked(repo_dir, ["config", "user.name", "Fixture"], 10)?
+    let _ = run_git_checked(repo_dir, ["config", "user.email", "fixture@example.invalid"], 10)?
+    let _ = run_git_checked(repo_dir, ["config", "commit.gpgsign", "false"], 10)?
+}
+
+priv fn git_stdout(repo_dir: str, args: [str]) -> str needs { std.sys.Process } fails { rp_core.RpError } {
+    let out = run_git_checked(repo_dir, args, 20)?
+    out.stdout
+}
+
+priv fn git_do(repo_dir: str, args: [str]) needs { std.sys.Process } fails { rp_core.RpError } {
+    let _ = run_git_checked(repo_dir, args, 20)?
+}
+
+priv fn put_text(path: str, text: str) needs { std.sys.Fs } fails { rp_core.RpError } {
+    write_text_atomic(path, text)?
+}
+
+priv fn put_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { rp_core.RpError } {
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(pv) {
+        let parent = pv.to_owned()
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail rp_core.RpError.io("mkdir ${ep}: ${std.text.show(kind)}")
+            }
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail rp_core.RpError.io("write ${ep}: ${std.text.show(kind)}")
+    }
+}
+
+priv fn set_executable(path: str) needs { std.sys.Process } fails { rp_core.RpError } {
+    let cmd = std.sys.command("chmod")
+    let args: Vec<str> = Vec.with_capacity(2u64)
+    args.push("+x")
+    args.push(path.clone())
+    cmd.args = move args
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail rp_core.RpError.io("chmod failed: ${std.text.show(kind)}")
+        std.sys.Nonzero { output } => fail rp_core.RpError.io("chmod failed: ${output.stderr.trim()}")
+    }
+}
+
+priv fn peek_text(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => "<unreadable-or-missing>"
+        std.Malformed { .. } => "<unreadable-or-missing>"
+    }
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail rp_core.RpError.io("read ${ep}: ${std.text.show(kind)}")
+        std.Malformed { .. } => fail rp_core.RpError.io("invalid UTF-8 in ${path}")
+    }
+}
+
+/// Run one git tool call against a single workspace root.
+priv fn git_tool(
+    root: str,
+    state_dir: str,
+    args_json: str,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError, std.json.Bad } {
+    let roots: [str; 1] = [root.clone()]
+    let args = parse_test_json(args_json)?
+    handle_git_tool(roots, state_dir, args)?
+}
+
+/// Run one worktree tool call against a single workspace root.
+priv fn worktree_tool(
+    root: str,
+    state_dir: str,
+    args_json: str,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError, std.json.Bad } {
+    let roots: [str; 1] = [root.clone()]
+    let args = parse_test_json(args_json)?
+    handle_manage_worktree(roots, state_dir, args)?
+}
+
+priv fn jstr_array(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                out.push(item.as_str() ?? "")
+            }
+        }
+    }
+    out
+}
+
+priv fn read_bytes_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { rp_core.RpError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail rp_core.RpError.io("read ${ep}: ${std.text.show(kind)}")
+    }
+}
+
+priv fn bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn compare_spec_err_code(repo: str, raw: str) -> str needs { std.sys.Process } {
+    match (try resolve_compare_spec(repo, raw)) {
+        .Ok(_) => ""
+        .Err(err) => err.code.clone()
+    }
+}
+
+priv fn git_tool_err_code(
+    root: str,
+    state_dir: str,
+    args_json: str,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let roots: [str; 1] = [root.clone()]
+    match (try std.json.Value.parse(args_json)) {
+        .Ok(args) => match (try handle_git_tool(roots, state_dir, args)) {
+            .Ok(_) => ""
+            .Err(err) => err.code.clone()
+        }
+        .Err(_) => "bad_json"
+    }
+}
+
+priv fn worktree_err_code(
+    root: str,
+    state_dir: str,
+    args_json: str,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let roots: [str; 1] = [root.clone()]
+    match (try std.json.Value.parse(args_json)) {
+        .Ok(args) => match (try handle_manage_worktree(roots, state_dir, args)) {
+            .Ok(_) => ""
+            .Err(err) => err.code.clone()
+        }
+        .Err(_) => "bad_json"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. verify.property: parse_worktree_porcelain round-trips generated records
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+priv struct GenWorktree {
+    path: str
+    head: str
+    branch: str
+    bare: bool
+    detached: bool
+    locked: bool
+    lock_reason: str
+    prunable: bool
+    prunable_reason: str
+}
+
+priv fn gen_worktree_entry(mut t: std.Tape, idx: u64) -> GenWorktree {
+    let path = if t.pick(3u64) == 0u64 { "wt dir ${idx}" } else { "/tmp/w${idx}" }
+    let hex = std.bytes.Bytes.with_capacity(40)
+    for j in 0..40u64 {
+        let pick = t.pick(16u64)
+        let ch: u8 = if pick < 10u64 {
+            (48u64 + pick).to_u8()
+        } else {
+            (87u64 + pick).to_u8()
+        }
+        let _ = j
+        hex.push_byte(ch)
+    }
+    let bare = t.pick(9u64) == 0u64
+    let detached = !bare && t.pick(3u64) == 0u64
+    let branch = if bare || detached {
+        ""
+    } else if t.pick(2u64) == 0u64 {
+        "main"
+    } else {
+        "feature/worktree"
+    }
+    let locked = t.pick(4u64) == 0u64
+    let lock_reason = if locked && t.pick(2u64) == 0u64 { "locked by test" } else { "" }
+    let prunable = t.pick(5u64) == 0u64
+    let prunable_reason = if prunable && t.pick(2u64) == 0u64 { "gone directory" } else { "" }
+    GenWorktree {
+        path,
+        head: hex.into_str_lossy(),
+        branch,
+        bare,
+        detached,
+        locked,
+        lock_reason,
+        prunable,
+        prunable_reason,
+    }
+}
+
+priv fn render_worktree_porcelain(entries: [GenWorktree]) -> str {
+    let b = std.bytes.Bytes.with_capacity(entries.len() * 128u64 + 16u64)
+    for i in 0..entries.len() {
+        let e = entries[i]
+        b.push_str("worktree ${e.path}\n")
+        b.push_str("HEAD ${e.head}\n")
+        if e.bare {
+            b.push_str("bare\n")
+        } else if e.detached {
+            b.push_str("detached\n")
+        } else if !e.branch.is_empty() {
+            b.push_str("branch refs/heads/${e.branch}\n")
+        }
+        if e.locked {
+            if e.lock_reason.is_empty() {
+                b.push_str("locked\n")
+            } else {
+                b.push_str("locked ${e.lock_reason}\n")
+            }
+        }
+        if e.prunable {
+            if e.prunable_reason.is_empty() {
+                b.push_str("prunable\n")
+            } else {
+                b.push_str("prunable ${e.prunable_reason}\n")
+            }
+        }
+        b.push_byte('\n')
+    }
+    b.into_str_lossy()
+}
+
+test "verify property: parse_worktree_porcelain round-trips generated worktree records" {
+    verify.property(.{ name: "worktree_porcelain_roundtrip", seed: 1101u64, trials: 250u64 }) { mut t =>
+        let n = t.uint_span(0u64, 5u64)
+        let entries: Vec<GenWorktree> = []
+        for i in 0..n {
+            entries.push(gen_worktree_entry(mut t, i))
+        }
+        let raw = render_worktree_porcelain(entries.view_of())
+        let parsed = parse_worktree_porcelain(raw)
+        if parsed.len() != entries.len() { return false }
+        for i in 0..entries.len() {
+            let want = entries[i]
+            let got = parsed[i]
+            let lock_ok = got.locked == want.locked && got.lock_reason == want.lock_reason
+            let prune_ok = got.prunable == want.prunable && got.prunable_reason == want.prunable_reason
+            let detached_ok = got.detached == want.detached && got.bare == want.bare
+            let main_ok = got.is_main == (i == 0u64)
+            let fields_ok = got.path == want.path
+                && got.head == want.head
+                && got.branch == want.branch
+                && detached_ok
+                && lock_ok
+                && prune_ok
+                && main_ok
+            if !fields_ok { return false }
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. verify.compare: is_inside_git_dir vs independent path oracle
+// ---------------------------------------------------------------------------
+
+@derive(std.Show)
+priv struct GitDirPair {
+    path: str
+    common: str
+}
+
+priv fn gen_git_dir_pair(mut t: std.Tape) -> GitDirPair {
+    let commons: [str; 3] = ["/repo/.git", "/repo/gitstore", "/home/u/proj/.git"]
+    let bases: [str; 3] = ["/repo", "/home/u/proj", "/repo/.repoprompt-worktrees/repo/feat"]
+    let segs: [str; 8] = [".git", "worktrees", "wt", "sub", ".repoprompt-worktrees", "src", ".gitignore", "repo"]
+    let common = commons[t.pick(3u64)].clone()
+    let buf = std.bytes.Bytes.with_capacity(80)
+    if t.pick(3u64) == 0u64 {
+        buf.push_str(common)
+    } else if t.pick(4u64) == 0u64 {
+        buf.push_str("/")
+    } else {
+        buf.push_str(bases[t.pick(3u64)])
+    }
+    let count = t.uint_span(0u64, 4u64)
+    for _ in 0..count {
+        if t.pick(2u64) == 0u64 {
+            buf.push_byte('/')
+        } else if t.pick(5u64) == 0u64 {
+            buf.push_str("//")
+        } else if t.pick(7u64) == 0u64 {
+            buf.push_str("/./")
+        }
+        buf.push_str(segs[t.pick(8u64)])
+    }
+    GitDirPair { path: buf.into_str_lossy(), common }
+}
+
+priv fn ref_is_under(path: str, base: str) -> bool {
+    if path == base { return true }
+    if base == "/" { return path.starts_with("/") && path.len() > 1u64 }
+    if path.len() > base.len() && path.starts_with(base) {
+        let boundary = base.len()
+        if path.byte(boundary) == '/' { return true }
+    }
+    false
+}
+
+priv fn ref_is_inside_git_dir(pair: GitDirPair) -> bool {
+    let p = std.path.normalize(pair.path)
+    let c = std.path.normalize(pair.common)
+    if p == c || ref_is_under(p, c) { return true }
+    let segs = p.split("/")
+    for i in 0..segs.len() {
+        if segs[i] == ".git" { return true }
+    }
+    false
+}
+
+test "verify compare: is_inside_git_dir matches path-boundary and .git-segment oracle" {
+    verify.compare<GitDirPair, bool>(
+        .{ name: "is_inside_git_dir_oracle", seed: 1202u64, trials: 400u64, shrink_replays: 256u64 },
+        { mut t: std.Tape => gen_git_dir_pair(mut t) },
+        { pair: GitDirPair => is_inside_git_dir(pair.path, pair.common) },
+        { pair: GitDirPair => ref_is_inside_git_dir(pair) },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 3. verify.compare: cap_patch_lines vs independent truncation oracle
+// ---------------------------------------------------------------------------
+
+@derive(std.Show)
+priv struct CapInput {
+    text: str
+    max_lines: u64
+}
+
+@derive(std.Eq, std.Show)
+priv struct CapOutput {
+    text: str
+    truncated: bool
+    total: u64
+}
+
+priv fn gen_cap_input(mut t: std.Tape) -> CapInput {
+    let n = t.uint_span(0u64, 11u64)
+    let buf = std.bytes.Bytes.with_capacity(n * 12u64 + 2u64)
+    for i in 0..n {
+        buf.push_str("line-${i}-")
+        let extra = t.uint_span(0u64, 3u64)
+        for _ in 0..extra { buf.push_byte('x') }
+        if i + 1u64 < n || t.pick(2u64) == 0u64 {
+            buf.push_byte('\n')
+        }
+    }
+    CapInput { text: buf.into_str_lossy(), max_lines: t.uint_span(0u64, 14u64) }
+}
+
+priv fn ref_cap_patch_lines(input: CapInput) -> CapOutput {
+    let lines = input.text.lines()
+    let total = lines.len()
+    if input.max_lines == 0u64 || total <= input.max_lines {
+        return CapOutput { text: input.text.clone(), truncated: false, total }
+    }
+    let out = std.bytes.Bytes.with_capacity(input.text.len() / 2u64 + 64u64)
+    for i in 0..input.max_lines {
+        out.push_str(lines[i])
+        out.push_byte('\n')
+    }
+    let omitted = total - input.max_lines
+    out.push_str("... [truncated ${omitted} more lines; use detail=\"full\" or artifacts=true to inspect everything]\n")
+    CapOutput { text: out.into_str_lossy(), truncated: true, total }
+}
+
+test "verify compare: cap_patch_lines matches independent line-cap oracle" {
+    verify.compare<CapInput, CapOutput>(
+        .{ name: "cap_patch_lines_oracle", seed: 1303u64, trials: 350u64, shrink_replays: 256u64 },
+        { mut t: std.Tape => gen_cap_input(mut t) },
+        { input: CapInput => {
+            let (text, truncated, total) = cap_patch_lines(input.text, input.max_lines)
+            CapOutput { text, truncated, total }
+        } },
+        { input: CapInput => ref_cap_patch_lines(input) },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 4. verify.compare: parse_line_range vs independent parser
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+priv struct RangeOutput {
+    ok: bool
+    start: u64
+    end: u64
+    code: str
+}
+
+priv fn gen_range_spec(mut t: std.Tape) -> str {
+    let mode = t.pick(8u64)
+    if mode == 0u64 { return "" }
+    if mode == 1u64 { return " \n\t " }
+    if mode == 2u64 {
+        let a = t.uint_span(0u64, 12u64)
+        return "${a}"
+    }
+    if mode == 3u64 {
+        let a = t.uint_span(0u64, 12u64)
+        let b = t.uint_span(0u64, 12u64)
+        return "${a}-${b}"
+    }
+    if mode == 4u64 {
+        let a = t.uint_span(1u64, 12u64)
+        let b = t.uint_span(1u64, 12u64)
+        let left = if t.bool() { " " } else { "" }
+        let right = if t.bool() { " " } else { "" }
+        return "${left}${a} - ${b}${right}"
+    }
+    if mode == 5u64 { return "18446744073709551616" }
+    if mode == 6u64 { return "99999999999999999999999-2" }
+    let chars = "0123456789- abc+"
+    let n = t.uint_span(0u64, 9u64)
+    let buf = std.bytes.Bytes.with_capacity(n + 2u64)
+    for _ in 0..n {
+        buf.push_byte(chars.byte(t.pick(16u64)))
+    }
+    buf.into_str_lossy()
+}
+
+priv fn classify_range_result(raw: str) -> RangeOutput {
+    match (try parse_line_range(raw)) {
+        .Ok(pair) => {
+            let (start, end) = pair
+            RangeOutput { ok: true, start, end, code: "" }
+        }
+        .Err(err) => RangeOutput { ok: false, start: 0u64, end: 0u64, code: err.code.clone() }
+    }
+}
+
+priv fn ref_parse_positive(s: str, mut out: Vec<u64>) -> bool {
+    let t = s.trim()
+    if t.is_empty() { return false }
+    let n = try {
+        std.text.parse_u64(t)?
+    } catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    if n == 0u64 { return false }
+    out.push(n)
+    true
+}
+
+priv fn ref_parse_line_range(raw: str) -> RangeOutput {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return RangeOutput { ok: false, start: 0u64, end: 0u64, code: "invalid_params" }
+    }
+    let dash_pos: u64 = try {
+        trimmed.find("-")?
+    } catch {
+        NotFound => std.u64.MAX
+    }
+    if dash_pos == std.u64.MAX {
+        let out: Vec<u64> = []
+        if ref_parse_positive(trimmed, mut out) {
+            let n = out[0]
+            return RangeOutput { ok: true, start: n, end: n, code: "" }
+        }
+        return RangeOutput { ok: false, start: 0u64, end: 0u64, code: "invalid_params" }
+    }
+    let left = trimmed[0..dash_pos].clone()
+    let right = trimmed[dash_pos + 1u64..].clone()
+    let vals: Vec<u64> = []
+    if !ref_parse_positive(left, mut vals) {
+        return RangeOutput { ok: false, start: 0u64, end: 0u64, code: "invalid_params" }
+    }
+    if !ref_parse_positive(right, mut vals) {
+        return RangeOutput { ok: false, start: 0u64, end: 0u64, code: "invalid_params" }
+    }
+    let start = vals[0]
+    let end = vals[1]
+    if end < start {
+        return RangeOutput { ok: false, start: 0u64, end: 0u64, code: "invalid_params" }
+    }
+    RangeOutput { ok: true, start, end, code: "" }
+}
+
+test "verify compare: parse_line_range matches independent range parser" {
+    verify.compare<str, RangeOutput>(
+        .{ name: "parse_line_range_oracle", seed: 1404u64, trials: 400u64, shrink_replays: 256u64 },
+        { mut t: std.Tape => gen_range_spec(mut t) },
+        { raw: str => classify_range_result(raw) },
+        { raw: str => ref_parse_line_range(raw) },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 5. verify.compare: parse_merge_tree_conflicts vs independent parser
+// ---------------------------------------------------------------------------
+
+priv fn gen_merge_tree_output(mut t: std.Tape) -> str {
+    let buf = std.bytes.Bytes.with_capacity(200)
+    buf.push_str("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n")
+    let paths: [str; 5] = ["src/a.txt", "README.md", "dir with space/file.txt", "é.txt", "conflict.txt"]
+    let n = t.uint_span(0u64, 5u64)
+    for i in 0..n {
+        let path = paths[t.pick(5u64)]
+        match t.pick(5u64) {
+            0u64 => buf.push_str("${path}\n")
+            1u64 => buf.push_str("100644 1111111111111111111111111111111111111111 1\t${path}\n")
+            2u64 => buf.push_str("100644 2222222222222222222222222222222222222222 2\t${path}\n")
+            3u64 => buf.push_str("100644 3333333333333333333333333333333333333333 3\t${path}\n")
+            _ => buf.push_str("${path}\n"),
+        }
+        if t.pick(5u64) == 0u64 {
+            // Duplicates must be deduplicated by the production parser.
+            buf.push_str("${path}\n")
+        }
+        let _ = i
+    }
+    if t.pick(2u64) == 0u64 {
+        buf.push_str("\nAuto-merging file\n")
+    }
+    buf.into_str_lossy()
+}
+
+priv fn classify_conflicts(raw: str) -> str {
+    let conflicts = parse_merge_tree_conflicts(raw)
+    std.text.join(conflicts, "\x1f")
+}
+
+priv fn ref_parse_conflicts(raw: str) -> str {
+    let out: Vec<str> = []
+    let lines = raw.lines()
+    for i in 1..lines.len() {
+        let l = lines[i]
+        if l.trim().is_empty() { break }
+        let path = try {
+            let tab = l.find("\t")?
+            let v: view str = l[tab + 1u64..]
+            v.trim().clone()
+        } catch {
+            NotFound => l.trim().clone()
+        }
+        if !path.is_empty() && !out.contains(path) {
+            out.push(move path)
+        }
+    }
+    std.text.join(out, "\x1f")
+}
+
+test "verify compare: parse_merge_tree_conflicts matches independent conflict parser" {
+    verify.compare<str, str>(
+        .{ name: "parse_merge_tree_conflicts_oracle", seed: 1505u64, trials: 350u64, shrink_replays: 256u64 },
+        { mut t: std.Tape => gen_merge_tree_output(mut t) },
+        { raw: str => classify_conflicts(raw) },
+        { raw: str => ref_parse_conflicts(raw) },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 6. verify model + real conformance: worktree bind/select/unbind state machine
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Hash, Copy)
+priv enum WtSel {
+    None
+    Main
+    Feature
+}
+
+@derive(std.Eq, std.Hash, Copy)
+priv enum WtBound {
+    None
+    MainOnly
+    FeatureOnly
+    MainThenFeature
+    FeatureThenMain
+}
+
+@derive(std.Eq, std.Hash, Copy)
+priv struct WtState {
+    selected: WtSel
+    bound: WtBound
+}
+
+@derive(std.Eq, std.Hash, Copy)
+priv enum WtAct {
+    BindMain
+    BindFeature
+    BindMainSelect
+    BindFeatureSelect
+    SelectMain
+    SelectFeature
+    UnbindMain
+    UnbindFeature
+    UnbindAll
+}
+
+@derive(Copy)
+priv enum WtBug {
+    None
+    SelectWithoutBinding
+    UnbindLeavesSelected
+}
+
+@derive(Copy)
+priv struct WtModel {
+    bug: WtBug
+}
+
+priv fn wt_has_main(b: WtBound) -> bool {
+    b is .MainOnly || b is .MainThenFeature || b is .FeatureThenMain
+}
+
+priv fn wt_has_feature(b: WtBound) -> bool {
+    b is .FeatureOnly || b is .MainThenFeature || b is .FeatureThenMain
+}
+
+priv fn wt_bound_add(b: WtBound, main: bool) -> WtBound {
+    if main {
+        if wt_has_main(b) { return b }
+        return match b {
+            .None => .MainOnly
+            .FeatureOnly => .FeatureThenMain
+            other => other
+        }
+    }
+    if wt_has_feature(b) { return b }
+    return match b {
+        .None => .FeatureOnly
+        .MainOnly => .MainThenFeature
+        other => other
+    }
+}
+
+priv fn wt_bound_remove(b: WtBound, main: bool) -> WtBound {
+    if main {
+        return match b {
+            .MainOnly => .None
+            .MainThenFeature => .FeatureOnly
+            .FeatureThenMain => .FeatureOnly
+            other => other
+        }
+    }
+    match b {
+        .FeatureOnly => .None
+        .MainThenFeature => .MainOnly
+        .FeatureThenMain => .MainOnly
+        other => other
+    }
+}
+
+priv fn wt_bound_first(b: WtBound) -> WtSel {
+    match b {
+        .MainOnly => .Main
+        .MainThenFeature => .Main
+        .FeatureThenMain => .Feature
+        .FeatureOnly => .Feature
+        .None => .None
+    }
+}
+
+impl verify.Model<WtState, WtAct> for WtModel {
+    fn init(_m: Self, mut out: Vec<WtState>) {
+        out.push(WtState { selected: .None, bound: .None })
+    }
+
+    fn actions(_m: Self, _s: WtState, mut out: Vec<WtAct>) {
+        out.push(.BindMain)
+        out.push(.BindFeature)
+        out.push(.BindMainSelect)
+        out.push(.BindFeatureSelect)
+        out.push(.SelectMain)
+        out.push(.SelectFeature)
+        out.push(.UnbindMain)
+        out.push(.UnbindFeature)
+        out.push(.UnbindAll)
+    }
+
+    fn step(m: Self, s: WtState, a: WtAct) -> Option<WtState> {
+        match a {
+            .BindMain => {
+                let b = wt_bound_add(s.bound, true)
+                let sel: WtSel = if s.selected is .None { .Main } else { s.selected }
+                .Some(WtState { selected: sel, bound: b })
+            }
+            .BindFeature => {
+                let b = wt_bound_add(s.bound, false)
+                let sel: WtSel = if s.selected is .None { .Feature } else { s.selected }
+                .Some(WtState { selected: sel, bound: b })
+            }
+            .BindMainSelect => {
+                .Some(WtState { selected: WtSel.Main, bound: wt_bound_add(s.bound, true) })
+            }
+            .BindFeatureSelect => {
+                .Some(WtState { selected: WtSel.Feature, bound: wt_bound_add(s.bound, false) })
+            }
+            .SelectMain => {
+                let b = if m.bug is .SelectWithoutBinding { s.bound } else { wt_bound_add(s.bound, true) }
+                .Some(WtState { selected: .Main, bound: b })
+            }
+            .SelectFeature => {
+                let b = if m.bug is .SelectWithoutBinding { s.bound } else { wt_bound_add(s.bound, false) }
+                .Some(WtState { selected: .Feature, bound: b })
+            }
+            .UnbindMain => {
+                let b = wt_bound_remove(s.bound, true)
+                let sel = if s.selected is .Main {
+                    if m.bug is .UnbindLeavesSelected { s.selected } else { wt_bound_first(b) }
+                } else {
+                    s.selected
+                }
+                .Some(WtState { selected: sel, bound: b })
+            }
+            .UnbindFeature => {
+                let b = wt_bound_remove(s.bound, false)
+                let sel = if s.selected is .Feature {
+                    if m.bug is .UnbindLeavesSelected { s.selected } else { wt_bound_first(b) }
+                } else {
+                    s.selected
+                }
+                .Some(WtState { selected: sel, bound: b })
+            }
+            .UnbindAll => {
+                let sel: WtSel = if m.bug is .UnbindLeavesSelected { s.selected } else { .None }
+                .Some(WtState { selected: sel, bound: .None })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: WtState, mut out: Vec<verify.FailureId>) {
+        if s.selected is .Main && !wt_has_main(s.bound) {
+            out.push(verify.FailureId.invariant("selected_bound", .Custom("selected_unbound")))
+        }
+        if s.selected is .Feature && !wt_has_feature(s.bound) {
+            out.push(verify.FailureId.invariant("selected_bound", .Custom("selected_unbound")))
+        }
+    }
+}
+
+impl verify.Named<WtAct> for WtModel {
+    fn action_name(_m: Self, a: WtAct) -> str {
+        match a {
+            .BindMain => "bind(main)"
+            .BindFeature => "bind(feature)"
+            .BindMainSelect => "bind(main,select=true)"
+            .BindFeatureSelect => "bind(feature,select=true)"
+            .SelectMain => "select(main)"
+            .SelectFeature => "select(feature)"
+            .UnbindMain => "unbind(main)"
+            .UnbindFeature => "unbind(feature)"
+            .UnbindAll => "unbind(all=true)"
+        }
+    }
+}
+
+priv fn explore_wt_model(bug: WtBug) -> verify.Proof<WtAct> {
+    verify.spec<WtModel, WtState, WtAct>(WtModel { bug })
+        .try_explore(.{ name: "worktree_binding_state", deadlock: true })
+        .verdict
+}
+
+test "verify worktree model: binding/selection invariants are proved and mutations caught" {
+    let sp = verify.spec<WtModel, WtState, WtAct>(WtModel { bug: .None })
+    let found = sp.try_explore(.{ name: "worktree_binding_state", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.states_len() == 7u64
+
+    verify.assert_all_break([
+        verify.breaks(
+            "SelectWithoutBinding",
+            explore_wt_model(.SelectWithoutBinding),
+            op: .Some("selected_bound"),
+            kind: .Some(.Custom("selected_unbound")),
+        ),
+        verify.breaks(
+            "UnbindLeavesSelected",
+            explore_wt_model(.UnbindLeavesSelected),
+            op: .Some("selected_bound"),
+            kind: .Some(.Custom("selected_unbound")),
+        ),
+    ])
+}
+
+priv fn wt_real_reset(state_dir: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(std.path.join(state_dir, "worktrees"))).is_err() {
+        return false
+    }
+    let encoded = std.json.encode_pretty(WorktreeState.empty())
+    let bytes: [u8] = encoded
+    (try std.sys.Fs.write_atomic(worktree_state_path(state_dir), bytes)).is_ok()
+}
+
+priv fn wt_real_observe(state_dir: str, main_path: str, feature_path: str) -> WtState needs { std.sys.Fs } {
+    let st = match (try load_worktree_state(state_dir)) {
+        .Ok(s) => s
+        .Err(_) => WorktreeState.empty()
+    }
+    let selected = if st.selected_worktree == main_path {
+        WtSel.Main
+    } else if st.selected_worktree == feature_path {
+        WtSel.Feature
+    } else {
+        WtSel.None
+    }
+    let has_main = st.bound_worktrees.contains(main_path)
+    let has_feat = st.bound_worktrees.contains(feature_path)
+    let main_idx: u64 = std.u64.MAX
+    let feat_idx: u64 = std.u64.MAX
+    for i in 0..st.bound_worktrees.len() {
+        if st.bound_worktrees[i] == main_path { main_idx = i }
+        if st.bound_worktrees[i] == feature_path { feat_idx = i }
+    }
+    let bound = if has_main && has_feat {
+        if main_idx < feat_idx { WtBound.MainThenFeature } else { WtBound.FeatureThenMain }
+    } else if has_main {
+        WtBound.MainOnly
+    } else if has_feat {
+        WtBound.FeatureOnly
+    } else {
+        WtBound.None
+    }
+    WtState { selected, bound }
+}
+
+priv fn wt_real_apply(
+    repo: str,
+    state_dir: str,
+    a: WtAct,
+) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let args_json = match a {
+        .BindMain => "{\"op\":\"bind\",\"worktree\":\"main\"}"
+        .BindFeature => "{\"op\":\"bind\",\"worktree\":\"feature\"}"
+        .BindMainSelect => "{\"op\":\"bind\",\"worktree\":\"main\",\"select\":true}"
+        .BindFeatureSelect => "{\"op\":\"bind\",\"worktree\":\"feature\",\"select\":true}"
+        .SelectMain => "{\"op\":\"select\",\"worktree\":\"main\"}"
+        .SelectFeature => "{\"op\":\"select\",\"worktree\":\"feature\"}"
+        .UnbindMain => "{\"op\":\"unbind\",\"worktree\":\"main\"}"
+        .UnbindFeature => "{\"op\":\"unbind\",\"worktree\":\"feature\"}"
+        .UnbindAll => "{\"op\":\"unbind\",\"all\":true}"
+    }
+    let roots: [str; 1] = [repo.clone()]
+    let args = match (try std.json.Value.parse(args_json)) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    (try handle_manage_worktree(roots, state_dir, args)).is_ok()
+}
+
+test "verify worktree model: real handle_manage_worktree conforms on generated action sequences" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-wt-model")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo_dir = std.path.join(base, "repo")
+        let linked_dir = std.path.join(base, "linked")
+        let state_dir = std.path.join(base, "state")
+        init_fixture_repo(repo_dir)?
+        put_text(std.path.join(repo_dir, "README.md"), "# model\n")?
+        git_do(repo_dir, ["add", "README.md"])?
+        git_do(repo_dir, ["commit", "--no-gpg-sign", "-m", "base"])?
+        git_do(repo_dir, ["worktree", "add", "-q", "-b", "feature", linked_dir.clone()])?
+        let canon_repo = std.sys.Fs.resolve(repo_dir)?
+        let canon_feat = std.sys.Fs.resolve(linked_dir)?
+        let model = WtModel { bug: .None }
+
+        verify.property(.{ name: "worktree_binding_real_sequences", seed: 1606u64, trials: 120u64 }) { mut t =>
+            if !wt_real_reset(state_dir) { return false }
+            let cur = WtState { selected: WtSel.None, bound: WtBound.None }
+            let steps = t.uint_span(0u64, 9u64)
+            for _ in 0..steps {
+                let a: WtAct = match t.pick(9u64) {
+                    0u64 => .BindMain
+                    1u64 => .BindFeature
+                    2u64 => .BindMainSelect
+                    3u64 => .BindFeatureSelect
+                    4u64 => .SelectMain
+                    5u64 => .SelectFeature
+                    6u64 => .UnbindMain
+                    7u64 => .UnbindFeature
+                    _ => .UnbindAll
+                }
+                let next = match (verify.Model.step(model, cur, a)) {
+                    .Some(n) => n
+                    .None => return false
+                }
+                if !wt_real_apply(repo_dir, state_dir, a) { return false }
+                let obs = wt_real_observe(state_dir, canon_repo, canon_feat)
+                if obs != next { return false }
+                if obs.selected is .Main && !wt_has_main(obs.bound) { return false }
+                if obs.selected is .Feature && !wt_has_feature(obs.bound) { return false }
+                cur = next
+            }
+            true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. rpce-git-diff fixture: comparison resolution + option-injection rejection
+// ---------------------------------------------------------------------------
+
+test "mipmux fixture: rpce-git-diff comparison cases resolve through real rp_vcs specs" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-cmp-fixture")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(base, "repo")
+        let state_dir = std.path.join(base, "state")
+        init_fixture_repo(repo)?
+        put_text(std.path.join(repo, "a.txt"), "base\n")?
+        git_do(repo, ["add", "--all"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "c0"])?
+        let c0 = git_stdout(repo, ["rev-parse", "HEAD"])?.trim().clone()
+
+        put_text(std.path.join(repo, "a.txt"), "one\n")?
+        git_do(repo, ["add", "--all"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "c1"])?
+        let c1 = git_stdout(repo, ["rev-parse", "HEAD"])?.trim().clone()
+
+        git_do(repo, ["checkout", "-q", "-b", "feature"])?
+        put_text(std.path.join(repo, "feature.txt"), "feature\n")?
+        git_do(repo, ["add", "--all"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "feature work"])?
+
+        git_do(repo, ["checkout", "-q", "main"])?
+        put_text(std.path.join(repo, "a.txt"), "two\n")?
+        git_do(repo, ["add", "--all"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "c2"])?
+        let head = git_stdout(repo, ["rev-parse", "HEAD"])?.trim().clone()
+        git_do(repo, ["branch", "MAIN", c1.clone()])?
+        git_do(repo, ["update-ref", "refs/remotes/origin/main", c0.clone()])?
+
+        // Fixture comparison-0..3: null/empty/whitespace and case-insensitive prefix.
+        for raw in ["", " \n\t ", "UNCOMMITTED"] {
+            let spec = resolve_compare_spec(repo, raw)?
+            assert spec.label == "uncommitted"
+            assert spec.mode == "uncommitted"
+            assert spec.base_ref == "HEAD"
+            assert spec.args.len() == 1u64 && spec.args[0] == "HEAD"
+        }
+
+        // Fixture comparison-4: `uncommitted: origin/main` trims the target and diffs against merge-base.
+        let s4 = resolve_compare_spec(repo, " uncommitted: origin/main ")?
+        assert s4.label == "uncommitted:origin/main"
+        assert s4.mode == "uncommitted_ref"
+        assert s4.base_ref == c0
+        assert s4.args.len() == 1u64 && s4.args[0] == c0
+
+        // Fixture comparison-6: `mergebase:feature` resolves merge-base(feature, HEAD).
+        let s6 = resolve_compare_spec(repo, "mergebase:feature")?
+        assert s6.label == "mergebase:feature"
+        assert s6.mode == "mergebase"
+        assert s6.base_ref == c1
+        assert s6.args.len() == 1u64 && s6.args[0] == c1
+
+        // Fixture comparison-7: empty MERGEBASE target falls back to the detected main branch.
+        let s7 = resolve_compare_spec(repo, "MERGEBASE: ")?
+        assert s7.label == "mergebase:main"
+        assert s7.mode == "mergebase"
+        assert s7.base_ref == head
+
+        // Fixture comparison-9..11: staged / staged:<ref>.
+        let s9 = resolve_compare_spec(repo, "staged")?
+        assert s9.label == "staged" && s9.mode == "staged" && s9.base_ref == "HEAD"
+        assert s9.args.len() == 1u64 && s9.args[0] == "--cached"
+
+        let s10 = resolve_compare_spec(repo, " staged: HEAD~2 ")?
+        assert s10.label == "staged:HEAD~2"
+        assert s10.mode == "staged_ref"
+        assert s10.base_ref == c0
+        assert s10.args.len() == 2u64 && s10.args[0] == "--cached" && s10.args[1] == c0
+
+        // Fixture comparison-13: unstaged.
+        let s13 = resolve_compare_spec(repo, "unstaged")?
+        assert s13.label == "unstaged" && s13.mode == "unstaged" && s13.args.len() == 0u64
+
+        // Fixture comparison-14: BACK: 3 resolves to HEAD~3..HEAD.
+        let s14 = resolve_compare_spec(repo, "BACK: 3")?
+        assert s14.label == "back:3" && s14.mode == "back"
+        assert s14.base_ref == "HEAD~3"
+        assert s14.args.len() == 1u64 && s14.args[0] == "HEAD~3..HEAD"
+
+        // Fixture comparison-17..18: revspecs as-is (trimmed).
+        let s17 = resolve_compare_spec(repo, "feature..HEAD")?
+        assert s17.label == "feature..HEAD" && s17.mode == "revspec"
+        assert s17.args.len() == 1u64 && s17.args[0] == "feature..HEAD"
+        let s18 = resolve_compare_spec(repo, " HEAD...feature ")?
+        assert s18.label == "HEAD...feature" && s18.args[0] == "HEAD...feature"
+
+        // Explicit branch names stay case-sensitive: MAIN is a distinct ref at c1.
+        let s_main_upper = resolve_compare_spec(repo, "staged:MAIN")?
+        assert s_main_upper.label == "staged:MAIN"
+        assert s_main_upper.base_ref == c1
+        assert s_main_upper.args.len() == 2u64 && s_main_upper.args[1] == c1
+        let s_mb_upper = resolve_compare_spec(repo, "mergebase:MAIN")?
+        assert s_mb_upper.label == "mergebase:MAIN"
+        assert s_mb_upper.base_ref == c1
+
+        // Fixture comparison-15..16: production rejects back:0 and u64 overflow; its u64 parser
+        // accepts 2^63 (which the upstream i64 parser treated as a revspec fallback).
+        assert compare_spec_err_code(repo, "back:0") == "invalid_params"
+        let back_big = resolve_compare_spec(repo, "back:9223372036854775808")?
+        assert back_big.mode == "back" && back_big.label == "back:9223372036854775808"
+        assert compare_spec_err_code(repo, "back:18446744073709551616") == "invalid_params"
+
+        // Scout diff fixture: option-like compare/ref values must never reach Git as options.
+        let injected = std.path.join(base, "injected-output")
+        let injected_compare = "{\"op\":\"diff\",\"compare\":\"--output=${injected}\"}"
+        assert git_tool_err_code(repo, state_dir, injected_compare) == "invalid_params"
+        let injected_show = "{\"op\":\"show\",\"ref\":\"--output=${injected}\"}"
+        assert git_tool_err_code(repo, state_dir, injected_show) == "invalid_params"
+        let injected_log = "{\"op\":\"log\",\"ref\":\"--output=${injected}\"}"
+        assert git_tool_err_code(repo, state_dir, injected_log) == "invalid_params"
+        let injected_blame = "{\"op\":\"blame\",\"path\":\"a.txt\",\"ref\":\"--output=${injected}\"}"
+        assert git_tool_err_code(repo, state_dir, injected_blame) == "invalid_params"
+        assert compare_spec_err_code(repo, "mergebase:--output=${injected}") == "invalid_params"
+        assert compare_spec_err_code(repo, "staged:--output=${injected}") == "invalid_params"
+        assert compare_spec_err_code(repo, "uncommitted:--output=${injected}") == "invalid_params"
+        assert !std.sys.Fs.exists(injected)?
+
+        // Reference trimming: "  HEAD  " is accepted for show/log/blame.
+        let show_trim = parse_test_json(git_tool(repo, state_dir, "{\"op\":\"show\",\"ref\":\"  HEAD  \",\"detail\":\"summary\"}")?)?
+        assert jstr(show_trim, "hash") == head
+        let log_trim = parse_test_json(git_tool(repo, state_dir, "{\"op\":\"log\",\"ref\":\"  HEAD  \",\"count\":1}")?)?
+        assert log_trim.get_view("commits") is .Some(cs) && cs.len() == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. rpce-git-status fixture: tracking, rename, untracked paths, conflicts
+// ---------------------------------------------------------------------------
+
+test "mipmux fixture: rpce-git-status categories, tracking and unusual untracked paths" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-status-fixture")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(base, "repo")
+        let state_dir = std.path.join(base, "state")
+        init_fixture_repo(repo)?
+        put_text(std.path.join(repo, "README.md"), "# Base\n")?
+        put_text(std.path.join(repo, "tracked.txt"), "base\n")?
+        git_do(repo, ["add", "--all"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "base"])?
+
+        // Tracking with both ahead and behind.
+        let remote = std.path.join(base, "remote.git")
+        git_do(base, ["init", "--bare", "-q", "-b", "main", remote.clone()])?
+        git_do(repo, ["remote", "add", "origin", remote.clone()])?
+        git_do(repo, ["push", "-q", "-u", "origin", "main"])?
+        put_text(std.path.join(repo, "local.txt"), "local\n")?
+        git_do(repo, ["add", "--all"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "local ahead"])?
+
+        let other = std.path.join(base, "other")
+        git_do(base, ["clone", "-q", remote, other.clone()])?
+        git_do(other, ["config", "user.name", "Fixture"])?
+        git_do(other, ["config", "user.email", "fixture@example.invalid"])?
+        git_do(other, ["config", "commit.gpgsign", "false"])?
+        put_text(std.path.join(other, "remote.txt"), "remote\n")?
+        git_do(other, ["add", "--all"])?
+        git_do(other, ["commit", "--no-gpg-sign", "-m", "remote ahead"])?
+        git_do(other, ["push", "-q", "origin", "main"])?
+        git_do(repo, ["fetch", "-q", "origin"])?
+
+        // Staged rename + staged add + unstaged modification + nested/unusual untracked files.
+        git_do(repo, ["mv", "README.md", "README2.md"])?
+        put_text(std.path.join(repo, "staged.txt"), "staged\n")?
+        git_do(repo, ["add", "staged.txt"])?
+        put_text(std.path.join(repo, "staged.txt"), "staged\nunstaged\n")?
+        put_text(std.path.join(repo, "untracked.txt"), "u\n")?
+        put_text(std.path.join(repo, "sub/nested.txt"), "nested\n")?
+        let unusual_rel = "sub/untracked é\tline\n.txt"
+        put_text(std.path.join(repo, unusual_rel), "body\n")?
+
+        let before_index = read_bytes_file(std.path.join(repo, ".git/index"))?
+        let raw = git_tool(repo, state_dir, "{\"op\":\"status\"}")?
+        let st = parse_test_json(raw)?
+        assert jstr(st, "branch") == "main"
+        assert jstr(st, "upstream") == "origin/main"
+        assert ju64(st, "ahead") == 1u64 && ju64(st, "behind") == 1u64
+        assert jbool(st, "clean") == false
+        assert jstr(st, "head") == git_stdout(repo, ["rev-parse", "HEAD"])?.trim()
+        let staged = jstr_array(st, "staged")
+        let unstaged = jstr_array(st, "unstaged")
+        let untracked = jstr_array(st, "untracked")
+        assert staged.contains("R README2.md <- README.md")
+        assert staged.contains("A staged.txt")
+        assert unstaged.contains("M staged.txt")
+        assert untracked.contains("untracked.txt")
+        assert untracked.contains("sub/nested.txt")
+        assert untracked.contains(unusual_rel)
+        assert bytes_equal(before_index, read_bytes_file(std.path.join(repo, ".git/index"))?)
+
+        // Clean repository.
+        let clean_repo = std.path.join(base, "clean")
+        init_fixture_repo(clean_repo)?
+        put_text(std.path.join(clean_repo, "only.txt"), "ok\n")?
+        git_do(clean_repo, ["add", "--all"])?
+        git_do(clean_repo, ["commit", "--no-gpg-sign", "-m", "clean"])?
+        let clean_st = parse_test_json(git_tool(clean_repo, state_dir, "{\"op\":\"status\"}")?)?
+        assert jbool(clean_st, "clean") == true
+        assert jstr(clean_st, "branch") == "main"
+        assert jstr_array(clean_st, "staged").len() == 0u64
+        assert jstr_array(clean_st, "unstaged").len() == 0u64
+        assert jstr_array(clean_st, "untracked").len() == 0u64
+
+        // Detached HEAD reporting.
+        git_do(clean_repo, ["checkout", "-q", "--detach"])?
+        let det_st = parse_test_json(git_tool(clean_repo, state_dir, "{\"op\":\"status\"}")?)?
+        assert jstr(det_st, "branch") == "(detached)"
+
+        // Merge conflict reporting (unmerged paths remain visible).
+        let conflict_repo = std.path.join(base, "conflict")
+        init_fixture_repo(conflict_repo)?
+        put_text(std.path.join(conflict_repo, "conflict.txt"), "base\n")?
+        git_do(conflict_repo, ["add", "--all"])?
+        git_do(conflict_repo, ["commit", "--no-gpg-sign", "-m", "base"])?
+        git_do(conflict_repo, ["checkout", "-q", "-b", "other"])?
+        put_text(std.path.join(conflict_repo, "conflict.txt"), "other\n")?
+        git_do(conflict_repo, ["commit", "--no-gpg-sign", "-a", "-m", "other"])?
+        git_do(conflict_repo, ["checkout", "-q", "main"])?
+        put_text(std.path.join(conflict_repo, "conflict.txt"), "main\n")?
+        git_do(conflict_repo, ["commit", "--no-gpg-sign", "-a", "-m", "main"])?
+        let merge_out = run_git(conflict_repo, ["merge", "other"], 20)?
+        assert !merge_out.ok()
+        let conf_st = parse_test_json(git_tool(conflict_repo, state_dir, "{\"op\":\"status\"}")?)?
+        assert jbool(conf_st, "clean") == false
+        assert jstr_array(conf_st, "unmerged").contains("conflict.txt")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. rpce-git-read / rpce-git-show fixture semantics through real git reads
+// ---------------------------------------------------------------------------
+
+test "mipmux fixture: rpce-git-read log/blame and rpce-git-show metadata/patch production behavior" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-read-fixture")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(base, "repo")
+        let state_dir = std.path.join(base, "state")
+        init_fixture_repo(repo)?
+        put_text(std.path.join(repo, "src/file.txt"), "one é\ntwo\n")?
+        put_bytes(std.path.join(repo, "bin.dat"), [0u8, 1u8, 2u8])?
+        git_do(repo, ["add", "--all"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "first"])?
+        let first = git_stdout(repo, ["rev-parse", "HEAD"])?.trim().clone()
+
+        put_text(std.path.join(repo, "src/file.txt"), "one é\ntwo\nthree\n")?
+        git_do(repo, ["add", "--all"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "second\n\nComplete body.\tTab"])?
+        let second = git_stdout(repo, ["rev-parse", "HEAD"])?.trim().clone()
+
+        // ---- log ----
+        let log_raw = git_tool(repo, state_dir, "{\"op\":\"log\",\"count\":10}")?
+        let log = parse_test_json(log_raw)?
+        assert jstr(log, "op") == "log"
+        assert log_raw.contains("\"hash\":\"${second}\"")
+        assert log_raw.contains("\"hash\":\"${first}\"")
+        assert log_raw.contains("\"author\":\"Fixture\"")
+        assert log_raw.contains("\"email\":\"fixture@example.invalid\"")
+        assert log_raw.contains("\"subject\":\"second\"")
+        assert log_raw.contains("\"subject\":\"first\"")
+        let log_commits = log.get("commits")?
+        assert log_commits.len() == 2u64
+        if log_commits.at_view(0) is .Some(c) {
+            assert jstr(c, "hash") == second
+            assert jstr(c, "author") == "Fixture"
+            assert jstr(c, "subject") == "second"
+            assert !jstr(c, "date").is_empty()
+        } else {
+            assert false
+        }
+        let log_one = parse_test_json(git_tool(repo, state_dir, "{\"op\":\"log\",\"count\":1,\"path\":\"src/file.txt\"}")?)?
+        assert log_one.get("commits")?.len() == 1u64
+
+        // ---- blame ----
+        let blame = parse_test_json(git_tool(repo, state_dir, "{\"op\":\"blame\",\"path\":\"src/file.txt\"}")?)?
+        let entries = blame.get("entries")?
+        assert entries.len() == 3u64
+        if entries.at_view(0) is .Some(e0) && entries.at_view(2) is .Some(e2) {
+            assert ju64(e0, "line") == 1u64
+            assert jstr(e0, "text") == "one é"
+            assert jstr(e0, "author") == "Fixture"
+            assert jstr(e0, "hash") == first
+            assert !jstr(e0, "short_hash").is_empty()
+            assert ju64(e0, "author_time") > 0u64
+            assert ju64(e2, "line") == 3u64
+            assert jstr(e2, "text") == "three"
+            assert jstr(e2, "hash") == second
+        } else {
+            assert false
+        }
+        let blame_range = parse_test_json(git_tool(repo, state_dir, "{\"op\":\"blame\",\"path\":\"src/file.txt\",\"lines\":\"2 - 3\"}")?)?
+        let range_entries = blame_range.get("entries")?
+        assert range_entries.len() == 2u64
+        if range_entries.at_view(0) is .Some(b0) {
+            assert ju64(b0, "line") == 2u64
+            assert jstr(b0, "text") == "two"
+        } else {
+            assert false
+        }
+        // Upstream fixture treats malformed/reversed ranges as whole-file; production rejects them.
+        assert git_tool_err_code(repo, state_dir, "{\"op\":\"blame\",\"path\":\"src/file.txt\",\"lines\":\"wrong\"}") == "invalid_params"
+        assert git_tool_err_code(repo, state_dir, "{\"op\":\"blame\",\"path\":\"src/file.txt\",\"lines\":\"2-1\"}") == "invalid_params"
+        assert git_tool_err_code(repo, state_dir, "{\"op\":\"blame\",\"path\":\"missing.txt\"}") != ""
+
+        // ---- show ----
+        let show_summary_raw = git_tool(repo, state_dir, "{\"op\":\"show\",\"ref\":\"  HEAD  \",\"detail\":\"summary\"}")?
+        let show_summary = parse_test_json(show_summary_raw)?
+        assert jstr(show_summary, "op") == "show"
+        assert jstr(show_summary, "hash") == second
+        assert jstr(show_summary, "author") == "Fixture"
+        assert jstr(show_summary, "email") == "fixture@example.invalid"
+        assert jstr(show_summary, "parents") == first
+        assert !jstr(show_summary, "date").is_empty()
+        assert jstr(show_summary, "message").contains("Complete body.\tTab")
+        assert jstr(show_summary, "stat").contains("src/file.txt")
+        assert !show_summary_raw.contains("\"patch\":")
+
+        let show_files_raw = git_tool(repo, state_dir, "{\"op\":\"show\",\"ref\":\"HEAD\",\"detail\":\"files\"}")?
+        assert !show_files_raw.contains("\"patch\":")
+
+        let show_full_raw = git_tool(repo, state_dir, "{\"op\":\"show\",\"ref\":\"HEAD\",\"detail\":\"FULL\"}")?
+        let show_full = parse_test_json(show_full_raw)?
+        assert jstr(show_full, "patch").contains("diff --git a/src/file.txt b/src/file.txt")
+        assert jstr(show_full, "patch").contains("+three")
+        assert jbool(show_full, "truncated") == false
+        let show_patches = parse_test_json(git_tool(repo, state_dir, "{\"op\":\"show\",\"ref\":\"HEAD\",\"detail\":\"patches\"}")?)?
+        assert jstr(show_patches, "patch") == jstr(show_full, "patch")
+
+        let show_root = parse_test_json(git_tool(repo, state_dir, "{\"op\":\"show\",\"ref\":\"${first}\",\"detail\":\"full\"}")?)?
+        assert jstr(show_root, "patch").contains("new file mode")
+        assert jstr(show_root, "patch").contains("+one é")
+        assert jstr(show_root, "patch").contains("GIT binary patch")
+
+        let show_filtered = parse_test_json(git_tool(repo, state_dir, "{\"op\":\"show\",\"ref\":\"HEAD\",\"detail\":\"full\",\"path\":\"src/file.txt\"}")?)?
+        assert jstr(show_filtered, "patch").contains("+three")
+        let show_other = parse_test_json(git_tool(repo, state_dir, "{\"op\":\"show\",\"ref\":\"HEAD\",\"detail\":\"full\",\"path\":\"bin.dat\"}")?)?
+        assert jstr(show_other, "patch").is_empty()
+
+        let show_other_detail = git_tool(repo, state_dir, "{\"op\":\"show\",\"ref\":\"HEAD\",\"detail\":\"other\"}")?
+        assert !show_other_detail.contains("\"patch\":")
+        assert git_tool_err_code(repo, state_dir, "{\"op\":\"show\",\"ref\":\"does-not-exist\"}") != ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Read-only safety: index unchanged and repository converters/fsmonitor inert
+// ---------------------------------------------------------------------------
+
+test "mipmux fixture: git reads never mutate the index or execute textconv/fsmonitor hooks" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-security-fixture")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(base, "repo")
+        let state_dir = std.path.join(base, "state")
+        init_fixture_repo(repo)?
+        put_text(std.path.join(repo, "src/file.txt"), "one\ntwo\n")?
+        put_text(std.path.join(repo, ".gitattributes"), "src/file.txt diff=fixture\n")?
+        git_do(repo, ["add", "--all"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "first"])?
+        put_text(std.path.join(repo, "src/file.txt"), "one\ntwo\nthree\n")?
+        git_do(repo, ["add", "--all"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "second"])?
+        put_text(std.path.join(repo, "src/file.txt"), "one\ntwo\nthree\nworktree\n")?
+
+        let textconv_marker = std.path.join(base, "textconv-ran")
+        let extdiff_marker = std.path.join(base, "extdiff-ran")
+        let fsmon_marker = std.path.join(base, "fsmonitor-ran")
+        let tc_script = std.path.join(base, "textconv-probe.sh")
+        let ed_script = std.path.join(base, "extdiff-probe.sh")
+        put_text(tc_script.clone(), "#!/bin/sh\ntouch ${textconv_marker}\ncat \"$1\"\n")?
+        put_text(ed_script.clone(), "#!/bin/sh\ntouch ${extdiff_marker}\nexit 0\n")?
+        git_do(repo, ["config", "diff.fixture.textconv", "sh ${tc_script}"])?
+        git_do(repo, ["config", "diff.external", "sh ${ed_script}"])?
+        git_do(repo, ["config", "core.fsmonitor", "touch ${fsmon_marker}"])?
+
+        let index_before = read_bytes_file(std.path.join(repo, ".git/index"))?
+        let _ = git_tool(repo, state_dir, "{\"op\":\"status\"}")?
+        let _ = git_tool(repo, state_dir, "{\"op\":\"diff\",\"compare\":\"uncommitted\",\"detail\":\"full\"}")?
+        let _ = git_tool(repo, state_dir, "{\"op\":\"show\",\"ref\":\"HEAD\",\"detail\":\"full\"}")?
+        let _ = git_tool(repo, state_dir, "{\"op\":\"blame\",\"path\":\"src/file.txt\"}")?
+        let _ = git_tool(repo, state_dir, "{\"op\":\"log\",\"count\":5}")?
+        let _ = get_review_git_diff_with_state(repo, state_dir, [], .None)?
+        assert bytes_equal(index_before, read_bytes_file(std.path.join(repo, ".git/index"))?)
+        assert !std.sys.Fs.exists(textconv_marker)?
+        assert !std.sys.Fs.exists(extdiff_marker)?
+        assert !std.sys.Fs.exists(fsmon_marker)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. rpce-git-diff + scout fixture: diff modes, artifacts and exact patch bytes
+// ---------------------------------------------------------------------------
+
+test "mipmux fixture: diff modes, artifacts, pathspec filtering and untracked exact-byte apply" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-diff-fixture")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(base, "repo")
+        let state_dir = std.path.join(base, "state")
+        init_fixture_repo(repo)?
+        put_text(std.path.join(repo, "sub/file.swift"), "one\nbase\n")?
+        put_text(std.path.join(repo, "outside.swift"), "outside\n")?
+        put_text(std.path.join(repo, "credential.swift"), "PROTECTED_FIXTURE_BASE\n")?
+        put_text(std.path.join(repo, "sub/literal*.swift"), "literal\n")?
+        put_text(std.path.join(repo, "sub/literal-other.swift"), "other\n")?
+        git_do(repo, ["add", "--all"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "base"])?
+        let first = git_stdout(repo, ["rev-parse", "HEAD"])?.trim().clone()
+
+        put_text(std.path.join(repo, "sub/file.swift"), "one\ncommitted\n")?
+        git_do(repo, ["add", "--", "sub/file.swift"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "tip"])?
+        let tip = git_stdout(repo, ["rev-parse", "HEAD"])?.trim().clone()
+
+        put_text(std.path.join(repo, "sub/file.swift"), "one\nstaged\n")?
+        git_do(repo, ["add", "--", "sub/file.swift"])?
+        put_text(std.path.join(repo, "sub/file.swift"), "one\nworktree\n")?
+        put_text(std.path.join(repo, "outside.swift"), "outside changed\n")?
+        put_text(std.path.join(repo, "credential.swift"), "PROTECTED_FIXTURE_CHANGED\n")?
+        put_text(std.path.join(repo, "sub/literal*.swift"), "literal changed\n")?
+        put_text(std.path.join(repo, "sub/literal-other.swift"), "other changed\n")?
+        put_text(std.path.join(repo, "sub/added.swift"), "new\nlast")?
+        let canon_repo = std.sys.Fs.resolve(repo)?
+        let index_before = read_bytes_file(std.path.join(repo, ".git/index"))?
+
+        // === rpce-git-diff fixture: summary/files/patches/full detail projections ===
+        let summary_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"detail\":\"summary\"}")?
+        let summary = parse_test_json(summary_raw)?
+        assert jstr(summary, "op") == "diff"
+        assert jstr(summary, "compare") == "uncommitted"
+        assert ju64(summary, "files_changed") == 5u64
+        assert ju64(summary, "additions") == 5u64
+        assert ju64(summary, "untracked_count") == 1u64
+        assert !summary_raw.contains("\"files\":")
+        assert !summary_raw.contains("\"patch\":")
+
+        let files_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"detail\":\"files\"}")?
+        let files_json = parse_test_json(files_raw)?
+        assert ju64(files_json, "files_changed") == 5u64
+        assert !files_raw.contains("\"patch\":")
+        let files = files_json.get("files")?
+        assert files.len() == 5u64
+        if files.at_view(0) is .Some(f0) {
+            assert jstr(f0, "status") == "M"
+        } else {
+            assert false
+        }
+
+        let patches_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"detail\":\"patches\"}")?
+        let patches = parse_test_json(patches_raw)?
+        let patches_text = jstr(patches, "patch")
+        assert patches_text.contains("diff --git a/sub/file.swift b/sub/file.swift")
+        assert patches_text.contains("+worktree")
+        assert patches_text.contains("-committed")
+        assert jbool(patches, "truncated") == false
+        assert ju64(patches, "patch_lines") > 0u64
+        let untracked = jstr_array(patches, "untracked")
+        assert untracked.contains("sub/added.swift")
+        let full_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"detail\":\"full\"}")?
+        let full = parse_test_json(full_raw)?
+        assert jstr(full, "patch") == patches_text
+        assert jstr(full, "compare") == "uncommitted"
+
+        // Context lines affect hunk rendering.
+        let ctx0_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"detail\":\"full\",\"context_lines\":0}")?
+        let ctx3_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"detail\":\"full\",\"context_lines\":3}")?
+        assert ctx0_raw != ctx3_raw
+        assert ctx0_raw.contains("+worktree")
+
+        // compare modes: staged, unstaged, mergebase/uncommitted:<ref>, revspec.
+        let staged_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"compare\":\"staged\",\"detail\":\"full\"}")?
+        let staged_j = parse_test_json(staged_raw)?
+        assert ju64(staged_j, "files_changed") == 1u64
+        assert jstr(staged_j, "patch").contains("+staged")
+        assert jstr(staged_j, "patch").contains("-committed")
+        assert !jstr(staged_j, "patch").contains("+worktree")
+
+        let unstaged_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"compare\":\"unstaged\",\"detail\":\"full\"}")?
+        let unstaged_j = parse_test_json(unstaged_raw)?
+        assert ju64(unstaged_j, "files_changed") == 5u64
+        assert jstr(unstaged_j, "patch").contains("+worktree")
+        assert jstr(unstaged_j, "patch").contains("-staged")
+        assert jstr_array(unstaged_j, "untracked").contains("sub/added.swift")
+
+        let uhead_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"compare\":\"uncommitted:HEAD\",\"detail\":\"full\"}")?
+        let uhead = parse_test_json(uhead_raw)?
+        assert jstr(uhead, "base_ref") == tip
+        assert jstr(uhead, "compare") == "uncommitted:HEAD"
+        assert jstr(uhead, "patch").contains("+worktree")
+        assert jstr(uhead, "patch").contains("-committed")
+
+        let mb_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"compare\":\"mergebase:main\",\"detail\":\"full\"}")?
+        assert mb_raw.contains("+worktree")
+        assert mb_raw.contains("-committed")
+
+        let rev_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"compare\":\"${first}..${tip}\",\"detail\":\"full\"}")?
+        let rev_j = parse_test_json(rev_raw)?
+        assert jstr(rev_j, "compare") == "${first}..${tip}"
+        assert jstr(rev_j, "patch").contains("+committed")
+        assert jstr(rev_j, "patch").contains("-base")
+        assert jstr_array(rev_j, "untracked").len() == 0u64
+
+        // Path filters and Git pathspec magic.
+        let filtered_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"detail\":\"files\",\"paths\":[\"sub/file.swift\"]}")?
+        let filtered = parse_test_json(filtered_raw)?
+        assert ju64(filtered, "files_changed") == 1u64
+        assert filtered_raw.contains("sub/file.swift")
+        assert !filtered_raw.contains("outside.swift")
+        let glob_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"detail\":\"files\",\"paths\":[\"sub/literal*.swift\",\":(exclude)sub/literal-other.swift\"]}")?
+        let glob = parse_test_json(glob_raw)?
+        assert ju64(glob, "files_changed") == 1u64
+        assert glob_raw.contains("literal*.swift")
+        assert !glob_raw.contains("literal-other.swift")
+        // Production passes raw pathspecs to Git: wildcard path is NOT auto-literalized (upstream gap).
+        let raw_glob_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"detail\":\"files\",\"path\":\"sub/literal*.swift\"}")?
+        let raw_glob = parse_test_json(raw_glob_raw)?
+        assert ju64(raw_glob, "files_changed") == 2u64
+        assert git_tool_err_code(repo, state_dir, "{\"op\":\"diff\",\"detail\":\"bogus\"}") == "invalid_params"
+
+        // Artifact bundle (rp_vcs' supported subset of the upstream snapshot publication).
+        let art_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"detail\":\"summary\",\"artifacts\":true}")?
+        let art_j = parse_test_json(art_raw)?
+        let art = art_j.get("artifacts")?
+        let snap_id = jstr(art, "snapshot_id")
+        assert snap_id.starts_with("snap-")
+        assert jstr(art, "repo_key") == repo_key_for(canon_repo)
+        let map_alias = jstr(art, "map")
+        let tsv_alias = jstr(art, "files_tsv")
+        let patch_alias = jstr(art, "diff_patch")
+        let manifest_alias = jstr(art, "manifest")
+        assert map_alias.starts_with("_git_data/repos/") && map_alias.ends_with("/MAP.txt")
+        assert tsv_alias.ends_with("/files.tsv")
+        assert patch_alias.ends_with("/diff.patch")
+        assert manifest_alias.ends_with("/manifest.json")
+        let map_text = read_text_file(std.path.join(state_dir, map_alias))?
+        assert map_text.contains("Repo: ${canon_repo}")
+        assert map_text.contains("Compare: uncommitted")
+        assert map_text.contains("HEAD: ${tip}")
+        assert map_text.contains("Files: 5 changed, 1 untracked")
+        assert map_text.contains("[M] sub/file.swift")
+        assert map_text.contains("[?] sub/added.swift")
+        let tsv_text = read_text_file(std.path.join(state_dir, tsv_alias))?
+        assert tsv_text.starts_with("status\tadditions\tdeletions\tbinary\tpath\told_path\n")
+        assert tsv_text.contains("M\t1\t1\tfalse\tsub/file.swift\t")
+        assert tsv_text.contains("?\t0\t0\tfalse\tsub/added.swift\t")
+        let patch_text = read_text_file(std.path.join(state_dir, patch_alias))?
+        assert patch_text.contains("diff --git a/sub/file.swift")
+        let manifest = parse_test_json(read_text_file(std.path.join(state_dir, manifest_alias))?)?
+        assert jstr(manifest, "snapshot_id") == snap_id
+        assert jstr(manifest, "repo_key") == repo_key_for(canon_repo)
+        assert jstr(manifest, "compare") == "uncommitted"
+        assert jstr(manifest, "head") == tip
+        assert ju64(manifest, "files_changed") == 5u64
+        assert ju64(manifest, "untracked_files") == 1u64
+        assert ju64(manifest, "additions") == 5u64
+        assert ju64(manifest, "deletions") == 5u64
+        let latest_path = latest_diff_snapshot_path(state_dir, canon_repo)
+        assert std.sys.Fs.exists(latest_path)?
+        let latest_opt = load_latest_diff_snapshot(state_dir, canon_repo)
+        assert latest_opt is .Some(_)
+        if latest_opt is .Some(latest) {
+            assert latest.compare == "uncommitted"
+            assert latest.snap_id == snap_id
+            assert latest.patch_path == std.path.join(state_dir, patch_alias)
+        }
+
+        // === scout + bdiff: review diff must apply byte-exactly including no-final-newline untracked file ===
+        let review_patch = get_review_git_diff_with_state(repo, state_dir, [], .None)?
+        assert review_patch.contains("diff --git a/sub/added.swift b/sub/added.swift")
+        assert review_patch.contains("\\ No newline at end of file")
+        let apply_dir = std.path.join(base, "apply-tip")
+        git_do(repo, ["worktree", "add", "-q", "--detach", apply_dir.clone(), tip.clone()])?
+        let patch_file = std.path.join(base, "apply.patch")
+        put_text(patch_file.clone(), review_patch)?
+        run_git_checked(apply_dir, ["apply", "--check", patch_file.clone()], 20)?
+        run_git_checked(apply_dir, ["apply", patch_file.clone()], 20)?
+        assert read_text_file(std.path.join(apply_dir, "sub/added.swift"))? == "new\nlast"
+        assert !read_text_file(std.path.join(apply_dir, "sub/added.swift"))?.ends_with("\n")
+        assert read_text_file(std.path.join(apply_dir, "sub/file.swift"))? == "one\nworktree\n"
+        assert read_text_file(std.path.join(apply_dir, "outside.swift"))? == "outside changed\n"
+        // Reverse application restores the committed checkout exactly.
+        run_git_checked(apply_dir, ["apply", "--reverse", patch_file], 20)?
+        assert !std.sys.Fs.exists(std.path.join(apply_dir, "sub/added.swift"))?
+        assert read_text_file(std.path.join(apply_dir, "sub/file.swift"))? == "one\ncommitted\n"
+
+        // list_git_changed_rel_paths uses the same compare resolution and includes untracked files.
+        let changed_paths = list_git_changed_rel_paths(repo, state_dir, .Some("uncommitted"))
+        assert changed_paths.contains("sub/file.swift")
+        assert changed_paths.contains("sub/added.swift")
+        assert bytes_equal(index_before, read_bytes_file(std.path.join(repo, ".git/index"))?)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. rpce-git-patch + git-patches.test.ts + bdiff: exact-byte patch round-trip
+// ---------------------------------------------------------------------------
+
+test "mipmux fixture: rpce-git-patch forward/reverse apply rebuilds exact bytes and preserves index" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-patch-fixture")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(base, "repo")
+        let state_dir = std.path.join(base, "state")
+        init_fixture_repo(repo)?
+
+        let quoted_name = "quote\"\né.txt"
+        put_text(std.path.join(repo, "text.txt"), "before\n")?
+        put_text(std.path.join(repo, quoted_name), "before\n")?
+        put_text(std.path.join(repo, "deleted.txt"), "before\n")?
+        put_text(std.path.join(repo, "empty.txt"), "")?
+        put_bytes(std.path.join(repo, "binary.bin"), [0u8, 1u8, 2u8])?
+        put_text(std.path.join(repo, "mode.sh"), "#!/bin/sh\necho before\n")?
+        put_text(std.path.join(repo, "stage.txt"), "base\n")?
+        git_do(repo, ["add", "--all"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "fixture"])?
+        let base_commit = git_stdout(repo, ["rev-parse", "HEAD"])?.trim().clone()
+
+        // Worktree edits mirroring the upstream fixture names/content.
+        put_text(std.path.join(repo, "text.txt"), "after\r\n")?
+        put_text(std.path.join(repo, quoted_name.clone()), "after\n")?
+        put_bytes(std.path.join(repo, "binary.bin"), [0u8, 3u8, 4u8, 5u8])?
+        put_text(std.path.join(repo, "mode.sh"), "#!/bin/sh\necho after\n")?
+        set_executable(std.path.join(repo, "mode.sh"))?
+        git_do(repo, ["add", "--", "mode.sh"])?
+        git_do(repo, ["rm", "-q", "deleted.txt"])?
+        git_do(repo, ["rm", "-q", "empty.txt"])?
+        put_text(std.path.join(repo, "untracked.txt"), "added\n")?
+        put_text(std.path.join(repo, "empty-new.txt"), "")?
+        put_text(std.path.join(repo, "no-nl.txt"), "new\nlast")?
+        put_text(std.path.join(repo, "new file.txt"), "added\n")?
+        put_text(std.path.join(repo, "new quote\".txt"), "q\n")?
+        put_text(std.path.join(repo, "stage.txt"), "staged\n")?
+        git_do(repo, ["add", "--", "stage.txt"])?
+        put_text(std.path.join(repo, "stage.txt"), "worktree\n")?
+
+        let index_before = read_bytes_file(std.path.join(repo, ".git/index"))?
+
+        // Staged vs unstaged source coherence.
+        let staged_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"compare\":\"staged\",\"detail\":\"full\"}")?
+        let staged_j = parse_test_json(staged_raw)?
+        assert jstr(staged_j, "patch").contains("+staged")
+        assert !jstr(staged_j, "patch").contains("+worktree")
+        let handler_full_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"compare\":\"uncommitted\",\"detail\":\"full\"}")?
+        let handler_full = parse_test_json(handler_full_raw)?
+        assert jstr(handler_full, "patch").contains("GIT binary patch")
+        let unstaged_raw = git_tool(repo, state_dir, "{\"op\":\"diff\",\"compare\":\"unstaged\",\"detail\":\"full\"}")?
+        let unstaged_j = parse_test_json(unstaged_raw)?
+        assert jstr(unstaged_j, "patch").contains("+worktree")
+        assert jstr(unstaged_j, "patch").contains("-staged")
+        assert !jstr(unstaged_j, "patch").contains("+staged\n")
+
+        // Full review patch includes every tracked change plus untracked files.
+        let review_patch = get_review_git_diff_with_state(repo, state_dir, [], .Some("uncommitted"))?
+        assert review_patch.contains("old mode 100644")
+        assert review_patch.contains("new mode 100755")
+        assert review_patch.contains("GIT binary patch")
+        assert review_patch.contains("\\ No newline at end of file")
+        assert review_patch.contains("\"a/quote")
+        assert review_patch.contains("é.txt")
+        let patch = review_patch
+        assert bytes_equal(index_before, read_bytes_file(std.path.join(repo, ".git/index"))?)
+
+        // Apply forward onto a clean checkout of the base commit.
+        let apply_dir = std.path.join(base, "apply-base")
+        git_do(repo, ["worktree", "add", "-q", "--detach", apply_dir.clone(), base_commit])?
+        let patch_file = std.path.join(base, "changes.patch")
+        put_text(patch_file.clone(), patch)?
+        run_git_checked(apply_dir, ["apply", "--check", patch_file.clone()], 20)?
+        run_git_checked(apply_dir, ["apply", patch_file.clone()], 20)?
+
+        assert peek_text(std.path.join(apply_dir, "text.txt")) == "after\r\n"
+        assert peek_text(std.path.join(apply_dir, quoted_name.clone())) == "after\n"
+        assert bytes_equal(read_bytes_file(std.path.join(apply_dir, "binary.bin"))?, [0u8, 3u8, 4u8, 5u8])
+        assert peek_text(std.path.join(apply_dir, "untracked.txt")) == "added\n"
+        assert peek_text(std.path.join(apply_dir, "empty-new.txt")) == ""
+        assert peek_text(std.path.join(apply_dir, "no-nl.txt")) == "new\nlast"
+        assert !peek_text(std.path.join(apply_dir, "no-nl.txt")).ends_with("\n")
+        assert peek_text(std.path.join(apply_dir, "new file.txt")) == "added\n"
+        assert peek_text(std.path.join(apply_dir, "new quote\".txt")) == "q\n"
+        assert peek_text(std.path.join(apply_dir, "stage.txt")) == "worktree\n"
+        assert !std.sys.Fs.exists(std.path.join(apply_dir, "deleted.txt"))?
+        assert !std.sys.Fs.exists(std.path.join(apply_dir, "empty.txt"))?
+        let st_mode = std.sys.Fs.lstat(std.path.join(apply_dir, "mode.sh"))?
+        assert (st_mode.mode & 73u16) != 0u16
+
+        // Reverse application restores the exact base bytes and modes.
+        run_git_checked(apply_dir, ["apply", "--reverse", patch_file], 20)?
+        assert peek_text(std.path.join(apply_dir, "text.txt")) == "before\n"
+        assert peek_text(std.path.join(apply_dir, quoted_name)) == "before\n"
+        assert bytes_equal(read_bytes_file(std.path.join(apply_dir, "binary.bin"))?, [0u8, 1u8, 2u8])
+        assert peek_text(std.path.join(apply_dir, "deleted.txt")) == "before\n"
+        assert peek_text(std.path.join(apply_dir, "empty.txt")) == ""
+        assert peek_text(std.path.join(apply_dir, "stage.txt")) == "base\n"
+        assert !std.sys.Fs.exists(std.path.join(apply_dir, "untracked.txt"))?
+        assert !std.sys.Fs.exists(std.path.join(apply_dir, "empty-new.txt"))?
+        assert !std.sys.Fs.exists(std.path.join(apply_dir, "no-nl.txt"))?
+        assert !std.sys.Fs.exists(std.path.join(apply_dir, "new file.txt"))?
+        assert !std.sys.Fs.exists(std.path.join(apply_dir, "new quote\".txt"))?
+        let st_mode_back = std.sys.Fs.lstat(std.path.join(apply_dir, "mode.sh"))?
+        assert (st_mode_back.mode & 73u16) == 0u16
+        assert bytes_equal(index_before, read_bytes_file(std.path.join(repo, ".git/index"))?)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. git-target / complete-git-target / git-subroot / worktree publication fixtures
+// ---------------------------------------------------------------------------
+
+test "mipmux fixture: root resolution, metadata directory, subroot scope and linked-worktree metadata" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-root-fixture")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_dir = std.path.join(base, "state")
+
+        // ---- git-subroot fixture repository ----
+        let repo = std.path.join(base, "repo")
+        init_fixture_repo(repo)?
+        put_text(std.path.join(repo, "sub/kept.txt"), "before\n")?
+        put_text(std.path.join(repo, "sub/deleted.txt"), "deleted\n")?
+        put_text(std.path.join(repo, "outside.txt"), "OUTSIDE BEFORE\n")?
+        put_text(std.path.join(repo, "src-copy/sibling.txt"), "SIBLING BEFORE\n")?
+        git_do(repo, ["add", "--all"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "baseline"])?
+        put_text(std.path.join(repo, "sub/kept.txt"), "after\n")?
+        std.sys.Fs.remove(std.path.join(repo, "sub/deleted.txt"))?
+        put_text(std.path.join(repo, "outside.txt"), "OUTSIDE AFTER\n")?
+        put_text(std.path.join(repo, "src-copy/sibling.txt"), "SIBLING AFTER\n")?
+        put_text(std.path.join(repo, "sub/added.txt"), "added\n")?
+
+        let canon_repo = std.sys.Fs.resolve(repo)?
+        let canon_sub = std.sys.Fs.resolve(std.path.join(repo, "sub"))?
+        let plain = std.path.join(base, "plain")
+        std.sys.Fs.make_dir_all(plain)?
+
+        let sub_roots: [str; 1] = [canon_sub.clone()]
+        assert resolve_repo_root(sub_roots, .None)? == canon_repo
+        let explicit_sub: [str; 1] = [canon_sub.clone()]
+        assert resolve_repo_root(explicit_sub, .Some(canon_sub.clone()))? == canon_repo
+        let mixed_roots: [str; 2] = [plain.clone(), canon_repo.clone()]
+        let leaf_roots: [str; 2] = [plain.clone(), canon_repo.clone()]
+        assert resolve_repo_root(leaf_roots, .Some("repo"))? == canon_repo
+        assert resolve_repo_root(mixed_roots, .None)? == canon_repo
+        let parent_roots: [str; 1] = [base.clone()]
+        assert resolve_repo_root(parent_roots, .Some("repo"))? == canon_repo
+        let plain_roots: [str; 1] = [plain.clone()]
+        match (try resolve_repo_root(plain_roots, .Some("nope"))) {
+            .Ok(_) => assert false
+            .Err(err) => assert err.code == "not_found"
+        }
+        let empty_roots: [str; 1] = [plain.clone()]
+        match (try resolve_repo_root(empty_roots, .None)) {
+            .Ok(_) => assert false
+            .Err(err) => assert err.code == "not_found"
+        }
+
+        // Subroot root resolves to the owning checkout; paths stay repo-relative. Production
+        // does not confine unfiltered diffs to the declared subroot (reported as a gap).
+        let subdiff_raw = git_tool(canon_sub.clone(), state_dir, "{\"op\":\"diff\",\"detail\":\"files\"}")?
+        let subdiff = parse_test_json(subdiff_raw)?
+        assert subdiff_raw.contains("sub/kept.txt")
+        assert jstr_array(subdiff, "untracked").contains("sub/added.txt")
+        let subfiltered_raw = git_tool(canon_sub.clone(), state_dir, "{\"op\":\"diff\",\"detail\":\"files\",\"paths\":[\"sub\"]}")?
+        let subfiltered = parse_test_json(subfiltered_raw)?
+        assert ju64(subfiltered, "files_changed") == 2u64
+        assert !subfiltered_raw.contains("outside.txt")
+        assert jstr_array(subfiltered, "untracked").contains("sub/added.txt")
+        let abs_filter: Vec<str> = [std.path.join(canon_sub.clone(), "kept.txt")]
+        let scoped_review = get_review_git_diff_with_state(repo, state_dir, abs_filter.view_of(), .Some("uncommitted"))?
+        assert scoped_review.contains("a/sub/kept.txt")
+        assert !scoped_review.contains("outside.txt")
+
+        // ---- complete-git-target fixture: declared metadata directory ----
+        let metadata = std.path.join(base, "metadata")
+        let metadata_wt = std.path.join(base, "metadata-wt")
+        std.sys.Fs.make_dir_all(metadata.clone())?
+        std.sys.Fs.make_dir_all(metadata_wt.clone())?
+        git_do(base, ["init", "--bare", "-q", metadata.clone()])?
+        git_do(metadata, ["config", "core.bare", "false"])?
+        git_do(metadata, ["config", "core.worktree", metadata_wt.clone()])?
+        put_text(std.path.join(metadata_wt, ".git"), "gitdir: ${metadata}\n")?
+        put_text(std.path.join(metadata_wt, "file.txt"), "before\n")?
+        git_do(metadata_wt, ["config", "user.name", "Fixture"])?
+        git_do(metadata_wt, ["config", "user.email", "fixture@example.invalid"])?
+        git_do(metadata_wt, ["config", "commit.gpgsign", "false"])?
+        git_do(metadata_wt, ["add", "file.txt"])?
+        git_do(metadata_wt, ["commit", "--no-gpg-sign", "-m", "metadata base"])?
+        put_text(std.path.join(metadata_wt, "file.txt"), "after\n")?
+        let canon_wt = std.sys.Fs.resolve(metadata_wt)?
+        assert !is_git_repo(metadata)
+        assert git_top_level(metadata)? == canon_wt
+        let meta_roots: [str; 1] = [metadata.clone()]
+        assert resolve_repo_root(meta_roots, .None)? == canon_wt
+        let meta_status = parse_test_json(git_tool(metadata.clone(), state_dir, "{\"op\":\"status\"}")?)?
+        assert jbool(meta_status, "clean") == false
+        assert jstr_array(meta_status, "unstaged").contains("M file.txt")
+        let meta_diff_raw = git_tool(metadata.clone(), state_dir, "{\"op\":\"diff\",\"detail\":\"full\"}")?
+        let meta_diff = parse_test_json(meta_diff_raw)?
+        assert jstr(meta_diff, "patch").contains("-before")
+        assert jstr(meta_diff, "patch").contains("+after")
+
+        // ---- git-worktree-publication fixture: separate git dir + linked worktree ----
+        let main = std.path.join(base, "wt-main")
+        let gitstore = std.path.join(base, "wt-gitstore")
+        let linked = std.path.join(base, "wt-linked")
+        std.sys.Fs.make_dir_all(main.clone())?
+        git_do(main, ["init", "-q", "-b", "main", "--separate-git-dir", gitstore.clone()])?
+        git_do(main, ["config", "core.worktree", main.clone()])?
+        git_do(main, ["config", "user.name", "Fixture"])?
+        git_do(main, ["config", "user.email", "fixture@example.invalid"])?
+        git_do(main, ["config", "commit.gpgsign", "false"])?
+        put_text(std.path.join(main, "file.txt"), "base\n")?
+        git_do(main, ["add", "file.txt"])?
+        git_do(main, ["commit", "--no-gpg-sign", "-m", "base"])?
+        let main_head = git_stdout(main, ["rev-parse", "HEAD"])?.trim().clone()
+        git_do(main, ["worktree", "add", "-q", "-b", "feature", linked.clone()])?
+        put_text(std.path.join(linked, "file.txt"), "linked changed\n")?
+        git_do(linked, ["add", "file.txt"])?
+        git_do(linked, ["commit", "--no-gpg-sign", "-m", "linked change"])?
+        let linked_head = git_stdout(linked, ["rev-parse", "HEAD"])?.trim().clone()
+
+        let canon_main = std.sys.Fs.resolve(main.clone())?
+        let canon_linked = std.sys.Fs.resolve(linked.clone())?
+        let canon_store = std.sys.Fs.resolve(gitstore)?
+        assert is_git_repo(main)
+        assert is_git_repo(linked)
+        assert git_top_level(main)? == canon_main
+        assert git_top_level(linked)? == canon_linked
+        assert git_common_dir(linked)? == canon_store
+        let linked_git_dir = git_dir(linked)?
+        assert linked_git_dir != canon_store
+        assert linked_git_dir.starts_with(canon_store)
+
+        let entries = list_worktrees(main.clone())?
+        assert entries.len() == 2u64
+        assert entries[0].path == canon_main
+        assert entries[0].is_main
+        assert entries[0].branch == "main"
+        assert entries[0].head == main_head
+        assert !entries[1].is_main
+        assert entries[1].path == canon_linked
+        assert entries[1].branch == "feature"
+        assert entries[1].head == linked_head
+        assert !entries[1].detached
+
+        // Detached linked worktree retains its head while branch text becomes empty.
+        git_do(linked, ["checkout", "-q", "--detach"])?
+        let detached_entries = list_worktrees(main.clone())?
+        assert detached_entries.len() == 2u64
+        assert detached_entries[1].path == canon_linked
+        assert detached_entries[1].detached
+        assert detached_entries[1].branch.is_empty()
+        assert detached_entries[1].head == linked_head
+        let wt_list_raw = worktree_tool(main.clone(), state_dir, "{\"op\":\"list\",\"include_status\":true}")?
+        let wt_list = parse_test_json(wt_list_raw)?
+        assert ju64(wt_list, "total") == 2u64
+        assert ju64(wt_list, "returned") == 2u64
+        assert wt_list_raw.contains("\"detached\":true")
+        assert wt_list_raw.contains(canon_linked)
+        let linked_roots: [str; 1] = [linked.clone()]
+        assert resolve_repo_root(linked_roots, .None)? == canon_linked
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. worktree fixtures: detached/duplicate creation, blockers, stale/conflict ops
+// ---------------------------------------------------------------------------
+
+test "mipmux fixture: manage_worktree creation edges, status inspection and merge operation failures" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-wt-edge")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(base, "repo")
+        let state_dir = std.path.join(base, "state")
+        init_fixture_repo(repo)?
+        put_text(std.path.join(repo, "seed.txt"), "base\n")?
+        git_do(repo, ["add", "--all"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "base"])?
+        let base_head = git_stdout(repo, ["rev-parse", "HEAD"])?.trim().clone()
+
+        // Detached worktree creation with explicit path/base_ref.
+        let det_dir = std.path.join(base, "det-wt")
+        let det_raw = worktree_tool(repo.clone(), state_dir, "{\"op\":\"create\",\"name\":\"det-wt\",\"detach\":true,\"base_ref\":\"HEAD\",\"path\":\"${det_dir}\"}")?
+        let det = parse_test_json(det_raw)?
+        assert jbool(det, "detached") == true
+        assert jstr(det, "branch").is_empty()
+        assert jstr(det, "path") == std.sys.Fs.resolve(det_dir)?
+        assert std.sys.Fs.exists(std.path.join(det_dir, "seed.txt"))?
+
+        // Branch worktree creation + duplicate refusal without force.
+        let feat_dir = std.path.join(base, "feat one")
+        let feat_raw = worktree_tool(repo.clone(), state_dir, "{\"op\":\"create\",\"name\":\"feat one\",\"path\":\"${feat_dir}\"}")?
+        let feat = parse_test_json(feat_raw)?
+        assert jbool(feat, "detached") == false
+        assert jstr(feat, "branch") == "rp/worktree/feat-one"
+        assert std.sys.Fs.exists(std.path.join(feat_dir, "seed.txt"))?
+        let dup_json = "{\"op\":\"create\",\"branch\":\"feat-existing\",\"path\":\"${base}/feat-existing\"}"
+        let _ = worktree_tool(repo.clone(), state_dir, dup_json)?
+        assert worktree_err_code(repo.clone(), state_dir, "{\"op\":\"create\",\"branch\":\"feat-existing\",\"path\":\"${base}/dup-feat\"}") != ""
+
+        // Relative path and inside-.git rejection.
+        let rel_raw = worktree_tool(repo.clone(), state_dir, "{\"op\":\"create\",\"name\":\"rel-wt\",\"path\":\"../rel-wt\"}")?
+        let rel = parse_test_json(rel_raw)?
+        assert jstr(rel, "path") == std.sys.Fs.resolve(std.path.join(repo, "../rel-wt"))?
+        let bad_git_path = std.path.join(repo, ".git/bad-wt")
+        assert worktree_err_code(repo.clone(), state_dir, "{\"op\":\"create\",\"path\":\"${bad_git_path}\"}") == "invalid_params"
+
+        // Pagination over the created worktrees.
+        let page = parse_test_json(worktree_tool(repo.clone(), state_dir, "{\"op\":\"list\",\"limit\":1,\"offset\":1}")?)?
+        assert ju64(page, "total") >= 4u64
+        assert ju64(page, "offset") == 1u64
+        assert ju64(page, "returned") == 1u64
+        let page2 = parse_test_json(worktree_tool(repo.clone(), state_dir, "{\"op\":\"list\",\"limit\":1,\"offset\":1,\"include_graph\":true}")?)?
+        assert jstr(page2, "graph") != "" || page2.get_view("graph") is .Some(_)
+
+        // inspect_worktree_status counts staged/unstaged/untracked/unmerged.
+        put_text(std.path.join(repo, "dirty.txt"), "staged\n")?
+        git_do(repo, ["add", "dirty.txt"])?
+        put_text(std.path.join(repo, "dirty.txt"), "staged\nunstaged\n")?
+        put_text(std.path.join(repo, "untracked.txt"), "u\n")?
+        let st = inspect_worktree_status(repo)?
+        assert !st.clean
+        assert st.staged == 1u64 && st.unstaged == 1u64 && st.untracked == 1u64 && st.unmerged == 0u64
+        assert !st.merge_in_progress && !st.rebase_in_progress && !st.cherry_pick_in_progress
+
+        // same_worktree blocker.
+        let same_raw = worktree_tool(repo.clone(), state_dir, "{\"op\":\"preview\",\"source\":\"main\",\"target\":\"main\"}")?
+        assert same_raw.contains("same_worktree")
+
+        // target_dirty / source_dirty blockers.
+        let dirty_prev_raw = worktree_tool(repo.clone(), state_dir, "{\"op\":\"preview\",\"source\":\"${feat_dir}\",\"target\":\"main\"}")?
+        assert dirty_prev_raw.contains("target_dirty")
+        let dirty_prev = parse_test_json(dirty_prev_raw)?
+        assert jbool(dirty_prev, "ready") == false
+        git_do(repo, ["reset", "-q", "--hard", "HEAD"])?
+        std.sys.Fs.remove(std.path.join(repo, "untracked.txt"))?
+        put_text(std.path.join(feat_dir, "dirty-src.txt"), "dirty\n")?
+        let src_dirty_raw = worktree_tool(repo.clone(), state_dir, "{\"op\":\"preview\",\"source\":\"${feat_dir}\",\"target\":\"main\"}")?
+        assert src_dirty_raw.contains("source_dirty")
+        assert src_dirty_raw.contains("no_source_commits")
+        std.sys.Fs.remove(std.path.join(feat_dir, "dirty-src.txt"))?
+
+        // Commit in source worktree, then preview/apply cleanly.
+        put_text(std.path.join(feat_dir, "feature.txt"), "feature one\n")?
+        git_do(feat_dir.clone(), ["add", "feature.txt"])?
+        git_do(feat_dir.clone(), ["commit", "--no-gpg-sign", "-m", "feature one"])?
+        let feat_head = git_stdout(feat_dir.clone(), ["rev-parse", "HEAD"])?.trim().clone()
+        let ready_raw = worktree_tool(repo.clone(), state_dir, "{\"op\":\"preview\",\"source\":\"${feat_dir}\",\"target\":\"main\"}")?
+        let ready = parse_test_json(ready_raw)?
+        assert jbool(ready, "ready") == true
+        assert jbool(ready, "will_conflict") == false
+        assert ju64(ready, "commits_ahead") == 1u64
+        assert jstr(ready, "merge_base") == base_head
+        assert jstr(ready, "source_head") == feat_head
+        assert jstr(ready, "target_head") == base_head
+        assert jstr(ready, "merge_tree_oid") != ""
+        let op_ready = jstr(ready, "operation_id")
+        assert !op_ready.is_empty()
+
+        // Apply refused when target becomes dirty; operation saved as blocked.
+        put_text(std.path.join(repo, "blocker.txt"), "dirty\n")?
+        assert worktree_err_code(repo.clone(), state_dir, "{\"op\":\"apply\",\"operation_id\":\"${op_ready}\"}") == "conflict"
+        let state_blocked = load_worktree_state(state_dir)?
+        assert state_blocked.operations.len() > 0u64
+        if state_blocked.operations.len() > 0u64 {
+            let idx = state_blocked.operations.len() - 1u64
+            assert state_blocked.operations[idx].status == "blocked"
+            assert state_blocked.operations[idx].blockers.contains("target_dirty")
+        }
+        std.sys.Fs.remove(std.path.join(repo, "blocker.txt"))?
+
+        // Stale detection when source HEAD advances after preview.
+        let stale_prev = parse_test_json(worktree_tool(repo.clone(), state_dir, "{\"op\":\"preview\",\"source\":\"${feat_dir}\",\"target\":\"main\"}")?)?
+        let op_stale = jstr(stale_prev, "operation_id")
+        put_text(std.path.join(feat_dir, "feature2.txt"), "feature two\n")?
+        git_do(feat_dir.clone(), ["add", "feature2.txt"])?
+        git_do(feat_dir.clone(), ["commit", "--no-gpg-sign", "-m", "feature two"])?
+        let stale_apply_raw = worktree_tool(repo.clone(), state_dir, "{\"op\":\"apply\",\"operation_id\":\"${op_stale}\"}")?
+        let stale_apply = parse_test_json(stale_apply_raw)?
+        assert jstr(stale_apply, "status") == "stale"
+        assert jbool(stale_apply, "applied") == false
+        assert jstr(stale_apply, "expected_source_head") == feat_head
+        assert jstr(stale_apply, "actual_source_head") != feat_head
+
+        // Fresh preview now applies cleanly.
+        let fresh_prev = parse_test_json(worktree_tool(repo.clone(), state_dir, "{\"op\":\"preview\",\"source\":\"${feat_dir}\",\"target\":\"main\"}")?)?
+        assert jbool(fresh_prev, "ready") == true
+        let op_fresh = jstr(fresh_prev, "operation_id")
+        let fresh_apply = parse_test_json(worktree_tool(repo.clone(), state_dir, "{\"op\":\"apply\",\"operation_id\":\"${op_fresh}\",\"message\":\"Merge feature\"}")?)?
+        assert jstr(fresh_apply, "status") == "applied"
+        assert jbool(fresh_apply, "applied") == true
+        assert jstr(fresh_apply, "new_head") != base_head
+        assert std.sys.Fs.exists(std.path.join(repo, "feature.txt"))?
+        assert std.sys.Fs.exists(std.path.join(repo, "feature2.txt"))?
+
+        // Missing/invalid operation ids.
+        assert worktree_err_code(repo.clone(), state_dir, "{\"op\":\"apply\"}") == "invalid_params"
+        assert worktree_err_code(repo.clone(), state_dir, "{\"op\":\"apply\",\"operation_id\":\"00000000-0000-4000-8000-000000000000\"}") == "not_found"
+
+        // Conflict preview -> apply conflicts -> status can_abort -> continue/abort errors.
+        put_text(std.path.join(feat_dir, "seed.txt"), "feature version\n")?
+        git_do(feat_dir.clone(), ["add", "seed.txt"])?
+        git_do(feat_dir.clone(), ["commit", "--no-gpg-sign", "-m", "feature seed"])?
+        put_text(std.path.join(repo, "seed.txt"), "main version\n")?
+        git_do(repo, ["add", "seed.txt"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "main seed"])?
+        let conf_prev_raw = worktree_tool(repo.clone(), state_dir, "{\"op\":\"preview\",\"source\":\"${feat_dir}\",\"target\":\"main\"}")?
+        let conf_prev = parse_test_json(conf_prev_raw)?
+        assert jbool(conf_prev, "will_conflict") == true
+        assert jstr_array(conf_prev, "conflicts").contains("seed.txt")
+        let op_conf = jstr(conf_prev, "operation_id")
+        let conf_apply = parse_test_json(worktree_tool(repo.clone(), state_dir, "{\"op\":\"apply\",\"operation_id\":\"${op_conf}\"}")?)?
+        assert jstr(conf_apply, "status") == "conflicts"
+        assert jbool(conf_apply, "applied") == false
+        assert jstr_array(conf_apply, "conflicts").contains("seed.txt")
+        let conf_status = parse_test_json(worktree_tool(repo.clone(), state_dir, "{\"op\":\"status\",\"operation_id\":\"${op_conf}\"}")?)?
+        assert jbool(conf_status, "merge_in_progress") == true
+        assert jbool(conf_status, "can_abort") == true
+        assert jbool(conf_status, "can_continue") == false
+        assert worktree_err_code(repo.clone(), state_dir, "{\"op\":\"continue\",\"operation_id\":\"${op_conf}\"}") == "conflict"
+        let abort_raw = worktree_tool(repo.clone(), state_dir, "{\"op\":\"abort\",\"operation_id\":\"${op_conf}\"}")?
+        let abort_j = parse_test_json(abort_raw)?
+        assert jbool(abort_j, "aborted_merge") == true
+        assert jstr(abort_j, "status") == "aborted"
+        assert worktree_err_code(repo.clone(), state_dir, "{\"op\":\"continue\",\"operation_id\":\"${op_conf}\"}") == "conflict"
+        let abort_again = parse_test_json(worktree_tool(repo.clone(), state_dir, "{\"op\":\"abort\",\"operation_id\":\"${op_conf}\"}")?)?
+        assert jbool(abort_again, "aborted_merge") == false
+        let after_abort = parse_test_json(worktree_tool(repo.clone(), state_dir, "{\"op\":\"status\",\"operation_id\":\"${op_conf}\"}")?)?
+        assert jbool(after_abort, "merge_in_progress") == false
+
+        // Unknown show selector / unknown op.
+        assert worktree_err_code(repo.clone(), state_dir, "{\"op\":\"show\",\"worktree\":\"does-not-exist\"}") == "not_found"
+        assert worktree_err_code(repo.clone(), state_dir, "{\"op\":\"bogus\"}") == "invalid_params"
+
+        // Malformed persisted state falls back to empty state.
+        put_text(worktree_state_path(state_dir), "{not valid json")?
+        let fallback = load_worktree_state(state_dir)?
+        assert fallback.version == 1u64
+        assert fallback.selected_worktree.is_empty()
+        assert fallback.bound_worktrees.len() == 0u64
+        let list_after = parse_test_json(worktree_tool(repo.clone(), state_dir, "{\"op\":\"list\",\"limit\":1}")?)?
+        assert ju64(list_after, "total") >= 4u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. git-exclusions fixture: info/exclude, global excludesFile, negations
+// ---------------------------------------------------------------------------
+
+test "mipmux fixture: git-exclusions honors .gitignore, info/exclude and core.excludesFile" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-exclusions")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(base, "repo")
+        let state_dir = std.path.join(base, "state")
+        init_fixture_repo(repo)?
+        put_text(std.path.join(repo, "AGENTS.md"), "agents\n")?
+        put_text(std.path.join(repo, "src/kept.swift"), "struct Kept {}\n")?
+        git_do(repo, ["add", "AGENTS.md", "src/kept.swift"])?
+        git_do(repo, ["commit", "--no-gpg-sign", "-m", "base"])?
+
+        let global_ignore = std.path.join(base, "global-ignore")
+        put_text(global_ignore.clone(), "global.tmp\n*.log\n")?
+        git_do(repo, ["config", "core.excludesFile", global_ignore])?
+        put_text(std.path.join(repo, ".git/info/exclude"), "local-notes.txt\nplans/\n")?
+        put_text(std.path.join(repo, ".gitignore"), "scratch/\nbuild/*\n!build/keep.txt\n!keep.log\n")?
+        put_text(std.path.join(repo, ".repo_ignore"), "!plans/\n")?
+        put_text(std.path.join(repo, "scratch/x.txt"), "scratch\n")?
+        put_text(std.path.join(repo, "build/keep.txt"), "keep\n")?
+        put_text(std.path.join(repo, "build/other.txt"), "other\n")?
+        put_text(std.path.join(repo, "keep.log"), "log\n")?
+        put_text(std.path.join(repo, "run.log"), "log\n")?
+        put_text(std.path.join(repo, "u/a.log"), "log\n")?
+        put_text(std.path.join(repo, "u/keep.txt"), "keep\n")?
+        put_text(std.path.join(repo, "local-notes.txt"), "notes\n")?
+        put_text(std.path.join(repo, "plans/p.md"), "plan\n")?
+        put_text(std.path.join(repo, "global.tmp"), "tmp\n")?
+        put_text(std.path.join(repo, "allowed.txt"), "allowed\n")?
+
+        let status = parse_test_json(git_tool(repo.clone(), state_dir, "{\"op\":\"status\"}")?)?
+        let untracked = jstr_array(status, "untracked")
+        assert untracked.contains(".gitignore")
+        assert untracked.contains(".repo_ignore")
+        assert untracked.contains("allowed.txt")
+        assert untracked.contains("build/keep.txt")
+        assert untracked.contains("keep.log")
+        assert untracked.contains("u/keep.txt")
+        assert !untracked.contains("scratch/x.txt")
+        assert !untracked.contains("build/other.txt")
+        assert !untracked.contains("run.log")
+        assert !untracked.contains("u/a.log")
+        assert !untracked.contains("local-notes.txt")
+        assert !untracked.contains("plans/p.md")
+        assert !untracked.contains("global.tmp")
+
+        let diff = parse_test_json(git_tool(repo.clone(), state_dir, "{\"op\":\"diff\",\"detail\":\"files\"}")?)?
+        let diff_untracked = jstr_array(diff, "untracked")
+        assert diff_untracked.contains("allowed.txt")
+        assert diff_untracked.contains("build/keep.txt")
+        assert diff_untracked.contains("keep.log")
+        assert !diff_untracked.contains("run.log")
+        assert !diff_untracked.contains("global.tmp")
+        assert !diff_untracked.contains("plans/p.md")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. runner helpers, main-branch detection and multi-root explicit routing
+// ---------------------------------------------------------------------------
+
+test "mipmux vcs: runner metadata helpers, main-branch detection and explicit repo routing" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-runner-helpers")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_dir = std.path.join(base, "state")
+
+        // detect_main_branch: master fallback + origin/HEAD preference.
+        let master_repo = std.path.join(base, "master-repo")
+        init_fixture_repo(master_repo)?
+        put_text(std.path.join(master_repo, "a.txt"), "a\n")?
+        git_do(master_repo, ["add", "--all"])?
+        git_do(master_repo, ["commit", "--no-gpg-sign", "-m", "master base"])?
+        // init_fixture_repo creates branch main; rename to master for detection coverage.
+        git_do(master_repo, ["branch", "-m", "main", "master"])?
+        git_do(master_repo, ["update-ref", "-d", "refs/heads/main"])?
+        assert detect_main_branch(master_repo) == "master"
+        git_do(master_repo, ["branch", "trunk"])?
+        git_do(master_repo, ["update-ref", "refs/remotes/origin/trunk", "HEAD"])?
+        git_do(master_repo, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"])?
+        assert detect_main_branch(master_repo) == "trunk"
+        assert git_ref_exists(master_repo, "master")
+        assert !git_ref_exists(master_repo, "missing-branch")
+
+        // repo_key, numeric parsers, atomic write and UUID.
+        let canon_master = std.sys.Fs.resolve(master_repo)?
+        let key1 = repo_key_for(canon_master)
+        let key2 = repo_key_for(canon_master)
+        assert key1 == key2
+        assert key1.starts_with("master-repo-")
+        assert repo_key_for("/elsewhere/other") != key1
+        assert parse_u64_or("42", 7u64) == 42u64
+        assert parse_u64_or("nope", 7u64) == 7u64
+        assert parse_i64_or("-5", 0i64) == -5i64
+        assert parse_i64_or("bad", 3i64) == 3i64
+        let nested = std.path.join(base, "nested/deep/file.txt")
+        write_text_atomic(nested.clone(), "exact")?
+        assert peek_text(nested) == "exact"
+        let uuid = vcs_new_uuid()
+        assert rp_core.is_valid_uuid(uuid)
+
+        // Explicit repository routing across multiple workspace roots.
+        let repo_a = std.path.join(base, "repo-a")
+        let repo_b = std.path.join(base, "repo-b")
+        init_fixture_repo(repo_a)?
+        put_text(std.path.join(repo_a, "a.txt"), "a\n")?
+        git_do(repo_a, ["add", "--all"])?
+        git_do(repo_a, ["commit", "--no-gpg-sign", "-m", "A-COMMIT"])?
+        init_fixture_repo(repo_b)?
+        put_text(std.path.join(repo_b, "b.txt"), "b\n")?
+        git_do(repo_b, ["add", "--all"])?
+        git_do(repo_b, ["commit", "--no-gpg-sign", "-m", "B-COMMIT"])?
+        let roots: [str; 2] = [repo_a.clone(), repo_b.clone()]
+        let log_b = parse_test_json(handle_git_tool(roots, state_dir, parse_test_json("{\"op\":\"log\",\"repo\":\"repo-b\",\"count\":1}")?)?)?
+        assert jstr(log_b, "repo_root") == std.sys.Fs.resolve(repo_b)?
+        assert jstr(log_b, "repo_root") != std.sys.Fs.resolve(repo_a)?
+        let raw_log_b = handle_git_tool(roots, state_dir, parse_test_json("{\"op\":\"log\",\"repo\":\"repo-b\",\"count\":1}")?)?
+        assert raw_log_b.contains("B-COMMIT")
+        let raw_log_a = handle_git_tool(roots, state_dir, parse_test_json("{\"op\":\"log\",\"repo\":\"${repo_a}\",\"count\":1}")?)?
+        assert raw_log_a.contains("A-COMMIT")
+        let raw_status_b = handle_git_tool(roots, state_dir, parse_test_json("{\"op\":\"status\",\"repo\":\"repo-b\"}")?)?
+        let status_b = parse_test_json(raw_status_b)?
+        assert jbool(status_b, "clean") == true
+        match (try handle_git_tool(roots, state_dir, parse_test_json("{\"op\":\"log\",\"repo\":\"missing-repo\"}")?)) {
+            .Ok(_) => assert false
+            .Err(err) => assert err.code == "not_found"
+        }
+    }
+}

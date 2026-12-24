@@ -1,0 +1,720 @@
+/// Behavioral & formal verification for the remaining `w-winter/mipmux` suite
+/// (`w-winter/mipmux@2587b858e48b48b4ff9baa78074e15d43f705a40`) against the REAL
+/// Blood `rp_context` / `rp_vcs` / `rp_fs` / `rp_core` implementations.
+///
+/// Supported and ported here:
+/// - `draft.test.ts`: range union/idempotence property, exact integer token accounting,
+///   invalid range rejection without partial selection mutation, and deterministic
+///   packaged output regardless of selection insertion order.
+/// - `draft-catalog-lifecycle.test.ts`: newly created files become visible to search,
+///   read, tree, selection, and export; later edits are read fresh (no stale catalog).
+/// - `artifact-store.test.ts`: diff snapshot artifact publication completeness/consistency
+///   via `rp_vcs.write_diff_artifacts` and `rp_vcs.load_latest_diff_snapshot`.
+/// - `current-verification.test.ts`: export-time re-verification of selected paths and
+///   output confinement under outside-root tampering and symlink escapes.
+/// - `inventory-reuse.test.ts`: same-size rewrite and rename-replacement freshness.
+///
+/// Unsupported in Blood (no invented implementation, no fake passes):
+/// - `artifact-store.test.ts`: content-addressed dedupe, `cacheConflict`, `cacheCorrupt`
+///   diagnosis, and explicit `invalidate`.
+/// - `attachment-evidence.test.ts`: Pi `<file name="...">` attachment wrapper / live receipt
+///   (the direct headless backend rejects `attachments`).
+/// - `core-owner-regressions.test.ts`: native bridge worker ownership, shared extraction
+///   consumer close, and refresh/shutdown settlement.
+/// - `current-verification.test.ts`: persisted bundle manifest/currentness verification,
+///   credential/pipeline config drift, root identity replacement (`rootChanged`), and
+///   cancellation/runtime shutdown.
+/// - `draft-catalog-lifecycle.test.ts`: pinned draft/fork source identities and required
+///   source evidence freeze / `sourceChanged`.
+/// - `draft.test.ts`: the Draft API itself (revisions/CAS, supplied/local documents,
+///   material inspection pagination, output budget/blocking, cancellation claims, locks).
+/// - `snapshot-owner.test.ts`: multi-workspace snapshot retention index/pruning and native
+///   worker cancellation settlement.
+/// - `retirement-settlement.test.ts`: Pi worker protocol retirement and job terminal
+///   settlement.
+/// - `inventory-reuse.test.ts`: persistent fingerprint reuse records, executable/setting
+///   bindings, corrupt reuse-record diagnosis, and invalidation.
+namespace rp_context
+
+priv fn mipmux_parse_json(raw: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(raw)?
+}
+
+priv fn mipmux_ranges_contain_line(ranges: [LineRange], line: u64) -> bool {
+    for i in 0..ranges.len() {
+        if line >= ranges[i].start_line && line <= ranges[i].end_line {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mipmux_json_u64(value: std.json.Value, key: str) -> Option<u64> {
+    match value.get_view(key) {
+        .Some(field) => field.as_u64()
+        .None => .None
+    }
+}
+
+priv fn mipmux_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn mipmux_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn mipmux_gen_patch(mut t: std.Tape) -> str {
+    let n = t.uint_span(0u64, 5u64)
+    let out = std.bytes.Bytes.with_capacity(128)
+    for i in 0..n {
+        out.push_str("+line-")
+        out.push_u64(i)
+        out.push_byte('\n')
+    }
+    out.into_str_lossy()
+}
+
+/// Port of `draft.test.ts` range property: normalizing arbitrary ranges preserves their
+/// line union and is idempotent.
+test "mipmux draft: normalize_and_merge_ranges preserves line union and is idempotent" {
+    verify.property(.{ name: "mipmux_draft_range_union_idempotent", seed: 6101u64, trials: 300u64 }) { mut t =>
+        let count = t.uint_span(1u64, 12u64)
+        let ranges: Vec<LineRange> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let a = t.uint_span(1u64, 50u64)
+            let b = t.uint_span(1u64, 50u64)
+            let s = if a < b { a } else { b }
+            let e = if a > b { a } else { b }
+            ranges.push(LineRange { start_line: s, end_line: e })
+        }
+        let normalized = normalize_and_merge_ranges(ranges.view_of(), 50u64)
+        for line in 1u64..=50u64 {
+            let before = mipmux_ranges_contain_line(ranges.view_of(), line)
+            let after = mipmux_ranges_contain_line(normalized.view_of(), line)
+            if before != after {
+                return false
+            }
+        }
+        let again = normalize_and_merge_ranges(normalized.view_of(), 50u64)
+        if again.len() != normalized.len() {
+            return false
+        }
+        for i in 0..normalized.len() {
+            if again[i] != normalized[i] {
+                return false
+            }
+        }
+        true
+    }
+}
+
+/// Port of `draft.test.ts` accounting property: `estimateTokens(bytes)` must equal the
+/// exact integer formula `floor(21 * bytes / 80)` (same rate as Blood's `105 / 400`).
+priv fn mipmux_reference_units(bytes: u64) -> u64 {
+    (bytes * 21u64) / 80u64
+}
+
+test "mipmux draft: token accounting matches exact integer arithmetic" {
+    verify.compare<u64, u64>(
+        .{ name: "mipmux_draft_estimate_units", seed: 6102u64, trials: 300u64, shrink_replays: 128u64 },
+        { mut t: std.Tape => t.uint_span(0u64, 9_007_199_254_740_991u64) },
+        { bytes: u64 => rp_core.estimate_tokens(bytes) },
+        { bytes: u64 => mipmux_reference_units(bytes) },
+    )
+}
+
+/// Port of `draft.test.ts` invalid-range rejection: malformed slice ranges fail without
+/// partially mutating the selection.
+test "mipmux draft: invalid slice ranges reject without partial selection mutation" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        mipmux_write_file("/repo/a.ts", "one\ntwo\nthree\n")?
+        let roots: [str; 1] = ["/repo"]
+        let ignore = rp_fs.IgnoreSettings.default()
+        let sel = StoredSelection.empty()
+        let added = manage_selection(
+            roots,
+            "/state",
+            ignore,
+            mut sel,
+            mipmux_parse_json("{\"op\":\"add\",\"paths\":[\"a.ts\"]}")?,
+        )?
+        sel = added.selection
+        assert sel.selected_paths.len() == 1
+        let before_path = sel.selected_paths[0].clone()
+
+        let bad_specs: [str; 4] = [
+            "{\"op\":\"add\",\"slices\":[{\"path\":\"a.ts\",\"lines\":\"0-2\"}]}",
+            "{\"op\":\"add\",\"slices\":[{\"path\":\"a.ts\",\"ranges\":[{\"start_line\":4,\"end_line\":2}]}]}",
+            "{\"op\":\"add\",\"slices\":[{\"path\":\"a.ts\",\"ranges\":[{\"start_line\":1,\"end_line\":0}]}]}",
+            "{\"op\":\"add\",\"paths\":[\"a.ts\"],\"slices\":[{\"path\":\"a.ts\",\"lines\":\"2-1\"}]}",
+        ]
+        for i in 0..bad_specs.len() {
+            let spec_args = mipmux_parse_json(bad_specs[i])?
+            let rejected = try {
+                let _ = manage_selection(
+                    roots,
+                    "/state",
+                    ignore,
+                    mut sel,
+                    spec_args,
+                )?
+                false
+            } catch {
+                rp_core.RpError { code, .. } => code == "invalid_params"
+            }
+            assert rejected
+            assert sel.selected_paths.len() == 1
+            assert sel.selected_paths[0] == before_path
+            assert sel.slices.len() == 0
+        }
+    }
+}
+
+/// Port of `draft.test.ts` deterministic representation: two tabs receiving the same
+/// selection/mutations in opposite order export byte-identical packaged context.
+test "mipmux draft: selection mutation order produces byte-identical packaged exports" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mipmux-draft-order-")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+        mipmux_write_file(std.path.join(repo, "a.rs"), "pub fn alpha() -> u64 { 1 }\npub fn alpha_two() -> u64 { 2 }\npub fn alpha_three() -> u64 { 3 }\n")?
+        mipmux_write_file(std.path.join(repo, "b.rs"), "pub fn beta() {}\n")?
+
+        let _ = bind_context_at(
+            store_path,
+            mipmux_parse_json("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"Order\"}")?,
+        )?
+        let _ = prompt_tool_at(
+            store_path,
+            settings_path,
+            state,
+            mipmux_parse_json("{\"op\":\"set\",\"text\":\"Same prompt for both tabs\"}")?,
+        )?
+
+        // Tab 1 (Main): add a.rs slices in sorted order, then b.rs.
+        let _ = manage_selection_at(
+            store_path,
+            state,
+            base,
+            rp_fs.IgnoreSettings.default(),
+            mipmux_parse_json("{\"op\":\"add\",\"slices\":[{\"path\":\"a.rs\",\"ranges\":[{\"start_line\":1,\"end_line\":1},{\"start_line\":3,\"end_line\":3}]}],\"paths\":[\"b.rs\"]}")?,
+        )?
+        let main_export = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mipmux_parse_json("{\"op\":\"export\",\"raw\":true}")?,
+        )?
+
+        // Tab 2 (Reverse): add b.rs first, then a.rs slices in reverse order.
+        let _ = manage_workspaces_at(
+            store_path,
+            mipmux_parse_json("{\"action\":\"create_tab\",\"name\":\"Reverse\",\"mode\":\"blank\"}")?,
+        )?
+        let _ = prompt_tool_at(
+            store_path,
+            settings_path,
+            state,
+            mipmux_parse_json("{\"op\":\"set\",\"text\":\"Same prompt for both tabs\"}")?,
+        )?
+        let _ = manage_selection_at(
+            store_path,
+            state,
+            base,
+            rp_fs.IgnoreSettings.default(),
+            mipmux_parse_json("{\"op\":\"add\",\"paths\":[\"b.rs\"],\"slices\":[{\"path\":\"a.rs\",\"ranges\":[{\"start_line\":3,\"end_line\":3},{\"start_line\":1,\"end_line\":1}]}]}")?,
+        )?
+        let reverse_export = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mipmux_parse_json("{\"op\":\"export\",\"raw\":true}")?,
+        )?
+        assert main_export == reverse_export
+
+        // Snapshots also agree on token measurement and selected file count.
+        let reverse_snap = mipmux_parse_json(
+            workspace_context_at(store_path, settings_path, state, mipmux_parse_json("{\"op\":\"snapshot\"}")?)?,
+        )?
+        let _ = manage_workspaces_at(
+            store_path,
+            mipmux_parse_json("{\"action\":\"select_tab\",\"tab\":\"Main\"}")?,
+        )?
+        let main_snap = mipmux_parse_json(
+            workspace_context_at(store_path, settings_path, state, mipmux_parse_json("{\"op\":\"snapshot\"}")?)?,
+        )?
+        let sel_count_ok = match main_snap.get_view("selected_count") {
+            .Some(v) => v.as_u64() == .Some(2u64)
+            .None => false
+        }
+        assert sel_count_ok
+        let tokens_a = match reverse_snap.get_view("tokens") {
+            .Some(tv) => match tv.get_view("total") { .Some(tot) => tot.as_u64() ?? 0u64, .None => 0u64 }
+            .None => 0u64
+        }
+        let tokens_b = match main_snap.get_view("tokens") {
+            .Some(tv) => match tv.get_view("total") { .Some(tot) => tot.as_u64() ?? 0u64, .None => 0u64 }
+            .None => 0u64
+        }
+        assert tokens_a == tokens_b && tokens_a > 0u64
+    }
+}
+
+/// Port of `draft-catalog-lifecycle.test.ts` catalog visibility: a file created after the
+/// workspace was bound enters search/read/tree/selection/export, and later edits are read
+/// fresh rather than from a stale catalog.
+test "mipmux draft-catalog-lifecycle: new files and edits enter search, read, tree, selection, and export" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mipmux-draft-catalog-")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "root")
+        let state = std.path.join(base, "out")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+        mipmux_write_file(std.path.join(repo, "old.ts"), "export const old = \"needle old\";\n")?
+
+        let _ = bind_context_at(
+            store_path,
+            mipmux_parse_json("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"Catalog\"}")?,
+        )?
+        let ignore = rp_fs.IgnoreSettings.default()
+        let _ = manage_selection_at(
+            store_path,
+            state,
+            base,
+            ignore,
+            mipmux_parse_json("{\"op\":\"add\",\"paths\":[\"old.ts\"]}")?,
+        )?
+
+        // A new file appears after binding/initial selection (no explicit refresh API exists).
+        let new_abs = std.path.join(repo, "new.ts")
+        mipmux_write_file(new_abs, "export const added = \"needle new\";\n")?
+
+        let search = rp_fs.search_workspace_par(repo, rp_fs.SearchOptions {
+            pattern: "needle",
+            mode: rp_fs.SearchMode.Content,
+            use_regex: false,
+            ignore: ignore,
+        })?
+        let found_new = false
+        for i in 0..search.content_matches.len() {
+            if search.content_matches[i].rel_path == "new.ts" {
+                found_new = true
+            }
+        }
+        assert found_new
+
+        let canon_new = std.sys.Fs.resolve(new_abs)?
+        let read_back = rp_fs.read_file_slice(canon_new, .None, .None)?
+        assert read_back.lines.len() == 1
+        assert read_back.lines[0] == "export const added = \"needle new\";"
+
+        let store_before = load_workspace_store_at(store_path, false)?
+        let sel_before = match store_before.active_workspace() {
+            .Some(ws) => {
+                let active_tab = ws.active_tab_index() ?? 0u64
+                ws.tabs[active_tab].selection.clone()
+            }
+            .None => StoredSelection.empty(),
+        }
+        let tree = get_file_tree(
+            [repo],
+            sel_before,
+            ignore,
+            mipmux_parse_json("{\"type\":\"files\",\"mode\":\"full\"}")?,
+        )?
+        assert tree.contains("new.ts")
+
+        let _ = manage_selection_at(
+            store_path,
+            state,
+            base,
+            ignore,
+            mipmux_parse_json("{\"op\":\"add\",\"paths\":[\"new.ts\"]}")?,
+        )?
+        let exported = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mipmux_parse_json("{\"op\":\"export\",\"raw\":true}")?,
+        )?
+        assert exported.contains("export const added = \"needle new\";")
+
+        // Required/source evidence is not frozen in Blood: edit is visible on next export.
+        mipmux_write_file(canon_new, "export const added = \"needle replacement\";\n")?
+        let reexported = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mipmux_parse_json("{\"op\":\"export\",\"raw\":true}")?,
+        )?
+        assert reexported.contains("export const added = \"needle replacement\";")
+        assert !reexported.contains("needle new")
+    }
+}
+
+/// Port of `current-verification.test.ts` current root/policy checks that Blood supports:
+/// export re-verifies selected paths, drops tampered outside-root entries, rejects symlink
+/// escapes, and refuses writing an export through a symlink outside the root.
+test "mipmux current-verification: export re-verifies selections and refuses symlink escapes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mipmux-current-verify-")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        let outside = std.path.join(base, "outside-secret.txt")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+        let valid_path = std.path.join(repo, "model.swift")
+        mipmux_write_file(valid_path, "struct Example {\n let title: String\n}\n")?
+        mipmux_write_file(outside, "TOP_SECRET_OUTSIDE_ROOT\n")?
+        let escape_link = std.path.join(repo, "escape.txt")
+        std.sys.Fs.symlink(outside, escape_link)?
+
+        let _ = bind_context_at(
+            store_path,
+            mipmux_parse_json("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"Current\"}")?,
+        )?
+
+        // Tamper the persisted selection: valid + outside-root + symlink escaping the root.
+        let modified = load_workspace_store_at(store_path, false)?
+        let valid_abs = std.sys.Fs.resolve(valid_path)?
+        let outside_abs = std.sys.Fs.resolve(outside)?
+        let escape_abs = std.sys.Fs.resolve(escape_link)?
+        if modified.active_workspace_index() is .Some(wi) {
+            modified.workspaces[wi].tabs[0].selection.selected_paths.push(valid_abs.clone())
+            modified.workspaces[wi].tabs[0].selection.selected_paths.push(outside_abs.clone())
+            modified.workspaces[wi].tabs[0].selection.selected_paths.push(escape_abs.clone())
+            // Also store the literal symlink path (not pre-resolved) to exercise resolution.
+            modified.workspaces[wi].tabs[0].selection.selected_paths.push(escape_link.clone())
+            save_workspace_store_at(store_path, modified)?
+        }
+
+        let exported = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mipmux_parse_json("{\"op\":\"export\",\"raw\":true}")?,
+        )?
+        assert exported.contains("struct Example {")
+        assert exported.contains("let title: String")
+        assert !exported.contains("TOP_SECRET_OUTSIDE_ROOT")
+
+        // Export path through a symlink pointing outside the root must be denied and leave
+        // the outside file untouched.
+        let out_link = std.path.join(repo, "export_link.md")
+        std.sys.Fs.symlink(outside, out_link)?
+        let denied_args = mipmux_parse_json("{\"op\":\"export\",\"output_path\":\"export_link.md\"}")?
+        let denied = try {
+            let _ = workspace_context_at(
+                store_path,
+                settings_path,
+                state,
+                denied_args,
+            )?
+            false
+        } catch {
+            rp_core.RpError { code, .. } => code == "denied"
+        }
+        assert denied
+        let outside_now = std.sys.Fs.read_text(outside)?
+        assert outside_now == "TOP_SECRET_OUTSIDE_ROOT\n"
+    }
+}
+
+/// Port of `artifact-store.test.ts` supported artifact publication: each publication writes
+/// a complete consistent snapshot manifest/MAP/files.tsv/patch, and a later publication
+/// does not destroy an earlier snapshot.
+test "mipmux artifact-store: diff snapshot publication is complete, consistent, and non-destructive" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("mipmux-artifact-")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = std.path.join(base, "state")
+        let repo = std.path.join(base, "repo")
+
+        let stats: [rp_vcs.DiffFileStat; 2] = [
+            rp_vcs.DiffFileStat {
+                status: "M",
+                path: "src/app.ts",
+                old_path: "",
+                additions: 3u64,
+                deletions: 1u64,
+                binary: false,
+            },
+            rp_vcs.DiffFileStat {
+                status: "R100",
+                path: "src/renamed.ts",
+                old_path: "src/old.ts",
+                additions: 0u64,
+                deletions: 0u64,
+                binary: true,
+            },
+        ]
+        let untracked: [str; 1] = ["notes/new.txt"]
+        let patch = "diff --git a/src/app.ts b/src/app.ts\n+one\n-two\n"
+        let first = rp_vcs.write_diff_artifacts(
+            state,
+            repo,
+            "main",
+            "head123",
+            stats,
+            untracked,
+            patch,
+        )?
+        assert first.snapshot_id.starts_with("snap-")
+        assert first.manifest_alias.starts_with("_git_data/repos/")
+        assert first.manifest_alias.ends_with("/manifest.json")
+        assert std.sys.Fs.exists(first.map_path)?
+        assert std.sys.Fs.exists(first.files_tsv_path)?
+        assert std.sys.Fs.exists(first.diff_patch_path)?
+        assert std.sys.Fs.exists(first.manifest_path)?
+
+        let manifest = mipmux_parse_json(std.sys.Fs.read_text(first.manifest_path)?)?
+        assert manifest.get_view("snapshot_id") is .Some(v) && v.as_str() == .Some(first.snapshot_id.clone())
+        assert manifest.get_view("repo_key") is .Some(v) && v.as_str() == .Some(first.repo_key.clone())
+        assert manifest.get_view("files_changed") is .Some(v) && v.as_u64() == .Some(2u64)
+        assert manifest.get_view("untracked_files") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert manifest.get_view("additions") is .Some(v) && v.as_u64() == .Some(3u64)
+        assert manifest.get_view("deletions") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert manifest.get_view("patch_bytes") is .Some(v) && v.as_u64() == .Some(patch.len())
+        let aliases_opt = manifest.get_view("aliases")
+        assert aliases_opt is .Some(_)
+        if aliases_opt is .Some(av) {
+            assert av.get_view("map") is .Some(v) && v.as_str() == .Some(first.map_alias.clone())
+            assert av.get_view("files_tsv") is .Some(v) && v.as_str() == .Some(first.files_tsv_alias.clone())
+            assert av.get_view("diff_patch") is .Some(v) && v.as_str() == .Some(first.diff_patch_alias.clone())
+            assert av.get_view("manifest") is .Some(v) && v.as_str() == .Some(first.manifest_alias.clone())
+        }
+
+        let map_txt = std.sys.Fs.read_text(first.map_path)?
+        assert map_txt.contains("Compare: main")
+        assert map_txt.contains("HEAD: head123")
+        assert map_txt.contains("Files: 2 changed, 1 untracked (+3 -1)")
+        assert map_txt.contains("[R100] src/old.ts -> src/renamed.ts")
+        let tsv = std.sys.Fs.read_text(first.files_tsv_path)?
+        assert tsv.starts_with("status\tadditions\tdeletions\tbinary\tpath\told_path\n")
+        assert tsv.contains("M\t3\t1\tfalse\tsrc/app.ts\t\n")
+        assert tsv.contains("R100\t0\t0\ttrue\tsrc/renamed.ts\tsrc/old.ts\n")
+        assert tsv.contains("?\t0\t0\tfalse\tnotes/new.txt\t\n")
+        assert std.sys.Fs.read_text(first.diff_patch_path)? == patch
+
+        let latest1 = rp_vcs.load_latest_diff_snapshot(state, repo)
+        assert latest1 is .Some(_)
+        if latest1 is .Some(s1) {
+            assert s1.compare == "main"
+            assert s1.snap_id == first.snapshot_id
+            assert s1.patch_path == first.diff_patch_path
+        }
+
+        // Second publication keeps the first snapshot intact and advances latest.json.
+        let stats2: [rp_vcs.DiffFileStat; 1] = [rp_vcs.DiffFileStat {
+            status: "A",
+            path: "src/second.ts",
+            old_path: "",
+            additions: 2u64,
+            deletions: 0u64,
+            binary: false,
+        }]
+        let second = rp_vcs.write_diff_artifacts(
+            state,
+            repo,
+            "main",
+            "head456",
+            stats2,
+            [],
+            "+second\n",
+        )?
+        assert second.snapshot_id != first.snapshot_id
+        assert second.dir != first.dir
+        assert std.sys.Fs.exists(first.manifest_path)?
+        assert std.sys.Fs.exists(second.manifest_path)?
+        let latest2 = rp_vcs.load_latest_diff_snapshot(state, repo)
+        assert latest2 is .Some(_)
+        if latest2 is .Some(s2) {
+            assert s2.snap_id == second.snapshot_id
+        }
+        assert rp_vcs.latest_diff_snapshot_path(state, repo).contains("latest.json")
+    }
+}
+
+/// Generated artifact-publication accounting: every manifest totals and aliases agree with
+/// the exact stats/untracked/patch inputs and all published files exist under the cache.
+test "mipmux artifact-store: generated snapshot manifests match stats and alias files" {
+    verify.property(.{ name: "mipmux_diff_artifact_manifest_accounting", seed: 6103u64, trials: 60u64 }) { mut t =>
+        let n = t.uint_span(0u64, 4u64)
+        let stats: Vec<rp_vcs.DiffFileStat> = Vec.with_capacity(n)
+        let total_add = 0u64
+        let total_del = 0u64
+        for i in 0..n {
+            let add = t.uint_span(0u64, 500u64)
+            let del = t.uint_span(0u64, 500u64)
+            total_add += add
+            total_del += del
+            let renamed = t.bool()
+            let binary = t.bool()
+            let path = "src/f${i}.ts"
+            let old = if renamed { "src/old${i}.ts" } else { "" }
+            let status = if renamed { "R100" } else { "M" }
+            stats.push(rp_vcs.DiffFileStat {
+                status: status,
+                path: path,
+                old_path: old,
+                additions: add,
+                deletions: del,
+                binary: binary,
+            })
+        }
+        let n_un = t.uint_span(0u64, 3u64)
+        let untracked: Vec<str> = Vec.with_capacity(n_un)
+        for i in 0..n_un {
+            untracked.push("notes/u${i}.txt")
+        }
+        let patch = mipmux_gen_patch(mut t)
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let artifacts = match (try rp_vcs.write_diff_artifacts(
+                "/state",
+                "/repo",
+                "compare-base",
+                "abc123",
+                stats.view_of(),
+                untracked.view_of(),
+                patch,
+            )) {
+                .Ok(a) => a
+                .Err(_) => return false
+            }
+            let manifest_raw = match mipmux_read_text_opt(artifacts.manifest_path) {
+                .Some(s) => s
+                .None => return false
+            }
+            let manifest = match (try mipmux_parse_json(manifest_raw)) {
+                .Ok(v) => v
+                .Err(_) => return false
+            }
+            let counts_ok = mipmux_json_u64(manifest, "files_changed") == .Some(n)
+                && mipmux_json_u64(manifest, "untracked_files") == .Some(n_un)
+                && mipmux_json_u64(manifest, "additions") == .Some(total_add)
+                && mipmux_json_u64(manifest, "deletions") == .Some(total_del)
+                && mipmux_json_u64(manifest, "patch_bytes") == .Some(patch.len())
+            if !counts_ok {
+                return false
+            }
+            let map_exists = mipmux_exists(artifacts.map_path)
+            let tsv_exists = mipmux_exists(artifacts.files_tsv_path)
+            let patch_exists = mipmux_exists(artifacts.diff_patch_path)
+            let manifest_exists = mipmux_exists(artifacts.manifest_path)
+            if !(map_exists && tsv_exists && patch_exists && manifest_exists) {
+                return false
+            }
+            let tsv = match mipmux_read_text_opt(artifacts.files_tsv_path) {
+                .Some(s) => s
+                .None => return false
+            }
+            if !tsv.starts_with("status\tadditions\tdeletions\tbinary\tpath\told_path\n") {
+                return false
+            }
+            let patch_txt = match mipmux_read_text_opt(artifacts.diff_patch_path) {
+                .Some(s) => s
+                .None => return false
+            }
+            patch_txt == patch
+        }
+    }
+}
+
+/// Port of `inventory-reuse.test.ts` supported freshness: Blood has no persistent scan cache,
+/// so same-size rewrites and rename replacements are always reflected on the next read/tree/export.
+test "mipmux inventory-reuse: same-size rewrite and rename replacement stay fresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mipmux-inventory-fresh-")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "root")
+        let state = std.path.join(base, "state")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+        let model = std.path.join(repo, "Model.swift")
+        let other = std.path.join(repo, "Other.swift")
+        mipmux_write_file(model, "struct Model { let modelValue: Int }\n")?
+        mipmux_write_file(other, "struct Other { let otherValue: Int }\n")?
+
+        let _ = bind_context_at(
+            store_path,
+            mipmux_parse_json("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"Fresh\"}")?,
+        )?
+        let ignore = rp_fs.IgnoreSettings.default()
+        let _ = manage_selection_at(
+            store_path,
+            state,
+            base,
+            ignore,
+            mipmux_parse_json("{\"op\":\"add\",\"paths\":[\"Model.swift\",\"Other.swift\"]}")?,
+        )?
+        let original = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mipmux_parse_json("{\"op\":\"export\",\"raw\":true}")?,
+        )?
+        assert original.contains("let modelValue: Int")
+        let model_stat = std.sys.Fs.stat(model)?
+        let old_time = std.sys.FileTime.At { value: model_stat.modified }
+
+        // Same-size rewrite (structure/identifiers differ, byte count identical as requested)
+        // with the previous modification time restored; Blood must still read the new bytes.
+        mipmux_write_file(model, "struct Model { let modelAlpha: Int }\n")?
+        std.sys.Fs.set_times(model, old_time, old_time)?
+        let rewritten = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mipmux_parse_json("{\"op\":\"export\",\"raw\":true}")?,
+        )?
+        assert rewritten.contains("let modelAlpha: Int")
+        assert !rewritten.contains("let modelValue: Int")
+
+        // Rename replacement for Other.swift with new content; tree/read/export reflect it.
+        let replacement = std.path.join(base, "replacement.tmp")
+        mipmux_write_file(replacement, "struct Other { let otherGamma: Int }\n")?
+        std.sys.Fs.rename(replacement, other)?
+        let tree = get_file_tree(
+            [repo],
+            StoredSelection.empty(),
+            ignore,
+            mipmux_parse_json("{\"type\":\"files\",\"mode\":\"full\"}")?,
+        )?
+        assert tree.contains("Other.swift")
+        let read_other = rp_fs.read_file_slice(std.sys.Fs.resolve(other)?, .None, .None)?
+        assert read_other.lines.len() == 1
+        assert read_other.lines[0] == "struct Other { let otherGamma: Int }"
+        let replaced = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mipmux_parse_json("{\"op\":\"export\",\"raw\":true}")?,
+        )?
+        assert replaced.contains("let otherGamma: Int")
+        assert !replaced.contains("let otherValue: Int")
+    }
+}

@@ -1,0 +1,459 @@
+/// Ported reference tests for w-winter/mipmux commit `2587b858e48b48b4ff9baa78074e15d43f705a40`:
+/// - `test/fixtures/rpce-search-pattern/cases.json` (43 recorded `prepareSearchPattern` cases;
+///   upstream RepoPrompt CE reference revision `43a9c29d3894e4841d8cca4c75b45f7a68b3ecb3`)
+/// - related literal/regex behavior from `test/search-pattern.test.ts`.
+///
+/// Samples use an isolated file (`/ws/sample.txt`) to test line-anchored regexes.
+///
+/// rpce-blood has no PCRE2 `\Q...\E` pattern-rewrite surface; these tests exercise real public
+/// behavior (`is_plain_literal`, `search_workspace_par`) instead of a local normalizer. Whole-word
+/// literals use the ASCII literal-boundary scanner and regex whole-word uses `CompileOptions.word`
+/// rather than `\b\Q...\E` text rewriting; observable match semantics agree for the identifier,
+/// dot, grouped-alternation and regex-space fixtures noted below.
+///
+/// Auto classification (`expected.path.isRegex == !is_plain_literal(pattern)`) agrees on 20 of
+/// the 32 `inferred-*` fixtures: inferred-0, 3, 4, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 20, 21,
+/// 22, 23, 24, 27, 31. Of those, inferred-17, 18 and 24 still diverge at regex compilation and
+/// inferred-27 diverges on content fuzzy spaces (listed below).
+///
+/// Supported fixtures (20): inferred-0, inferred-3, inferred-4, inferred-8, inferred-9,
+/// inferred-10, inferred-11, inferred-12, inferred-13, inferred-14, inferred-16, inferred-20, inferred-21,
+/// inferred-22, inferred-23, inferred-31, whole-word-regex-grouped-alternation,
+/// whole-word-literal-identifier, whole-word-literal-dot, whole-word-regex-space.
+///
+/// Unsupported fixtures (23) and exact divergences:
+/// - inferred-1: no whitespace trim; `" \n^anchor$\u{0085}"` is searched verbatim instead of `"^anchor$"`.
+/// - inferred-2: `func()` is detected as regex (`is_plain_literal == false`) instead of upstream
+///   literal `func()`; regex `func()` also matches `func` / `func)` lines.
+/// - inferred-5: `|foo` is detected as regex instead of literal; empty alternative matches every line.
+/// - inferred-6: `foo|` is detected as regex instead of literal; empty alternative matches every line.
+/// - inferred-7: no trim plus regex detection; `" | "` searches spaces instead of trimmed literal `"|"`.
+/// - inferred-15: `][` is detected as regex and refused as invalid regex; upstream treats it literally.
+/// - inferred-17: `a{,}` is detected regex like upstream, but Blood regex refuses `{,}` as invalid regex.
+/// - inferred-18: `a{٢}` is detected regex like upstream, but Blood regex refuses it as invalid regex.
+/// - inferred-19: `a{no}` is detected as regex and refused; upstream treats it literally.
+/// - inferred-24: `(?J:word)` is detected regex like upstream, but Blood regex refuses PCRE2 `(?J)`.
+/// - inferred-25: `(?i-:word)` is detected as regex and refused; upstream treats it literally.
+/// - inferred-26: `a+b` is detected as regex (matches `aaab`); upstream treats it as literal `a+b`.
+/// - inferred-27: path classification is literal as expected, but content lacks flexible-space
+///   conversion; upstream `\Qone\E\s+\s+\Qtwo\E` matches variable whitespace, rpce-blood requires
+///   two literal spaces.
+/// - inferred-28: `let foo.bar` is detected as regex (dot wildcard, single literal space);
+///   upstream keeps path literal and converts content to `\Qlet\E\s+\Qfoo.bar\E`.
+/// - inferred-29: no Unicode whitespace trim-to-empty; whitespace-only text is searched literally
+///   instead of returning upstream searchPatternError, and the truly-empty error text differs
+///   ("search pattern cannot be empty").
+/// - inferred-30: U+200B is not trimmed to empty; it is searched literally instead of returning
+///   upstream searchPatternError.
+/// - explicit-literal-regex-looking: no trim; `" ^anchor$ "` literal requires surrounding spaces,
+///   upstream trims to `"^anchor$"`.
+/// - literal-quote-terminator: literal path and exact-space match work, but content lacks
+///   flexible-space/PCRE quoting; upstream content is `\Qend\E\\E\Q\E\s+\Qvalue\E`.
+/// - explicit-regex-space: no trim; `" one two "` matches only with surrounding spaces, upstream
+///   trims to regex `"one two"`.
+/// - fuzzy-space-ignores-whole-word: no flexible-space conversion and whole-word is applied;
+///   upstream fuzzy branch converts spaces and ignores wholeWord.
+/// - whole-word-literal-punctuation: upstream `\b\Q++\E\b` matches only `a++b` (word chars around
+///   punctuation), not bare `++`/` ++ `; rpce-blood literal whole-word matches bare `++`/` ++ `,
+///   not `a++b`.
+/// - whole-word-regex-alternation: rpce-blood `word: true` wraps both branches as
+///   `(?<!\w)(?:left|right)(?!\w)`; upstream ungrouped `\bleft|right\b` also matches
+///   `leftover` / `upright`.
+/// - whole-word-literal-unicode: ASCII byte boundaries and ASCII-only case folding; rpce-blood
+///   matches `décafé` at column 4 while upstream Unicode `\b` does not, and misses `CAFÉ`
+///   (upstream case-insensitive whole-word matches it).
+///
+/// Related upstream behavioral divergences observed (not part of the 43 pattern fixtures):
+/// embedded-NUL files are skipped by `looks_binary` while upstream scans them; literal
+/// case-insensitive matching is ASCII-only (misses `CAFÉ` for `café`, `Straße` for `STRASSE`)
+/// and lacks Unicode canonical equivalence (`cafe\u{0301}`); regexes spanning line endings are
+/// not matched across lines; lookahead `(?=left)` and unrepaired `^func(` / `^func)` / `^func\\(`
+/// return invalid-regex errors instead of upstream zero-match/auto-repair results.
+namespace rp_fs
+
+// ---------------------------------------------------------------------------
+// Public search query helpers (MemFs + deterministic tasks, single-line samples)
+// ---------------------------------------------------------------------------
+
+priv struct QuerySpec {
+    pub pattern: str
+    pub use_regex: bool = true
+    pub whole_word: bool = false
+    pub case_insensitive: bool = false
+}
+
+priv fn query_line(
+    root: str,
+    line: str,
+    spec: QuerySpec,
+) -> SearchResult needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, rp_core.RpError } {
+    std.sys.Fs.write_atomic("/ws/sample.txt", line)?
+    search_workspace_par(root, SearchOptions {
+        pattern: spec.pattern.clone(),
+        mode: SearchMode.Content,
+        use_regex: spec.use_regex,
+        whole_word: spec.whole_word,
+        case_insensitive: spec.case_insensitive,
+        ignore: IgnoreSettings { global_ignore_defaults: false },
+    })?
+}
+
+priv fn line_matches(
+    root: str,
+    line: str,
+    spec: QuerySpec,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let res = try {
+        query_line(root, line, spec)?
+    } catch {
+        std.sys.IoError { .. } => return false
+        rp_core.RpError { .. } => return false
+    }
+    res.total_matches > 0
+}
+
+test "mipmux inferred-11: empty line anchors match CRLF and LF without a phantom final line" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/ws")?
+        let result = query_line("/ws", "first\r\n\r\nthird\n\n", QuerySpec { pattern: "^$" })?
+        assert result.total_matches == 2
+        assert result.content_matches[0].line_number == 2
+        assert result.content_matches[1].line_number == 4
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Fixture classification: auto queryKind -> isRegex expectation
+// ---------------------------------------------------------------------------
+
+priv struct FixtureClass {
+    pub id: str
+    pub pattern: str
+    pub expected_is_regex: bool
+}
+
+test "mipmux search-pattern: fixture literal/regex classification preserves upstream expectations" {
+    let cases: [FixtureClass; 20] = [
+        FixtureClass { id: "inferred-0", pattern: "needle", expected_is_regex: false },
+        FixtureClass { id: "inferred-3", pattern: "(foo|bar)", expected_is_regex: true },
+        FixtureClass { id: "inferred-4", pattern: "foo|bar", expected_is_regex: true },
+        FixtureClass { id: "inferred-8", pattern: "\\bword", expected_is_regex: true },
+        FixtureClass { id: "inferred-9", pattern: "\\w+", expected_is_regex: true },
+        FixtureClass { id: "inferred-10", pattern: "\\n", expected_is_regex: true },
+        FixtureClass { id: "inferred-11", pattern: "^$", expected_is_regex: true },
+        FixtureClass { id: "inferred-12", pattern: "a.*b", expected_is_regex: true },
+        FixtureClass { id: "inferred-13", pattern: "a.+b", expected_is_regex: true },
+        FixtureClass { id: "inferred-14", pattern: "[ab]", expected_is_regex: true },
+        FixtureClass { id: "inferred-16", pattern: "a{2,3}", expected_is_regex: true },
+        // Classification agrees; compilation is unsupported (see file header).
+        FixtureClass { id: "inferred-17", pattern: "a{,}", expected_is_regex: true },
+        FixtureClass { id: "inferred-18", pattern: "a{٢}", expected_is_regex: true },
+        FixtureClass { id: "inferred-20", pattern: "^word", expected_is_regex: true },
+        FixtureClass { id: "inferred-21", pattern: "word$", expected_is_regex: true },
+        FixtureClass { id: "inferred-22", pattern: "(?i:word)", expected_is_regex: true },
+        FixtureClass { id: "inferred-23", pattern: "(?-i:word)", expected_is_regex: true },
+        FixtureClass { id: "inferred-24", pattern: "(?J:word)", expected_is_regex: true },
+        // Path classification agrees; content fuzzy spaces are unsupported.
+        FixtureClass { id: "inferred-27", pattern: "one  two", expected_is_regex: false },
+        FixtureClass { id: "inferred-31", pattern: "x\u{0}y", expected_is_regex: false },
+    ]
+    for i in 0..cases.len() {
+        let c = cases[i]
+        let got_is_regex = !is_plain_literal(c.pattern)
+        std.test.assert_msg(
+            got_is_regex == c.expected_is_regex,
+            "mipmux ${c.id}: expected isRegex=${c.expected_is_regex} for ${std.text.show(c.pattern)}, got ${got_is_regex}",
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fixture behavior: search single-line samples through the public API
+// ---------------------------------------------------------------------------
+
+priv struct MatchCase {
+    pub id: str
+    pub pattern: str
+    pub line: str
+    pub expect_match: bool
+    pub use_regex: bool = true
+    pub whole_word: bool = false
+    pub case_insensitive: bool = false
+    pub expect_column: Option<u64> = .None
+}
+
+test "mipmux search-pattern: supported fixtures and related literal/regex behavior" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let root = "/ws"
+        std.sys.Fs.make_dir_all(root)?
+
+        let cases: [MatchCase; 64] = [
+            // inferred-0: auto plain literal substring
+            MatchCase { id: "inferred-0", pattern: "needle", line: "needle here", expect_match: true },
+            MatchCase { id: "inferred-0", pattern: "needle", line: "a needle b", expect_match: true },
+            // inferred-3: grouped alternation regex
+            MatchCase { id: "inferred-3", pattern: "(foo|bar)", line: "foo", expect_match: true },
+            MatchCase { id: "inferred-3", pattern: "(foo|bar)", line: "bar", expect_match: true },
+            MatchCase { id: "inferred-3", pattern: "(foo|bar)", line: "baz", expect_match: false },
+            // inferred-4: bare alternation regex
+            MatchCase { id: "inferred-4", pattern: "foo|bar", line: "bar", expect_match: true },
+            MatchCase { id: "inferred-4", pattern: "foo|bar", line: "baz", expect_match: false },
+            // inferred-8: \b word boundary regex
+            MatchCase { id: "inferred-8", pattern: "\\bword", line: "word", expect_match: true },
+            MatchCase { id: "inferred-8", pattern: "\\bword", line: "word!", expect_match: true },
+            MatchCase { id: "inferred-8", pattern: "\\bword", line: "sword", expect_match: false },
+            // inferred-9: \w+ word class regex
+            MatchCase { id: "inferred-9", pattern: "\\w+", line: "abc_1", expect_match: true },
+            MatchCase { id: "inferred-9", pattern: "\\w+", line: "   ", expect_match: false },
+            // inferred-10: \n regex must not behave as literal backslash + n
+            MatchCase { id: "inferred-10", pattern: "\\n", line: "a\\nb", expect_match: false },
+            // inferred-12: dot-star regex
+            MatchCase { id: "inferred-12", pattern: "a.*b", line: "aXXb", expect_match: true },
+            MatchCase { id: "inferred-12", pattern: "a.*b", line: "ba", expect_match: false },
+            // inferred-13: dot-plus regex
+            MatchCase { id: "inferred-13", pattern: "a.+b", line: "aXXb", expect_match: true },
+            MatchCase { id: "inferred-13", pattern: "a.+b", line: "ab", expect_match: false },
+            // inferred-14: character class regex
+            MatchCase { id: "inferred-14", pattern: "[ab]", line: "a", expect_match: true },
+            MatchCase { id: "inferred-14", pattern: "[ab]", line: "c", expect_match: false },
+            // inferred-16: bounded repetition regex
+            MatchCase { id: "inferred-16", pattern: "a{2,3}", line: "aa", expect_match: true },
+            MatchCase { id: "inferred-16", pattern: "a{2,3}", line: "a", expect_match: false },
+            MatchCase { id: "inferred-16", pattern: "a{2,3}", line: "aaaa", expect_match: true },
+            // inferred-20: start-of-line anchor on a single-line sample
+            MatchCase { id: "inferred-20", pattern: "^word", line: "word here", expect_match: true },
+            MatchCase { id: "inferred-20", pattern: "^word", line: "sword", expect_match: false },
+            // inferred-21: end-of-line anchor on a single-line sample
+            MatchCase { id: "inferred-21", pattern: "word$", line: "here word", expect_match: true },
+            MatchCase { id: "inferred-21", pattern: "word$", line: "word here", expect_match: false },
+            // inferred-22: scoped case-insensitive inline flag
+            MatchCase { id: "inferred-22", pattern: "(?i:word)", line: "WORD", expect_match: true },
+            MatchCase { id: "inferred-22", pattern: "(?i:word)", line: "word", expect_match: true },
+            // inferred-23: scoped explicit-case inline flag
+            MatchCase { id: "inferred-23", pattern: "(?-i:word)", line: "word", expect_match: true },
+            MatchCase { id: "inferred-23", pattern: "(?-i:word)", line: "WORD", expect_match: false },
+            // inferred-26/28-related explicit literal semantics (dot is literal, exact space)
+            MatchCase { id: "related-literal-dot", pattern: "let foo.bar", line: "let foo.bar", expect_match: true, use_regex: false },
+            MatchCase { id: "related-literal-dot", pattern: "let foo.bar", line: "let fooXbar", expect_match: false, use_regex: false },
+            // inferred-27 shared exact-space behavior (flexible spaces are unsupported)
+            MatchCase { id: "inferred-27", pattern: "one  two", line: "one  two", expect_match: true },
+            // inferred-38/39: grouped alternation and literal identifier whole-word
+            MatchCase { id: "whole-word-regex-grouped-alternation", pattern: "(?:left|right)", line: "left", expect_match: true, whole_word: true },
+            MatchCase { id: "whole-word-regex-grouped-alternation", pattern: "(?:left|right)", line: "right", expect_match: true, whole_word: true },
+            MatchCase { id: "whole-word-regex-grouped-alternation", pattern: "(?:left|right)", line: "leftover", expect_match: false, whole_word: true },
+            MatchCase { id: "whole-word-regex-grouped-alternation", pattern: "(?:left|right)", line: "upright", expect_match: false, whole_word: true },
+            MatchCase { id: "whole-word-literal-identifier", pattern: "left", line: "left", expect_match: true, use_regex: false, whole_word: true },
+            MatchCase { id: "whole-word-literal-identifier", pattern: "left", line: "left here", expect_match: true, use_regex: false, whole_word: true },
+            MatchCase { id: "whole-word-literal-identifier", pattern: "left", line: "leftover", expect_match: false, use_regex: false, whole_word: true },
+            MatchCase { id: "whole-word-literal-identifier", pattern: "left", line: "aleft", expect_match: false, use_regex: false, whole_word: true },
+            // whole-word literal dot
+            MatchCase { id: "whole-word-literal-dot", pattern: "a.b", line: "a.b", expect_match: true, use_regex: false, whole_word: true },
+            MatchCase { id: "whole-word-literal-dot", pattern: "a.b", line: "aXb", expect_match: false, use_regex: false, whole_word: true },
+            MatchCase { id: "whole-word-literal-dot", pattern: "a.b", line: "xa.b", expect_match: false, use_regex: false, whole_word: true },
+            MatchCase { id: "whole-word-literal-dot", pattern: "a.b", line: "a.bc", expect_match: false, use_regex: false, whole_word: true },
+            // whole-word regex containing a space
+            MatchCase { id: "whole-word-regex-space", pattern: "one two", line: "one two", expect_match: true, whole_word: true },
+            MatchCase { id: "whole-word-regex-space", pattern: "one two", line: "one two three", expect_match: true, whole_word: true },
+            MatchCase { id: "whole-word-regex-space", pattern: "one two", line: "xone twoy", expect_match: false, whole_word: true },
+            MatchCase { id: "whole-word-regex-space", pattern: "one two", line: "one  two", expect_match: false, whole_word: true },
+            // whole-word-literal-unicode shared subset (Unicode boundaries/case fold diverge)
+            MatchCase { id: "whole-word-literal-unicode-shared", pattern: "café", line: "café", expect_match: true, use_regex: false, whole_word: true, case_insensitive: true },
+            MatchCase { id: "whole-word-literal-unicode-shared", pattern: "café", line: "cafétéria", expect_match: false, use_regex: false, whole_word: true, case_insensitive: true },
+            // literal-quote-terminator shared exact-space subset (flexible spaces diverge)
+            MatchCase { id: "literal-quote-terminator-exact", pattern: "end\\E value", line: "end\\E value", expect_match: true, use_regex: false },
+            // whole-word-literal-punctuation shared non-whole-word behavior
+            MatchCase { id: "related-punctuation-literal", pattern: "++", line: "++", expect_match: true, use_regex: false },
+            MatchCase { id: "related-punctuation-literal", pattern: "++", line: "a++b", expect_match: true, use_regex: false },
+            // related anchors, trimming-independent literal/regex semantics, case-insensitivity, byte columns
+            MatchCase { id: "related-anchor-regex", pattern: "^anchor$", line: "anchor", expect_match: true },
+            MatchCase { id: "related-anchor-regex", pattern: "^anchor$", line: "^anchor$", expect_match: false },
+            MatchCase { id: "related-anchor-regex-ci", pattern: "^anchor$", line: "ANCHOR", expect_match: true, case_insensitive: true },
+            MatchCase { id: "related-anchor-literal", pattern: "^anchor$", line: "^anchor$", expect_match: true, use_regex: false },
+            MatchCase { id: "related-anchor-literal", pattern: "^anchor$", line: "anchor", expect_match: false, use_regex: false },
+            MatchCase { id: "related-trimmed-regex-space", pattern: "one two", line: "one two", expect_match: true },
+            MatchCase { id: "related-trimmed-regex-space", pattern: "one two", line: "one  two", expect_match: false },
+            MatchCase { id: "related-ascii-case-fold", pattern: "needle", line: "NEEDLE", expect_match: true, case_insensitive: true },
+            MatchCase { id: "related-utf8-column", pattern: "café", line: "décafé", expect_match: true, use_regex: false, expect_column: .Some(4u64) },
+            MatchCase { id: "related-cafe-case-sensitive", pattern: "café", line: "CAFÉ", expect_match: false, use_regex: false },
+        ]
+
+        for i in 0..cases.len() {
+            let c = cases[i]
+            let spec = QuerySpec {
+                pattern: c.pattern.clone(),
+                use_regex: c.use_regex,
+                whole_word: c.whole_word,
+                case_insensitive: c.case_insensitive,
+            }
+            let res = query_line(root, c.line, spec)?
+            let matched = res.total_matches > 0u64
+            std.test.assert_msg(
+                matched == c.expect_match,
+                "mipmux ${c.id}: pattern=${std.text.show(c.pattern)} line=${std.text.show(c.line)} expected=${
+                    c.expect_match
+                } got=${matched}",
+            )
+            if matched && c.expect_column is .Some(col) {
+                std.test.assert_eq("mipmux ${c.id} column", res.content_matches[0].column, col)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. verify.property: generated literal/whole-word/anchor behavior on real search
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn gen_ident_token(mut t: std.Tape, min_len: u64, max_len: u64, alphabet: str) -> str {
+    let n = t.uint_span(min_len, max_len)
+    let ab: [u8] = alphabet
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        buf.push_byte(ab[t.pick(ab.len())])
+    }
+    buf.into_str_lossy()
+}
+
+test "verify mipmux search-pattern: generated identifiers auto-search literally with byte columns" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let root = "/ws"
+        std.sys.Fs.make_dir_all(root)?
+        verify.property(.{ name: "mipmux_literal_auto_columns", seed: 7201u64, trials: 60u64 }) { mut t =>
+            // Only alnum/underscore: `is_plain_literal` must be true so auto search takes the
+            // literal scanner even with use_regex=true.
+            let token = gen_ident_token(mut t, 2u64, 10u64, "abcdefghijklmnopqrstuvwxyz0123456789_")
+            let pad_pick = t.pick(5u64)
+            let pad = if pad_pick == 0u64 {
+                ""
+            } else if pad_pick == 1u64 {
+                " "
+            } else if pad_pick == 2u64 {
+                "\t"
+            } else if pad_pick == 3u64 {
+                "("
+            } else {
+                "|"
+            }
+            let line = "${pad}${token}${pad}x"
+            if !is_plain_literal(token) { return false }
+            let res = try {
+                query_line(root, line, QuerySpec { pattern: token.clone() })?
+            } catch {
+                std.sys.IoError { .. } => return false
+                rp_core.RpError { .. } => return false
+            }
+            if res.total_matches != 1u64 || res.content_matches.len() != 1u64 { return false }
+            res.content_matches[0].column == pad.len() + 1u64
+        }
+    }
+}
+
+test "verify mipmux search-pattern: generated literal whole-word boundaries match ASCII scanner rules" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let root = "/ws"
+        std.sys.Fs.make_dir_all(root)?
+        verify.property(.{ name: "mipmux_literal_whole_word_boundaries", seed: 7202u64, trials: 80u64 }) { mut t =>
+            // Token uses b..h only; boundary units use disjoint word bytes (a, _, Z) and
+            // non-word/edge units so the pattern occurs once and boundaries are unambiguous.
+            let token = gen_ident_token(mut t, 2u64, 8u64, "bcdefgh")
+            let left_pick = t.pick(7u64)
+            let left = if left_pick == 0u64 {
+                ""
+            } else if left_pick == 1u64 {
+                "a"
+            } else if left_pick == 2u64 {
+                "_"
+            } else if left_pick == 3u64 {
+                "Z"
+            } else if left_pick == 4u64 {
+                " "
+            } else if left_pick == 5u64 {
+                "."
+            } else {
+                "-"
+            }
+            let right_pick = t.pick(7u64)
+            let right = if right_pick == 0u64 {
+                ""
+            } else if right_pick == 1u64 {
+                "a"
+            } else if right_pick == 2u64 {
+                "_"
+            } else if right_pick == 3u64 {
+                "Z"
+            } else if right_pick == 4u64 {
+                " "
+            } else if right_pick == 5u64 {
+                "."
+            } else {
+                "-"
+            }
+            let line = "${left}${token}${right}"
+            let left_ok = left.is_empty() || !is_ascii_word_byte(left.byte(0))
+            let right_ok = right.is_empty() || !is_ascii_word_byte(right.byte(0))
+            let expected = left_ok && right_ok
+            let got = line_matches(root, line, QuerySpec {
+                pattern: token.clone(),
+                use_regex: false,
+                whole_word: true,
+            })
+            got == expected
+        }
+    }
+}
+
+test "verify mipmux search-pattern: generated anchors match single-line samples only" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let root = "/ws"
+        std.sys.Fs.make_dir_all(root)?
+        verify.property(.{ name: "mipmux_anchor_single_line", seed: 7203u64, trials: 50u64 }) { mut t =>
+            let word = gen_ident_token(mut t, 2u64, 8u64, "abcdefgh")
+            let pattern = "^${word}$"
+            let exact = line_matches(root, word, QuerySpec { pattern: pattern.clone() })
+            let prefix = line_matches(root, "x${word}", QuerySpec { pattern: pattern.clone() })
+            let suffix = line_matches(root, "${word}x", QuerySpec { pattern: pattern.clone() })
+            let spaced = line_matches(root, " ${word}", QuerySpec { pattern: pattern.clone() })
+            exact && !prefix && !suffix && !spaced
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. verify.compare: public literal classification against a simple oracle
+// ---------------------------------------------------------------------------
+
+priv fn is_plain_literal_oracle(pattern: str) -> bool {
+    let b: [u8] = pattern
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '.' || c == '*' || c == '+' || c == '?' || c == '(' || c == ')' ||
+           c == '[' || c == ']' || c == '{' || c == '}' || c == '^' || c == '$' ||
+           c == '|' || c == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn gen_pattern_text(mut t: std.Tape) -> str {
+    let n = t.uint_span(0u64, 12u64)
+    let ab: [u8] = "ab.*+?()[]{}^$|\\ "
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        buf.push_byte(ab[t.pick(ab.len())])
+    }
+    buf.into_str_lossy()
+}
+
+test "verify mipmux search-pattern: is_plain_literal matches metacharacter oracle via verify.compare" {
+    verify.compare<str, bool>(
+        .{ name: "mipmux_is_plain_literal_oracle", seed: 7204u64, trials: 300u64, shrink_replays: 256u64 },
+        { mut t: std.Tape => gen_pattern_text(mut t) },
+        { p: str => is_plain_literal(p) },
+        { p: str => is_plain_literal_oracle(p) },
+    )
+}

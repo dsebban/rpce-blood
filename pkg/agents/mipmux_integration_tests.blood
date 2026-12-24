@@ -1,0 +1,1164 @@
+/// Behavioral ports from w-winter/mipmux at 2587b858e48b48b4ff9baa78074e15d43f705a40:
+/// - integrations/pi/test/{duplicates,panel,routes,rpc,session,state,store}.test.ts
+/// - integrations/omp/test/{panel,rpc}.test.ts
+/// - test/pi-runner.test.ts, test/pi-worker-boundaries.test.ts
+///
+/// Each test below exercises real rpce-blood production code (rp_agents, rp_providers, rp_settings).
+/// Unsupported UI/extension boundaries are reported in the handoff, not mocked:
+/// - pi/omp TUI panels and terminal keybindings (list selection, typed budget, tab completion,
+///   ignore-rule editor, server-config editor, footer toggle);
+/// - `/mipmux` command, footer status, prompt sections, Pi/OMP RPC hosts, and extension
+///   toolCall/toolResult/beforeAgentStart hooks;
+/// - saved-workspace declarations (`roots`/`outputRoot`/`exclusions`), duplicate workspace merge
+///   reporting, session/workspace pinned preference layers, clarification UI gating,
+///   context_prepare pinned-budget handling, and outputNameConflict result notes;
+/// - Pi discovery SDK worker protocol: 11-tool scope/deferred placeholder, same-model retry and
+///   auto_retry_start events, worker generation/late-record/premature-completion gates,
+///   buildLockSHA256/closure receipt flags, model/auth snapshot locks, executable `!cmd` rejection,
+///   and OAuth refresh serialization.
+namespace rp_agents
+
+priv fn mj_parse(raw: str) -> std.json.Value {
+    (try std.json.Value.parse(raw)).ok() ?? std.json.Value.Null
+}
+
+priv fn mj_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn mj_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn gen_label(mut t: std.Tape, max_len: u64) -> str {
+    let n = t.uint_span(0u64, max_len)
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        let pick = t.pick(6u64)
+        let ch: u8 = if pick == 0u64 {
+            'a'
+        } else if pick == 1u64 {
+            'Z'
+        } else if pick == 2u64 {
+            '-'
+        } else if pick == 3u64 {
+            '.'
+        } else if pick == 4u64 {
+            ' '
+        } else {
+            '_'
+        }
+        buf.push_byte(ch)
+    }
+    buf.into_str_lossy()
+}
+
+priv fn make_session(
+    id: str,
+    workspace: str,
+    name: str,
+    agent_kind: str,
+    model_id: str,
+    status: SessionRunState,
+    is_mcp: bool,
+    timestamp: str,
+) -> AgentSessionRecord {
+    let rec = AgentSessionRecord.new(
+        id,
+        workspace,
+        name,
+        agent_kind,
+        model_id,
+        is_mcp,
+        timestamp,
+    )
+    rec.status = status
+    rec.updated_at = timestamp.clone()
+    rec.last_activity_at = timestamp.clone()
+    rec
+}
+
+priv fn find_model_descriptor(models: [rp_providers.ModelDescriptor], needle: str) -> Option<rp_providers.ModelDescriptor> {
+    for i in 0..models.len() {
+        if models[i].id == needle {
+            return .Some(models[i].clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 1. Preference precedence (pi/test/state.test.ts; pi-runner validated snapshot)
+// ---------------------------------------------------------------------------
+
+test "mipmux integration: provider URL precedence is explicit > providers.json > env > default" {
+    provide { std.sys.Env.Test } {
+        verify.property(.{ name: "provider_url_precedence", seed: 5151u64, trials: 120u64 }) { mut t =>
+            let has_override = t.bool()
+            let has_config = t.bool()
+            let has_env = t.bool()
+            let override_url = if has_override { "https://override.example/v1/" } else { "" }
+            let cfg = rp_providers.ProviderConfig.empty()
+            if has_config {
+                cfg.base_urls.insert("openai", "https://config.example/v1/")
+            }
+            if has_env {
+                std.sys.Env.Test.set("OPENAI_BASE_URL", "https://env.example/v1/")
+            } else {
+                std.sys.Env.Test.unset("OPENAI_BASE_URL")
+            }
+            let expected = if has_override {
+                "https://override.example/v1"
+            } else if has_config {
+                "https://config.example/v1"
+            } else if has_env {
+                "https://env.example/v1"
+            } else {
+                "https://api.openai.com/v1"
+            }
+            rp_providers.resolve_base_url("openai", override_url, cfg) == expected
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Credential data boundary and validated model snapshot (pi-runner.test.ts)
+// ---------------------------------------------------------------------------
+
+test "mipmux integration: credentials stay data-only and model availability reflects resolved keys" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", "/state/rp")
+        std.sys.Env.Test.set("HOME", "/home/none")
+        std.sys.Env.Test.set("PATH", "/no-bin")
+        std.sys.Env.Test.unset("OPENAI_API_KEY")
+        std.sys.Env.Test.unset("ANTHROPIC_API_KEY")
+        std.sys.Env.Test.unset("GEMINI_API_KEY")
+        std.sys.Env.Test.unset("GOOGLE_API_KEY")
+        std.sys.Env.Test.unset("OPENROUTER_API_KEY")
+        std.sys.Env.Test.unset("DEEPSEEK_API_KEY")
+        std.sys.Env.Test.unset("GROK_API_KEY")
+        std.sys.Env.Test.unset("XAI_API_KEY")
+        std.sys.Env.Test.unset("GROQ_API_KEY")
+        std.sys.Env.Test.unset("FIREWORKS_API_KEY")
+        std.sys.Env.Test.unset("ZAI_API_KEY")
+        std.sys.Env.Test.unset("KIMI_API_KEY")
+        std.sys.Env.Test.unset("AZURE_OPENAI_API_KEY")
+        std.sys.Env.Test.unset("AZURE_OPENAI_ENDPOINT")
+        std.sys.Env.Test.unset("OLLAMA_HOST")
+        std.sys.Env.Test.unset("OLLAMA_API_KEY")
+        std.sys.Env.Test.unset("REPOPROMPT_CUSTOM_API_KEY")
+        std.sys.Env.Test.unset("REPOPROMPT_CUSTOM_BASE_URL")
+
+        assert rp_providers.resolve_api_key("openai").is_none()
+        std.sys.Fs.make_dir_all("/state/rp")?
+        let cred = "{\"version\":1,\"api_keys\":{\"openai\":\"stored-openai\",\"anthropic\":\"!touch /state/marker\"}}"
+        std.sys.Fs.write(rp_providers.credentials_file_path(), std.bytes.of_str(cred))?
+        assert rp_providers.resolve_api_key("openai") == .Some("stored-openai")
+
+        std.sys.Env.Test.set("OPENAI_API_KEY", "env-openai")
+        assert rp_providers.resolve_api_key("openai") == .Some("env-openai")
+        std.sys.Env.Test.unset("OPENAI_API_KEY")
+        assert rp_providers.resolve_api_key("openai") == .Some("stored-openai")
+
+        // rpce-blood has no executable `!cmd` config syntax: the stored value is literal data and
+        // never runs through a shell; CLI override detection only accepts executable paths.
+        assert rp_providers.resolve_api_key("anthropic").is_some()
+        assert !std.sys.Fs.exists("/state/marker")?
+        std.sys.Env.Test.set("REPOPROMPT_CODEX_COMMAND", "!touch /state/marker")
+        assert rp_providers.detect_cli_binary("codex", "REPOPROMPT_CODEX_COMMAND").is_none()
+        assert !std.sys.Fs.exists("/state/marker")?
+
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-snapshot")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-snapshot")
+        let settings = rp_settings.SettingsDocument.default_for_profile("default", "2026-01-01T00:00:00Z")
+        let models = rp_providers.discover_available_models(settings)
+        assert models.len() > 20u64
+        let seen: Set<str> = Set.new()
+        for i in 0..models.len() {
+            let m = models[i].clone()
+            assert !m.id.is_empty() && !m.provider.is_empty() && !m.display_name.is_empty()
+            assert m.context_window > 0u64
+            assert seen.insert(m.id.clone())
+        }
+
+        let haiku_opt = find_model_descriptor(models.view_of(), "anthropic/claude-haiku-4-5")
+        assert haiku_opt.is_some()
+        if haiku_opt is .Some(m) {
+            assert m.available
+            assert m.context_window == 200_000u64
+        }
+        let gpt_opt = find_model_descriptor(models.view_of(), "openai/gpt-5.2")
+        assert gpt_opt.is_some()
+        if gpt_opt is .Some(m) {
+            assert m.available
+            assert m.context_window == 400_000u64
+        }
+        let gemini_opt = find_model_descriptor(models.view_of(), "gemini/gemini-2.5-pro")
+        assert gemini_opt.is_some()
+        if gemini_opt is .Some(m) {
+            assert !m.available
+            assert m.context_window == 1_000_000u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Server config preservation and hand-edit CAS (pi/test/panel.test.ts, pi/test/store.test.ts)
+// ---------------------------------------------------------------------------
+
+test "mipmux integration: settings writes preserve unrelated keys and never overwrite a hand edit" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let path = "/state/settings/direct-settings.json"
+        let missing = rp_settings.load_settings_at(path)?
+        assert missing.revision == 0u64
+        assert missing.source_sha256.is_none()
+
+        let initial = "{\"version\":2,\"profile\":\"default\",\"revision\":3,\"updated_at\":\"2026-01-01T00:00:00Z\",\"values\":{\"context_builder.model\":\"anthropic/claude-haiku-4-5\",\"future.experimental_flag\":{\"nested\":[1,2,3]}},\"future_top\":{\"keep\":true},\"legacy_note\":\"keep me\"}\n"
+        std.sys.Fs.make_dir_all("/state/settings")?
+        std.sys.Fs.write(path, std.bytes.of_str(initial))?
+        let doc = rp_settings.load_settings_at(path)?
+        assert doc.revision == 3u64
+        assert doc.source_sha256.is_some()
+        let _ = doc.set_value("context_builder.model", std.json.Value.Str { value: "openai/gpt-5.2" })?
+        let _ = rp_settings.save_settings_at(path, mut doc)?
+        let saved = rp_settings.load_settings_at(path)?
+        assert saved.version == 2u64
+        assert saved.revision == 4u64
+        assert saved.get_opt_str("context_builder.model") == .Some("openai/gpt-5.2")
+        assert saved.unknown_fields.get_cloned_str("future_top").is_some()
+        assert saved.unknown_fields.get_cloned_str("legacy_note").is_some()
+        assert saved.values.get_cloned_str("future.experimental_flag").is_some()
+
+        // A concurrent/hand edit wins: stale snapshot save is rejected and disk stays untouched.
+        let hand_edit = "{\"version\":2,\"profile\":\"default\",\"revision\":9,\"updated_at\":\"2026-01-02T00:00:00Z\",\"values\":{\"context_builder.model\":\"gemini/gemini-2.5-pro\"},\"hand_edited\":true}\n"
+        std.sys.Fs.write(path, std.bytes.of_str(hand_edit))?
+        let stale = try rp_settings.save_settings_at(path, mut saved)
+        assert stale.is_err()
+        if stale is .Err(err) {
+            assert err.code == "conflict"
+        }
+        assert std.sys.Fs.read_text(path)? == hand_edit
+
+        let bad_path = "/state/settings/broken.json"
+        std.sys.Fs.write(bad_path, std.bytes.of_str("{"))?
+        let broken = try rp_settings.load_settings_at(bad_path)
+        assert broken.is_err()
+        if broken is .Err(err) {
+            assert err.code == "invalid_params"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Preference injection into real agent sessions (pi/test/state.test.ts)
+// ---------------------------------------------------------------------------
+
+test "mipmux integration: explicit models beat settings overrides and clearing restores role defaults" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Process.Test } {
+        let state_dir = "/state"
+        let settings_path = "/state/settings/direct-settings.json"
+        let doc = rp_settings.SettingsDocument.default_for_profile("default", "2026-01-01T00:00:00Z")
+        let _ = doc.set_value("context_builder.model", std.json.Value.Str { value: "anthropic/claude-haiku-4-5" })?
+        let _ = doc.set_value("models.planning_model", std.json.Value.Str { value: "codexExec:gpt-5.3-codex" })?
+        let _ = doc.set_value("models.preferred_compose_model", std.json.Value.Str { value: "openai/gpt-5.2" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut doc)?
+        let loaded = rp_settings.load_settings_at(settings_path)?
+
+        let design = rp_providers.resolve_role_or_model("design", loaded)?
+        assert design.agent == "codexExec" && design.model == "gpt-5.3-codex"
+        let pair = rp_providers.resolve_role_or_model("pair", loaded)?
+        assert pair.agent == "openai" && pair.model == "gpt-5.2"
+        let engineer = rp_providers.resolve_role_or_model("engineer", loaded)?
+        assert engineer.agent == "openai" && engineer.model == "gpt-5.2"
+        let explore = rp_providers.resolve_role_or_model("explore", loaded)?
+        assert explore.agent == "anthropic" && explore.model == "claude-haiku-4-5"
+        let explicit = rp_providers.resolve_role_or_model("gemini/gemini-2.5-pro", loaded)?
+        assert explicit.agent == "gemini" && explicit.model == "gemini-2.5-pro"
+        let explicit_compound = rp_providers.resolve_role_or_model("claudeCode:custom-model", loaded)?
+        assert explicit_compound.agent == "claudeCode" && explicit_compound.model == "custom-model"
+        let unknown_role = try rp_providers.resolve_role_or_model("no-such-role", loaded)
+        assert unknown_role.is_err()
+
+        let pair_raw = handle_agent_manage(
+            mj_parse("{\"op\":\"create_session\",\"model_id\":\"pair\",\"session_name\":\"Pair\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        let pair_sid = mj_str(mj_parse(pair_raw), "session_id")
+        let .Some(pair_rec) = load_session_at(state_dir, pair_sid)? else { assert false; return }
+        assert pair_rec.agent_kind == "openai"
+        assert pair_rec.model_id == "openai:gpt-5.2"
+        assert pair_rec.task_role == "pair"
+
+        let explicit_raw = handle_agent_manage(
+            mj_parse("{\"op\":\"create_session\",\"model_id\":\"claudeCode:custom-model\",\"session_name\":\"Explicit\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        let explicit_sid = mj_str(mj_parse(explicit_raw), "session_id")
+        let .Some(explicit_rec) = load_session_at(state_dir, explicit_sid)? else { assert false; return }
+        assert explicit_rec.agent_kind == "claudeCode"
+        assert explicit_rec.model_id == "claudeCode:custom-model"
+
+        let explore_raw = handle_agent_explore(
+            mj_parse("{\"op\":\"start\",\"message\":\"Inspect auth\",\"detach\":true}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        let explore_val = mj_parse(explore_raw)
+        assert mj_str(explore_val, "model_id") == "anthropic:claude-haiku-4-5"
+        let explore_sid = mj_str(explore_val, "session_id")
+        let .Some(explore_rec) = load_session_at(state_dir, explore_sid)? else { assert false; return }
+        assert explore_rec.task_role == "explore"
+        assert explore_rec.model_id == "anthropic:claude-haiku-4-5"
+
+        let current = rp_settings.load_settings_at(settings_path)?
+        let _ = current.set_value("context_builder.model", std.json.Value.Null)?
+        let _ = current.set_value("models.planning_model", std.json.Value.Null)?
+        let _ = current.set_value("models.preferred_compose_model", std.json.Value.Null)?
+        let _ = rp_settings.save_settings_at(settings_path, mut current)?
+        let cleared = rp_settings.load_settings_at(settings_path)?
+        let design_default = rp_providers.resolve_role_or_model("design", cleared)?
+        assert design_default.agent == "claudeCode" && design_default.model == "claude-opus-4-6"
+        let explore_default = rp_providers.resolve_role_or_model("explore", cleared)?
+        assert explore_default.agent == "claudeCode" && explore_default.model == "claude-haiku-4-5"
+        let pair_default = rp_providers.resolve_role_or_model("pair", cleared)?
+        assert pair_default.agent == "claudeCode" && pair_default.model == "claude-sonnet-4-6"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Session state restoration and selection (pi/test/session.test.ts)
+// ---------------------------------------------------------------------------
+
+test "mipmux integration: latest persisted session restores selection and empty state stays empty" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state_dir = "/state"
+        let sid_a = "11111111-1111-4111-8111-111111111111"
+        let sid_b = "22222222-2222-4222-8222-222222222222"
+        std.sys.Env.Test.unset("REPOPROMPT_SESSION_ID")
+
+        assert load_session_at(state_dir, sid_a)?.is_none()
+        assert load_session_index_at(state_dir)?.sessions.len() == 0u64
+        let empty_rename = try handle_set_status(mj_parse("{\"session_name\":\"Nobody\"}"), state_dir)
+        assert empty_rename.is_err()
+        if empty_rename is .Err(err) {
+            assert err.code == "not_found"
+        }
+
+        let rec_a = make_session(
+            sid_a,
+            "/work/repo",
+            "A",
+            "claudeCode",
+            "claudeCode:claude-sonnet-4-6",
+            .Running,
+            true,
+            "2026-01-01T10:00:00Z",
+        )
+        let rec_b = make_session(
+            sid_b,
+            "/work/repo",
+            "B",
+            "claudeCode",
+            "claudeCode:claude-sonnet-4-6",
+            .Running,
+            true,
+            "2026-01-01T11:00:00Z",
+        )
+        save_session_at(state_dir, rec_a)?
+        save_session_at(state_dir, rec_b)?
+
+        let latest_raw = handle_set_status(mj_parse("{\"session_name\":\"Latest B\"}"), state_dir)?
+        assert mj_str(mj_parse(latest_raw), "session_id") == sid_b
+        let .Some(a1) = load_session_at(state_dir, sid_a)? else { assert false; return }
+        let .Some(b1) = load_session_at(state_dir, sid_b)? else { assert false; return }
+        assert a1.name == "A"
+        assert b1.name == "Latest B"
+
+        let .Some(a_touch) = load_session_at(state_dir, sid_a)? else { assert false; return }
+        a_touch.updated_at = "2026-01-01T12:00:00Z"
+        a_touch.last_activity_at = "2026-01-01T12:00:00Z"
+        save_session_at(state_dir, a_touch)?
+        let latest_a_raw = handle_set_status(mj_parse("{\"session_name\":\"Latest A\"}"), state_dir)?
+        assert mj_str(mj_parse(latest_a_raw), "session_id") == sid_a
+
+        std.sys.Env.Test.set("REPOPROMPT_SESSION_ID", sid_b)
+        let env_raw = handle_set_status(mj_parse("{\"session_name\":\"Env B\"}"), state_dir)?
+        assert mj_str(mj_parse(env_raw), "session_id") == sid_b
+        let explicit_raw = handle_set_status(
+            mj_parse("{\"caller_session_id\":\"${sid_a}\",\"session_name\":\"Explicit A\"}"),
+            state_dir,
+        )?
+        assert mj_str(mj_parse(explicit_raw), "session_id") == sid_a
+        std.sys.Env.Test.unset("REPOPROMPT_SESSION_ID")
+
+        let corrupt_id = "33333333-3333-4333-8333-333333333333"
+        std.sys.Fs.write(session_file_path_at(state_dir, corrupt_id), std.bytes.of_str("{"))?
+        let corrupt_res = try load_session_at(state_dir, corrupt_id)
+        assert corrupt_res.is_err()
+        if corrupt_res is .Err(err) {
+            assert err.code == "invalid_params"
+            assert err.message.contains("malformed")
+        }
+        let all = list_all_sessions_at(state_dir)
+        assert all.len() == 2u64
+
+        std.sys.Fs.write(session_index_path_at(state_dir), std.bytes.of_str("{"))?
+        let idx_res = try load_session_index_at(state_dir)
+        assert idx_res.is_err()
+        if idx_res is .Err(err) {
+            assert err.code == "invalid_params"
+            assert err.message.contains(session_index_path_at(state_dir))
+            assert err.message.contains("malformed")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Atomic upsert / duplicate suppression in session store (pi/test/store.test.ts)
+// ---------------------------------------------------------------------------
+
+test "mipmux integration: repeated session saves upsert one index entry and replace content" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let state_dir = "/state"
+        let sid = "44444444-4444-4444-8444-444444444444"
+        let first = make_session(
+            sid,
+            "/work/repo",
+            "Before",
+            "claudeCode",
+            "claudeCode:claude-sonnet-4-6",
+            .Running,
+            true,
+            "2026-01-01T10:00:00Z",
+        )
+        save_session_at(state_dir, first)?
+
+        let second = make_session(
+            sid,
+            "/work/repo",
+            "After",
+            "openai",
+            "openai:gpt-5.2",
+            .Completed,
+            true,
+            "2026-01-01T11:00:00Z",
+        )
+        second.append_activity(TranscriptActivity.new(
+            "act-1",
+            1,
+            "assistant",
+            "Final answer",
+            "",
+            "",
+            "2026-01-01T11:00:01Z",
+            false,
+        ))
+        save_session_at(state_dir, second)?
+
+        let idx = load_session_index_at(state_dir)?
+        assert idx.sessions.len() == 1u64
+        assert idx.sessions[0].id == sid
+        assert idx.sessions[0].name == "After"
+        assert idx.sessions[0].status == .Completed
+        let .Some(loaded) = load_session_at(state_dir, sid)? else { assert false; return }
+        assert loaded.name == "After"
+        assert loaded.model_id == "openai:gpt-5.2"
+        assert loaded.activities.len() == 1u64
+        assert loaded.activities[0].text == "Final answer"
+
+        let file_text = std.sys.Fs.read_text(session_file_path_at(state_dir, sid))?
+        assert mj_str(mj_parse(file_text), "name") == "After"
+        assert !file_text.contains("Before")
+        let entries = std.sys.Fs.list(sessions_dir_at(state_dir))?
+        assert entries.len() == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Wait/steer/respond/cancel model and conformance (pi/test/rpc.test.ts wait semantics)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Hash, Copy)
+priv enum WaitPhase {
+    Running
+    Waiting
+    Cancelled
+}
+
+@derive(std.Eq, std.Hash, Copy)
+priv struct WaitState {
+    phase: WaitPhase
+    pending: bool
+    wait_settled: bool
+}
+
+@derive(std.Eq, std.Hash, Copy)
+priv enum WaitAct {
+    Steer
+    Ask
+    Respond
+    Cancel
+    Wait
+}
+
+@derive(Copy)
+priv enum WaitBug {
+    None
+    SettleRunningWait
+    WaitingWithoutPending
+}
+
+@derive(Copy)
+priv struct WaitModel {
+    bug: WaitBug
+}
+
+impl verify.Model<WaitState, WaitAct> for WaitModel {
+    fn init(_m: Self, mut out: Vec<WaitState>) {
+        out.push(WaitState { phase: .Running, pending: false, wait_settled: false })
+    }
+
+    fn actions(_m: Self, _s: WaitState, mut out: Vec<WaitAct>) {
+        out.push(.Steer)
+        out.push(.Ask)
+        out.push(.Respond)
+        out.push(.Cancel)
+        out.push(.Wait)
+    }
+
+    fn step(m: Self, s: WaitState, a: WaitAct) -> Option<WaitState> {
+        match a {
+            .Steer => {
+                // rpce-blood's handle_agent_run steer refuses WaitingForInput/pending but
+                // currently reopens Cancelled (and Completed) sessions as Running; the model
+                // reflects this production behavior so conformance stays truthful.
+                if s.phase == .Waiting || s.pending { return .None }
+                .Some(WaitState { phase: .Running, pending: false, wait_settled: false })
+            }
+            .Ask => {
+                let pending = !(m.bug is .WaitingWithoutPending)
+                .Some(WaitState { phase: .Waiting, pending: pending, wait_settled: false })
+            }
+            .Respond => {
+                if s.phase != .Waiting || !s.pending { return .None }
+                .Some(WaitState { phase: .Running, pending: false, wait_settled: false })
+            }
+            .Cancel => {
+                if s.phase == .Cancelled { return .None }
+                .Some(WaitState { phase: .Cancelled, pending: false, wait_settled: false })
+            }
+            .Wait => {
+                let settled = if m.bug is .SettleRunningWait { true } else { s.phase != .Running }
+                .Some(WaitState { phase: s.phase, pending: s.pending, wait_settled: settled })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: WaitState, mut out: Vec<verify.FailureId>) {
+        if s.pending != (s.phase == .Waiting) {
+            out.push(verify.FailureId.invariant("wait", .Custom("pending_phase_mismatch")))
+        }
+        if s.phase == .Cancelled && s.pending {
+            out.push(verify.FailureId.invariant("wait", .Custom("cancelled_with_pending")))
+        }
+        if s.wait_settled && s.phase == .Running {
+            out.push(verify.FailureId.invariant("wait", .Custom("running_reported_settled")))
+        }
+    }
+}
+
+impl verify.Named<WaitAct> for WaitModel {
+    fn action_name(_m: Self, a: WaitAct) -> str {
+        match a {
+            .Steer => "steer",
+            .Ask => "ask",
+            .Respond => "respond",
+            .Cancel => "cancel",
+            .Wait => "wait",
+        }
+    }
+}
+
+priv fn explore_wait_model(bug: WaitBug) -> verify.Proof<WaitAct> {
+    verify.spec<WaitModel, WaitState, WaitAct>(WaitModel { bug })
+        .try_explore(.{ name: "session_wait_steer_cancel" })
+        .verdict
+}
+
+test "verify mipmux wait model: settled only outside running and pending implies waiting proved" {
+    let sp = verify.spec<WaitModel, WaitState, WaitAct>(WaitModel { bug: .None })
+    let found = sp.try_explore(.{ name: "session_wait_steer_cancel", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.states_len() >= 5u64
+
+    verify.assert_all_break([
+        verify.breaks(
+            "SettleRunningWait",
+            explore_wait_model(.SettleRunningWait),
+            op: .Some("wait"),
+            kind: .Some(.Custom("running_reported_settled")),
+        ),
+        verify.breaks(
+            "WaitingWithoutPending",
+            explore_wait_model(.WaitingWithoutPending),
+            op: .Some("wait"),
+            kind: .Some(.Custom("pending_phase_mismatch")),
+        ),
+    ])
+}
+
+priv const WAIT_SID: str = "55555555-5555-4555-8555-555555555555"
+priv const WAIT_STATE_DIR: str = "/state"
+priv const WAIT_SETTINGS_PATH: str = "/state/settings.json"
+
+priv struct RealWaitSut {
+    phase: WaitPhase
+    pending: bool
+    interaction_id: str
+    wait_settled: bool
+}
+
+priv fn wait_status_of(phase: WaitPhase) -> SessionRunState {
+    if phase is .Waiting { return .WaitingForInput }
+    if phase is .Cancelled { return .Cancelled }
+    .Running
+}
+
+priv fn wait_phase_of(status: SessionRunState) -> WaitPhase {
+    if status == .WaitingForInput { return .Waiting }
+    if status == .Cancelled { return .Cancelled }
+    .Running
+}
+
+priv fn seed_wait_session(r: RealWaitSut) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let rec = AgentSessionRecord.new(
+        WAIT_SID,
+        "/work/repo",
+        "Wait Session",
+        "claudeCode",
+        "claudeCode:claude-sonnet-4-6",
+        true,
+        "2026-01-01T00:00:00Z",
+    )
+    rec.status = wait_status_of(r.phase)
+    if r.pending {
+        let iid = if r.interaction_id.is_empty() {
+            "interaction-seed"
+        } else {
+            r.interaction_id.clone()
+        }
+        rec.pending_interaction = .Some(PendingInteraction {
+            interaction_id: iid,
+            kind: "user_instruction",
+            prompt: "Proceed?",
+            options: [],
+            created_at: "2026-01-01T00:00:00Z",
+        })
+    }
+    match (try save_session_at(WAIT_STATE_DIR, rec)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn load_wait_session() -> Option<AgentSessionRecord> needs { std.sys.Fs } {
+    match (try load_session_at(WAIT_STATE_DIR, WAIT_SID)) {
+        .Ok(rec_opt) => rec_opt,
+        .Err(_) => .None,
+    }
+}
+
+priv fn apply_wait_action(mut r: RealWaitSut, a: WaitAct) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+} {
+    if !seed_wait_session(r) {
+        return false
+    }
+    match a {
+        .Steer => {
+            let raw_res = try handle_agent_run(
+                mj_parse("{\"op\":\"steer\",\"session_id\":\"${WAIT_SID}\",\"message\":\"Continue\",\"wait\":false}"),
+                WAIT_STATE_DIR,
+                WAIT_SETTINGS_PATH,
+                "/work/repo",
+            )
+            let ok = match raw_res {
+                .Ok(raw) => mj_bool(mj_parse(raw), "ok") == .Some(true),
+                .Err(_) => false,
+            }
+            if !ok { return false }
+            r.wait_settled = false
+        }
+        .Ask => {
+            let raw_res = try handle_ask_user(
+                mj_parse("{\"session_id\":\"${WAIT_SID}\",\"questions\":[{\"id\":\"q1\",\"question\":\"Proceed?\"}]}"),
+                WAIT_STATE_DIR,
+            )
+            let ok = match raw_res {
+                .Ok(raw) => mj_bool(mj_parse(raw), "ok") == .Some(true),
+                .Err(_) => false,
+            }
+            if !ok { return false }
+            r.wait_settled = false
+        }
+        .Respond => {
+            let raw_res = try handle_agent_run(
+                mj_parse("{\"op\":\"respond\",\"session_id\":\"${WAIT_SID}\",\"interaction_id\":\"${r.interaction_id}\",\"response\":\"accept\"}"),
+                WAIT_STATE_DIR,
+                WAIT_SETTINGS_PATH,
+                "/work/repo",
+            )
+            let ok = match raw_res {
+                .Ok(raw) => mj_bool(mj_parse(raw), "ok") == .Some(true),
+                .Err(_) => false,
+            }
+            if !ok { return false }
+            r.wait_settled = false
+        }
+        .Cancel => {
+            let raw_res = try handle_agent_run(
+                mj_parse("{\"op\":\"cancel\",\"session_id\":\"${WAIT_SID}\"}"),
+                WAIT_STATE_DIR,
+                WAIT_SETTINGS_PATH,
+                "/work/repo",
+            )
+            let ok = match raw_res {
+                .Ok(raw) => mj_bool(mj_parse(raw), "ok") == .Some(true),
+                .Err(_) => false,
+            }
+            if !ok { return false }
+            r.wait_settled = false
+        }
+        .Wait => {
+            let raw_res = try handle_agent_run(
+                mj_parse("{\"op\":\"wait\",\"session_id\":\"${WAIT_SID}\",\"timeout\":0}"),
+                WAIT_STATE_DIR,
+                WAIT_SETTINGS_PATH,
+                "/work/repo",
+            )
+            match raw_res {
+                .Ok(raw) => {
+                    let timed_out = mj_bool(mj_parse(raw), "timed_out") == .Some(true)
+                    r.wait_settled = !timed_out
+                }
+                .Err(_) => return false,
+            }
+        }
+    }
+    let .Some(rec) = load_wait_session() else { return false }
+    r.phase = wait_phase_of(rec.status)
+    r.pending = rec.pending_interaction.is_some()
+    if rec.pending_interaction is .Some(pi) {
+        r.interaction_id = pi.interaction_id.clone()
+    } else {
+        r.interaction_id = ""
+    }
+    true
+}
+
+impl verify.Sut<WaitState, WaitAct> for RealWaitSut {
+    fn reset(mut r: Self) {
+        r.phase = .Running
+        r.pending = false
+        r.interaction_id = ""
+        r.wait_settled = false
+    }
+
+    fn apply(mut r: Self, a: WaitAct) fails { verify.Refused } {
+        let ok = provide {
+            std.sys.Env.Test,
+            std.sys.MemFs,
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+            std.sys.Process.Test,
+        } {
+            apply_wait_action(mut r, a)
+        }
+        if !ok {
+            fail verify.Refused {}
+        }
+    }
+
+    fn observe(r: Self) -> WaitState {
+        WaitState { phase: r.phase, pending: r.pending, wait_settled: r.wait_settled }
+    }
+}
+
+test "verify mipmux wait model: real agent_run and ask_user conform across wait, steer, respond and cancel" {
+    let sp = verify.spec<WaitModel, WaitState, WaitAct>(WaitModel { bug: .None })
+    let space = sp.explore(.{ name: "session_wait_steer_cancel", deadlock: true })
+    let sut = RealWaitSut { phase: .Running, pending: false, interaction_id: "", wait_settled: false }
+    sp.conform(space, mut sut, .{ name: "session_wait_steer_cancel" })
+}
+
+// ---------------------------------------------------------------------------
+// 8. Untrusted requests and out-of-order state boundaries (pi-worker-boundaries.test.ts)
+// ---------------------------------------------------------------------------
+
+test "mipmux integration: untrusted agent requests are refused without mutating persisted state" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Process.Test } {
+        let state_dir = "/state"
+        let settings_path = "/state/settings.json"
+        let start_raw = handle_agent_run(
+            mj_parse("{\"op\":\"start\",\"message\":\"Initial task\",\"detach\":true,\"session_name\":\"Stable\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        let sid = mj_str(mj_parse(start_raw), "session_id")
+        assert rp_core.is_valid_uuid(sid)
+        let before_text = std.sys.Fs.read_text(session_file_path_at(state_dir, sid))?
+
+        let start_with_sid = try handle_agent_run(
+            mj_parse("{\"op\":\"start\",\"session_id\":\"${sid}\",\"message\":\"Hijack\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert start_with_sid.is_err()
+        if start_with_sid is .Err(err) {
+            assert err.code == "invalid_params"
+        }
+
+        let start_no_msg = try handle_agent_run(
+            mj_parse("{\"op\":\"start\",\"detach\":true}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert start_no_msg.is_err()
+
+        let both_ids = try handle_agent_run(
+            mj_parse("{\"op\":\"poll\",\"session_id\":\"${sid}\",\"session_ids\":[\"${sid}\"]}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert both_ids.is_err()
+
+        let missing_wait = try handle_agent_run(
+            mj_parse("{\"op\":\"wait\",\"session_id\":\"99999999-9999-4999-8999-999999999999\",\"timeout\":0}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert missing_wait.is_err()
+        if missing_wait is .Err(err) {
+            assert err.code == "not_found"
+        }
+
+        let unknown_op = try handle_agent_run(mj_parse("{\"op\":\"forged\"}"), state_dir, settings_path, "/work/repo")
+        assert unknown_op.is_err()
+
+        let respond_no_pending = try handle_agent_run(
+            mj_parse("{\"op\":\"respond\",\"session_id\":\"${sid}\",\"interaction_id\":\"forged\",\"response\":\"accept\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert respond_no_pending.is_err()
+        if respond_no_pending is .Err(err) {
+            assert err.code == "conflict"
+        }
+
+        let bad_cleanup = try handle_agent_manage(
+            mj_parse("{\"op\":\"cleanup_sessions\",\"session_ids\":[\"${sid}\",\"not-a-uuid\"]}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert bad_cleanup.is_err()
+
+        let dup_cleanup = try handle_agent_manage(
+            mj_parse("{\"op\":\"cleanup_sessions\",\"session_ids\":[\"${sid}\",\"${sid}\"]}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert dup_cleanup.is_err()
+
+        let non_string_cleanup = try handle_agent_manage(
+            mj_parse("{\"op\":\"cleanup_sessions\",\"session_ids\":[123]}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert non_string_cleanup.is_err()
+
+        let self_parent = try handle_session_admin(
+            mj_parse("{\"op\":\"reparent\",\"session_id\":\"${sid}\",\"parent_session_id\":\"${sid}\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert self_parent.is_err()
+        if self_parent is .Err(err) {
+            assert err.code == "conflict"
+        }
+
+        let missing_lane = try handle_agent_session_link(
+            mj_parse("{\"op\":\"retire_lane\",\"session_id\":\"99999999-9999-4999-8999-999999999999\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert missing_lane.is_err()
+
+        let bad_compact = try handle_self_compact(
+            mj_parse("{\"op\":\"compact\",\"session_id\":\"${sid}\",\"note\":\"x\"}"),
+            state_dir,
+        )
+        assert bad_compact.is_err()
+
+        let after_text = std.sys.Fs.read_text(session_file_path_at(state_dir, sid))?
+        assert after_text == before_text
+
+        let ask_raw = handle_ask_user(
+            mj_parse("{\"session_id\":\"${sid}\",\"questions\":[{\"id\":\"q1\",\"question\":\"Proceed?\"}]}"),
+            state_dir,
+        )?
+        let interaction_id = mj_str(mj_parse(ask_raw), "interaction_id")
+        assert !interaction_id.is_empty()
+
+        let steer_waiting = try handle_agent_run(
+            mj_parse("{\"op\":\"steer\",\"session_id\":\"${sid}\",\"message\":\"too early\",\"wait\":false}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert steer_waiting.is_err()
+
+        let wrong_respond = try handle_agent_run(
+            mj_parse("{\"op\":\"respond\",\"session_id\":\"${sid}\",\"interaction_id\":\"wrong\",\"response\":\"accept\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert wrong_respond.is_err()
+
+        let right_respond = handle_agent_run(
+            mj_parse("{\"op\":\"respond\",\"session_id\":\"${sid}\",\"interaction_id\":\"${interaction_id}\",\"response\":\"accept\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        assert mj_str(mj_parse(right_respond), "status") == "running"
+
+        let cancel_raw = handle_agent_run(
+            mj_parse("{\"op\":\"cancel\",\"session_id\":\"${sid}\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        assert mj_str(mj_parse(cancel_raw), "status") == "cancelled"
+        let cancel_again = try handle_agent_run(
+            mj_parse("{\"op\":\"cancel\",\"session_id\":\"${sid}\"}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )
+        assert cancel_again.is_err()
+        if cancel_again is .Err(err) {
+            assert err.code == "conflict"
+        }
+        let wait_cancelled = handle_agent_run(
+            mj_parse("{\"op\":\"wait\",\"session_id\":\"${sid}\",\"timeout\":0}"),
+            state_dir,
+            settings_path,
+            "/work/repo",
+        )?
+        assert mj_bool(mj_parse(wait_cancelled), "timed_out") == .Some(false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Cleanup batch atomicity property for random malformed UUIDs
+// ---------------------------------------------------------------------------
+
+priv const CLEANUP_SID: str = "66666666-6666-4666-8666-666666666666"
+
+priv fn cleanup_batch_rejects_without_mutation(bad_id: str) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+} {
+    let args_json = "{\"op\":\"cleanup_sessions\",\"session_ids\":[\"${CLEANUP_SID}\",${std.json.encode(bad_id)}]}"
+    let res = try handle_agent_manage(mj_parse(args_json), "/state", "/state/settings.json", "/work/repo")
+    let rejected = match res {
+        .Err(err) => err.code == "invalid_params",
+        .Ok(_) => false,
+    }
+    if !rejected {
+        return false
+    }
+    match (try load_session_at("/state", CLEANUP_SID)) {
+        .Ok(opt) => match opt {
+            .Some(rec) => rec.name == "Protected Session" && rec.status == .Running,
+            .None => false,
+        },
+        .Err(_) => false,
+    }
+}
+
+test "verify mipmux cleanup boundary: malformed UUID rejects the whole batch without mutation" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Process.Test } {
+        let rec = make_session(
+            CLEANUP_SID,
+            "/work/repo",
+            "Protected Session",
+            "claudeCode",
+            "claudeCode:claude-sonnet-4-6",
+            .Running,
+            true,
+            "2026-01-01T10:00:00Z",
+        )
+        save_session_at("/state", rec)?
+        verify.property(.{ name: "cleanup_bad_uuid_atomicity", seed: 6161u64, trials: 80u64 }) { mut t =>
+            let bad = "bad-${gen_label(mut t, 10u64)}-${t.uint_span(0u64, 999u64)}"
+            cleanup_batch_rejects_without_mutation(bad)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. CLI worker strict scope / option validation (pi-runner.test.ts partial)
+// ---------------------------------------------------------------------------
+
+test "mipmux integration: CLI worker configuration is strict and ignores injected effort options" {
+    let strict_req = rp_providers.CliRunRequest {
+        agent: "claudeCode",
+        model: "claude-sonnet-4-6",
+        prompt: "Plan",
+        system_prompt: "",
+        cwd: "/repo",
+        sandbox: "read-only",
+        reasoning_effort: "high",
+        mcp_config_path: "/tmp/mcp.json",
+        resume_session_id: "",
+        timeout_sec: 30,
+    }
+    let args = rp_providers.build_claude_args(strict_req)
+    assert args.contains("--mcp-config")
+    assert args.contains("/tmp/mcp.json")
+    assert args.contains("--strict-mcp-config")
+    assert args.contains("--permission-mode")
+    assert args.contains("plan")
+
+    let bare_req = rp_providers.CliRunRequest {
+        agent: "claudeCode",
+        model: "claude-sonnet-4-6",
+        prompt: "Plan",
+        system_prompt: "",
+        cwd: "/repo",
+        sandbox: "read-only",
+        reasoning_effort: "high",
+        mcp_config_path: "",
+        resume_session_id: "",
+        timeout_sec: 30,
+    }
+    let bare_args = rp_providers.build_claude_args(bare_req)
+    assert !bare_args.contains("--mcp-config")
+    assert !bare_args.contains("--strict-mcp-config")
+
+    let inject_req = rp_providers.CliRunRequest {
+        agent: "codexExec",
+        model: "gpt-5.3-codex",
+        prompt: "Plan",
+        system_prompt: "",
+        cwd: "/repo",
+        sandbox: "workspace-write",
+        reasoning_effort: "invalid danger-full-access",
+        mcp_config_path: "",
+        resume_session_id: "",
+        timeout_sec: 30,
+    }
+    let codex_args = rp_providers.build_codex_args(inject_req)
+    let injected = false
+    for i in 0..codex_args.len() {
+        if codex_args[i].contains("danger-full-access") || codex_args[i].contains("model_reasoning_effort") {
+            injected = true
+        }
+    }
+    assert !injected
+    assert rp_providers.is_valid_reasoning_effort("high")
+    assert !rp_providers.is_valid_reasoning_effort("invalid danger-full-access")
+}
+
+// ---------------------------------------------------------------------------
+// 11. Session record JSON round-trip property (session/store restoration)
+// ---------------------------------------------------------------------------
+
+priv fn gen_session_status(mut t: std.Tape) -> SessionRunState {
+    match t.pick(7u64) {
+        0u64 => .Idle,
+        1u64 => .Running,
+        2u64 => .WaitingForInput,
+        3u64 => .Completed,
+        4u64 => .Cancelled,
+        5u64 => .Failed,
+        _ => .Expired,
+    }
+}
+
+priv fn session_record_roundtrips(name: str, model: str, status: SessionRunState, is_mcp: bool) -> bool {
+    let rec = AgentSessionRecord.new(
+        "77777777-7777-4777-8777-777777777777",
+        "/work/repo",
+        name,
+        "claudeCode",
+        model,
+        is_mcp,
+        "2026-01-01T00:00:00Z",
+    )
+    rec.status = status
+    rec.append_activity(TranscriptActivity.new(
+        "a1",
+        1,
+        "user",
+        name,
+        "",
+        "",
+        "2026-01-01T00:00:01Z",
+        false,
+    ))
+    let encoded = encode_session_record(rec)
+    let decoded = try decode_session_record(encoded)
+    match decoded {
+        .Ok(d) => d.id == rec.id
+            && d.workspace_id == rec.workspace_id
+            && d.name == name
+            && d.model_id == model
+            && d.status == status
+            && d.is_mcp_originated == is_mcp
+            && d.activities.len() == 1u64
+            && d.activities[0].text == name,
+        .Err(_) => false,
+    }
+}
+
+test "verify mipmux session store: generated session JSON round-trips preserved state" {
+    verify.property(.{ name: "session_record_roundtrip", seed: 4242u64, trials: 160u64 }) { mut t =>
+        let name = gen_label(mut t, 10u64)
+        let model = gen_label(mut t, 12u64)
+        let status = gen_session_status(mut t)
+        let is_mcp = t.bool()
+        session_record_roundtrips(name, model, status, is_mcp)
+    }
+}

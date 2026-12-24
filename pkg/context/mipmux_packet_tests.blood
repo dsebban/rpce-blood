@@ -1,0 +1,1918 @@
+/// Mipmux packet, prompt, context, token, clipboard, finalization, bundle and export
+/// verification port for `rp_context`.
+///
+/// Source suite: `w-winter/mipmux` commit `2587b858e48b48b4ff9baa78074e15d43f705a40`.
+/// Ported reference fixtures and tests:
+/// - `test/reference-prompt-assembly.test.ts` + `test/fixtures/rpce-prompt-assembly/cases.json`
+/// - `test/reference-token-stats.test.ts` + `test/fixtures/rpce-token-stats/cases.json`
+/// - `test/reference-token-view.test.ts`
+/// - `test/reference-file-blocks.test.ts` + `test/fixtures/rpce-file-blocks/cases.json`
+/// - `test/reference-clipboard.test.ts` + `test/fixtures/rpce-clipboard/cases.json`
+/// - `test/prompt-state.test.ts`, `prompt-duplication.test.ts`, `prompt-export.test.ts`,
+///   `prompt-export-lifecycle.test.ts`, `prompt-file.test.ts`
+/// - `test/copy-presets.test.ts`, `manual-preset.test.ts`
+/// - `test/packet-section-order.test.ts`, `packet-datetime.test.ts`, `packet-clipboard.test.ts`
+/// - `test/context-prepare.test.ts`, `context-presentation.test.ts`, `context-pass2.test.ts`,
+///   `context-output-corrections.test.ts`, `context-disposal.test.ts`, `initial-context.test.ts`,
+///   `final-map.test.ts`, `caller-context.test.ts`
+/// - `test/finalization.test.ts`, `finalization-boundaries.test.ts`,
+///   `finalization-codemap-presentation.test.ts`, `bundle-reader.test.ts`,
+///   `current-verification.test.ts`, `optional-file-export.test.ts`,
+///   `optional-source-export.test.ts`, `manual-codemap-export.test.ts`
+///
+/// Every test calls real production entry points (`package_context`,
+/// `workspace_context_at`, `prompt_tool_at`, `render_git_diff_block`,
+/// `packaging_config_from_settings`, `find_copy_preset`, `estimate_tokens_str`);
+/// there are no mocked production results.  Unsupported upstream cases are listed
+/// at the end of this file and in the port report.
+namespace rp_context
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn mp_json(raw: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(raw)?
+}
+
+/// Lenient JSON parse for property closures (returns Null on malformed input).
+priv fn mp_arg(raw: str) -> std.json.Value {
+    (try std.json.Value.parse(raw)).ok() ?? std.json.Value.Null
+}
+
+priv fn mp_write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(pdir) && !pdir.is_empty() && pdir != "." {
+        std.sys.Fs.make_dir_all(pdir)?
+    }
+    let raw: [u8] = text
+    std.sys.Fs.write_atomic(path, raw)?
+}
+
+priv fn mp_repeat_byte(ch: u8, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        out.push_byte(ch)
+    }
+    out.into_str_lossy()
+}
+
+/// Reference mipmux/RepoPrompt token estimator: `floor(utf8_bytes * 21 / 80)`.
+priv fn mp_ref_units(text: str) -> u64 {
+    (text.len() * 21u64) / 80u64
+}
+
+/// Weighted text generator covering ASCII, CRLF, UTF-8, NUL, quotes/tags and backticks.
+priv fn mp_gen_text(mut t: std.Tape, max_units: u64) -> str {
+    let n = t.uint_span(0u64, max_units)
+    let out = std.bytes.Bytes.with_capacity(n * 5u64 + 8u64)
+    for _ in 0..n {
+        let pick = t.pick(10u64)
+        if pick == 0u64 {
+            out.push_byte('a')
+        } else if pick == 1u64 {
+            out.push_byte('\n')
+        } else if pick == 2u64 {
+            out.push_str("\r\n")
+        } else if pick == 3u64 {
+            out.push_str("λ")
+        } else if pick == 4u64 {
+            out.push_str("🙂")
+        } else if pick == 5u64 {
+            out.push_byte(0u8)
+        } else if pick == 6u64 {
+            out.push_byte('`')
+        } else if pick == 7u64 {
+            out.push_str("\"<&>")
+        } else if pick == 8u64 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte('z')
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Backtick-heavy body generator for dynamic fence proofs.
+priv fn mp_gen_fence_body(mut t: std.Tape) -> str {
+    let n = t.uint_span(0u64, 24u64)
+    let out = std.bytes.Bytes.with_capacity(n * 4u64 + 4u64)
+    for _ in 0..n {
+        let pick = t.pick(8u64)
+        if pick <= 2u64 {
+            out.push_byte('`')
+        } else if pick == 3u64 {
+            out.push_byte('\n')
+        } else if pick == 4u64 {
+            out.push_str("\r\n")
+        } else if pick == 5u64 {
+            out.push_str("λ")
+        } else if pick == 6u64 {
+            out.push_byte(0u8)
+        } else {
+            out.push_byte('x')
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn mp_longest_backtick_run(text: str) -> u64 {
+    let raw: [u8] = text
+    let longest: u64 = 0u64
+    let cur: u64 = 0u64
+    for i in 0..raw.len() {
+        if raw[i] == '`' {
+            cur += 1u64
+            if cur > longest {
+                longest = cur
+            }
+        } else {
+            cur = 0u64
+        }
+    }
+    longest
+}
+
+/// Reference prompt-tool append semantics from `prompt_tool_at`.
+priv fn mp_append_ref(cur: str, add: str) -> str {
+    if cur.is_empty() {
+        return add.clone()
+    }
+    if cur.ends_with("\n") || add.starts_with("\n") {
+        return "${cur}${add}"
+    }
+    "${cur}\n${add}"
+}
+
+priv fn mp_count(hay: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0u64
+    }
+    let n: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < hay.len() {
+        let .Some(found) = std.text.find_sub_in(hay, pos, hay.len(), needle) else {
+            break
+        }
+        n += 1u64
+        pos = found + needle.len()
+    }
+    n
+}
+
+priv fn mp_substr(text: str, start: u64, end: u64) -> str {
+    let part: view str = text[start..end]
+    part.to_owned()
+}
+
+priv fn mp_block(content: str, open: str, close: str) -> Option<str> {
+    let .Some(start) = std.text.find_sub_in(content, 0u64, content.len(), open) else {
+        return .None
+    }
+    let .Some(close_at) = std.text.find_sub_in(content, start + open.len(), content.len(), close) else {
+        return .None
+    }
+    .Some(mp_substr(content, start, close_at + close.len()))
+}
+
+priv fn mp_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn mp_u64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn mp_bool(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn mp_str_vec(v: std.json.Value, key: str) -> Vec<str> {
+    match v.get_view(key) {
+        .Some(x) => rp_core.json_value_as_str_vec(x.clone()),
+        .None => [],
+    }
+}
+
+priv fn mp_tok_u64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view("tokens") {
+        .Some(tok) => mp_u64(tok.clone(), key),
+        .None => 0u64,
+    }
+}
+
+/// Build a packaging config with the exact mipmux section order and duplicate flag.
+priv fn mp_cfg(order: [str], dup: bool) -> PackagingConfig {
+    mp_cfg_flags(order, dup, "xml", true, true, true, false)
+}
+
+priv fn mp_cfg_flags(
+    order: [str],
+    dup: bool,
+    format: str,
+    include_tree: bool,
+    include_contents: bool,
+    include_user: bool,
+    include_datetime: bool,
+) -> PackagingConfig {
+    let sections: Vec<str> = Vec.with_capacity(order.len())
+    for i in 0..order.len() {
+        sections.push(order[i].clone())
+    }
+    PackagingConfig {
+        format: format.clone(),
+        sections_order: move sections,
+        duplicate_user_instructions_at_top: dup,
+        file_path_display_option: "relative",
+        selected_files_sort_method: "name",
+        include_datetime_in_user_instructions: include_datetime,
+        include_file_tree: include_tree,
+        tree_mode: "auto",
+        include_codemaps: false,
+        include_file_contents: include_contents,
+        include_git_diff: false,
+        include_user_instructions: include_user,
+        git_compare: .None,
+    }
+}
+
+priv fn mp_tab(selected: [str], prompt: str, title: str, meta: [str]) -> ComposeTab {
+    let sel = StoredSelection.empty()
+    for i in 0..selected.len() {
+        sel.selected_paths.push(selected[i].clone())
+    }
+    let metas: Vec<str> = Vec.with_capacity(meta.len())
+    for i in 0..meta.len() {
+        metas.push(meta[i].clone())
+    }
+    ComposeTab {
+        id: "00000000-0000-4000-8000-000000000002",
+        name: "Main",
+        selection: sel,
+        prompt_text: prompt.clone(),
+        meta_prompts: move metas,
+        preset_id: "standard",
+        title: title.clone(),
+        created_at: "1970-01-01T00:00:00Z",
+        updated_at: "1970-01-01T00:00:00Z",
+    }
+}
+
+priv fn mp_set_tab(
+    store_path: str,
+    selected: [str],
+    prompt: str,
+    title: str,
+    meta: [str],
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let store = load_workspace_store_at(store_path, false)?
+    if store.active_workspace_index() is .Some(wi) {
+        let paths: Vec<str> = Vec.with_capacity(selected.len())
+        for i in 0..selected.len() {
+            paths.push(selected[i].clone())
+        }
+        let metas: Vec<str> = Vec.with_capacity(meta.len())
+        for i in 0..meta.len() {
+            metas.push(meta[i].clone())
+        }
+        store.workspaces[wi].tabs[0].selection = StoredSelection.empty()
+        store.workspaces[wi].tabs[0].selection.selected_paths = move paths
+        store.workspaces[wi].tabs[0].prompt_text = prompt.clone()
+        store.workspaces[wi].tabs[0].title = title.clone()
+        store.workspaces[wi].tabs[0].meta_prompts = move metas
+        save_workspace_store_at(store_path, store)?
+    }
+}
+
+/// Seed a deterministic workspace store for prompt-tool property tests.
+priv fn mp_seed_prompt_store(store_path: str) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let now = "1970-01-01T00:00:00Z"
+    let tab = ComposeTab {
+        id: "00000000-0000-4000-8000-000000000002",
+        name: "Main",
+        selection: StoredSelection.empty(),
+        prompt_text: "",
+        meta_prompts: [],
+        preset_id: "standard",
+        title: "",
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }
+    let ws = WorkspaceRecord {
+        id: "00000000-0000-4000-8000-000000000001",
+        name: "Prompt",
+        folders: [],
+        tabs: [tab],
+        active_tab_id: "00000000-0000-4000-8000-000000000002",
+        hidden: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }
+    let store = WorkspaceStore {
+        version: WORKSPACE_STORE_VERSION,
+        active_workspace_id: .Some(ws.id.clone()),
+        workspaces: [ws],
+        custom_presets: [],
+    }
+    save_workspace_store_at(store_path, store)?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Reference token stats and estimator proofs
+// ---------------------------------------------------------------------------
+
+test "mipmux reference token stats: estimator matches floor(utf8_bytes * 21 / 80) via verify.compare" {
+    verify.compare<str, u64>(
+        .{ name: "mipmux_token_estimator", seed: 2587u64, trials: 400u64, shrink_replays: 256u64 },
+        { mut t: std.Tape => mp_gen_text(mut t, 24u64) },
+        { text: str => rp_core.estimate_tokens_str(text) },
+        { text: str => mp_ref_units(text) },
+    )
+    assert rp_core.estimate_tokens_str("") == 0u64
+    let p80 = mp_repeat_byte('p', 80u64)
+    assert p80.len() == 80u64
+    assert rp_core.estimate_tokens_str(p80) == 21u64
+    // rpce-token-stats fixture component byte counts (mixed-components case).
+    assert rp_core.estimate_tokens_str(mp_repeat_byte('m', 40u64)) == 10u64
+    assert rp_core.estimate_tokens_str(mp_repeat_byte('t', 16u64)) == 4u64
+    assert rp_core.estimate_tokens_str(mp_repeat_byte('g', 24u64)) == 6u64
+    assert rp_core.estimate_tokens_str(mp_repeat_byte('x', 8u64)) == 2u64
+    // unicode-and-small-components: NUL + λ + emoji is 7 UTF-8 bytes -> 1 token.
+    let ub = std.bytes.Bytes.with_capacity(8u64)
+    ub.push_byte(0u8)
+    ub.push_str("λ🙂")
+    let unicode_prompt = ub.into_str_lossy()
+    assert unicode_prompt.len() == 7u64
+    assert rp_core.estimate_tokens_str(unicode_prompt) == 1u64
+    assert rp_core.estimate_tokens_str("a\n\nb") == 1u64
+    assert rp_core.estimate_tokens_str("λ\n") == 0u64
+    assert rp_core.estimate_tokens_str("\n") == 0u64
+    // Reference mixed-components total: files 20 + duplicated prompt 42 + meta 10 +
+    // file tree 4 + git 6 + other 2 == 84.
+    assert 20u64 + 2u64 * rp_core.estimate_tokens_str(p80) + 10u64 + 4u64 + 6u64 + 2u64 == 84u64
+}
+
+test "mipmux reference token stats: production TokenBreakdown counts rendered blocks with exact total and duplicate prompt multiplicity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("rp-mipmux-tokens")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+
+        mp_write_text(std.path.join(repo, "src/alpha.rs"), "pub fn alpha() {}\n")?
+        mp_write_text(std.path.join(repo, "src/zeta.rs"), "pub fn zeta() {}\n")?
+        let _ = bind_context_at(
+            store_path,
+            mp_json("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"Tokens\"}")?,
+        )?;
+        let alpha_abs = std.sys.Fs.resolve(std.path.join(repo, "src/alpha.rs"))?
+        let zeta_abs = std.sys.Fs.resolve(std.path.join(repo, "src/zeta.rs"))?
+        mp_set_tab(
+            store_path,
+            [zeta_abs.clone(), alpha_abs.clone()],
+            "Explain λ <tag>\n",
+            "Token Probe",
+            ["First meta", "", "Second meta"],
+        )?
+
+        let doc = rp_settings.load_settings_at(settings_path)?
+        let _ = doc.set_value("prompt_packaging.duplicate_user_instructions_at_top", mp_json("true")?)?;
+        let _ = doc.set_value(
+            "prompt_packaging.prompt_sections_order",
+            mp_json("[\"file_tree\",\"file_contents\",\"system_prompt\",\"user_instructions\"]")?,
+        )?;
+        let _ = doc.set_value("prompt_packaging.selected_files_sort_method", mp_json("\"path\"")?)?;
+        let _ = rp_settings.save_settings_at(settings_path, mut doc)?
+
+        let content = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"raw\":true,\"include_codemaps\":false,\"include_git_diff\":false}")?,
+        )?
+        let title_block = "<title>Token Probe</title>\n"
+        let ui_block = "<user_instructions>\nExplain λ <tag>\n</user_instructions>\n"
+        let meta_block = "<meta prompt 1 = \"Meta Prompt 1\">\nFirst meta\n</meta>\n\n<meta prompt 2 = \"Meta Prompt 2\">\nSecond meta\n</meta>\n"
+        let map_block = mp_block(content, "<file_map>", "</file_map>\n") ?? ""
+        let contents_block = mp_block(content, "<file_contents>", "</file_contents>\n") ?? ""
+
+        assert content.starts_with(title_block)
+        assert mp_count(content, ui_block) == 2u64
+        assert content.contains(meta_block)
+        assert map_block.contains("alpha.rs *") && map_block.contains("zeta.rs *")
+        assert contents_block.contains("File: src/alpha.rs\n```rust\npub fn alpha() {}\n```\n\n")
+        assert contents_block.contains("File: src/zeta.rs\n```rust\npub fn zeta() {}\n```\n\n")
+
+        let snap = mp_json(workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"snapshot\"}")?,
+        )?)?;
+        assert mp_bool(snap, "ok")
+        assert mp_u64(snap, "selected_count") == 2u64
+        assert mp_str(snap, "prompt_text") == "Explain λ <tag>\n"
+        assert mp_str(snap, "preset_id") == "standard"
+        assert mp_tok_u64(snap, "title") == rp_core.estimate_tokens_str(title_block)
+        assert mp_tok_u64(snap, "file_tree") == rp_core.estimate_tokens_str(map_block)
+        assert mp_tok_u64(snap, "codemaps") == 0u64
+        assert mp_tok_u64(snap, "file_contents") == rp_core.estimate_tokens_str(contents_block)
+        assert mp_tok_u64(snap, "git_diff") == 0u64
+        assert mp_tok_u64(snap, "meta_prompts") == rp_core.estimate_tokens_str(meta_block)
+        assert mp_tok_u64(snap, "user_instructions") == rp_core.estimate_tokens_str(ui_block) * 2u64
+        assert mp_tok_u64(snap, "total") == rp_core.estimate_tokens_str(content)
+
+        let exp = mp_json(workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"include_codemaps\":false,\"include_git_diff\":false}")?,
+        )?)?;
+        assert mp_bool(exp, "ok")
+        assert mp_str(exp, "content") == content
+        assert mp_tok_u64(exp, "total") == rp_core.estimate_tokens_str(content)
+
+        // rpce-token-stats `empty-components`: all zero with disabled sections.
+        mp_set_tab(store_path, [], "", "", [])?
+        let empty_args = "{\"op\":\"export\",\"raw\":true,\"include_file_tree\":false,\"include_codemaps\":false,\"include_file_contents\":false,\"include_git_diff\":false,\"include_user_instructions\":false}"
+        let empty_raw = workspace_context_at(store_path, settings_path, state, mp_json(empty_args)?)?
+        assert empty_raw == ""
+        let empty_snap = mp_json(workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"snapshot\",\"include_file_tree\":false,\"include_codemaps\":false,\"include_file_contents\":false,\"include_git_diff\":false,\"include_user_instructions\":false}")?,
+        )?)?;
+        assert mp_u64(empty_snap, "selected_count") == 0u64
+        assert mp_tok_u64(empty_snap, "title") == 0u64
+        assert mp_tok_u64(empty_snap, "file_tree") == 0u64
+        assert mp_tok_u64(empty_snap, "codemaps") == 0u64
+        assert mp_tok_u64(empty_snap, "file_contents") == 0u64
+        assert mp_tok_u64(empty_snap, "git_diff") == 0u64
+        assert mp_tok_u64(empty_snap, "meta_prompts") == 0u64
+        assert mp_tok_u64(empty_snap, "user_instructions") == 0u64
+        assert mp_tok_u64(empty_snap, "total") == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Reference prompt assembly, section order, duplicates and damage
+// ---------------------------------------------------------------------------
+
+test "mipmux reference prompt assembly: section order, duplicate placement, disabled sections and empty order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("rp-mipmux-assembly")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        mp_write_text(std.path.join(repo, "src/a.rs"), "pub fn a() {}\n")?
+        let a_abs = std.sys.Fs.resolve(std.path.join(repo, "src/a.rs"))?
+        let tab = mp_tab([a_abs.clone()], "task", "", [])
+
+        // source-section-order: every rendered section follows configured order.
+        let p1 = package_context(
+            [repo.clone()],
+            state,
+            tab,
+            mp_cfg(["file_tree", "file_contents", "user_instructions"], false),
+            rp_fs.IgnoreSettings.default(),
+            true,
+        )?
+        let p1_map = p1.content.find("<file_map>")?
+        let p1_fc = p1.content.find("<file_contents>")?
+        let p1_ui = p1.content.find("<user_instructions>")?
+        assert p1_map < p1_fc && p1_fc < p1_ui
+
+        // caller-section-order: reversed order reverses rendered positions.
+        let p2 = package_context(
+            [repo.clone()],
+            state,
+            tab,
+            mp_cfg(["user_instructions", "file_contents", "file_tree"], false),
+            rp_fs.IgnoreSettings.default(),
+            true,
+        )?
+        let p2_ui = p2.content.find("<user_instructions>")?
+        let p2_fc = p2.content.find("<file_contents>")?
+        let p2_map = p2.content.find("<file_map>")?
+        assert p2_ui < p2_fc && p2_fc < p2_map
+
+        // empty-and-missing-snippets / newline-boundaries: unicode and NUL survive;
+        // no trailing newline on prompt is normalized before the closing tag.
+        let pb = std.bytes.Bytes.with_capacity(16u64)
+        pb.push_str("😀")
+        pb.push_byte(0u8)
+        pb.push_str("λ")
+        let unicode_prompt = pb.into_str_lossy()
+        let tab_unicode = mp_tab([], unicode_prompt, "", [])
+        let p_unicode = package_context(
+            [repo.clone()],
+            state,
+            tab_unicode,
+            mp_cfg_flags(["user_instructions"], false, "xml", false, false, true, false),
+            rp_fs.IgnoreSettings.default(),
+            true,
+        )?
+        let eb = std.bytes.Bytes.with_capacity(64u64)
+        eb.push_str("<user_instructions>\n😀")
+        eb.push_byte(0u8)
+        eb.push_str("λ\n</user_instructions>\n")
+        assert p_unicode.content == eb.into_str_lossy()
+
+        let tab_trailing = mp_tab([], "task\n\n", "", [])
+        let p_trailing = package_context(
+            [repo.clone()],
+            state,
+            tab_trailing,
+            mp_cfg_flags(["user_instructions"], false, "xml", false, false, true, false),
+            rp_fs.IgnoreSettings.default(),
+            true,
+        )?
+        assert p_trailing.content == "<user_instructions>\ntask\n\n</user_instructions>\n"
+
+        // disabled-sections: disabled inclusion flags drop sections entirely.
+        let p_disabled = package_context(
+            [repo.clone()],
+            state,
+            tab,
+            mp_cfg_flags(["file_contents", "user_instructions"], false, "xml", false, true, true, false),
+            rp_fs.IgnoreSettings.default(),
+            true,
+        )?
+        assert p_disabled.content.contains("<file_contents>")
+        assert p_disabled.content.contains("<user_instructions>")
+        assert !p_disabled.content.contains("<file_map>")
+        assert !p_disabled.content.contains("<git_diff>")
+        assert !p_disabled.content.contains("<meta prompt")
+        assert p_disabled.content.find("<file_contents>")? < p_disabled.content.find("<user_instructions>")?
+
+        // duplicate-user-instructions: top copy plus configured occurrence.
+        let p_dup = package_context(
+            [repo.clone()],
+            state,
+            tab,
+            mp_cfg(["file_tree", "file_contents", "user_instructions"], true),
+            rp_fs.IgnoreSettings.default(),
+            true,
+        )?
+        assert mp_count(p_dup.content, "<user_instructions>") == 2u64
+        assert p_dup.content.starts_with("<user_instructions>\ntask\n</user_instructions>\n\n<file_map>\n")
+        let dup_first = p_dup.content.find("<user_instructions>")?
+        let dup_map = p_dup.content.find("<file_map>")?
+        assert dup_first < dup_map
+        assert p_dup.content.find_from("<user_instructions>", dup_first + 1u64)? > dup_map
+
+        // disabled-user-still-duplicated-at-top (order excludes user instructions,
+        // inclusion remains true): top copy is still emitted.
+        let p_top_only = package_context(
+            [repo.clone()],
+            state,
+            tab,
+            mp_cfg_flags(["file_tree"], true, "xml", true, true, true, false),
+            rp_fs.IgnoreSettings.default(),
+            true,
+        )?
+        assert mp_count(p_top_only.content, "<user_instructions>") == 1u64
+        assert p_top_only.content.starts_with("<user_instructions>\ntask\n</user_instructions>\n\n")
+        // Global include flag false removes both top and configured copies.
+        let p_no_user = package_context(
+            [repo.clone()],
+            state,
+            tab,
+            mp_cfg_flags(["file_tree"], true, "xml", true, true, false, false),
+            rp_fs.IgnoreSettings.default(),
+            true,
+        )?
+        assert mp_count(p_no_user.content, "<user_instructions>") == 0u64
+
+        // duplicate-section-order: direct PackagingConfig repeats user instructions around map.
+        let p_dup_order = package_context(
+            [repo.clone()],
+            state,
+            tab,
+            mp_cfg_flags(
+                ["user_instructions", "file_tree", "user_instructions"],
+                false,
+                "xml",
+                true,
+                true,
+                true,
+                false,
+            ),
+            rp_fs.IgnoreSettings.default(),
+            true,
+        )?
+        let do_ui = p_dup_order.content.find("<user_instructions>")?
+        let do_map = p_dup_order.content.find("<file_map>")?
+        let do_ui2 = p_dup_order.content.find_from("<user_instructions>", do_ui + 1u64)?
+        assert do_ui < do_map && do_map < do_ui2
+        assert mp_count(p_dup_order.content, "<user_instructions>") == 2u64
+
+        // empty-order: top duplicate still renders alone; nothing renders without sections.
+        let p_empty_dup = package_context(
+            [repo.clone()],
+            state,
+            tab,
+            mp_cfg_flags([], true, "xml", true, true, true, false),
+            rp_fs.IgnoreSettings.default(),
+            true,
+        )?
+        assert p_empty_dup.content == "<user_instructions>\ntask\n</user_instructions>\n"
+        let p_empty = package_context(
+            [repo.clone()],
+            state,
+            tab,
+            mp_cfg_flags([], false, "xml", false, false, false, false),
+            rp_fs.IgnoreSettings.default(),
+            true,
+        )?
+        assert p_empty.content == ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Reference file blocks, fencing and slice framing
+// ---------------------------------------------------------------------------
+
+test "mipmux reference file blocks: full, no-final-newline, empty, dynamic fence, unicode/NUL and Markdown rendering" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("rp-mipmux-blocks")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+
+        mp_write_text(std.path.join(repo, "full.swift"), "struct Example {}\n")?
+        mp_write_text(std.path.join(repo, "README"), "text")?
+        mp_write_text(std.path.join(repo, "empty.txt"), "")?
+        mp_write_text(std.path.join(repo, "fence.md"), "before\n``````\ninside\n``````\n")?
+        let db = std.bytes.Bytes.with_capacity(24u64)
+        db.push_bytes([0xEFu8, 0xBBu8, 0xBFu8])
+        db.push_str("😀")
+        db.push_byte(0u8)
+        db.push_str("text\r\nλ\n")
+        let data_text = db.into_str_lossy()
+        mp_write_text(std.path.join(repo, "data.txt"), data_text)?
+
+        let _ = bind_context_at(
+            store_path,
+            mp_json("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"Blocks\"}")?,
+        )?;
+        let full_abs = std.sys.Fs.resolve(std.path.join(repo, "full.swift"))?
+        let readme_abs = std.sys.Fs.resolve(std.path.join(repo, "README"))?
+        let empty_abs = std.sys.Fs.resolve(std.path.join(repo, "empty.txt"))?
+        let fence_abs = std.sys.Fs.resolve(std.path.join(repo, "fence.md"))?
+        let data_abs = std.sys.Fs.resolve(std.path.join(repo, "data.txt"))?
+        mp_set_tab(
+            store_path,
+            [
+                full_abs.clone(),
+                readme_abs.clone(),
+                empty_abs.clone(),
+                fence_abs.clone(),
+                data_abs.clone(),
+            ],
+            "",
+            "",
+            [],
+        )?
+        let doc = rp_settings.load_settings_at(settings_path)?
+        let _ = doc.set_value("prompt_packaging.selected_files_sort_method", mp_json("\"manual\"")?)?;
+        let _ = rp_settings.save_settings_at(settings_path, mut doc)?
+
+        let xml = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"raw\":true,\"include_file_tree\":false,\"include_codemaps\":false,\"include_git_diff\":false,\"include_user_instructions\":false}")?,
+        )?
+        let b_full = "File: full.swift\n```swift\nstruct Example {}\n```\n\n"
+        let b_readme = "File: README\n```\ntext\n```\n\n"
+        let b_empty = "File: empty.txt\n```\n\n```\n\n"
+        let b_fence = "File: fence.md\n```````markdown\nbefore\n``````\ninside\n``````\n```````\n\n"
+        let b_data = "File: data.txt\n```\n${data_text}```\n\n"
+        assert xml.starts_with("<file_contents>\n")
+        assert xml.ends_with("</file_contents>\n")
+        assert xml.contains(b_full)
+        assert xml.contains(b_readme)
+        assert xml.contains(b_empty)
+        assert xml.contains(b_fence)
+        assert xml.contains(b_data)
+        let p_full = xml.find("File: full.swift")?
+        let p_readme = xml.find("File: README")?
+        let p_empty = xml.find("File: empty.txt")?
+        let p_fence = xml.find("File: fence.md")?
+        let p_data = xml.find("File: data.txt")?
+        assert p_full < p_readme && p_readme < p_empty && p_empty < p_fence && p_fence < p_data
+
+        let md = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"format\":\"markdown\",\"raw\":true,\"include_file_tree\":false,\"include_codemaps\":false,\"include_git_diff\":false,\"include_user_instructions\":false}")?,
+        )?
+        assert md.starts_with("## File Contents\n\n")
+        assert md.contains("### full.swift\n```swift\nstruct Example {}\n```\n\n")
+        assert md.contains("### README\n```\ntext\n```\n\n")
+        assert md.contains("### empty.txt\n```\n\n```\n\n")
+        assert md.contains("### fence.md\n```````markdown\nbefore\n``````\ninside\n``````\n```````\n\n")
+        assert md.contains("### data.txt\n```\n${data_text}```\n")
+    }
+}
+
+test "mipmux reference file blocks: sliced files use numbered omitted-line framing (original raw-segment/description format unsupported)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("rp-mipmux-slices")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+
+        mp_write_text(std.path.join(repo, "notes.txt"), "first\nsecond\nthird\nfourth")?
+        let _ = bind_context_at(
+            store_path,
+            mp_json("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"Slices\"}")?,
+        )?;
+        let notes_abs = std.sys.Fs.resolve(std.path.join(repo, "notes.txt"))?
+        let store = load_workspace_store_at(store_path, false)?
+        if store.active_workspace_index() is .Some(wi) {
+            store.workspaces[wi].tabs[0].selection.selected_paths.push(notes_abs.clone())
+            store.workspaces[wi].tabs[0].selection.slices.insert(
+                notes_abs.clone(),
+                [
+                    LineRange { start_line: 1u64, end_line: 1u64 },
+                    LineRange { start_line: 3u64, end_line: 4u64 },
+                ],
+            )
+            save_workspace_store_at(store_path, store)?
+        }
+        let xml = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"raw\":true,\"include_file_tree\":false,\"include_codemaps\":false,\"include_git_diff\":false,\"include_user_instructions\":false}")?,
+        )?
+        let expected = "<file_contents>\nFile: notes.txt (L1, L3-4)\n```\n   1 | first\n// ... (1 lines omitted) ...\n   3 | third\n   4 | fourth\n```\n\n</file_contents>\n"
+        assert xml == expected
+
+        let md = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"format\":\"markdown\",\"raw\":true,\"include_file_tree\":false,\"include_codemaps\":false,\"include_git_diff\":false,\"include_user_instructions\":false}")?,
+        )?
+        assert md == "## File Contents\n\n### notes.txt (L1, L3-4)\n```\n   1 | first\n// ... (1 lines omitted) ...\n   3 | third\n   4 | fourth\n```\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Reference clipboard/export dialect, multi-root display and datetime
+// ---------------------------------------------------------------------------
+
+test "mipmux reference clipboard: titles, meta prompts, multi-root display, included/excluded sections and exact evidence retention" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("rp-mipmux-clipboard")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+
+        let body = "struct Example {}\n// <meta prompt 1 = \"Reviewer\">Literal evidence</meta prompt 1>\r\nλ 🙂\n"
+        let notes = "first\r\nsecond\nthird\rfourth"
+        mp_write_text(std.path.join(repo, "src/Example.swift"), body)?
+        mp_write_text(std.path.join(repo, "src/Notes.md"), notes)?
+        let _ = bind_context_at(
+            store_path,
+            mp_json("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"Clipboard\"}")?,
+        )?;
+        let example_abs = std.sys.Fs.resolve(std.path.join(repo, "src/Example.swift"))?
+        let notes_abs = std.sys.Fs.resolve(std.path.join(repo, "src/Notes.md"))?
+        let title = "A & <B> \"C\" 'D' 😀"
+        mp_set_tab(
+            store_path,
+            [example_abs.clone(), notes_abs.clone()],
+            "Original user text\nλ 😀\nDo not omit evidence.\n",
+            title,
+            ["Be concise.", "", "Review all supplied evidence."],
+        )?
+        let doc = rp_settings.load_settings_at(settings_path)?
+        let _ = doc.set_value(
+            "prompt_packaging.prompt_sections_order",
+            mp_json("[\"file_tree\",\"file_contents\",\"system_prompt\",\"user_instructions\"]")?,
+        )?;
+        let _ = rp_settings.save_settings_at(settings_path, mut doc)?
+
+        let xml = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"raw\":true,\"include_codemaps\":false,\"include_git_diff\":false}")?,
+        )?
+        assert xml.starts_with("<title>A &amp; &lt;B&gt; &quot;C&quot; &apos;D&apos; 😀</title>\n\n")
+        assert xml.contains("File: src/Example.swift\n```swift\n${body}```\n\n")
+        assert xml.contains("File: src/Notes.md\n```markdown\n${notes}\n```\n\n")
+        let meta = "<meta prompt 1 = \"Meta Prompt 1\">\nBe concise.\n</meta>\n\n<meta prompt 2 = \"Meta Prompt 2\">\nReview all supplied evidence.\n</meta>\n"
+        assert xml.contains(meta)
+        assert xml.contains("<user_instructions>\nOriginal user text\nλ 😀\nDo not omit evidence.\n</user_instructions>\n")
+        let p_title = xml.find("<title>")?
+        let p_map = xml.find("<file_map>")?
+        let p_contents = xml.find("<file_contents>")?
+        let p_meta = xml.find("<meta prompt 1")?
+        let p_user = xml.find("<user_instructions>")?
+        assert p_title < p_map && p_map < p_contents && p_contents < p_meta && p_meta < p_user
+        // Empty meta body skipped; original reference retains empty meta entry with explicit title.
+        assert !xml.contains("<meta prompt 3")
+
+        // Meta prompts render via fallback even when `system_prompt` is omitted from order.
+        let tab = mp_tab([example_abs.clone()], "Prompt body", "", ["Kept meta"])
+        let only_fc = package_context(
+            [repo.clone()],
+            state,
+            tab,
+            mp_cfg_flags(["file_contents"], false, "xml", true, true, true, false),
+            rp_fs.IgnoreSettings.default(),
+            true,
+        )?
+        assert only_fc.content.contains("<file_contents>")
+        assert only_fc.content.contains("<meta prompt 1 = \"Meta Prompt 1\">\nKept meta\n</meta>")
+        assert !only_fc.content.contains("<user_instructions>")
+        assert !only_fc.content.contains("<file_map>")
+
+        // Generic `^T\\d+$` tab titles are not suppressed by Blood (production behavior).
+        mp_set_tab(store_path, [], "", "T12", [])?
+        let generic = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"raw\":true,\"include_file_tree\":false,\"include_codemaps\":false,\"include_file_contents\":false,\"include_git_diff\":false,\"include_user_instructions\":false}")?,
+        )?
+        assert generic.starts_with("<title>T12</title>\n")
+    }
+}
+
+test "mipmux reference clipboard: multiple roots use alias-prefixed relative paths and full/filename display modes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("rp-mipmux-roots")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let one = std.path.join(base, "one")
+        let two = std.path.join(base, "two")
+        let state = std.path.join(base, "state")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+
+        mp_write_text(std.path.join(one, "src/Example.swift"), "struct Example {}\n")?
+        mp_write_text(std.path.join(two, "src/Other.js"), "export {};\n")?
+        let _ = bind_context_at(
+            store_path,
+            mp_json("{\"op\":\"bind\",\"working_dirs\":[\"${one}\",\"${two}\"],\"name\":\"Multi\"}")?,
+        )?;
+        let ex_abs = std.sys.Fs.resolve(std.path.join(one, "src/Example.swift"))?
+        let other_abs = std.sys.Fs.resolve(std.path.join(two, "src/Other.js"))?
+        mp_set_tab(store_path, [ex_abs.clone(), other_abs.clone()], "", "", [])?
+
+        let rel = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"raw\":true,\"path_display\":\"relative\",\"include_file_tree\":false,\"include_codemaps\":false,\"include_git_diff\":false,\"include_user_instructions\":false}")?,
+        )?
+        assert rel.contains("File: one/src/Example.swift\n")
+        assert rel.contains("File: two/src/Other.js\n")
+        assert !rel.contains("<title>")
+
+        let full = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"raw\":true,\"path_display\":\"full\",\"include_file_tree\":false,\"include_codemaps\":false,\"include_git_diff\":false,\"include_user_instructions\":false}")?,
+        )?
+        assert full.contains("File: ${ex_abs}\n")
+        assert full.contains("File: ${other_abs}\n")
+
+        let fname = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"raw\":true,\"path_display\":\"filename\",\"include_file_tree\":false,\"include_codemaps\":false,\"include_git_diff\":false,\"include_user_instructions\":false}")?,
+        )?
+        assert fname.contains("File: Example.swift\n")
+        assert fname.contains("File: Other.js\n")
+    }
+}
+
+test "mipmux packet datetime: duplicate headers share one fixed timestamp, source evidence stays literal, and empty prompt emits none" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("rp-mipmux-datetime")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        let source_body = "Exact source λ🙂\n<user_instructions date=\"1999-01-01T00:00\">\nordinary evidence\n</user_instructions>\n"
+        mp_write_text(std.path.join(repo, "file.txt"), source_body)?
+        let file_abs = std.sys.Fs.resolve(std.path.join(repo, "file.txt"))?
+        let tab = mp_tab([file_abs.clone()], "Literal prompt λ", "", ["Keep source."])
+        let order = [
+            "user_instructions",
+            "file_contents",
+            "file_tree",
+            "git_diff",
+            "system_prompt",
+            "user_instructions",
+        ]
+        let xml_cfg = mp_cfg_flags(order, true, "xml", true, true, true, true)
+        let xml = provide { std.sys.Clock.Fixed } {
+            package_context(
+                [repo.clone()],
+                state,
+                tab,
+                xml_cfg,
+                rp_fs.IgnoreSettings.default(),
+                true,
+            )?
+        }
+        let header = "<user_instructions date=\"1970-01-01T00:00:00Z\">"
+        assert xml.content.contains(source_body)
+        assert mp_count(xml.content, header) == 3u64
+        assert mp_count(xml.content, "<user_instructions date=\"") == 4u64
+        let ui_block = "${header}\nLiteral prompt λ\n</user_instructions>\n"
+        assert xml.breakdown.user_instructions_tokens == rp_core.estimate_tokens_str(ui_block) * 3u64
+
+        let md_cfg = mp_cfg_flags(order, true, "markdown", true, true, true, true)
+        let md = provide { std.sys.Clock.Fixed } {
+            package_context(
+                [repo.clone()],
+                state,
+                tab,
+                md_cfg,
+                rp_fs.IgnoreSettings.default(),
+                true,
+            )?
+        }
+        let md_header = "## User Instructions (1970-01-01T00:00:00Z)"
+        assert md.content.contains(source_body)
+        assert mp_count(md.content, md_header) == 3u64
+        assert md.breakdown.user_instructions_tokens == rp_core.estimate_tokens_str("${md_header}\n\nLiteral prompt λ\n") * 3u64
+
+        let plain_cfg = mp_cfg_flags(["user_instructions"], false, "xml", false, false, true, false)
+        let plain_tab = mp_tab([], "Literal prompt λ", "", [])
+        let plain = package_context(
+            [repo.clone()],
+            state,
+            plain_tab,
+            plain_cfg,
+            rp_fs.IgnoreSettings.default(),
+            true,
+        )?
+        assert plain.content == "<user_instructions>\nLiteral prompt λ\n</user_instructions>\n"
+        assert !plain.content.contains(" date=")
+
+        let empty_tab = mp_tab([], "", "", [])
+        let empty_cfg = mp_cfg_flags(["user_instructions"], true, "xml", false, false, true, true)
+        let empty_out = provide { std.sys.Clock.Fixed } {
+            package_context(
+                [repo.clone()],
+                state,
+                empty_tab,
+                empty_cfg,
+                rp_fs.IgnoreSettings.default(),
+                true,
+            )?
+        }
+        assert empty_out.content == ""
+        assert empty_out.breakdown.user_instructions_tokens == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Copy presets, packaging config, prompt state and export routing
+// ---------------------------------------------------------------------------
+
+test "mipmux copy presets and packaging settings: built-in presets, custom preset round-trip, validation and config mapping" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("rp-mipmux-presets")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+
+        mp_write_text(std.path.join(repo, "alpha.rs"), "pub fn alpha() {}\n")?
+        mp_write_text(std.path.join(repo, "beta.rs"), "pub fn beta() {}\n")?
+        let _ = bind_context_at(
+            store_path,
+            mp_json("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"Presets\"}")?,
+        )?;
+        let alpha_abs = std.sys.Fs.resolve(std.path.join(repo, "alpha.rs"))?
+        let beta_abs = std.sys.Fs.resolve(std.path.join(repo, "beta.rs"))?
+        mp_set_tab(store_path, [alpha_abs.clone(), beta_abs.clone()], "", "", [])?
+
+        let builtins = builtin_copy_presets()
+        assert builtins.len() == 4u64
+        assert builtins[0].id == "standard" && builtins[1].id == "compact"
+        assert builtins[2].id == "full_with_tree" && builtins[3].id == "review"
+        assert default_copy_preset().id == "standard"
+        assert find_copy_preset("STANDARD", []).is_some()
+        assert find_copy_preset("full_with_tree", []).is_some()
+        assert find_copy_preset("missing-preset", []).is_none()
+
+        let custom = CopyPreset {
+            id: "cust-1",
+            name: "Custom Markdown",
+            description: "Store-defined custom preset",
+            format: "markdown",
+            include_file_tree: false,
+            tree_mode: "none",
+            include_codemaps: false,
+            include_file_contents: true,
+            include_git_diff: false,
+            include_user_instructions: false,
+            is_builtin: false,
+        }
+        let store = load_workspace_store_at(store_path, false)?
+        store.custom_presets.push(custom)
+        save_workspace_store_at(store_path, store)?
+        let reloaded = load_workspace_store_at(store_path, false)?
+        assert reloaded.custom_presets.len() == 1u64
+        assert reloaded.custom_presets[0].id == "cust-1"
+        assert reloaded.custom_presets[0].format == "markdown"
+        assert reloaded.custom_presets[0].name == "Custom Markdown"
+        assert find_copy_preset("custom markdown", reloaded.custom_presets.view_of()) is .Some(found) && found.id == "cust-1"
+        assert find_copy_preset("cust-1", reloaded.custom_presets.view_of()).is_some()
+
+        let set_raw = prompt_tool_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"set\",\"text\":\"Preset prompt\"}")?,
+        )?
+        assert mp_bool(mp_json(set_raw)?, "ok")
+
+        let select_raw = prompt_tool_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"select_preset\",\"preset\":\"Custom Markdown\"}")?,
+        )?
+        let selected = mp_json(select_raw)?
+        assert mp_bool(selected, "ok")
+        assert mp_str(selected, "op") == "select_preset"
+        assert mp_str(selected, "preset_id") == "cust-1"
+        let pget = mp_json(prompt_tool_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"get\"}")?,
+        )?)?;
+        assert mp_str(pget, "preset_id") == "cust-1"
+
+        let list = mp_json(prompt_tool_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"list_presets\"}")?,
+        )?)?;
+        assert mp_str(list, "active_preset") == "cust-1"
+        assert list.get_view("presets") is .Some(arr) && arr.len() == 5u64
+        assert list.get_view("presets") is .Some(arr2) && arr2.at_view(4u64) is .Some(last) && mp_str(last.clone(), "id") == "cust-1"
+
+        let active_custom = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"raw\":true}")?,
+        )?
+        assert active_custom.starts_with("## File Contents\n\n### alpha.rs\n")
+        assert active_custom.contains("## File Contents")
+        assert active_custom.contains("### beta.rs")
+        assert !active_custom.contains("<file_map>")
+        assert !active_custom.contains("Preset prompt")
+
+        let override = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"raw\":true,\"preset\":\"review\",\"format\":\"markdown\",\"path_display\":\"filename\",\"include_codemaps\":false,\"include_git_diff\":false,\"include_file_tree\":true,\"include_file_contents\":true,\"include_user_instructions\":true}")?,
+        )?
+        assert override.contains("## File Map")
+        assert override.contains("## File Contents")
+        assert override.contains("## User Instructions")
+        assert override.contains("Preset prompt")
+        assert override.contains("### alpha.rs")
+        assert mp_str(mp_json(prompt_tool_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"get\"}")?,
+        )?)?, "preset_id") == "cust-1"
+
+        // Blood falls back to the default preset for unknown names instead of failing.
+        let unknown = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"raw\":true,\"preset\":\"does-not-exist\",\"include_codemaps\":false,\"include_git_diff\":false}")?,
+        )?
+        assert unknown.starts_with("<file_map>\n")
+        assert unknown.contains("Preset prompt")
+
+        // Blood ignores `copy_preset` at the workspace_context level (per-call selector unsupported).
+        let ignored = workspace_context_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"raw\":true,\"copy_preset\":\"review\"}")?,
+        )?
+        assert ignored == active_custom
+
+        // packaging_config_from_settings maps explicit settings and preset flags.
+        let doc = rp_settings.load_settings_at(settings_path)?
+        let _ = doc.set_value("prompt_packaging.duplicate_user_instructions_at_top", mp_json("true")?)?;
+        let _ = doc.set_value("prompt_packaging.file_path_display_option", mp_json("\"filename\"")?)?;
+        let _ = doc.set_value("prompt_packaging.selected_files_sort_method", mp_json("\"tokens_desc\"")?)?;
+        let _ = doc.set_value("prompt_packaging.include_datetime_in_user_instructions", mp_json("true")?)?;
+        let _ = doc.set_value(
+            "prompt_packaging.prompt_sections_order",
+            mp_json("[\"user_instructions\",\"file_contents\"]")?,
+        )?;
+        let _ = rp_settings.save_settings_at(settings_path, mut doc)?
+        let doc2 = rp_settings.load_settings_at(settings_path)?
+        let review = match find_copy_preset("review", []) {
+            .Some(p) => p,
+            .None => default_copy_preset(),
+        }
+        let cfg = packaging_config_from_settings(doc2, review)
+        assert cfg.format == "xml"
+        assert cfg.sections_order.len() == 2u64
+        assert cfg.sections_order[0] == "user_instructions" && cfg.sections_order[1] == "file_contents"
+        assert cfg.duplicate_user_instructions_at_top
+        assert cfg.file_path_display_option == "filename"
+        assert cfg.selected_files_sort_method == "tokens_desc"
+        assert cfg.include_datetime_in_user_instructions
+        assert cfg.include_file_tree && cfg.include_codemaps && cfg.include_file_contents
+        assert cfg.include_git_diff && cfg.include_user_instructions
+        assert cfg.tree_mode == "auto"
+        assert cfg.git_compare is .None
+
+        // Settings validation rejects duplicate, unknown and empty section orders.
+        assert rp_settings.validate_setting_value(
+            "prompt_packaging.prompt_sections_order",
+            mp_json("[\"user_instructions\",\"file_tree\"]")?,
+        )? == "[\"user_instructions\",\"file_tree\"]"
+        assert (try rp_settings.validate_setting_value(
+            "prompt_packaging.prompt_sections_order",
+            mp_json("[\"file_tree\",\"file_tree\"]")?,
+        )).is_err()
+        assert (try rp_settings.validate_setting_value(
+            "prompt_packaging.prompt_sections_order",
+            mp_json("[\"unknown_section\"]")?,
+        )).is_err()
+        assert (try rp_settings.validate_setting_value(
+            "prompt_packaging.prompt_sections_order",
+            mp_json("[]")?,
+        )).is_err()
+    }
+}
+
+priv fn mp_prompt_error_code(
+    store_path: str,
+    settings_path: str,
+    state: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    try {
+        let _ = prompt_tool_at(store_path, settings_path, state, args)?
+        "ok"
+    } catch {
+        rp_core.RpError { code, .. } => code
+    }
+}
+
+priv fn mp_context_error_code(
+    store_path: str,
+    settings_path: str,
+    state: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    try {
+        let _ = workspace_context_at(store_path, settings_path, state, args)?
+        "ok"
+    } catch {
+        rp_core.RpError { code, .. } => code
+    }
+}
+
+test "mipmux prompt state: random set/append/clear/clear_all/preset sequences match the reference model via verify.property" {
+    verify.property(.{ name: "mipmux_prompt_state_reference", seed: 2587u64, trials: 80u64 }) { mut t =>
+        provide {
+            std.sys.MemFs,
+            std.sys.Env.Test,
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+            std.sys.Process.Test,
+            std.tasks.Tasks = std.tasks.Tasks.Deterministic,
+        } {
+            let store_path = "/state/workspaces/store.json"
+            let settings_path = "/state/settings/direct-settings.json"
+            let state_dir = "/state"
+            let seed_res = try mp_seed_prompt_store(store_path)
+            if seed_res.is_err() {
+                return false
+            }
+            let ref_text = ""
+            let ref_title = ""
+            let ref_meta: u8 = 0u8
+            let ref_preset = "standard"
+            let steps = t.uint_span(1u64, 8u64)
+            for _ in 0..steps {
+                let choice = t.pick(8u64)
+                if choice == 0u64 {
+                    let raw = match (try prompt_tool_at(
+                        store_path,
+                        settings_path,
+                        state_dir,
+                        mp_arg("{\"op\":\"set\",\"text\":\"Alpha\",\"title\":\"Title A\",\"meta_prompts\":[\"M1\",\"M2\"]}"),
+                    )) {
+                        .Ok(s) => s,
+                        .Err(_) => return false,
+                    }
+                    let rj = match (try std.json.Value.parse(raw)) {
+                        .Ok(v) => v,
+                        .Err(_) => return false,
+                    }
+                    if !mp_bool(rj, "ok") || mp_str(rj, "text") != "Alpha" || mp_str(rj, "title") != "Title A" {
+                        return false
+                    }
+                    ref_text = "Alpha"
+                    ref_title = "Title A"
+                    ref_meta = 2u8
+                } else if choice == 1u64 {
+                    let raw = match (try prompt_tool_at(
+                        store_path,
+                        settings_path,
+                        state_dir,
+                        mp_arg("{\"op\":\"set\",\"text\":\"Beta\"}"),
+                    )) {
+                        .Ok(s) => s,
+                        .Err(_) => return false,
+                    }
+                    let rj = match (try std.json.Value.parse(raw)) {
+                        .Ok(v) => v,
+                        .Err(_) => return false,
+                    }
+                    if !mp_bool(rj, "ok") || mp_str(rj, "text") != "Beta" {
+                        return false
+                    }
+                    ref_text = "Beta"
+                } else if choice == 2u64 {
+                    let raw = match (try prompt_tool_at(
+                        store_path,
+                        settings_path,
+                        state_dir,
+                        mp_arg("{\"op\":\"set\",\"text\":\"Line\\n\"}"),
+                    )) {
+                        .Ok(s) => s,
+                        .Err(_) => return false,
+                    }
+                    let rj = match (try std.json.Value.parse(raw)) {
+                        .Ok(v) => v,
+                        .Err(_) => return false,
+                    }
+                    if !mp_bool(rj, "ok") || mp_str(rj, "text") != "Line\n" {
+                        return false
+                    }
+                    ref_text = "Line\n"
+                } else if choice == 3u64 {
+                    let raw = match (try prompt_tool_at(
+                        store_path,
+                        settings_path,
+                        state_dir,
+                        mp_arg("{\"op\":\"append\",\"text\":\"Gamma\"}"),
+                    )) {
+                        .Ok(s) => s,
+                        .Err(_) => return false,
+                    }
+                    let rj = match (try std.json.Value.parse(raw)) {
+                        .Ok(v) => v,
+                        .Err(_) => return false,
+                    }
+                    ref_text = mp_append_ref(ref_text, "Gamma")
+                    if !mp_bool(rj, "ok") || mp_str(rj, "text") != ref_text {
+                        return false
+                    }
+                } else if choice == 4u64 {
+                    let raw = match (try prompt_tool_at(
+                        store_path,
+                        settings_path,
+                        state_dir,
+                        mp_arg("{\"op\":\"append\",\"text\":\"\\nNext\"}"),
+                    )) {
+                        .Ok(s) => s,
+                        .Err(_) => return false,
+                    }
+                    let rj = match (try std.json.Value.parse(raw)) {
+                        .Ok(v) => v,
+                        .Err(_) => return false,
+                    }
+                    ref_text = mp_append_ref(ref_text, "\nNext")
+                    if !mp_bool(rj, "ok") || mp_str(rj, "text") != ref_text {
+                        return false
+                    }
+                } else if choice == 5u64 {
+                    let raw = match (try prompt_tool_at(
+                        store_path,
+                        settings_path,
+                        state_dir,
+                        mp_arg("{\"op\":\"clear\"}"),
+                    )) {
+                        .Ok(s) => s,
+                        .Err(_) => return false,
+                    }
+                    let rj = match (try std.json.Value.parse(raw)) {
+                        .Ok(v) => v,
+                        .Err(_) => return false,
+                    }
+                    ref_text = ""
+                    if !mp_bool(rj, "ok") || mp_str(rj, "text") != "" {
+                        return false
+                    }
+                } else if choice == 6u64 {
+                    let raw = match (try prompt_tool_at(
+                        store_path,
+                        settings_path,
+                        state_dir,
+                        mp_arg("{\"op\":\"clear\",\"clear_all\":true}"),
+                    )) {
+                        .Ok(s) => s,
+                        .Err(_) => return false,
+                    }
+                    let rj = match (try std.json.Value.parse(raw)) {
+                        .Ok(v) => v,
+                        .Err(_) => return false,
+                    }
+                    ref_text = ""
+                    ref_title = ""
+                    ref_meta = 0u8
+                    if !mp_bool(rj, "ok") || mp_str(rj, "text") != "" {
+                        return false
+                    }
+                } else {
+                    let target = if t.bool() { "compact" } else { "review" }
+                    let raw = match (try workspace_context_at(
+                        store_path,
+                        settings_path,
+                        state_dir,
+                        mp_arg("{\"op\":\"select_preset\",\"preset\":\"${target}\"}"),
+                    )) {
+                        .Ok(s) => s,
+                        .Err(_) => return false,
+                    }
+                    let rj = match (try std.json.Value.parse(raw)) {
+                        .Ok(v) => v,
+                        .Err(_) => return false,
+                    }
+                    ref_preset = target
+                    if !mp_bool(rj, "ok") || mp_str(rj, "preset_id") != target {
+                        return false
+                    }
+                }
+
+                // Every mutation is re-read through `prompt op=get` and checked against the model.
+                let get_raw = match (try prompt_tool_at(
+                    store_path,
+                    settings_path,
+                    state_dir,
+                    mp_arg("{\"op\":\"get\"}"),
+                )) {
+                    .Ok(s) => s,
+                    .Err(_) => return false,
+                }
+                let g = match (try std.json.Value.parse(get_raw)) {
+                    .Ok(v) => v,
+                    .Err(_) => return false,
+                }
+                if !mp_bool(g, "ok") || mp_str(g, "text") != ref_text || mp_str(g, "title") != ref_title || mp_str(g, "preset_id") != ref_preset {
+                    return false
+                }
+                let metas = mp_str_vec(g, "meta_prompts")
+                if metas.len().to_u8() != ref_meta {
+                    return false
+                }
+                if ref_meta >= 1u8 && metas[0] != "M1" {
+                    return false
+                }
+                if ref_meta >= 2u8 && metas[1] != "M2" {
+                    return false
+                }
+                if mp_u64(g, "estimated_tokens") != rp_core.estimate_tokens_str(ref_text) {
+                    return false
+                }
+            }
+
+            // Snapshot and list_presets observe the same persisted final state.
+            let snap_raw = match (try workspace_context_at(
+                store_path,
+                settings_path,
+                state_dir,
+                mp_arg("{\"op\":\"snapshot\"}"),
+            )) {
+                .Ok(s) => s,
+                .Err(_) => return false,
+            }
+            let snap = match (try std.json.Value.parse(snap_raw)) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            if !mp_bool(snap, "ok") || mp_str(snap, "prompt_text") != ref_text || mp_str(snap, "preset_id") != ref_preset {
+                return false
+            }
+            let list_raw = match (try prompt_tool_at(
+                store_path,
+                settings_path,
+                state_dir,
+                mp_arg("{\"op\":\"list_presets\"}"),
+            )) {
+                .Ok(s) => s,
+                .Err(_) => return false,
+            }
+            let lj = match (try std.json.Value.parse(list_raw)) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            if !mp_bool(lj, "ok") || mp_str(lj, "active_preset") != ref_preset {
+                return false
+            }
+            match lj.get_view("presets") {
+                .Some(arr) => arr.len() == 4u64,
+                .None => false,
+            }
+        }
+    }
+}
+
+test "mipmux prompt export security: export routes aliases, writes confined exact files and rejects bad inputs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("rp-mipmux-export")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(base, "repo")
+        let state = std.path.join(base, "state")
+        let store_path = workspace_store_path_in(state)
+        let settings_path = std.path.join(state, "settings/direct-settings.json")
+
+        mp_write_text(std.path.join(repo, "src/main.rs"), "pub fn main() {}\n")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "existing_dir"))?
+        let _ = bind_context_at(
+            store_path,
+            mp_json("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"Export\"}")?,
+        )?;
+        let main_abs = std.sys.Fs.resolve(std.path.join(repo, "src/main.rs"))?
+        mp_set_tab(store_path, [main_abs.clone()], "Export prompt\n", "Export Title", [])?
+
+        let common_flags = "\"include_file_tree\":false,\"include_codemaps\":false,\"include_git_diff\":false"
+        let exp_raw = prompt_tool_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"output_path\":\"out/ctx.md\",\"include_file_tree\":false,\"include_codemaps\":false,\"include_git_diff\":false}")?,
+        )?
+        let exp = mp_json(exp_raw)?
+        assert mp_bool(exp, "ok")
+        assert mp_str(exp, "op") == "export"
+        assert mp_str(exp, "preset_id") == "standard"
+        assert mp_str(exp, "format") == "xml"
+        let out_path = mp_str(exp, "output_path")
+        assert out_path.ends_with("out/ctx.md")
+        let content = mp_str(exp, "content")
+        assert content.contains("<title>Export Title</title>")
+        assert content.contains("Export prompt")
+        assert content.contains("File: src/main.rs\n```rust\npub fn main() {}\n```\n\n")
+        assert mp_tok_u64(exp, "total") == rp_core.estimate_tokens_str(content)
+        assert std.sys.Fs.read_text(out_path)? == content
+
+        // raw with no path returns the packaged prompt string directly.
+        let raw_direct = prompt_tool_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"raw\":true,\"include_file_tree\":false,\"include_codemaps\":false,\"include_git_diff\":false}")?,
+        )?
+        assert raw_direct == content
+        // Missing path without raw returns the JSON envelope with no output_path (upstream requires one).
+        let no_path = mp_json(prompt_tool_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"include_file_tree\":false,\"include_codemaps\":false,\"include_git_diff\":false}")?,
+        )?)?;
+        assert mp_bool(no_path, "ok")
+        assert no_path.get_view("output_path").is_none()
+        assert mp_str(no_path, "content") == content
+        // Empty path is treated as omitted (no error).
+        let empty_path = prompt_tool_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"output_path\":\"\",\"raw\":true,\"include_file_tree\":false,\"include_codemaps\":false,\"include_git_diff\":false}")?,
+        )?
+        assert empty_path == content
+
+        // `path` alias writes the same confined content and still returns JSON when raw=true with a path.
+        let alias_json = mp_json(prompt_tool_at(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"path\":\"out/via_path.md\",\"raw\":true,\"include_file_tree\":false,\"include_codemaps\":false,\"include_git_diff\":false}")?,
+        )?)?;
+        assert mp_bool(alias_json, "ok")
+        let alias_path = mp_str(alias_json, "output_path")
+        assert alias_path.ends_with("out/via_path.md")
+        assert mp_str(alias_json, "content") == content
+        assert std.sys.Fs.read_text(alias_path)? == content
+
+        // Confinement and file-kind errors.
+        let escaped_path = std.path.join(base, "escape.md")
+        let esc_code = mp_prompt_error_code(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"output_path\":\"../escape.md\",${common_flags}}")?,
+        )
+        assert esc_code == "denied"
+        let escaped_exists = (try std.sys.Fs.exists(escaped_path)).ok() ?? false
+        assert !escaped_exists
+        let abs_code = mp_prompt_error_code(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"output_path\":\"${base}/outside.md\",${common_flags}}")?,
+        )
+        assert abs_code == "denied"
+        let root_code = mp_prompt_error_code(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"output_path\":\".\",${common_flags}}")?,
+        )
+        assert root_code == "invalid_params"
+        let dir_code = mp_prompt_error_code(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"export\",\"output_path\":\"existing_dir\",${common_flags}}")?,
+        )
+        assert dir_code == "conflict"
+
+        // Prompt/context argument validation.
+        assert mp_prompt_error_code(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"set\"}")?,
+        ) == "invalid_params"
+        assert mp_prompt_error_code(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"append\"}")?,
+        ) == "invalid_params"
+        assert mp_prompt_error_code(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"unknown\"}")?,
+        ) == "invalid_params"
+        assert mp_prompt_error_code(
+            store_path,
+            settings_path,
+            state,
+            mp_json("\"not-an-object\"")?,
+        ) == "invalid_params"
+        assert mp_context_error_code(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"select_preset\"}")?,
+        ) == "invalid_params"
+        assert mp_context_error_code(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"select_preset\",\"preset\":\"missing\"}")?,
+        ) == "not_found"
+        assert mp_context_error_code(
+            store_path,
+            settings_path,
+            state,
+            mp_json("{\"op\":\"bogus\"}")?,
+        ) == "invalid_params"
+        assert mp_context_error_code(
+            store_path,
+            settings_path,
+            state,
+            mp_json("[]")?,
+        ) == "invalid_params"
+    }
+}
+
+test "mipmux packet sections: generated section orders preserve order, counts, duplication and exact token totals via verify.property" {
+    verify.property(.{ name: "mipmux_section_order_property", seed: 2587u64, trials: 80u64 }) { mut t =>
+        provide {
+            std.sys.MemFs,
+            std.sys.Clock.Fixed,
+            std.sys.Process.Test,
+            std.tasks.Tasks = std.tasks.Tasks.Deterministic,
+        } {
+            let pool: [str; 4] = ["file_tree", "file_contents", "system_prompt", "user_instructions"]
+            let order: Vec<str> = []
+            let used: Vec<u64> = []
+            let count = t.uint_span(0u64, 4u64)
+            for _ in 0..count {
+                let idx = t.pick(4u64)
+                let tries: u64 = 0u64
+                while used.contains(idx) && tries < 4u64 {
+                    idx = (idx + 1u64) % 4u64
+                    tries += 1u64
+                }
+                if !used.contains(idx) {
+                    used.push(idx)
+                    order.push(pool[idx].clone())
+                }
+            }
+            let dup = t.bool()
+
+            let mk = try std.sys.Fs.make_dir_all("/repo/src")
+            if mk.is_err() {
+                return false
+            }
+            let body: [u8] = "pub fn a() {}\n"
+            let wr = try std.sys.Fs.write_atomic("/repo/src/a.rs", body)
+            if wr.is_err() {
+                return false
+            }
+            let sel = StoredSelection.empty()
+            sel.selected_paths.push("/repo/src/a.rs")
+            let tab = ComposeTab {
+                id: "00000000-0000-4000-8000-000000000002",
+                name: "Main",
+                selection: sel,
+                prompt_text: "Task",
+                meta_prompts: ["Meta"],
+                preset_id: "standard",
+                title: "",
+                created_at: "1970-01-01T00:00:00Z",
+                updated_at: "1970-01-01T00:00:00Z",
+            }
+            let cfg = mp_cfg_flags(order.view_of(), dup, "xml", true, true, true, false)
+            let pkg_res = try package_context(
+                ["/repo"],
+                "/state",
+                tab,
+                cfg,
+                rp_fs.IgnoreSettings.default(),
+                true,
+            )
+            let pkg = match pkg_res {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+
+            let expected: Vec<str> = []
+            if dup {
+                expected.push("user_instructions")
+            }
+            for i in 0..order.len() {
+                expected.push(order[i].clone())
+            }
+            if !order.contains("system_prompt") {
+                expected.push("system_prompt")
+            }
+            let cursor: u64 = 0u64
+            for i in 0..expected.len() {
+                let sec = expected[i].clone()
+                let marker = if sec == "file_tree" {
+                    "<file_map>"
+                } else if sec == "file_contents" {
+                    "<file_contents>"
+                } else if sec == "system_prompt" {
+                    "<meta prompt 1"
+                } else {
+                    "<user_instructions"
+                }
+                let found = match std.text.find_sub_in(pkg.content, cursor, pkg.content.len(), marker) {
+                    .Some(v) => v,
+                    .None => return false,
+                }
+                cursor = found + marker.len()
+            }
+
+            let has_tree = order.contains("file_tree")
+            let has_contents = order.contains("file_contents")
+            if pkg.content.contains("<file_map>") != has_tree {
+                return false
+            }
+            if pkg.content.contains("<file_contents>") != has_contents {
+                return false
+            }
+            let user_count = (if order.contains("user_instructions") { 1u64 } else { 0u64 })
+                + (if dup { 1u64 } else { 0u64 })
+            if mp_count(pkg.content, "<user_instructions") != user_count {
+                return false
+            }
+            if mp_count(pkg.content, "<meta prompt 1") != 1u64 {
+                return false
+            }
+            let ui_block = "<user_instructions>\nTask\n</user_instructions>\n"
+            let meta_block = "<meta prompt 1 = \"Meta Prompt 1\">\nMeta\n</meta>\n"
+            if pkg.breakdown.total_tokens != rp_core.estimate_tokens_str(pkg.content) {
+                return false
+            }
+            if pkg.breakdown.user_instructions_tokens != rp_core.estimate_tokens_str(ui_block) * user_count {
+                return false
+            }
+            if pkg.breakdown.meta_prompts_tokens != rp_core.estimate_tokens_str(meta_block) {
+                return false
+            }
+            // Blood pre-renders tree/content blocks for breakdown tokens even when the
+            // configured order omits their sections from the final serialized text.
+            if pkg.breakdown.file_tree_tokens == 0u64 {
+                return false
+            }
+            if pkg.breakdown.file_contents_tokens == 0u64 {
+                return false
+            }
+            true
+        }
+    }
+}
+
+test "mipmux reference file blocks: generated bodies always receive a safe dynamic backtick fence via verify.property" {
+    verify.property(.{ name: "mipmux_dynamic_fence", seed: 2587u64, trials: 140u64, shrink_replays: 128u64 }) { mut t =>
+        let body = mp_gen_fence_body(mut t)
+        provide {
+            std.sys.MemFs,
+            std.sys.Clock.Fixed,
+            std.sys.Process.Test,
+            std.tasks.Tasks = std.tasks.Tasks.Deterministic,
+        } {
+            let mk = try std.sys.Fs.make_dir_all("/repo")
+            if mk.is_err() {
+                return false
+            }
+            let raw: [u8] = body
+            let wr = try std.sys.Fs.write_atomic("/repo/f.txt", raw)
+            if wr.is_err() {
+                return false
+            }
+            let sel = StoredSelection.empty()
+            sel.selected_paths.push("/repo/f.txt")
+            let tab = ComposeTab {
+                id: "00000000-0000-4000-8000-000000000002",
+                name: "Main",
+                selection: sel,
+                prompt_text: "",
+                meta_prompts: [],
+                preset_id: "standard",
+                title: "",
+                created_at: "1970-01-01T00:00:00Z",
+                updated_at: "1970-01-01T00:00:00Z",
+            }
+            let cfg = mp_cfg_flags(["file_contents"], false, "xml", false, true, false, false)
+            let pkg_res = try package_context(
+                ["/repo"],
+                "/state",
+                tab,
+                cfg,
+                rp_fs.IgnoreSettings.default(),
+                true,
+            )
+            let pkg = match pkg_res {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            let longest = mp_longest_backtick_run(body)
+            let fence_len = if longest + 1u64 > 3u64 { longest + 1u64 } else { 3u64 }
+            let fence = mp_repeat_byte('`', fence_len)
+            let body_part = if body.ends_with("\n") {
+                body.clone()
+            } else {
+                "${body}\n"
+            }
+            let expected = "<file_contents>\nFile: f.txt\n${fence}\n${body_part}${fence}\n\n</file_contents>\n"
+            pkg.content == expected
+        }
+    }
+}
+
+test "mipmux packet git_diff: render_git_diff_block preserves diff bytes and drops whitespace-only diffs" {
+    let diff = "diff --git a/a.rs b/a.rs\n-old\n+new\n"
+    assert render_git_diff_block(diff, false) == "<git_diff>\n${diff}</git_diff>\n"
+    assert render_git_diff_block("no newline", false) == "<git_diff>\nno newline\n</git_diff>\n"
+    assert render_git_diff_block(diff, true) == "## Git Diff\n\n```diff\n${diff}```\n"
+    assert render_git_diff_block("   \n", false) == ""
+    assert render_git_diff_block("", true) == ""
+    assert render_git_diff_block("trailing", true) == "## Git Diff\n\n```diff\ntrailing\n```\n"
+}
+
+// ---------------------------------------------------------------------------
+// Upstream cases that production cannot satisfy (reported, not mocked)
+// ---------------------------------------------------------------------------
+//
+// The following mipmux tests inspect a native draft/bundle runtime that
+// `rp_context` does not implement, so they have no real Blood target to call:
+// - `prompt-file.test.ts`: runner prompt-file snapshots per job, pre-spawn
+//   invalid file rejection, and read-cancellation descriptor cleanup.
+// - `prompt-export.test.ts`: MCP draft-bound `prompt` export of a non-terminal
+//   draft (Blood has only the active workspace tab).
+// - `prompt-export-lifecycle.test.ts`: cancellation at `assembly`/`beforeWrite`/
+//   `afterWrite`, captured revision snapshots across later mutations, Manual
+//   working-copy customizations, over-budget/required-material export refusal,
+//   and parent/root replacement readback guards.  Per-call `copy_preset` is
+//   ignored by `workspace_context_at`; unknown `preset` names fall back to
+//   `standard` instead of `copyPresetNotFound`; missing/empty export paths are
+//   accepted instead of `exportPathRequired`.
+// - `prompt-state.test.ts`: expectedRevision CAS/revisionConflict, invalid UTF-8
+//   surrogate/NUL rejection, maxOutputBytes refusal, enhancementMode
+//   Rewrite/Augment/Preserve capture, and MCP draftId routing.
+// - `copy-presets.test.ts` / `manual-preset.test.ts`: original preset IDs and
+//   `builtInKind`/customization schemas (`codeReview`, `diffFollowUp`, `manual`),
+//   role-free constraints packets, Manual capture/override semantics, Git
+//   inclusion scopes, workspace-flag exclusion and required-document conflicts,
+//   and missing-ref errors.
+// - `reference-prompt-assembly.test.ts`: exact preformatted-snippet concatenation,
+//   `disabledPromptSections`, `constraints` alias, duplicate/repeated section
+//   orders through settings validation (Blood settings reject duplicates and only
+//   direct `PackagingConfig` repeats), and exact XML/Markdown dialect/spacing.
+// - `reference-token-stats.test.ts` / `reference-token-view.test.ts`: raw
+//   captured component schema (`files`, `files_content`, `prompt`, `meta`, `git`,
+//   `other` with zero omission), captured-draft token view/incomplete components,
+//   preview costs and automatic Git artifact-path diagnostics.  Blood's
+//   `TokenBreakdown` counts rendered blocks and has no `files`/`other` buckets.
+// - `reference-file-blocks.test.ts`: original full-file blank line before the
+//   closing fence, raw-extension fences (`md`, `js`) instead of mapped language
+//   names, fixed 3-backtick fences for embedded backticks, and raw segment slice
+//   framing with `(lines X-Y: description)` plus `bodySpans`; Blood uses numbered
+//   lines/omission comments and has no per-range descriptions.
+// - `reference-clipboard.test.ts`: exact clipboard dialect, `tabTitle` generic
+//   `^T\\d+$` suppression and multiline `<title>`, titled/empty `metaInstructions`
+//   with `</meta prompt N>`, codemap presentation folded into `<file_map>`,
+//   `constraints`, authorized git artifact roles, supplied/selected Git
+//   precedence, unreadable content handling, minute-precision datetime, and
+//   `disabledPromptSections`/`includeFiles`/`includeUserPrompt` per-call flags.
+//   Blood always emits meta prompts via fallback, uses single-line `<title>`,
+//   fixed `Meta Prompt N` titles, `</meta>`, separate `<codemaps>`, and full
+//   RFC3339 datetimes.
+// - `packet-section-order.test.ts`, `packet-datetime.test.ts`,
+//   `packet-clipboard.test.ts`: saved bundle integrity/tamper rejection
+//   (`verifyBundle`), `verifyCurrentBundle` evidence revision checks, material
+//   spans/receipts, and enhancementMode/draft required-material admission.
+// - `context-prepare.test.ts`, `context-presentation.test.ts`,
+//   `context-pass2.test.ts`, `context-output-corrections.test.ts`,
+//   `context-disposal.test.ts`, `initial-context.test.ts`, `final-map.test.ts`,
+//   `caller-context.test.ts`: MCP `context_prepare`/jobs, draft initial context,
+//   snapshot reuse/rebuild, disposal and cancellation, final-map selection
+//   preparation boundaries, worktree/supplied patch policy receipts, manifest
+//   frame integrity/tamper rejection, and source-change/current verification.
+// - `finalization.test.ts`, `finalization-boundaries.test.ts`,
+//   `finalization-codemap-presentation.test.ts`, `bundle-reader.test.ts`,
+//   `current-verification.test.ts`, `optional-file-export.test.ts`,
+//   `optional-source-export.test.ts`, `manual-codemap-export.test.ts`:
+//   `draft.finalize` ready/blocked/error lifecycle, publication/cancellation
+//   boundaries, bundle reader FIFO/nonregular/descriptor/EIO rejection, optional
+//   file/root/codemap omission codes (`notFound`, `rootChanged`, `codemapPending`),
+//   handoff manifests, current-verification admission/cancellation, and stale
+//   assembly retry.  Blood has no draft finalization, bundle writer/reader, or
+//   omitted-material manifest.

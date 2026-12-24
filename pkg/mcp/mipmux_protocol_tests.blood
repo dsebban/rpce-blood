@@ -1,0 +1,1342 @@
+namespace rp_mcp
+
+// Ported from w-winter/mipmux @ 2587b858e48b48b4ff9baa78074e15d43f705a40.
+// Scope: own MCP/CLI protocol surface, native-bridge/security boundary equivalents,
+// workspace lifecycle, ask-user, clarification, waits, shutdown, and protocol tests.
+// Search and discovery slices are intentionally excluded.
+
+priv const MP_MODERN_META: str = "{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+priv const MP_SESSION_ID: str = "00000000-0000-4000-8000-0000000000a1"
+priv const MP_FIXED_TS: str = "2026-01-01T00:00:00Z"
+
+priv fn mp_ctx(state_dir: str, cwd: str) -> RuntimeContext {
+    let norm_state = std.path.normalize(state_dir)
+    let store_path = rp_context.workspace_store_path_in(norm_state)
+    let settings_path = std.path.join(std.path.join(norm_state, "settings"), "direct-settings.json")
+    let oracle_dir = std.path.join(norm_state, "oracle")
+    RuntimeContext {
+        state_dir: norm_state,
+        store_path: store_path,
+        settings_path: settings_path,
+        oracle_dir: oracle_dir,
+        cwd: std.path.normalize(cwd),
+        raw_json: false,
+    }
+}
+
+priv fn mp_json(raw: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(raw)?
+}
+
+priv fn mp_write_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)).ok() is .Some(dir) {
+        if !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
+    let raw: [u8] = content
+    std.sys.Fs.write_atomic(path, raw)?
+}
+
+priv fn mp_field_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn mp_field_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn mp_field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn mp_json_error_code(raw: str) -> i64 fails { std.json.Bad } {
+    let doc = mp_json(raw)?
+    match doc.get_view("error") {
+        .Some(ev) => match ev.get_view("code") {
+            .Some(cv) => cv.as_i64() ?? 0i64,
+            .None => 0i64,
+        },
+        .None => 0i64,
+    }
+}
+
+priv fn mp_tool_line(id: u64, tool_name: str, args_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(args_json.len() + 96)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"tools/call\",\"params\":{\"name\":")
+    out.push_str(std.json.encode(tool_name))
+    out.push_str(",\"arguments\":")
+    out.push_str(args_json)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+priv fn mp_extract_tool(resp_raw: str) -> (bool, str) fails { std.json.Bad } {
+    let doc = mp_json(resp_raw)?
+    let .Some(res) = doc.get_view("result") else {
+        return (true, "")
+    }
+    let is_err = match res.get_view("isError") {
+        .Some(ev) => ev.as_bool() ?? false,
+        .None => false,
+    }
+    let text = match res.get_view("content") {
+        .Some(cv) => match cv.at_view(0) {
+            .Some(item) => match item.get_view("text") {
+                .Some(tv) => tv.as_str() ?? "",
+                .None => "",
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+    (is_err, text)
+}
+
+priv fn mp_call_tool(
+    ctx: RuntimeContext,
+    id: u64,
+    tool_name: str,
+    args_json: str,
+) -> (bool, str) needs {
+    http.Client,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.tasks.Tasks,
+} fails { std.json.Bad } {
+    let line = mp_tool_line(id, tool_name, args_json)
+    let .Some(resp) = handle_jsonrpc_line(ctx, line) else {
+        return (true, "missing response")
+    }
+    mp_extract_tool(resp)?
+}
+
+priv fn mp_session_status(code: u8) -> rp_agents.SessionRunState {
+    if code == 1u8 { return .WaitingForInput }
+    if code == 2u8 { return .Cancelled }
+    if code == 3u8 { return .Completed }
+    .Running
+}
+
+priv fn mp_status_code(state: rp_agents.SessionRunState) -> u8 {
+    match state {
+        .Running => 0u8
+        .WaitingForInput => 1u8
+        .Cancelled => 2u8
+        .Completed => 3u8
+        .Failed => 4u8
+        .Expired => 5u8
+        .Idle => 6u8
+    }
+}
+
+priv fn mp_seed_session(
+    state_dir: str,
+    status_code: u8,
+    pending_kind: u8,
+    interaction_id: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let rec = rp_agents.AgentSessionRecord.new(
+        MP_SESSION_ID,
+        "/repo",
+        "Mipmux Fixture",
+        "claudeCode",
+        "claudeCode:claude-haiku-4-5",
+        true,
+        MP_FIXED_TS,
+    )
+    rec.status = mp_session_status(status_code)
+    if pending_kind == 1u8 {
+        rec.pending_interaction = .Some(rp_agents.PendingInteraction {
+            interaction_id: interaction_id.clone(),
+            kind: "ask_user",
+            prompt: "Proceed?",
+            options: ["Yes", "No"],
+            created_at: MP_FIXED_TS,
+        })
+    } else if pending_kind == 2u8 {
+        rec.pending_interaction = .Some(rp_agents.PendingInteraction {
+            interaction_id: interaction_id.clone(),
+            kind: "user_instruction",
+            prompt: "Ready",
+            options: [],
+            created_at: MP_FIXED_TS,
+        })
+    }
+    let saved = rp_agents.save_session_at(state_dir, rec)?
+    let _ = saved
+}
+
+// ---------------------------------------------------------------------------
+// Mipmux interaction lifecycle model (ask-user / wait / respond / cancel)
+// Connected to real `rp_mcp.dispatch_tool_call` over persisted agent sessions.
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Hash, Copy)
+priv struct MpInteractionState {
+    status: u8
+    pending: u8
+    last_result: u8
+    last_timed_out: bool
+}
+
+@derive(std.Eq, std.Hash, Copy)
+priv enum MpInteractionAct {
+    AskUser
+    WaitInstructionDefault
+    WaitInstructionZero
+    RespondCurrent
+    RespondForeign
+    AgentWaitZero
+    Cancel
+}
+
+@derive(Copy)
+priv enum MpInteractionBug {
+    None
+    PendingWithoutWaiting
+    ClearPendingOnForeign
+}
+
+@derive(Copy)
+priv struct MpInteractionModel {
+    bug: MpInteractionBug
+}
+
+priv fn mp_interaction_initial() -> MpInteractionState {
+    MpInteractionState {
+        status: 0u8,
+        pending: 0u8,
+        last_result: 0u8,
+        last_timed_out: false,
+    }
+}
+
+impl verify.Model<MpInteractionState, MpInteractionAct> for MpInteractionModel {
+    fn init(_m: Self, mut out: Vec<MpInteractionState>) {
+        out.push(mp_interaction_initial())
+    }
+
+    fn actions(_m: Self, _s: MpInteractionState, mut out: Vec<MpInteractionAct>) {
+        out.push(.AskUser)
+        out.push(.WaitInstructionDefault)
+        out.push(.WaitInstructionZero)
+        out.push(.RespondCurrent)
+        out.push(.RespondForeign)
+        out.push(.AgentWaitZero)
+        out.push(.Cancel)
+    }
+
+    fn step(m: Self, s: MpInteractionState, a: MpInteractionAct) -> Option<MpInteractionState> {
+        match a {
+            .AskUser => {
+                let next_status = if m.bug is .PendingWithoutWaiting { 0u8 } else { 1u8 }
+                .Some(MpInteractionState {
+                    status: next_status,
+                    pending: 1u8,
+                    last_result: 1u8,
+                    last_timed_out: false,
+                })
+            }
+            .WaitInstructionDefault => {
+                let next_status = if m.bug is .PendingWithoutWaiting { 0u8 } else { 1u8 }
+                .Some(MpInteractionState {
+                    status: next_status,
+                    pending: 2u8,
+                    last_result: 1u8,
+                    last_timed_out: false,
+                })
+            }
+            .WaitInstructionZero => {
+                let next_status = if m.bug is .PendingWithoutWaiting { 0u8 } else { 1u8 }
+                .Some(MpInteractionState {
+                    status: next_status,
+                    pending: 2u8,
+                    last_result: 1u8,
+                    last_timed_out: true,
+                })
+            }
+            .RespondCurrent => {
+                if s.pending == 0u8 {
+                    return .Some(MpInteractionState {
+                        last_result: 2u8,
+                        last_timed_out: false,
+                        ..s
+                    })
+                }
+                .Some(MpInteractionState {
+                    status: 0u8,
+                    pending: 0u8,
+                    last_result: 1u8,
+                    last_timed_out: false,
+                })
+            }
+            .RespondForeign => {
+                if m.bug is .ClearPendingOnForeign {
+                    return .Some(MpInteractionState {
+                        pending: 0u8,
+                        last_result: 2u8,
+                        last_timed_out: false,
+                        ..s
+                    })
+                }
+                .Some(MpInteractionState {
+                    last_result: 2u8,
+                    last_timed_out: false,
+                    ..s
+                })
+            }
+            .AgentWaitZero => {
+                let timed_out = s.status == 0u8
+                .Some(MpInteractionState {
+                    last_result: 1u8,
+                    last_timed_out: timed_out,
+                    ..s
+                })
+            }
+            .Cancel => {
+                if s.status == 2u8 {
+                    return .Some(MpInteractionState {
+                        last_result: 2u8,
+                        last_timed_out: false,
+                        ..s
+                    })
+                }
+                .Some(MpInteractionState {
+                    status: 2u8,
+                    pending: 0u8,
+                    last_result: 1u8,
+                    last_timed_out: false,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: MpInteractionState, mut out: Vec<verify.FailureId>) {
+        if s.pending != 0u8 && s.status != 1u8 {
+            out.push(verify.FailureId.invariant("interaction", .Custom("pending_without_waiting")))
+        }
+        if s.status == 1u8 && s.pending == 0u8 {
+            out.push(verify.FailureId.invariant("interaction", .Custom("waiting_without_pending")))
+        }
+    }
+}
+
+impl verify.Named<MpInteractionAct> for MpInteractionModel {
+    fn action_name(_m: Self, a: MpInteractionAct) -> str {
+        match a {
+            .AskUser => "ask_user"
+            .WaitInstructionDefault => "wait_for_next_user_instruction(default)"
+            .WaitInstructionZero => "wait_for_next_user_instruction(timeout=0)"
+            .RespondCurrent => "agent_run(respond,current)"
+            .RespondForeign => "agent_run(respond,foreign)"
+            .AgentWaitZero => "agent_run(wait,timeout=0)"
+            .Cancel => "agent_run(cancel)"
+        }
+    }
+}
+
+priv fn mp_explore_interaction(bug: MpInteractionBug) -> verify.Proof<MpInteractionAct> {
+    verify.spec<MpInteractionModel, MpInteractionState, MpInteractionAct>(MpInteractionModel { bug })
+        .try_explore(.{ name: "mipmux_interaction" })
+        .verdict
+}
+
+priv struct MpInteractionSut {
+    status: u8
+    pending: u8
+    current_id: str
+    observed: MpInteractionState
+}
+
+priv fn mp_interaction_sut_new() -> MpInteractionSut {
+    MpInteractionSut {
+        status: 0u8,
+        pending: 0u8,
+        current_id: "",
+        observed: mp_interaction_initial(),
+    }
+}
+
+priv fn mp_interaction_args(
+    act: MpInteractionAct,
+    current_id: str,
+) -> (str, std.json.Value) {
+    let sid = MP_SESSION_ID
+    if act is .AskUser {
+        let raw = "{\"caller_session_id\":\"${sid}\",\"questions\":[{\"id\":\"q1\",\"question\":\"Proceed?\",\"options\":[\"Yes\",\"No\"]}]}"
+        let v = (try std.json.Value.parse(raw)).ok() ?? .Null
+        return ("ask_user", v)
+    }
+    if act is .WaitInstructionDefault {
+        let raw = "{\"caller_session_id\":\"${sid}\",\"prompt\":\"Ready\",\"timeout_seconds\":600}"
+        let v = (try std.json.Value.parse(raw)).ok() ?? .Null
+        return ("wait_for_next_user_instruction", v)
+    }
+    if act is .WaitInstructionZero {
+        let raw = "{\"caller_session_id\":\"${sid}\",\"prompt\":\"Ready\",\"timeout_seconds\":0}"
+        let v = (try std.json.Value.parse(raw)).ok() ?? .Null
+        return ("wait_for_next_user_instruction", v)
+    }
+    if act is .RespondCurrent {
+        let effective_id = if current_id.is_empty() { "current-interaction" } else { current_id }
+        let raw = "{\"op\":\"respond\",\"session_id\":\"${sid}\",\"interaction_id\":\"${effective_id}\",\"response\":\"accept\"}"
+        let v = (try std.json.Value.parse(raw)).ok() ?? .Null
+        return ("agent_run", v)
+    }
+    if act is .RespondForeign {
+        let raw = "{\"op\":\"respond\",\"session_id\":\"${sid}\",\"interaction_id\":\"foreign-interaction\",\"response\":\"accept\"}"
+        let v = (try std.json.Value.parse(raw)).ok() ?? .Null
+        return ("agent_run", v)
+    }
+    if act is .AgentWaitZero {
+        let raw = "{\"op\":\"wait\",\"session_id\":\"${sid}\",\"timeout\":0}"
+        let v = (try std.json.Value.parse(raw)).ok() ?? .Null
+        return ("agent_run", v)
+    }
+    let raw = "{\"op\":\"cancel\",\"session_id\":\"${sid}\"}"
+    let v = (try std.json.Value.parse(raw)).ok() ?? .Null
+    ("agent_run", v)
+}
+
+priv fn mp_apply_interaction_inner(mut r: MpInteractionSut, act: MpInteractionAct) -> bool needs {
+    http.Client,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.tasks.Tasks,
+} {
+    let _ = try std.sys.Fs.make_dir_all("/repo")
+    let seeded = try mp_seed_session("/state", r.status, r.pending, r.current_id)
+    let _ = seeded
+
+    let (tool_name, args) = mp_interaction_args(act, r.current_id)
+    let ctx = mp_ctx("/state", "/repo")
+    let outcome = dispatch_tool_call(ctx, tool_name, args)
+    let doc = match (try std.json.Value.parse(outcome.text)) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    let last_result: u8 = 1u8
+    if outcome.is_error {
+        let err_code = match doc.get_view("error") {
+            .Some(ev) => mp_field_str(ev, "code"),
+            .None => "",
+        }
+        if err_code != "conflict" {
+            return false
+        }
+        last_result = 2u8
+    } else {
+        let ok_val = match doc.get_view("ok") {
+            .Some(ov) => ov.as_bool() ?? false,
+            .None => false,
+        }
+        if !ok_val {
+            return false
+        }
+    }
+
+    if act is .AskUser || act is .WaitInstructionDefault || act is .WaitInstructionZero {
+        let new_id = mp_field_str(doc, "interaction_id")
+        if new_id.is_empty() {
+            return false
+        }
+        r.current_id = new_id
+    }
+
+    let last_timed_out = match doc.get_view("timed_out") {
+        .Some(tv) => tv.as_bool() ?? false,
+        .None => false,
+    }
+
+    let rec_opt = match (try rp_agents.load_session_at("/state", MP_SESSION_ID)) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    let .Some(rec) = rec_opt else { return false }
+    r.status = mp_status_code(rec.status)
+    if rec.pending_interaction is .Some(pi) {
+        if pi.kind == "ask_user" {
+            r.pending = 1u8
+        } else if pi.kind == "user_instruction" {
+            r.pending = 2u8
+        } else {
+            r.pending = 0u8
+        }
+        r.current_id = pi.interaction_id
+    } else {
+        r.pending = 0u8
+    }
+    r.observed = MpInteractionState {
+        status: r.status,
+        pending: r.pending,
+        last_result: last_result,
+        last_timed_out: last_timed_out,
+    }
+    true
+}
+
+impl verify.Sut<MpInteractionState, MpInteractionAct> for MpInteractionSut {
+    fn reset(mut r: Self) {
+        let fresh = mp_interaction_sut_new()
+        r.status = fresh.status
+        r.pending = fresh.pending
+        r.current_id = fresh.current_id
+        r.observed = fresh.observed
+    }
+
+    fn apply(mut r: Self, a: MpInteractionAct) fails { verify.Refused } {
+        let ok = provide {
+            std.sys.Env.Test,
+            std.sys.MemFs,
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+            std.sys.Process.Test,
+            std.tasks.Tasks.Deterministic,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            mp_apply_interaction_inner(mut r, a)
+        }
+        if !ok {
+            fail verify.Refused {}
+        }
+    }
+
+    fn observe(r: Self) -> MpInteractionState {
+        r.observed
+    }
+}
+
+test "verify model 3: mipmux ask-user/wait interaction lifecycle is proved and mutates are caught" {
+    let sp = verify.spec<MpInteractionModel, MpInteractionState, MpInteractionAct>(MpInteractionModel { bug: .None })
+    let found = sp.try_explore(.{ name: "mipmux_interaction", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.states_len() >= 10u64
+
+    verify.assert_all_break([
+        verify.breaks(
+            "PendingWithoutWaiting",
+            mp_explore_interaction(.PendingWithoutWaiting),
+            op: .Some("interaction"),
+            kind: .Some(.Custom("pending_without_waiting")),
+        ),
+        verify.breaks(
+            "ClearPendingOnForeign",
+            mp_explore_interaction(.ClearPendingOnForeign),
+            op: .Some("interaction"),
+            kind: .Some(.Custom("waiting_without_pending")),
+        ),
+    ])
+}
+
+test "verify model 3: real ask_user, wait_for_next_user_instruction and agent_run lifecycle conform" {
+    let model = MpInteractionModel { bug: .None }
+    let sp = verify.spec<MpInteractionModel, MpInteractionState, MpInteractionAct>(model)
+    let space = sp.explore(.{ name: "mipmux_interaction", deadlock: true })
+    let sut = mp_interaction_sut_new()
+    sp.conform(space, mut sut, .{ name: "mipmux_interaction" })
+}
+
+// ---------------------------------------------------------------------------
+// MCP/CLI protocol surface (mcp-cli.test.ts)
+// ---------------------------------------------------------------------------
+
+test "mipmux mcp-cli: dual-era probes, schema roots and no-workspace initialization" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let ctx = mp_ctx("/state", "/repo")
+        let _ = try std.sys.Fs.make_dir_all("/repo")
+
+        // Modern 2026-07-28 probe (server/discover): no workspace or cache created.
+        let .Some(disc_raw) = handle_jsonrpc_line(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{}}",
+        ) else { assert false; return }
+        let disc_doc = mp_json(disc_raw)?
+        let .Some(disc_res) = disc_doc.get_view("result") else { assert false; return }
+        assert disc_res.get_view("resultType") is .Some(rt) && rt.as_str() == .Some("complete")
+        assert disc_res.get_view("supportedProtocolVersions") is .Some(sv) && sv.is_array() && sv.len() == 4
+        assert disc_raw.contains("2026-07-28")
+        assert disc_raw.contains("2025-11-25")
+        let .Some(disc_meta) = disc_res.get_view("_meta") else { assert false; return }
+        let .Some(si) = disc_meta.get_view(MCP_META_SERVER_INFO) else { assert false; return }
+        assert mp_field_str(si, "name") == MCP_SERVER_NAME
+        assert mp_field_str(si, "version") == RP_MCP_VERSION
+        assert disc_res.get_view("instructions") is .Some(iv) && iv.as_str() == .Some(MCP_EXTERNAL_INSTRUCTIONS)
+        assert MCP_EXTERNAL_INSTRUCTIONS.contains("context_builder")
+        assert MCP_EXTERNAL_INSTRUCTIONS.contains("manage_selection")
+        assert MCP_EXTERNAL_INSTRUCTIONS.contains("agent_run")
+
+        // Legacy 2025-11-25 initialize handshake.
+        let .Some(init_raw) = handle_jsonrpc_line(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}",
+        ) else { assert false; return }
+        let init_doc = mp_json(init_raw)?
+        let .Some(init_res) = init_doc.get_view("result") else { assert false; return }
+        assert mp_field_str(init_res, "protocolVersion") == "2025-11-25"
+        assert init_res.get_view("resultType").is_none()
+        assert init_res.get_view("capabilities") is .Some(caps)
+            && caps.get_view("tools").is_some()
+            && caps.get_view("prompts").is_some()
+        assert init_res.get_view("serverInfo") is .Some(isinfo)
+            && mp_field_str(isinfo, "version") == RP_MCP_VERSION
+        assert handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").is_none()
+
+        // Modern per-request `_meta` ping.
+        let .Some(mod_raw) = handle_jsonrpc_line(
+            ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{\"_meta\":${MP_MODERN_META}}}",
+        ) else { assert false; return }
+        let mod_doc = mp_json(mod_raw)?
+        let .Some(mod_res) = mod_doc.get_view("result") else { assert false; return }
+        assert mod_res.get_view("resultType") is .Some(rt) && rt.as_str() == .Some("complete")
+        assert mod_res.get_view("_meta") is .Some(mv) && mv.get_view(MCP_META_SERVER_INFO).is_some()
+
+        // Live tools/list has 32 canonical schemas and no root composition (Claude Code compatibility).
+        let .Some(tl_raw) = handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}") else {
+            assert false
+            return
+        }
+        let tl_doc = mp_json(tl_raw)?
+        let .Some(tl_res) = tl_doc.get_view("result") else { assert false; return }
+        let .Some(tools_arr) = tl_res.get_view("tools") else { assert false; return }
+        assert tools_arr.is_array() && tools_arr.len() == 32
+        for i in 0..tools_arr.len() {
+            let .Some(tool_v) = tools_arr.at_view(i) else { assert false; return }
+            let tool_name = mp_field_str(tool_v, "name")
+            assert !tool_name.is_empty()
+            if i == 0u64 { assert tool_name == "app_settings" }
+            let .Some(schema) = tool_v.get_view("inputSchema") else { assert false; return }
+            assert schema.is_object()
+            assert schema.get_view("type") is .Some(tv) && tv.as_str() == .Some("object")
+            assert schema.get_view("properties") is .Some(pv) && pv.is_object()
+            // Upstream mipmux asserts full tool schemas compose no alternatives at the root.
+            assert schema.get_view("anyOf").is_none()
+            assert schema.get_view("oneOf").is_none()
+            assert schema.get_view("allOf").is_none()
+        }
+
+        // Probes and tool-schema listing must not create a workspace store.
+        assert !(try std.sys.Fs.exists(ctx.store_path))?
+        assert MAX_STDIO_FRAME_BYTES == 16_777_216u64
+    }
+}
+
+test "mipmux mcp-cli/shutdown: EOF, malformed input, framing recovery and BrokenPipe" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let ctx = mp_ctx("/state", "/repo")
+        let _ = try std.sys.Fs.make_dir_all("/repo")
+
+        // Empty EOF exits cleanly with zero output.
+        provide { std.sys.Stdio.Capture } {
+            run_stdio_server(ctx)?
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+
+        // Reported malformed input does not poison later successful EOF cleanup.
+        provide { std.sys.Stdio.Capture } {
+            let input = std.bytes.Bytes.new()
+            input.push_str("{}\n")
+            input.push_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n")
+            std.sys.Stdio.Capture.feed_text(input.into_str_lossy())
+            run_stdio_server(ctx)?
+            let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert lines.len() == 2
+            assert mp_json_error_code(lines[0])? == -32600i64
+            let ok = mp_json(lines[1])?
+            assert ok.get_view("id") is .Some(iv) && iv.as_u64() == .Some(5)
+            assert ok.get_view("result") is .Some(rv)
+                && rv.get_view("protocolVersion") is .Some(pv)
+                && pv.as_str() == .Some("2025-11-25")
+        }
+
+        // LSP Content-Length headers are rejected cleanly; CRLF requests and blank lines work.
+        provide { std.sys.Stdio.Capture } {
+            let input = "Content-Length: 42\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\r\n"
+            std.sys.Stdio.Capture.feed_text(input)
+            run_stdio_server(ctx)?
+            let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert lines.len() == 2
+            assert mp_json_error_code(lines[0])? == -32600i64
+            assert lines[0].contains("unsupported_stdio_framing")
+            let ok = mp_json(lines[1])?
+            assert ok.get_view("id") is .Some(iv) && iv.as_u64() == .Some(7)
+            assert ok.get_view("result") is .Some(rv) && rv.is_object() && rv.len() == 0
+        }
+
+        // Invalid UTF-8 frame reports parse error; trailing request without newline flushes on EOF.
+        provide { std.sys.Stdio.Capture } {
+            let payload = std.bytes.Bytes.new()
+            payload.push_byte(0xffu8)
+            payload.push_byte(0xfeu8)
+            payload.push_byte('\n')
+            payload.push_str("{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}")
+            std.sys.Stdio.Capture.feed(payload.view_of())
+            run_stdio_server(ctx)?
+            let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert lines.len() == 2
+            assert mp_json_error_code(lines[0])? == -32700i64
+            let ok = mp_json(lines[1])?
+            assert ok.get_view("id") is .Some(iv) && iv.as_u64() == .Some(42)
+            assert ok.get_view("result").is_some()
+        }
+
+        // BrokenPipe on stdout exits cleanly without propagating IoError.
+        provide { std.sys.Stdio.BrokenPipe } {
+            run_stdio_server(ctx)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ask-user reference cases (reference-ask-user.test.ts / rpce-ask-user)
+// ---------------------------------------------------------------------------
+
+test "mipmux reference-ask-user: validation, structured options, placeholder answers and pending interaction" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let ctx = mp_ctx("/state", "/repo")
+        let _ = try std.sys.Fs.make_dir_all("/repo")
+        mp_seed_session("/state", 0u8, 0u8, "")?
+
+        // Missing and empty question sets are rejected before any interaction is persisted.
+        let (e0, t0) = mp_call_tool(ctx, 1, "ask_user", "{\"questions\":[]}")?
+        assert e0
+        assert t0.contains("invalid_params")
+        assert t0.contains("ask_user 'questions' must be a non-empty array")
+
+        let (emissing, tmissing) = mp_call_tool(
+            ctx,
+            2,
+            "ask_user",
+            "{\"questions\":[{\"question\":\"Missing id?\"}]}",
+        )?
+        assert emissing
+        assert tmissing.contains("every question requires non-empty 'id' and 'question'")
+
+        let (emissing_q, tmissing_q) = mp_call_tool(
+            ctx,
+            3,
+            "ask_user",
+            "{\"questions\":[{\"id\":\"q\",\"question\":\"\"}]}",
+        )?
+        assert emissing_q
+        assert tmissing_q.contains("every question requires non-empty 'id' and 'question'")
+
+        // Structured questions accept string and {label, description} options, persist the
+        // pending ask_user interaction, and return the production placeholder answer object.
+        let ask_args = "{\"caller_session_id\":\"${MP_SESSION_ID}\",\"title\":\" Review \",\"context\":\" Confirm selection \",\"questions\":[{\"id\":\"choice\",\"question\":\" Which area? \",\"options\":[\" A \",{\"description\":\" Second \",\"label\":\" B \"}],\"allows_multiple\":true,\"allows_custom\":false},{\"id\":\"notes\",\"question\":\"Anything else?\"}]}"
+        let (eok, tok) = mp_call_tool(ctx, 4, "ask_user", ask_args)?
+        assert !eok
+        let doc = mp_json(tok)?
+        assert mp_field_bool(doc, "ok") == .Some(true)
+        assert mp_field_str(doc, "title") == "Review"
+        assert mp_field_u64(doc, "timeout_seconds") == .Some(300)
+        assert mp_field_bool(doc, "timed_out") == .Some(false)
+        assert mp_field_bool(doc, "skipped") == .Some(false)
+        assert mp_field_u64(doc, "elapsed_seconds") == .Some(0)
+        let interaction_id = mp_field_str(doc, "interaction_id")
+        assert rp_core.is_valid_uuid(interaction_id)
+        let .Some(answers) = doc.get_view("answers") else { assert false; return }
+        let .Some(choice_ans) = answers.get_view("choice") else { assert false; return }
+        assert choice_ans.get_view("answers") is .Some(av) && av.is_array() && av.len() == 0
+        assert choice_ans.get_view("selected_options") is .Some(sv) && sv.is_array() && sv.len() == 0
+        assert choice_ans.get_view("custom_response") is .Some(cv) && cv.is_null()
+        assert mp_field_bool(choice_ans, "skipped") == .Some(false)
+        assert answers.get_view("notes").is_some()
+
+        let .Some(rec) = (try rp_agents.load_session_at("/state", MP_SESSION_ID))? else {
+            assert false
+            return
+        }
+        assert rec.status == .WaitingForInput
+        let .Some(pi) = rec.pending_interaction else { assert false; return }
+        assert pi.interaction_id == interaction_id
+        assert pi.kind == "ask_user"
+        assert pi.prompt == "Which area?\nAnything else?"
+        assert pi.options.len() == 2
+        assert pi.options[0] == " A "
+        assert pi.options[1] == " B "
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clarification through context_builder (clarification-mcp.test.ts supported slice)
+// ---------------------------------------------------------------------------
+
+test "mipmux clarification-mcp: context_builder clarify returns synchronous context and rejects clarify export" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let repo = "/repo"
+        mp_write_file(
+            "${repo}/src/engine.blood",
+            "namespace demo\n\npub fn compute_score(x: u64) -> u64 {\n    x * 2\n}\n",
+        )?
+        let ctx = mp_ctx("/state", repo)
+        let (ews, _) = mp_call_tool(
+            ctx,
+            1,
+            "manage_workspaces",
+            "{\"action\":\"create\",\"name\":\"ClarifyWS\",\"folder_path\":\"/repo\",\"switch_to_created\":true}",
+        )?
+        assert !ews
+
+        let (ecb, tcb) = mp_call_tool(
+            ctx,
+            2,
+            "context_builder",
+            "{\"instructions\":\"Inspect compute_score in engine\",\"response_type\":\"clarify\"}",
+        )?
+        assert !ecb
+        let doc = mp_json(tcb)?
+        assert mp_field_bool(doc, "ok") == .Some(true)
+        assert mp_field_str(doc, "response_type") == "clarify"
+        assert mp_field_str(doc, "discovery_mode") == "heuristic"
+        assert !mp_field_str(doc, "context_pack_ref").is_empty()
+        let prompt = mp_field_str(doc, "prompt")
+        assert prompt.contains("Inspect compute_score in engine")
+        let file_tree = mp_field_str(doc, "file_tree")
+        assert file_tree.contains("engine.blood")
+
+        // Clarify is context-only; export_response requires a response-generating type.
+        let (eexp, texp) = mp_call_tool(
+            ctx,
+            3,
+            "context_builder",
+            "{\"instructions\":\"Inspect compute_score\",\"response_type\":\"clarify\",\"export_response\":true}",
+        )?
+        assert eexp
+        assert texp.contains("invalid_params")
+        assert texp.contains("export_response=true requires")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wait snapshots (package-wait.test.ts / mcp-wait-pass3.test.ts supported slice)
+// ---------------------------------------------------------------------------
+
+test "mipmux package-wait: agent_run wait and wait_for_next_user_instruction expose settled snapshots" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let ctx = mp_ctx("/state", "/repo")
+        let _ = try std.sys.Fs.make_dir_all("/repo")
+        mp_seed_session("/state", 0u8, 0u8, "")?
+
+        // A running session is not interesting at timeout 0: returns its snapshot and timed_out.
+        let (ew1, tw1) = mp_call_tool(
+            ctx,
+            1,
+            "agent_run",
+            "{\"op\":\"wait\",\"session_id\":\"${MP_SESSION_ID}\",\"timeout\":0}",
+        )?
+        assert !ew1
+        let d1 = mp_json(tw1)?
+        assert mp_field_bool(d1, "timed_out") == .Some(true)
+        assert mp_field_str(d1, "state") == "running"
+        assert d1.get_view("session").is_some()
+
+        // wait_for_next_user_instruction creates a pending instruction and honors timeout 0.
+        let (ew2, tw2) = mp_call_tool(
+            ctx,
+            2,
+            "wait_for_next_user_instruction",
+            "{\"caller_session_id\":\"${MP_SESSION_ID}\",\"prompt\":\"Ready for next step\",\"timeout_seconds\":0}",
+        )?
+        assert !ew2
+        let d2 = mp_json(tw2)?
+        assert mp_field_str(d2, "status") == "waiting_for_input"
+        assert mp_field_bool(d2, "timed_out") == .Some(true)
+        assert mp_field_u64(d2, "timeout_seconds") == .Some(0)
+        let interaction_id = mp_field_str(d2, "interaction_id")
+        assert rp_core.is_valid_uuid(interaction_id)
+
+        // Waiting is an interesting state: agent_run wait returns immediately without timing out.
+        let (ew3, tw3) = mp_call_tool(
+            ctx,
+            3,
+            "agent_run",
+            "{\"op\":\"wait\",\"session_id\":\"${MP_SESSION_ID}\",\"timeout\":0}",
+        )?
+        assert !ew3
+        let d3 = mp_json(tw3)?
+        assert mp_field_bool(d3, "timed_out") == .Some(false)
+        assert mp_field_str(d3, "state") == "waiting_for_input"
+        assert mp_field_str(d3, "interaction_id") == interaction_id
+        let .Some(session_snap) = d3.get_view("session") else { assert false; return }
+        assert session_snap.get_view("pending_interaction").is_some()
+
+        // Default timeout advertises 600 seconds while returning the waiting snapshot.
+        let (ew4, tw4) = mp_call_tool(
+            ctx,
+            4,
+            "wait_for_next_user_instruction",
+            "{\"caller_session_id\":\"${MP_SESSION_ID}\",\"prompt\":\"Still ready\"}",
+        )?
+        assert !ew4
+        let d4 = mp_json(tw4)?
+        assert mp_field_str(d4, "status") == "waiting_for_input"
+        assert mp_field_u64(d4, "timeout_seconds") == .Some(600)
+        assert mp_field_bool(d4, "timed_out") == .Some(false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path contract (path-contract.test.ts + native security boundary)
+// ---------------------------------------------------------------------------
+
+priv fn mp_gen_path_segment(mut t: std.Tape) -> str {
+    let kind = t.pick(13u64)
+    if kind == 0u64 { return ".." }
+    if kind == 1u64 { return "." }
+    if kind == 2u64 { return "" }
+    if kind == 3u64 { return "src" }
+    if kind == 4u64 { return "root" }
+    if kind == 5u64 { return "root-evil" }
+    if kind == 6u64 { return "secret.txt" }
+    if kind == 7u64 { return "a.blood" }
+    if kind == 8u64 { return "..\n" }
+    if kind == 9u64 { return ".\n" }
+    if kind == 10u64 { return "a\n" }
+    if kind == 11u64 { return "nested" }
+    "a\n/."
+}
+
+priv fn mp_gen_adversarial_path(mut t: std.Tape) -> str {
+    let mode = t.pick(5u64)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    if mode == 0u64 {
+        buf.push_str("/sandbox/root-evil/")
+    } else if mode == 1u64 {
+        buf.push_str("/sandbox/root/")
+    } else if mode == 2u64 {
+        buf.push_str("/etc/")
+    } else if mode == 3u64 {
+        buf.push_str("../root-evil/")
+    }
+    let seg_count = t.uint_span(1u64, 6u64)
+    for i in 0..seg_count {
+        if i > 0u64 {
+            if t.pick(4u64) == 0u64 {
+                buf.push_str("//")
+            } else {
+                buf.push_byte('/')
+            }
+        }
+        if t.pick(9u64) == 0u64 {
+            buf.push_byte(0u8)
+        }
+        buf.push_str(mp_gen_path_segment(mut t))
+    }
+    buf.into_str_lossy()
+}
+
+priv fn mp_path_has_nul(path: str) -> bool {
+    let raw: [u8] = path
+    for i in 0..raw.len() {
+        if raw[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mp_rel_has_dotdot(rel: str) -> bool {
+    for part in rel.split("/") {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+test "verify property: mipmux path-contract confinement for adversarial and newline-bearing paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sandbox/root/src/sub")?
+        std.sys.Fs.make_dir_all("/sandbox/root-evil")?
+        let secret: [u8] = "SECRET\n"
+        std.sys.Fs.write_atomic("/sandbox/root-evil/secret.txt", secret)?
+
+        verify.property(.{ name: "mipmux_path_contract", seed: 2301u64, trials: 500u64 }) { mut t =>
+            let candidate = mp_gen_adversarial_path(mut t)
+            let has_nul = mp_path_has_nul(candidate)
+            let res = try rp_fs.resolve_confined_path("/sandbox/root", candidate)
+            match res {
+                .Ok(rp) => {
+                    !has_nul
+                        && rp.root_path == "/sandbox/root"
+                        && rp_fs.is_path_within_root("/sandbox/root", rp.full_path)
+                        && !rp_fs.is_path_within_root("/sandbox/root-evil", rp.full_path)
+                        && !mp_rel_has_dotdot(rp.rel_path)
+                        && !std.path.is_abs(rp.rel_path)
+                }
+                .Err(err) => {
+                    if has_nul {
+                        err.code == "invalid_params"
+                    } else {
+                        err.code == "denied" || err.code == "invalid_params"
+                    }
+                }
+            }
+        }
+
+        // Mipmux path validation admits internal newline-bearing filenames.
+        let dot_nl_ok = match (try rp_fs.resolve_confined_path("/sandbox/root", ".\n")) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        assert dot_nl_ok
+        let newline_name_ok = match (try rp_fs.resolve_confined_path("/sandbox/root", "a\nb")) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        assert newline_name_ok
+        let nested_nl_ok = match (try rp_fs.resolve_confined_path("/sandbox/root", "a\n/.\n")) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        assert nested_nl_ok
+
+        // NUL bytes and escapes (relative or absolute) are rejected.
+        let nb = std.bytes.Bytes.new()
+        nb.push_str("a")
+        nb.push_byte(0u8)
+        nb.push_str("b")
+        let nul_path = nb.into_str_lossy()
+        let nul_rejected = match (try rp_fs.resolve_confined_path("/sandbox/root", nul_path)) {
+            .Ok(_) => false
+            .Err(err) => err.code == "invalid_params"
+        }
+        assert nul_rejected
+        let rel_escape = match (try rp_fs.resolve_confined_path("/sandbox/root", "../root-evil/secret.txt")) {
+            .Ok(_) => false
+            .Err(err) => err.code == "denied"
+        }
+        assert rel_escape
+        let abs_escape = match (try rp_fs.resolve_confined_path("/sandbox/root", "/sandbox/root-evil/secret.txt")) {
+            .Ok(_) => false
+            .Err(err) => err.code == "denied"
+        }
+        assert abs_escape
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Credential boundary (credential-pass2.test.ts supported safety invariant)
+// ---------------------------------------------------------------------------
+
+test "mipmux credential-pass2: malformed credential values never resolve and env precedence remains explicit" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", "/state")
+        let path = rp_providers.credentials_file_path()
+        assert path == "/state/credentials.json"
+        std.sys.Fs.make_dir_all("/state")?
+
+        let malformed: [str; 8] = [
+            "[]",
+            "null",
+            "1",
+            "\"string\"",
+            "true",
+            "{\"api_keys\":[]}",
+            "{\"api_keys\":{\"openai\":7}}",
+            "{\"api_keys\":{\"openai\":true}}",
+        ]
+        for i in 0..malformed.len() {
+            mp_write_file(path, malformed[i])?
+            assert rp_providers.resolve_api_key("openai").is_none()
+        }
+
+        mp_write_file(path, "{\"api_keys\":{\"openai\":\"sk-stored\"}}")?
+        assert rp_providers.resolve_api_key("openai") == .Some("sk-stored")
+
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-env")
+        assert rp_providers.resolve_api_key("openai") == .Some("sk-env")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace lifecycle (workspace-lifecycle.test.ts supported MCP slice)
+// ---------------------------------------------------------------------------
+
+test "mipmux workspace-lifecycle: create, hide, switch, delete and stable context_ids persist" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Fs.make_dir_all("/repo_a")?
+        std.sys.Fs.make_dir_all("/repo_b")?
+        let ctx = mp_ctx("/state", "/repo_a")
+
+        let (ea, ta) = mp_call_tool(
+            ctx,
+            1,
+            "manage_workspaces",
+            "{\"action\":\"create\",\"name\":\"Alpha\",\"folder_path\":\"/repo_a\",\"switch_to_created\":true}",
+        )?
+        assert !ea
+        let da = mp_json(ta)?
+        let .Some(aw) = da.get_view("workspace") else { assert false; return }
+        let aid = mp_field_str(aw, "id")
+        assert !aid.is_empty()
+        assert mp_field_bool(aw, "active") == .Some(true)
+
+        // manage_workspaces auto-bootstraps an empty store before creating Alpha;
+        // remove that bootstrap workspace by id so the remaining assertions have two roots.
+        let (elboot, tlboot) = mp_call_tool(
+            ctx,
+            14,
+            "manage_workspaces",
+            "{\"action\":\"list\",\"include_hidden\":true}",
+        )?
+        assert !elboot
+        let dlboot = mp_json(tlboot)?
+        let .Some(wlboot) = dlboot.get_view("workspaces") else { assert false; return }
+        for i in 0..wlboot.len() {
+            let .Some(w0) = wlboot.at_view(i) else { assert false; return }
+            let wid = mp_field_str(w0, "id")
+            if wid != aid {
+                let del_args = "{\"action\":\"delete\",\"workspace\":\"${wid}\"}"
+                let (edboot, _) = mp_call_tool(ctx, 15, "manage_workspaces", del_args)?
+                assert !edboot
+            }
+        }
+
+        let (eb, tb) = mp_call_tool(
+            ctx,
+            2,
+            "manage_workspaces",
+            "{\"action\":\"create\",\"name\":\"Beta\",\"folder_path\":\"/repo_b\",\"switch_to_created\":false}",
+        )?
+        assert !eb
+        let db = mp_json(tb)?
+        let .Some(bw) = db.get_view("workspace") else { assert false; return }
+        let bid = mp_field_str(bw, "id")
+        assert !bid.is_empty() && bid != aid
+        assert mp_field_bool(bw, "active") == .Some(false)
+
+        let (es0, ts0) = mp_call_tool(ctx, 3, "bind_context", "{\"op\":\"status\"}")?
+        assert !es0
+        let ds0 = mp_json(ts0)?
+        assert mp_field_str(ds0, "context_id") == aid
+
+        let (esw, tsw) = mp_call_tool(
+            ctx,
+            4,
+            "manage_workspaces",
+            "{\"action\":\"switch\",\"workspace\":\"Beta\"}",
+        )?
+        assert !esw
+        let dsw = mp_json(tsw)?
+        let .Some(sww) = dsw.get_view("workspace") else { assert false; return }
+        assert mp_field_str(sww, "id") == bid
+        assert mp_field_bool(sww, "active") == .Some(true)
+
+        // Hiding the active workspace moves the active pointer to the remaining visible workspace.
+        let (eh, th) = mp_call_tool(
+            ctx,
+            5,
+            "manage_workspaces",
+            "{\"action\":\"hide\",\"workspace\":\"Beta\"}",
+        )?
+        assert !eh
+        let dh = mp_json(th)?
+        let .Some(hw) = dh.get_view("workspace") else { assert false; return }
+        assert mp_field_bool(hw, "hidden") == .Some(true)
+        assert mp_field_bool(hw, "active") == .Some(false)
+        let (el1, tl1) = mp_call_tool(ctx, 6, "manage_workspaces", "{\"action\":\"list\"}")?
+        assert !el1
+        let dl1 = mp_json(tl1)?
+        assert dl1.get_view("workspaces") is .Some(ws1) && ws1.is_array() && ws1.len() == 1
+        let (el2, tl2) = mp_call_tool(
+            ctx,
+            7,
+            "manage_workspaces",
+            "{\"action\":\"list\",\"include_hidden\":true}",
+        )?
+        assert !el2
+        let dl2 = mp_json(tl2)?
+        assert dl2.get_view("workspaces") is .Some(ws2) && ws2.is_array() && ws2.len() == 2
+
+        let (eu, tu) = mp_call_tool(
+            ctx,
+            8,
+            "manage_workspaces",
+            "{\"action\":\"unhide\",\"workspace\":\"Beta\"}",
+        )?
+        assert !eu
+        let du = mp_json(tu)?
+        let .Some(uw) = du.get_view("workspace") else { assert false; return }
+        assert mp_field_bool(uw, "hidden") == .Some(false)
+
+        // Switch to Beta, then delete Alpha; the active context remains Beta.
+        let (esw2, _) = mp_call_tool(
+            ctx,
+            9,
+            "manage_workspaces",
+            "{\"action\":\"switch\",\"workspace\":\"Beta\"}",
+        )?
+        assert !esw2
+        let (edel, tdel) = mp_call_tool(
+            ctx,
+            10,
+            "manage_workspaces",
+            "{\"action\":\"delete\",\"workspace\":\"Alpha\"}",
+        )?
+        assert !edel
+        let ddel = mp_json(tdel)?
+        assert mp_field_str(ddel, "deleted_id") == aid
+        assert mp_field_str(ddel, "deleted_name") == "Alpha"
+
+        let (es2, ts2) = mp_call_tool(ctx, 11, "bind_context", "{\"op\":\"status\"}")?
+        assert !es2
+        let ds2 = mp_json(ts2)?
+        assert mp_field_str(ds2, "context_id") == bid
+
+        // Binding to an existing root reuses the workspace instead of creating another.
+        let (ebind, tbind) = mp_call_tool(
+            ctx,
+            12,
+            "bind_context",
+            "{\"op\":\"bind\",\"working_dirs\":[\"/repo_b\"]}",
+        )?
+        assert !ebind
+        let dbind = mp_json(tbind)?
+        assert mp_field_bool(dbind, "created") == .Some(false)
+        assert mp_field_str(dbind, "context_id") == bid
+
+        // A fresh server context reading the same store keeps the same stable context_id.
+        let ctx2 = mp_ctx("/state", "/repo_a")
+        let (erestart, trestart) = mp_call_tool(ctx2, 13, "bind_context", "{\"op\":\"status\"}")?
+        assert !erestart
+        let drestart = mp_json(trestart)?
+        assert mp_field_str(drestart, "context_id") == bid
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native bridge security equivalents (native-bridge/ownership/root-scoped)
+// ---------------------------------------------------------------------------
+
+test "mipmux native-bridge security: symlink escapes and FIFOs are denied while a healthy root stays readable" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-mipmux-sec")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let root_a = std.path.join(base, "a")
+        let root_b = std.path.join(base, "b")
+        let outside = std.path.join(base, "outside")
+        std.sys.Fs.make_dir_all(root_a)?
+        std.sys.Fs.make_dir_all(root_b)?
+        std.sys.Fs.make_dir_all(outside)?
+        mp_write_file(std.path.join(root_a, "a.txt"), "Root A\n")?
+        mp_write_file(std.path.join(root_b, "note.txt"), "Healthy B\n")?
+        let outside_secret = std.path.join(outside, "secret.txt")
+        mp_write_file(outside_secret, "SECRET\n")?
+
+        std.sys.Fs.symlink(outside_secret, std.path.join(root_a, "escape.txt"))?
+        std.sys.Fs.symlink(outside, std.path.join(root_a, "escape_dir"))?
+        let fifo_path = std.path.join(root_a, "fifo")
+        let mkfifo_res = std.sys.Process.run_status(std.sys.Command {
+            program: "/usr/bin/mkfifo",
+            args: [fifo_path],
+            cwd: base.clone(),
+            env: .None,
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        let _ = mkfifo_res
+        let ctx = mp_ctx(std.path.join(base, "state"), root_a)
+        let create_args = "{\"action\":\"create\",\"name\":\"Security\",\"folders\":[${std.json.encode(root_a)},${std.json.encode(root_b)}],\"switch_to_created\":true}"
+        let (ew, _) = mp_call_tool(ctx, 1, "manage_workspaces", create_args)?
+        assert !ew
+
+        let (e_escape, t_escape) = mp_call_tool(ctx, 2, "read_file", "{\"path\":\"escape.txt\"}")?
+        assert e_escape
+        assert t_escape.contains("\"code\":\"denied\"")
+        let (e_parent, t_parent) = mp_call_tool(ctx, 3, "read_file", "{\"path\":\"escape_dir/secret.txt\"}")?
+        assert e_parent
+        assert t_parent.contains("\"code\":\"denied\"")
+        let (e_fifo, t_fifo) = mp_call_tool(ctx, 4, "read_file", "{\"path\":\"fifo\"}")?
+        assert e_fifo
+        assert t_fifo.contains("\"code\":\"invalid_params\"")
+        assert t_fifo.contains("not a regular file")
+
+        let (e_ok, t_ok) = mp_call_tool(ctx, 5, "read_file", "{\"path\":\"note.txt\"}")?
+        assert !e_ok
+        assert t_ok.contains("Healthy B")
+
+        // Replacing one root does not block scoped reads from an independent admitted root.
+        let moved = std.path.join(base, "a-moved")
+        std.sys.Fs.rename(root_a, moved)?
+        std.sys.Fs.make_dir_all(root_a)?
+        mp_write_file(std.path.join(root_a, "a.txt"), "Replacement A\n")?
+        let (e_ok2, t_ok2) = mp_call_tool(ctx, 6, "read_file", "{\"path\":\"note.txt\"}")?
+        assert !e_ok2
+        assert t_ok2.contains("Healthy B")
+    }
+}
