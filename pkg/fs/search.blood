@@ -690,6 +690,33 @@ priv fn compile_search_regex(pattern: str, case_insensitive: bool, whole_word: b
     }
 }
 
+/// Leading plain ASCII literal that every match of regex `pattern` must contain, or `""`.
+/// Lets a regex search skip files before running the matcher. Like RepoPrompt CE, it only takes
+/// `[A-Za-z0-9_ ]` before the first metacharacter, drops the byte a `?`/`*`/`{` makes optional,
+/// and gives up on alternation and inline groups. Case-insensitive Unicode matching folds `k`/`s`
+/// onto non-ASCII letters (U+212A, U+017F), so the hint stops before them.
+priv fn required_regex_literal(pattern: str, case_insensitive: bool) -> str {
+    if pattern.contains("|") || pattern.contains("(?") {
+        return ""
+    }
+    let b: [u8] = pattern
+    let start: u64 = if b.len() > 0 && b[0] == '^' { 1 } else { 0 }
+    let end = start
+    while end < b.len() {
+        let c = b[end]
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == ' ') { break }
+        if case_insensitive && (c == 'k' || c == 'K' || c == 's' || c == 'S') { break }
+        end += 1
+    }
+    if end < b.len() && end > start && (b[end] == '?' || b[end] == '*' || b[end] == '{') {
+        end -= 1
+    }
+    if end - start < 2 {
+        return ""
+    }
+    pattern[start..end]
+}
+
 priv fn is_word_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '_'
 }
@@ -904,6 +931,7 @@ priv fn scan_single_file_into(
     context_lines: u64,
     per_file_cap: u64,
     matcher_opt: Option<regex.Matcher>,
+    regex_hint: str,
     mut scratch: std.bytes.Bytes,
 ) -> FileScanHit needs { std.sys.Fs } {
     let status = read_regular_into_buf(entry.full_path, MAX_SEARCH_FILE_BYTES, mut scratch)
@@ -915,10 +943,6 @@ priv fn scan_single_file_into(
     }
 
     let raw: [u8] = scratch.view_of()
-    if use_literal && raw.len() < pattern.len() {
-        return FileScanHit { matches: [], total_in_file: 0, scanned: true }
-    }
-
     let content_start: u64 = if raw.len() >= 3 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
         3u64
     } else {
@@ -930,9 +954,9 @@ priv fn scan_single_file_into(
 
     let needle: [u8] = pattern
 
-    // Only literals can safely rule out a file here: regex anchors are
-    // relative to each line, including lines ending in CRLF.
-    if use_literal && find_literal_in_slice(raw, content_start, raw.len(), needle, case_insensitive, false).is_none() {
+    // Rule out the whole file when it lacks the literal (or the regex's required literal).
+    let required: [u8] = if use_literal { pattern } else { regex_hint }
+    if !required.is_empty() && find_literal_in_slice(raw, content_start, raw.len(), required, case_insensitive, false).is_none() {
         return FileScanHit { matches: [], total_in_file: 0, scanned: true }
     }
 
@@ -1261,6 +1285,7 @@ priv fn scan_files_seq_into(
 ) -> SearchAccumulator needs { std.sys.Fs } {
     let acc = SearchAccumulator.new()
     let scratch = std.bytes.Bytes.with_capacity(65_536)
+    let regex_hint = if use_literal { "" } else { required_regex_literal(pattern, case_insensitive) }
     for i in 0..files.len() {
         let hit = scan_single_file_into(
             files[i],
@@ -1271,6 +1296,7 @@ priv fn scan_files_seq_into(
             context_lines,
             max_results,
             matcher_opt,
+            regex_hint,
             mut scratch,
         )
         let batch: [FileScanHit; 1] = [hit]
@@ -1313,6 +1339,7 @@ priv fn scan_files_par_chunked(
         return SearchAccumulator.new()
     }
     let workers = if total < SEARCH_PAR_WORKERS { total } else { SEARCH_PAR_WORKERS }
+    let regex_hint = if use_literal { "" } else { required_regex_literal(pattern, case_insensitive) }
     let stripes = std.tasks.run_workers(workers, |w: u64| -> SearchAccumulator {
         let lo = (total * w) / workers
         let hi = (total * (w + 1)) / workers
@@ -1333,6 +1360,7 @@ priv fn scan_files_par_chunked(
                 context_lines,
                 rem_cap,
                 matcher_opt,
+                regex_hint,
                 mut scratch,
             )
             let batch: [FileScanHit; 1] = [hit]
