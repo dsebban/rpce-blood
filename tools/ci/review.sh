@@ -15,7 +15,7 @@ export REPOPROMPT_STATE_DIR
 "$bin" -c bind_context -j "$(jq -nc --arg d "$PWD" '{op:"bind", working_dirs:[$d]}')" --raw-json >/dev/null
 
 args="$(jq -nc --arg c "$compare" --arg m "$model" '{
-  instructions: "<task>Review the changes on this branch, from \($c) to HEAD.</task>\n<context>The code is Blood 0.0.22. Before you flag a Blood syntax, ownership, effect or std issue, load the `blood` skill and check it with `blood guide <topic>` or `blood show --docs <symbol>`.</context>",
+  instructions: "<task>Review the changes on this branch, from \($c) to HEAD.</task>",
   response_type: "review",
   compare: $c,
   model: $m
