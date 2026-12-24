@@ -102,11 +102,11 @@ main() {
     local installer_path="${tmpdir}/install.sh"
 
     printf 'install-blood: downloading Blood %s (%s)\n' "$BLOOD_VERSION" "$target"
-    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+    curl --compressed -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
         "${base_url}/${archive_name}" -o "$archive_path"
-    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+    curl --compressed -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
         "${base_url}/SHA256SUMS.txt" -o "$sums_path"
-    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+    curl --compressed -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
         "$installer_url" -o "$installer_path"
 
     local actual_sha sums_sha
