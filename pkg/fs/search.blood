@@ -486,7 +486,7 @@ priv fn collect_context_before(
     if context_lines == 0 || line_num <= 1 || line_start <= content_start {
         return out
     }
-    let rev: Vec<(u64, str)> = Vec.with_capacity(context_lines)
+    let rev: Vec<(u64, str)> = []
     let cur_start = line_start
     let cur_num = line_num
     let rem = context_lines
@@ -501,32 +501,6 @@ priv fn collect_context_before(
     while idx > 0 {
         idx -= 1
         out.push(rev[idx].clone())
-    }
-    out
-}
-
-/// Materialize up to `context_lines` lines following `(line_num, next_line_start)` without splitting the whole file.
-priv fn collect_context_after(
-    raw: [u8],
-    line_num: u64,
-    next_line_start: u64,
-    context_lines: u64,
-) -> Vec<(u64, str)> {
-    let out: Vec<(u64, str)> = []
-    if context_lines == 0 || next_line_start >= raw.len() {
-        return out
-    }
-    let cur = next_line_start
-    let cur_num = line_num
-    let rem = context_lines
-    let n = raw.len()
-    while rem > 0 && cur < n {
-        let nl = std.bytes.find_byte(raw, cur, n, '\n')
-        let line_end = if nl > cur && raw[nl - 1] == '\r' { nl - 1 } else { nl }
-        cur_num += 1
-        out.push((cur_num, slice_bytes_to_str(raw, cur, line_end)))
-        cur = if nl < n { nl + 1 } else { n }
-        rem -= 1
     }
     out
 }
@@ -607,10 +581,7 @@ priv fn read_regular_into_buf(path: str, max_bytes: u64, mut buf: std.bytes.Byte
     }
 }
 
-/// Scan a single file's content using `bgrep`-style whole-buffer zero-allocation pre-scan into reusable `scratch`:
-/// 1. Single `open` + `stat_fd` + 8 KiB binary probe + `read_at` into reusable `scratch`.
-/// 2. Run whole-buffer SIMD/DFA pre-scan BEFORE touching line boundaries.
-/// 3. Only when a file matches, walk `\n` offsets directly on `scratch` and allocate `str` ONLY for matched lines.
+/// Scan into reusable scratch space and materialize only matches and their context.
 priv fn scan_single_file_into(
     entry: FileEntry,
     pattern: str,
@@ -646,30 +617,19 @@ priv fn scan_single_file_into(
 
     let needle: [u8] = pattern
 
-    // Whole-buffer zero-allocation pre-scan BEFORE any line splitting or string allocation.
-    if use_literal {
-        let hit_pos = if case_insensitive {
-            find_bytes_ascii_fold(raw, content_start, raw.len(), needle)
-        } else {
-            std.bytes.find(raw, content_start, raw.len(), needle)
-        }
-        if hit_pos >= raw.len() {
-            return FileScanHit { matches: [], total_in_file: 0, scanned: true }
-        }
-    } else if matcher_opt is .Some(m) {
-        if !regex.is_match_bytes(m, raw[content_start..raw.len()]) {
-            return FileScanHit { matches: [], total_in_file: 0, scanned: true }
-        }
-    } else {
+    // Only literals can safely rule out a file here: regex anchors are
+    // relative to each line, including lines ending in CRLF.
+    if use_literal && find_literal_in_slice(raw, content_start, raw.len(), needle, case_insensitive, false).is_none() {
         return FileScanHit { matches: [], total_in_file: 0, scanned: true }
     }
 
-    // Match confirmed in this file — walk `\n` byte offsets without splitting the whole file.
+    // Walk `\n` byte offsets without splitting the whole file.
     let matches: Vec<ContentMatch> = []
     let total_in_file: u64 = 0
     let n = raw.len()
     let line_start = content_start
     let line_num: u64 = 1
+    let last_emitted: u64 = 0
 
     while line_start < n {
         let nl = std.bytes.find_byte(raw, line_start, n, '\n')
@@ -687,20 +647,26 @@ priv fn scan_single_file_into(
             .None
         }
 
-        if col_opt is .Some(col_0) {
-            total_in_file += 1
-            if matches.len() < per_file_cap {
-                let ctx_before = collect_context_before(raw, content_start, line_num, line_start, context_lines)
-                let ctx_after = collect_context_after(raw, line_num, next_start, context_lines)
-                matches.push(ContentMatch {
-                    rel_path: entry.rel_path.clone(),
-                    full_path: entry.full_path.clone(),
-                    line_number: line_num,
-                    column: col_0 + 1,
-                    line: slice_bytes_to_str(raw, line_start, line_end),
-                    context_before: ctx_before,
-                    context_after: ctx_after,
-                })
+        if col_opt.is_some() { total_in_file += 1 }
+        // A line belongs to at most one window. Delay trailing context until
+        // we know whether the line needs a match marker instead.
+        if col_opt is .Some(col_0) && matches.len() < per_file_cap {
+            let before = std.num.min(context_lines, line_num - 1 - last_emitted)
+            matches.push(ContentMatch {
+                rel_path: entry.rel_path.clone(),
+                full_path: entry.full_path.clone(),
+                line_number: line_num,
+                column: col_0 + 1,
+                line: slice_bytes_to_str(raw, line_start, line_end),
+                context_before: collect_context_before(raw, content_start, line_num, line_start, before),
+                context_after: [],
+            })
+            last_emitted = line_num
+        } else if context_lines > 0 && !matches.is_empty() {
+            let last = matches.len() - 1
+            if line_num - matches[last].line_number <= context_lines {
+                matches[last].context_after.push((line_num, slice_bytes_to_str(raw, line_start, line_end)))
+                last_emitted = line_num
             }
         }
 
@@ -731,10 +697,11 @@ priv fn prepare_search(root: str, options: SearchOptions) -> PreparedSearch need
         fail rp_core.RpError.invalid_params("search pattern cannot be empty")
     }
     let eff_mode = infer_search_mode(options.pattern, options.mode)
-    let max_res = if options.max_results == 0 { 50 } else { options.max_results }
+    let max_res = if options.count_only { 0u64 } else if options.max_results == 0 { 50 } else { options.max_results }
 
+    let search_content = eff_mode != SearchMode.Path
     let use_literal = !options.use_regex || is_plain_literal(options.pattern)
-    let compiled_matcher: Option<regex.Matcher> = if (eff_mode == SearchMode.Content || eff_mode == SearchMode.Both) && !use_literal {
+    let compiled_matcher: Option<regex.Matcher> = if search_content && !use_literal {
         // Compile regex ONCE up-front so workers reuse the compiled DFA/Teddy matcher without recompiling per file!
         .Some(compile_search_regex(options.pattern, options.case_insensitive, options.whole_word)?)
     } else {
@@ -759,12 +726,10 @@ priv fn prepare_search(root: str, options: SearchOptions) -> PreparedSearch need
         if !matches_filter_paths(entry.rel_path, entry.full_path, options.filter_paths.view_of()) {
             continue
         }
-        if eff_mode == SearchMode.Path || eff_mode == SearchMode.Both {
-            if matches_path_query(entry.rel_path, options.pattern, options.case_insensitive) {
-                path_matches.push(entry.rel_path.clone())
-            }
+        if eff_mode != SearchMode.Content && matches_path_query(entry.rel_path, options.pattern, options.case_insensitive) {
+            path_matches.push(entry.rel_path.clone())
         }
-        if eff_mode == SearchMode.Content || eff_mode == SearchMode.Both {
+        if search_content {
             filtered.push(entry.clone())
         }
     }
@@ -815,7 +780,7 @@ priv fn SearchAccumulator.fold_hits(mut acc: SearchAccumulator, hits: [FileScanH
                     acc.truncated = true
                 }
             }
-            if h.total_in_file > h.matches.len() {
+            if max_results > 0 && h.total_in_file > h.matches.len() {
                 acc.truncated = true
             }
         }
@@ -1093,9 +1058,88 @@ pub fn search_workspace_par(
     res
 }
 
+// Match the RPCE display budget used by mipmux: charge a complete
+// `path:line: text` record plus three separators before admitting paths.
+priv fn search_display_counts(result: SearchResult) -> (u64, u64) {
+    let remaining = MAX_SEARCH_OUTPUT_CHARS
+    let hits: u64 = 0
+    for hit in result.content_matches {
+        let cost = std.text.grapheme_count(hit.rel_path) + std.text.grapheme_count(hit.line)
+            + std.text.show(hit.line_number).len() + 6
+        if cost > remaining { break }
+        remaining -= cost
+        hits += 1
+    }
+    let paths: u64 = 0
+    for path in result.path_matches {
+        let cost = std.text.grapheme_count(path) + 3
+        if cost > remaining { break }
+        remaining -= cost
+        paths += 1
+    }
+    (hits, paths)
+}
+
+priv fn push_search_context(mut out: std.bytes.Bytes, lines: [(u64, str)]) {
+    for line in lines {
+        let (ln, txt) = line
+        out.push_str("  ")
+        out.push_u64(ln)
+        out.push_str(" - ")
+        out.push_str(txt)
+        out.push_byte('\n')
+    }
+}
+
+priv fn push_search_hits(mut out: std.bytes.Bytes, matches: [ContentMatch]) {
+    let current_file = ""
+    for m in matches {
+        if m.rel_path != current_file {
+            current_file = m.rel_path.clone()
+            out.push_str("\n")
+            out.push_str(current_file)
+            out.push_str(":\n")
+        }
+        push_search_context(mut out, m.context_before.view_of())
+        out.push_str("  ")
+        out.push_u64(m.line_number)
+        out.push_str(": ")
+        out.push_str(m.line)
+        out.push_byte('\n')
+        push_search_context(mut out, m.context_after.view_of())
+    }
+}
+
+// If headings or surrounding context overflow, prefer complete matching lines
+// over a byte prefix that can cut a match in half or discard Unicode hits.
+priv fn compact_search_output(result: SearchResult, hits: u64, paths: u64) -> str {
+    let trailer = "[truncated]\n"
+    let remaining = MAX_SEARCH_OUTPUT_CHARS - trailer.len()
+    let out = std.bytes.Bytes.new()
+    for i in 0..hits {
+        let hit = result.content_matches[i]
+        let record = "${hit.rel_path}:${hit.line_number}: ${hit.line}\n"
+        let cost = std.text.grapheme_count(record)
+        if cost > remaining { break }
+        out.push_str(record)
+        remaining -= cost
+    }
+    for i in 0..paths {
+        let path = result.path_matches[i]
+        let cost = std.text.grapheme_count(path) + 1
+        if cost > remaining { break }
+        out.push_str(path)
+        out.push_byte('\n')
+        remaining -= cost
+    }
+    out.push_str(trailer)
+    out.into_str_lossy()
+}
+
 /// Format `SearchResult` for human/LLM consumption, enforcing the 48,000-char output cap.
 pub fn format_search_output(result: SearchResult, count_only: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
+    let (hits, paths): (u64, u64) = if count_only { (0, 0) } else { search_display_counts(result) }
 
     if result.corrected_overescape {
         out.push_str("Note: Auto-corrected over-escaped pattern `")
@@ -1105,11 +1149,13 @@ pub fn format_search_output(result: SearchResult, count_only: bool) -> str {
         out.push_str("`.\n")
     }
 
-    if !result.path_matches.is_empty() {
+    if count_only && result.effective_mode == .Path {
+        out.push_str("Path matches: ${result.path_matches.len()}\n")
+    } else if paths > 0 {
         out.push_str("Path matches (")
-        out.push_u64(result.path_matches.len())
+        out.push_u64(paths)
         out.push_str("):\n")
-        for i in 0..result.path_matches.len() {
+        for i in 0..paths {
             out.push_str("  ")
             out.push_str(result.path_matches[i])
             out.push_byte('\n')
@@ -1127,47 +1173,14 @@ pub fn format_search_output(result: SearchResult, count_only: bool) -> str {
             out.push_str(" scanned).\n")
         } else if !result.content_matches.is_empty() {
             out.push_str("Content matches (showing ")
-            out.push_u64(result.content_matches.len())
+            out.push_u64(hits)
             out.push_str(" of ")
             out.push_u64(result.total_matches)
             out.push_str(" across ")
             out.push_u64(result.files_matched)
             out.push_str(" files):\n")
 
-            let current_file = ""
-            for i in 0..result.content_matches.len() {
-                let m = result.content_matches[i]
-                if m.rel_path != current_file {
-                    current_file = m.rel_path.clone()
-                    out.push_str("\n")
-                    out.push_str(current_file)
-                    out.push_str(":\n")
-                }
-                for b in 0..m.context_before.len() {
-                    let (ln, txt) = m.context_before[b]
-                    out.push_str("  ")
-                    out.push_u64(ln)
-                    out.push_str(" - ")
-                    out.push_str(txt)
-                    out.push_byte('\n')
-                }
-                out.push_str("  ")
-                out.push_u64(m.line_number)
-                out.push_str(": ")
-                out.push_str(m.line)
-                out.push_byte('\n')
-                for a in 0..m.context_after.len() {
-                    let (ln, txt) = m.context_after[a]
-                    out.push_str("  ")
-                    out.push_u64(ln)
-                    out.push_str(" - ")
-                    out.push_str(txt)
-                    out.push_byte('\n')
-                }
-            }
-            if result.truncated {
-                out.push_str("\n[results truncated at max_results limit]\n")
-            }
+            push_search_hits(mut out, result.content_matches.view_of()[0..hits])
         } else if result.path_matches.is_empty() {
             out.push_str("No matches found for `")
             out.push_str(result.pattern)
@@ -1175,13 +1188,22 @@ pub fn format_search_output(result: SearchResult, count_only: bool) -> str {
             out.push_u64(result.files_scanned)
             out.push_str(" files scanned).\n")
         }
-    } else if result.path_matches.is_empty() {
+    } else if !count_only && result.path_matches.is_empty() {
         out.push_str("No path matches found for `")
         out.push_str(result.pattern)
         out.push_str("`.\n")
     }
 
+    if !count_only && (hits < result.content_matches.len() || paths < result.path_matches.len()) {
+        out.push_str("\n[output truncated at 48000 character cap]\n")
+    } else if result.truncated && (!count_only || result.effective_mode == SearchMode.Path) {
+        out.push_str("\n[results truncated at max_results limit]\n")
+    }
     let rendered = out.into_str_lossy()
+    if rendered.len() <= MAX_SEARCH_OUTPUT_CHARS || std.text.grapheme_count(rendered) <= MAX_SEARCH_OUTPUT_CHARS {
+        return rendered
+    }
+    if hits > 0 || paths > 0 { return compact_search_output(result, hits, paths) }
     cap_search_output(rendered, MAX_SEARCH_OUTPUT_CHARS)
 }
 

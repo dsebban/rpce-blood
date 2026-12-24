@@ -1,0 +1,216 @@
+// Behavioral ports from w-winter/mipmux at 2587b858, test/search-*.test.ts.
+namespace rp_fs
+
+test "mipmux search-context-regression: dense CRLF matches emit each source line once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/dense")?
+        for count in [256u64, 512u64, 1024u64] {
+            let text = "needle"
+            let expected = "dense.txt:\n"
+            for i in 1..=count {
+                if i > 1 { text.push("\r\nneedle") }
+                expected.push("  ${i}: needle\n")
+            }
+            std.sys.write_text("/dense/dense.txt", text)?
+            let result = search_workspace("/dense", SearchOptions {
+                pattern: "needle", mode: .Content, context_lines: count, max_results: count,
+                ignore: IgnoreSettings { global_ignore_defaults: false },
+            })?
+            assert result.total_matches == count
+            assert format_search_output(result, false).ends_with(expected)
+            for hit in result.content_matches {
+                assert hit.context_before.is_empty() && hit.context_after.is_empty()
+            }
+        }
+    }
+}
+
+test "mipmux search context: excerpts equal the union of matching windows" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/windows")?
+        verify.property(.{ name: "search_window_union", seed: 7201u64, trials: 80u64 }) { mut t =>
+            let radius = t.pick(6u64)
+            let text = ""
+            let hits: Vec<u64> = []
+            for i in 1..=20u64 {
+                if i > 1 { text.push(if t.pick(2u64) == 0 { "\r\n" } else { "\n" }) }
+                if i == 10 || t.pick(4u64) == 0 {
+                    hits.push(i)
+                    text.push("hit")
+                } else { text.push("gap") }
+            }
+            let expected = "a.txt:\n"
+            for i in 1..=20u64 {
+                if hits.contains(i) {
+                    expected.push("  ${i}: hit\n")
+                } else {
+                    for h in hits {
+                        if i <= h + radius && h <= i + radius {
+                            expected.push("  ${i} - gap\n")
+                            break
+                        }
+                    }
+                }
+            }
+            std.sys.write_text("/windows/a.txt", text)?
+            let result = search_workspace("/windows", SearchOptions {
+                pattern: "hit", mode: .Content, context_lines: radius,
+                ignore: IgnoreSettings { global_ignore_defaults: false },
+            })?
+            result.total_matches == hits.len() && format_search_output(result, false).ends_with(expected)
+        }
+    }
+}
+
+test "mipmux search-pattern: anchors, matcher reuse and UTF-8 byte columns" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/patterns")?
+        std.sys.write_text("/patterns/sample.txt", "start\nitem-1\r\nother\nitem-22\né🙂\né\nleft\\Eright\nleft-right\nend")?
+        let items = search_workspace("/patterns", SearchOptions { pattern: "^item-(\\d+)$", mode: .Content })?
+        assert items.total_matches == 2
+        assert items.content_matches[0].line_number == 2
+        assert items.content_matches[1].line_number == 4
+        let unicode = search_workspace("/patterns", SearchOptions { pattern: "^(é)(.)$", mode: .Content })?
+        assert unicode.total_matches == 1 && unicode.content_matches[0].line_number == 5
+        let emoji = search_workspace("/patterns", SearchOptions { pattern: "🙂", mode: .Content })?
+        assert emoji.content_matches[0].column == 3
+        let literal = search_workspace("/patterns", SearchOptions { pattern: "left\\Eright", mode: .Content, use_regex: false })?
+        assert literal.total_matches == 1 && literal.content_matches[0].line_number == 7
+    }
+}
+
+test "mipmux search-recovery: retry the entire query only after zero primary hits" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/recover")?
+        std.sys.write_text("/recover/a.txt", "tag.value")?
+        std.sys.write_text("/recover/z.txt", "tag\\.value")?
+        let opts = SearchOptions { pattern: "tag\\\\.value", mode: .Content }
+        let primary = search_workspace("/recover", opts)?
+        assert !primary.corrected_overescape && primary.total_matches == 1
+        assert primary.content_matches[0].rel_path == "z.txt"
+        std.sys.write_text("/recover/z.txt", "other\ntag.value")?
+        let retry = search_workspace("/recover", opts)?
+        assert retry.corrected_overescape && retry.total_matches == 2
+        assert retry.content_matches[0].line_number == 1 && retry.content_matches[1].line_number == 2
+        let absent = search_workspace("/recover", SearchOptions { pattern: "absent\\\\.value", mode: .Content })?
+        assert !absent.corrected_overescape && absent.total_matches == 0
+    }
+}
+
+test "mipmux search-source-scan: limits span files and count-only retains complete totals" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/scan")?
+        for name in ["a", "b", "c"] {
+            std.sys.write_text("/scan/${name}.txt", "limited\nlimited\nlimited\n")?
+        }
+        std.sys.Fs.write_atomic("/scan/blob.dat", "limited\0binary")?
+        let path = search_workspace("/scan", SearchOptions { pattern: "blob", mode: .Path })?
+        assert path.path_matches.len() == 1 && path.files_scanned == 0
+        verify.property(.{ name: "cross_file_limit", seed: 7202u64, trials: 32u64 }) { mut t =>
+            let limit = t.uint_span(1u64, 12u64)
+            let result = search_workspace("/scan", SearchOptions { pattern: "limited", mode: .Content, max_results: limit })?
+            let counts = format_search_output(result, true)
+            let correct = result.total_matches == 9 && result.files_matched == 3
+                && result.content_matches.len() == std.num.min(limit, 9u64) && result.truncated == (limit < 9)
+                && counts.contains("9 matches across 3 files") && !counts.contains("truncated")
+            let names = ["a.txt", "b.txt", "c.txt"]
+            for i in 0..result.content_matches.len() {
+                let hit = result.content_matches[i]
+                correct = correct && hit.rel_path == names[i / 3] && hit.line_number == i % 3 + 1
+            }
+            correct
+        }
+    }
+}
+
+test "mipmux search-diagnostics: rejected patterns do not poison the next scan" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/diagnostics")?
+        std.sys.write_text("/diagnostics/example.txt", "hello")?
+        std.sys.write_text("/diagnostics/other.txt", "other")?
+        for pattern in ["", "["] {
+            let invalid = try search_workspace("/diagnostics", SearchOptions { pattern: pattern.clone(), mode: .Content })
+            assert invalid.is_err()
+        }
+        for count in [false, true] {
+            let success = search_workspace("/diagnostics", SearchOptions { pattern: "hello", mode: .Content, count_only: count })?
+            assert success.files_scanned == 2 && success.files_matched == 1 && success.total_matches == 1
+            let absent = search_workspace("/diagnostics", SearchOptions { pattern: "absent", mode: .Content, count_only: count })?
+            assert absent.files_scanned == 2 && absent.total_matches == 0
+            let empty = search_workspace("/diagnostics", SearchOptions { pattern: "hello", mode: .Content, filter_paths: ["absent/"] })?
+            assert empty.files_scanned == 0 && empty.total_matches == 0
+            let filtered = search_workspace("/diagnostics", SearchOptions {
+                pattern: "hello", mode: .Content, filter_paths: ["example.txt"], extensions: [".ts"], count_only: count,
+            })?
+            assert filtered.files_scanned == 0 && filtered.total_matches == 0
+        }
+    }
+}
+
+test "mipmux search-scopes-public: changes between requests respect folder boundaries and deduplicate overlapping scopes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/scope/src/nested")?
+        std.sys.Fs.make_dir_all("/scope/srcish")?
+        std.sys.write_text("/scope/srcish/a.ts", "needle")?
+        std.sys.write_text("/scope/src/a.ts", "needle")?
+        let opts = SearchOptions {
+            pattern: "needle", mode: .Content, filter_paths: ["src/a.ts", "src", "/scope/src/nested"],
+        }
+        let first = search_workspace("/scope", opts)?
+        assert first.total_matches == 1 && first.content_matches[0].rel_path == "src/a.ts"
+        std.sys.write_text("/scope/src/nested/b.ts", "needle")?
+        let added = search_workspace("/scope", opts)?
+        assert added.total_matches == 2 && added.files_scanned == 2
+        std.sys.Fs.remove("/scope/src/a.ts")?
+        let last = search_workspace("/scope", opts)?
+        assert last.total_matches == 1 && last.content_matches[0].rel_path == "src/nested/b.ts"
+    }
+}
+
+test "mipmux search-response-cap: a single shared budget never splits UTF-8" {
+    let source = ""
+    for _ in 0..7000 { source.push("éa🙂b") }
+    verify.property(.{ name: "search_utf8_budget", seed: 7203u64, trials: 64u64 }) { mut t =>
+        let limit = t.uint_span(60u64, 48000u64)
+        let capped = cap_search_output(source, limit)
+        let chunks = capped.split("\n\n")
+        capped.len() <= limit && capped.len() + 3 >= limit && source.starts_with(chunks[0])
+            && capped.ends_with("... [output truncated at 48000 character cap] ...\n")
+    }
+    assert cap_search_output(source, source.len()) == source
+}
+
+test "mipmux search-response-cap: full lines share a character budget across files and paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cap/r")?
+        let long_line = "needle${std.text.repeat("x", 6000)}\r\n"
+        let emoji_line = "needle${std.text.repeat("🦀", 2000)}\r\n"
+        let page_line = "needle${std.text.repeat("x", 1000)}\r\n"
+        std.sys.write_text("/cap/r/long.txt", std.text.repeat(long_line, 10))?
+        std.sys.write_text("/cap/r/unicode.txt", std.text.repeat(emoji_line, 10))?
+        for suffix in ["a", "b", "c", "d"] {
+            std.sys.write_text("/cap/r/paged-${suffix}.txt", std.text.repeat(page_line, 20))?
+        }
+        std.sys.write_text("/cap/r/needle-a.swift", "needle${std.text.repeat("x", 47940)}\r\n")?
+        std.sys.write_text("/cap/r/needle-b.swift", "no content match\r\n")?
+        let cases: Vec<(str, u64, u64)> = [("long.txt", 10, 7), ("unicode.txt", 10, 10), ("paged-*.txt", 80, 46)]
+        for item in cases {
+            let (glob, total, shown) = item
+            let result = search_workspace("/cap", SearchOptions {
+                mode: .Content, pattern: "needle", max_results: 200, filter_glob: .Some(glob.clone()),
+            })?
+            let rendered = format_search_output(result, false)
+            assert result.total_matches == total
+            assert rendered.split(": needle").len() == shown + 1
+            assert rendered.contains("truncated") == (shown < total)
+            assert format_search_output(result, true).contains("${total} matches across")
+        }
+        let both = search_workspace("/cap", SearchOptions { pattern: "needle", mode: .Both, extensions: ["swift"] })?
+        let mixed = format_search_output(both, false)
+        assert mixed.contains("r/needle-a.swift") && !mixed.contains("r/needle-b.swift")
+        assert mixed.contains("needle${std.text.repeat("x", 47940)}\n")
+        assert std.text.grapheme_count(mixed) <= MAX_SEARCH_OUTPUT_CHARS
+        assert mixed.contains("truncated")
+        assert !format_search_output(both, true).contains(".swift")
+    }
+}

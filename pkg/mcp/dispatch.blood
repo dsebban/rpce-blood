@@ -492,47 +492,6 @@ priv fn normalize_extension(ext: str) -> str {
     s
 }
 
-priv fn path_matches_extensions(rel_path: str, extensions: [str]) -> bool {
-    if extensions.len() == 0 {
-        return true
-    }
-    let file_ext = rp_fs.extract_extension(rel_path)
-    for i in 0..extensions.len() {
-        if file_ext == extensions[i] {
-            return true
-        }
-    }
-    false
-}
-
-priv fn path_matches_exclude(rel_path: str, excludes: [str]) -> bool {
-    if excludes.len() == 0 {
-        return false
-    }
-    let base = (try std.path.file_name(rel_path)).ok() ?? rel_path.clone()
-    for i in 0..excludes.len() {
-        let pat = excludes[i].trim()
-        if pat.is_empty() { continue }
-        if pat.contains("*") || pat.contains("?") {
-            if rp_core.wildmatch(pat, rel_path, false) || rp_core.wildmatch(pat, base, false) {
-                return true
-            }
-        } else {
-            let norm = normalize_rel_prefix(pat)
-            if !norm.is_empty() {
-                if rel_path == norm
-                    || rel_path.starts_with("${norm}/")
-                    || rel_path.contains("/${norm}/")
-                    || rel_path.ends_with("/${norm}")
-                    || base == norm {
-                    return true
-                }
-            }
-        }
-    }
-    false
-}
-
 priv fn canonicalize_abs_path(p: str) -> str needs { std.sys.Fs } {
     let resolved = (try std.sys.Fs.resolve(p)).ok() ?? std.path.normalize(p)
     let end = resolved.len()
@@ -543,93 +502,52 @@ priv fn canonicalize_abs_path(p: str) -> str needs { std.sys.Fs } {
     v.to_owned()
 }
 
-priv fn path_matches_scope_paths(
+// No applicable clause skips this root. An empty filter selects the whole root.
+priv fn search_scope_for_root(
     root: rp_fs.WorkspaceRoot,
-    canon_root_path: str,
-    rel_path: str,
-    full_path: str,
+    roots: [rp_fs.WorkspaceRoot],
     scope_paths: [str],
-) -> bool {
-    if scope_paths.len() == 0 {
-        return true
-    }
-    for i in 0..scope_paths.len() {
-        let sp = scope_paths[i].trim()
-        if sp.is_empty() { continue }
-        if sp == root.alias || sp == root.path || sp == canon_root_path || sp == "." {
-            return true
-        }
+) -> Option<Vec<str>> {
+    let paths: Vec<str> = []
+    if scope_paths.len() == 0 { return .Some([]) }
+    for sp in scope_paths {
+        if sp == root.path || sp == "." || sp == "./" { return .Some([]) }
         if std.path.is_abs(sp) {
-            if full_path == sp || full_path.starts_with("${sp}/") {
-                return true
+            if rp_fs.is_path_within_root(root.path, sp) {
+                paths.push(std.path.relative(root.path, sp))
             }
             continue
         }
         let norm = normalize_rel_prefix(sp)
-        if norm.is_empty() {
-            return true
-        }
-        if norm == root.alias {
-            return true
-        }
+        if norm == root.alias { return .Some([]) }
         if norm.starts_with("${root.alias}/") {
-            let sub_v: view str = norm[(root.alias.len() + 1)..]
-            let sub = sub_v.to_owned()
-            if rel_path == sub || rel_path.starts_with("${sub}/") {
-                return true
+            let sub: view str = norm[(root.alias.len() + 1)..]
+            paths.push(sub.to_owned())
+            continue
+        }
+        let qualified = false
+        for candidate in roots {
+            if norm == candidate.alias || norm.starts_with("${candidate.alias}/") {
+                qualified = true
+                break
             }
         }
-        if rel_path == norm || rel_path.starts_with("${norm}/") {
-            return true
-        }
-        if (norm.contains("*") || norm.contains("?")) && rp_core.wildmatch(norm, rel_path, false) {
-            return true
-        }
+        if !qualified { paths.push(move norm) }
     }
-    false
+    if paths.is_empty() { .None } else { .Some(paths) }
 }
 
 /// When `scope_paths` contains a single entry that resolves to an existing directory strictly
 /// inside `canon_root`, return `(search_dir, rel_prefix)` so `rp_fs` only walks that subtree.
 priv fn resolve_single_subdir_scope(
-    root: rp_fs.WorkspaceRoot,
     canon_root: str,
     scope_paths: [str],
 ) -> Option<(str, str)> needs { std.sys.Fs } {
     if scope_paths.len() != 1 {
         return .None
     }
-    let sp = scope_paths[0].trim()
-    if sp.is_empty() || sp == "." || sp == root.alias || sp == root.path || sp == canon_root {
-        return .None
-    }
-    if sp.contains("*") || sp.contains("?") {
-        return .None
-    }
-
-    let candidate_rel: Option<str> = if std.path.is_abs(sp) {
-        if !rp_fs.is_path_within_root(canon_root, sp) || sp == canon_root {
-            return .None
-        }
-        let sub_v: view str = sp[(canon_root.len() + 1)..]
-        .Some(sub_v.to_owned())
-    } else {
-        let norm = normalize_rel_prefix(sp)
-        if norm.is_empty() || norm == root.alias {
-            return .None
-        }
-        if norm.starts_with("${root.alias}/") {
-            let sub_v: view str = norm[(root.alias.len() + 1)..]
-            .Some(sub_v.to_owned())
-        } else {
-            .Some(norm)
-        }
-    }
-
-    let .Some(rel_sub) = candidate_rel else {
-        return .None
-    }
-    if rel_sub.is_empty() {
+    let rel_sub = scope_paths[0]
+    if rel_sub.is_empty() || rel_sub.contains("*") || rel_sub.contains("?") || rel_sub.contains("[") {
         return .None
     }
 
@@ -679,6 +597,40 @@ priv fn append_merged_content_match(
         context_after: m.context_after.clone(),
     })
     true
+}
+
+priv fn filename_query(pattern: str, fold: bool) -> str {
+    let query = pattern.trim()
+    if query.contains("/") || query.contains("*") || query.contains("?") || query.contains("[") {
+        return ""
+    }
+    if fold { std.text.ascii_lower_str(query) } else { query }
+}
+
+// Pulse finder rewards matches at path boundaries. Keep the existing walk
+// order within each tier, including all glob and explicit path results.
+priv fn search_path_tier(rel: str, query: str, fold: bool) -> u64 {
+    if query.is_empty() { return 0 }
+    let name = (try std.path.file_name(rel)).ok() ?? rel.clone()
+    if fold { name = std.text.ascii_lower_str(name) }
+    if name == query { return 0 }
+    if name.starts_with(query) { return 1 }
+    if name.contains(query) { return 2 }
+    3
+}
+
+priv fn merge_path_tiers(tiers: Vec<Vec<str>>, limit: u64, mut truncated: bool) -> Vec<str> {
+    let paths: Vec<str> = []
+    for tier in tiers {
+        for path in tier {
+            if paths.len() == limit {
+                truncated = true
+                return paths
+            }
+            paths.push(path.clone())
+        }
+    }
+    paths
 }
 
 priv fn dispatch_file_search(
@@ -776,7 +728,9 @@ priv fn dispatch_file_search(
     let settings = load_settings_safe(ctx.settings_path)
     let ignore = rp_context.ignore_settings_from_doc(settings)
 
-    let merged_paths: Vec<str> = []
+    let query = filename_query(pattern, case_insensitive)
+    let tiers: Vec<Vec<str>> = [[], [], [], []]
+    let path_count: u64 = 0
     let merged_matches: Vec<rp_fs.ContentMatch> = []
     let total_matches: u64 = 0
     let files_matched: u64 = 0
@@ -791,35 +745,14 @@ priv fn dispatch_file_search(
         let root = ws_roots[r]
         let canon_root = canonicalize_abs_path(root.path)
 
-        // When `scope_paths` targets a single existing subdirectory under this root, walk only that subtree.
-        let sub_scope = resolve_single_subdir_scope(root, canon_root, scope_paths.view_of())
-        let (search_dir, rel_prefix, scope_pre_filtered): (str, str, bool) = match sub_scope {
-            .Some((sub_full, sub_rel)) => (sub_full, sub_rel, true)
-            .None => (canon_root.clone(), "", scope_paths.is_empty())
-        }
-
-        // Push `extensions`, `exclude`, and relative `filter_paths` straight into `rp_fs.SearchOptions`
-        // so all filtering runs inside `rp_fs` BEFORE matching and BEFORE `max_results` capping!
-        let rel_filter_paths: Vec<str> = []
-        let has_external_scope = false
-        if !scope_pre_filtered {
-            for si in 0..scope_paths.len() {
-                let sp = scope_paths[si]
-                if std.path.is_abs(sp) {
-                    if rp_fs.is_path_within_root(canon_root, sp) {
-                        let rel_s = if sp == canon_root { "" } else { std.path.relative(canon_root, sp) }
-                        if !rel_s.is_empty() { rel_filter_paths.push(move rel_s) }
-                    } else {
-                        has_external_scope = true
-                    }
-                } else {
-                    rel_filter_paths.push(sp.clone())
-                }
-            }
-        }
-        // If all scope paths were absolute paths pointing outside this root, skip searching this root.
-        if !scope_pre_filtered && !scope_paths.is_empty() && rel_filter_paths.is_empty() && has_external_scope {
-            continue
+        let .Some(rel_filter_paths) = search_scope_for_root(root, ws_roots.view_of(), scope_paths.view_of()) else { continue }
+        // A subtree walk strips the prefix needed by path queries and exclusions.
+        let sub_scope: Option<(str, str)> = if effective_mode == .Content && excludes.is_empty() {
+            resolve_single_subdir_scope(canon_root, rel_filter_paths.view_of())
+        } else { .None }
+        let (search_dir, rel_prefix): (str, str) = match sub_scope {
+            .Some((sub_full, sub_rel)) => (sub_full, sub_rel)
+            .None => (canon_root.clone(), "")
         }
 
         let opts = rp_fs.SearchOptions {
@@ -828,7 +761,7 @@ priv fn dispatch_file_search(
             filter_glob: .None,
             extensions: extensions.clone(),
             exclude: excludes.clone(),
-            filter_paths: rel_filter_paths,
+            filter_paths: if rel_prefix.is_empty() { rel_filter_paths } else { [] },
             case_insensitive: case_insensitive,
             use_regex: use_regex,
             whole_word: whole_word,
@@ -837,7 +770,6 @@ priv fn dispatch_file_search(
             count_only: count_only,
             ignore: ignore,
         }
-        let needs_post_filter = !scope_pre_filtered && has_external_scope
         let res = rp_fs.search_workspace_par(search_dir, opts)?
         effective_mode = res.effective_mode
         effective_pattern = res.effective_pattern
@@ -845,56 +777,35 @@ priv fn dispatch_file_search(
             corrected_overescape = true
         }
         files_scanned += res.files_scanned
-        // Always propagate `res.truncated` truthfully even when post-filters are active.
+        total_matches += res.total_matches
+        files_matched += res.files_matched
+        path_count += res.path_matches.len()
+        if count_only { continue }
         if res.truncated {
             truncated = true
         }
 
         for i in 0..res.path_matches.len() {
-            let sub_rel = res.path_matches[i]
-            let rel = if rel_prefix.is_empty() { sub_rel.clone() } else { "${rel_prefix}/${sub_rel}" }
-            let full = std.path.join(canon_root, rel)
-            if needs_post_filter {
-                if !path_matches_scope_paths(root, canon_root, rel, full, scope_paths.view_of()) { continue }
-                if !path_matches_extensions(rel, extensions.view_of()) { continue }
-                if path_matches_exclude(rel, excludes.view_of()) { continue }
-            }
-            if merged_paths.len() < max_results {
+            let rel = res.path_matches[i]
+            let tier = search_path_tier(rel, query, case_insensitive)
+            if tiers[tier].len() < max_results {
                 let disp = if multi_root { "${root.alias}/${rel}" } else { rel.clone() }
-                merged_paths.push(move disp)
+                tiers[tier].push(move disp)
             } else {
                 truncated = true
             }
         }
 
-        if needs_post_filter {
-            let matched_files_in_root: Set<str> = Set.new()
-            for i in 0..res.content_matches.len() {
-                let m = res.content_matches[i]
-                let rel = if rel_prefix.is_empty() { m.rel_path.clone() } else { "${rel_prefix}/${m.rel_path}" }
-                if !path_matches_scope_paths(root, canon_root, rel, m.full_path, scope_paths.view_of()) { continue }
-                if !path_matches_extensions(rel, extensions.view_of()) { continue }
-                if path_matches_exclude(rel, excludes.view_of()) { continue }
-                total_matches += 1
-                let _ = matched_files_in_root.insert(m.full_path.clone())
-                if !append_merged_content_match(mut merged_matches, m, rel, root.alias, multi_root, max_results) {
-                    truncated = true
-                }
-            }
-            files_matched += matched_files_in_root.len()
-        } else {
-            total_matches += res.total_matches
-            files_matched += res.files_matched
-            for i in 0..res.content_matches.len() {
-                let m = res.content_matches[i]
-                let rel = if rel_prefix.is_empty() { m.rel_path.clone() } else { "${rel_prefix}/${m.rel_path}" }
-                if !append_merged_content_match(mut merged_matches, m, rel, root.alias, multi_root, max_results) {
-                    truncated = true
-                }
+        for m in res.content_matches {
+            let rel = if rel_prefix.is_empty() { m.rel_path.clone() } else { "${rel_prefix}/${m.rel_path}" }
+            if !append_merged_content_match(mut merged_matches, m, rel, root.alias, multi_root, max_results) {
+                truncated = true
             }
         }
     }
 
+    if count_only && effective_mode == .Path { return "Path matches: ${path_count}\n" }
+    let merged_paths = merge_path_tiers(tiers, max_results, mut truncated)
     let combined = rp_fs.SearchResult {
         pattern: pattern,
         effective_pattern: effective_pattern,
