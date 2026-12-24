@@ -1,0 +1,363 @@
+/// Property-based and differential formal verification proofs for `rp_fs` and `rp_core.wildmatch`:
+/// 1. `rp_fs.resolve_confined_path` root confinement across adversarial paths (`..`, `//`, prefix-collision siblings).
+/// 2. `rp_core.wildmatch` algebraic laws + `verify.compare` differential proof against a recursive reference oracle.
+/// 3. `rp_fs.apply_single_edit` round-trip (`a -> b` then `b -> a`) & CRLF line-ending preservation.
+namespace rp_fs
+
+// ---------------------------------------------------------------------------
+// 1. Property Proof: `resolve_confined_path` NEVER escapes workspace root
+// ---------------------------------------------------------------------------
+
+priv const PROP_ROOT: str = "/sandbox/root"
+priv const PROP_EVIL_SIBLING: str = "/sandbox/root-evil"
+priv const PROP_SECRET: str = "/sandbox/root-evil/secret.txt"
+
+priv fn gen_path_segment(mut t: std.Tape) -> str {
+    let kind = t.pick(11u64)
+    if kind == 0u64 { return ".." }
+    if kind == 1u64 { return "." }
+    if kind == 2u64 { return "" }
+    if kind == 3u64 { return "src" }
+    if kind == 4u64 { return "root" }
+    if kind == 5u64 { return "root-evil" }
+    if kind == 6u64 { return "secret.txt" }
+    if kind == 7u64 { return "a.blood" }
+    if kind == 8u64 { return "..hidden" }
+    if kind == 9u64 { return "sub" }
+    "nested"
+}
+
+priv fn gen_adversarial_path(mut t: std.Tape) -> str {
+    let mode = t.pick(5u64)
+    let seg_count = t.uint_span(1u64, 6u64)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    if mode == 0u64 {
+        // Absolute path under sibling prefix-collision directory (`/sandbox/root-evil/...`)
+        buf.push_str(PROP_EVIL_SIBLING)
+        buf.push_byte('/')
+    } else if mode == 1u64 {
+        // Absolute path under root (`/sandbox/root/...`) with arbitrary traversal segments
+        buf.push_str(PROP_ROOT)
+        buf.push_byte('/')
+    } else if mode == 2u64 {
+        // Absolute path outside sandbox (`/etc/...`)
+        buf.push_str("/etc/")
+    } else if mode == 3u64 {
+        // Relative path starting with `../root-evil/...`
+        buf.push_str("../root-evil/")
+    }
+    // mode == 4: pure relative path with arbitrary `..`, `.`, `//`, and normal segments
+    for i in 0..seg_count {
+        if i > 0 {
+            if t.pick(4u64) == 0u64 {
+                buf.push_str("//")
+            } else {
+                buf.push_byte('/')
+            }
+        }
+        buf.push_str(gen_path_segment(mut t))
+    }
+    buf.into_str_lossy()
+}
+
+test "verify model 3a: resolve_confined_path never escapes root under random traversals, double slashes, and sibling prefix collisions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("${PROP_ROOT}/src/sub")?
+        std.sys.Fs.make_dir_all(PROP_EVIL_SIBLING)?
+        let sb: [u8] = "SECRET\n"
+        std.sys.Fs.write_atomic(PROP_SECRET, sb)?
+
+        verify.property(.{ name: "resolve_confined_path_safety", seed: 101u64, trials: 400u64 }) { mut t =>
+            let candidate = gen_adversarial_path(mut t)
+            let res = try resolve_confined_path(PROP_ROOT, candidate)
+            match res {
+                .Ok(rp) => {
+                    let confined = is_path_within_root(PROP_ROOT, rp.full_path)
+                    let not_evil = !is_path_within_root(PROP_EVIL_SIBLING, rp.full_path)
+                    let root_matches = rp.root_path == PROP_ROOT
+                    let rel_safe = rp.rel_path != ".."
+                        && !rp.rel_path.starts_with("../")
+                        && !rp.rel_path.contains("/../")
+                        && !rp.rel_path.ends_with("/..")
+                        && !std.path.is_abs(rp.rel_path)
+                    confined && not_evil && root_matches && rel_safe
+                }
+                .Err(_) => true
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Property & Differential Proof: `rp_core.wildmatch` algebraic laws + oracle
+// ---------------------------------------------------------------------------
+
+priv fn gen_plain_text(mut t: std.Tape, max_len: u64) -> str {
+    let n = t.uint_span(0u64, max_len)
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        let pick = t.pick(5u64)
+        let ch: u8 = if pick == 0u64 {
+            'a'
+        } else if pick == 1u64 {
+            'b'
+        } else if pick == 2u64 {
+            'c'
+        } else if pick == 3u64 {
+            '/'
+        } else {
+            '.'
+        }
+        buf.push_byte(ch)
+    }
+    buf.into_str_lossy()
+}
+
+priv fn gen_no_slash_text(mut t: std.Tape, max_len: u64) -> str {
+    let n = t.uint_span(0u64, max_len)
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        let pick = t.pick(4u64)
+        let ch: u8 = if pick == 0u64 {
+            'a'
+        } else if pick == 1u64 {
+            'b'
+        } else if pick == 2u64 {
+            'c'
+        } else {
+            '.'
+        }
+        buf.push_byte(ch)
+    }
+    buf.into_str_lossy()
+}
+
+priv fn gen_glob_pattern(mut t: std.Tape, max_atoms: u64) -> str {
+    let n = t.uint_span(0u64, max_atoms)
+    let buf = std.bytes.Bytes.with_capacity(n * 2)
+    for _ in 0..n {
+        let kind = t.pick(7u64)
+        if kind == 0u64 {
+            buf.push_byte('a')
+        } else if kind == 1u64 {
+            buf.push_byte('b')
+        } else if kind == 2u64 {
+            buf.push_byte('/')
+        } else if kind == 3u64 {
+            buf.push_byte('?')
+        } else if kind == 4u64 {
+            buf.push_byte('*')
+        } else if kind == 5u64 {
+            buf.push_str("**")
+        } else {
+            buf.push_str("**/")
+        }
+    }
+    buf.into_str_lossy()
+}
+
+/// Simple recursive reference glob oracle for small patterns over `{a, b, /, ?, *, **, **/}`.
+priv fn ref_glob_rec(pat: [u8], pi: u64, txt: [u8], ti: u64) -> bool {
+    if pi == pat.len() {
+        return ti == txt.len()
+    }
+    if pat[pi] == '*' {
+        if pi + 1 < pat.len() && pat[pi + 1] == '*' {
+            let next_pi = pi + 2
+            while next_pi < pat.len() && pat[next_pi] == '*' {
+                next_pi += 1
+            }
+            if next_pi < pat.len() && pat[next_pi] == '/' {
+                // `**/` matches zero segments OR any prefix ending in `/`
+                if ref_glob_rec(pat, next_pi + 1, txt, ti) {
+                    return true
+                }
+                let k = ti
+                while k < txt.len() {
+                    if txt[k] == '/' && ref_glob_rec(pat, next_pi + 1, txt, k + 1) {
+                        return true
+                    }
+                    k += 1
+                }
+                return false
+            }
+            // `**` matches 0..=(txt.len() - ti) bytes including `/`
+            let k = ti
+            while k <= txt.len() {
+                if ref_glob_rec(pat, next_pi, txt, k) {
+                    return true
+                }
+                k += 1
+            }
+            return false
+        }
+        // Single `*` matches 0 or more non-`/` bytes
+        let k = ti
+        while k <= txt.len() {
+            if ref_glob_rec(pat, pi + 1, txt, k) {
+                return true
+            }
+            if k < txt.len() && txt[k] == '/' {
+                break
+            }
+            k += 1
+        }
+        return false
+    }
+    if ti >= txt.len() {
+        return false
+    }
+    if pat[pi] == '?' {
+        if txt[ti] == '/' { return false }
+        return ref_glob_rec(pat, pi + 1, txt, ti + 1)
+    }
+    if pat[pi] == txt[ti] {
+        return ref_glob_rec(pat, pi + 1, txt, ti + 1)
+    }
+    false
+}
+
+priv fn ref_glob_match(pattern: str, text: str) -> bool {
+    let pb: [u8] = pattern
+    let tb: [u8] = text
+    ref_glob_rec(pb, 0u64, tb, 0u64)
+}
+
+@derive(std.Eq, std.Show)
+priv struct GlobPair {
+    pattern: str
+    text: str
+}
+
+test "verify model 3b: wildmatch satisfies identity and wildcard laws on generated inputs" {
+    verify.property(.{ name: "wildmatch_laws", seed: 202u64, trials: 400u64 }) { mut t =>
+        let plain = gen_plain_text(mut t, 14u64)
+        let segment = gen_no_slash_text(mut t, 10u64)
+
+        // Exact identity law: plain literal text always matches itself.
+        let id_ok = rp_core.wildmatch(plain, plain, false)
+            && rp_core.wildmatch(plain, plain, true)
+        // Cross-slash universal wildcard `**` matches every string (with or without `/`).
+        let dbl_star_ok = rp_core.wildmatch("**", plain, false)
+        // Single-segment wildcard `*` matches every slash-free string, and never matches strings containing `/`.
+        let star_seg_ok = rp_core.wildmatch("*", segment, false)
+        let star_slash_ok = !rp_core.wildmatch("*", "${segment}/${segment}", false)
+        // `**/` matches both root-level segments and nested paths.
+        let dstar_slash_ok = rp_core.wildmatch("**/${segment}", segment, false)
+            && rp_core.wildmatch("**/${segment}", "dir/sub/${segment}", false)
+
+        id_ok && dbl_star_ok && star_seg_ok && star_slash_ok && dstar_slash_ok
+    }
+}
+
+test "verify model 3b: wildmatch DP implementation matches recursive reference oracle via verify.compare" {
+    verify.compare<GlobPair, bool>(
+        .{ name: "wildmatch_vs_ref_oracle", seed: 303u64, trials: 500u64, shrink_replays: 256u64 },
+        { mut t: std.Tape =>
+            // Small bounded atoms (<= 5 pattern atoms, <= 8 text bytes) keep recursive oracle fast while
+            // exercising `*`, `**`, `**/`, `?`, and `/` interactions thoroughly.
+            let pat = gen_glob_pattern(mut t, 5u64)
+            let txt = gen_plain_text(mut t, 8u64)
+            GlobPair { pattern: pat, text: txt }
+        },
+        { pair: GlobPair => rp_core.wildmatch(pair.pattern, pair.text, false) },
+        { pair: GlobPair => ref_glob_match(pair.pattern, pair.text) },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 3. Property Proof: `apply_single_edit` round-trip & CRLF preservation
+// ---------------------------------------------------------------------------
+
+priv fn gen_token_body(mut t: std.Tape, tag: str) -> str {
+    let n = t.uint_span(2u64, 10u64)
+    let buf = std.bytes.Bytes.with_capacity(n + tag.len() + 2)
+    buf.push_str(tag)
+    buf.push_byte('_')
+    let base_a: u8 = 'a'
+    for _ in 0..n {
+        let idx = t.pick(8u64)
+        let ch: u8 = (base_a.to_u64() + idx).to_u8()
+        buf.push_byte(ch)
+    }
+    buf.into_str_lossy()
+}
+
+priv fn count_bare_lf(text: str) -> u64 {
+    let raw: [u8] = text
+    let bare: u64 = 0u64
+    for i in 0..raw.len() {
+        if raw[i] == '\n' && (i == 0 || raw[i - 1] != '\r') {
+            bare += 1u64
+        }
+    }
+    bare
+}
+
+test "verify model 3c: apply_single_edit round-trips unique lines and preserves CRLF line endings" {
+    verify.property(.{ name: "apply_single_edit_roundtrip_crlf", seed: 404u64, trials: 300u64 }) { mut t =>
+        let use_crlf = t.bool()
+        let eol = if use_crlf { "\r\n" } else { "\n" }
+        let n_before = t.uint_span(0u64, 3u64)
+        let n_after = t.uint_span(0u64, 3u64)
+        let multi_line = t.bool()
+
+        // Construct unique prefix/suffix lines and distinct `old_block` / `new_block` tagged so
+        // neither can appear elsewhere in the generated document.
+        let old_line1 = gen_token_body(mut t, "OLD1")
+        let old_line2 = gen_token_body(mut t, "OLD2")
+        let new_line1 = gen_token_body(mut t, "NEW1")
+        let new_line2 = gen_token_body(mut t, "NEW2")
+
+        // Search and replace strings intentionally use LF (`\n`) even when the file uses CRLF,
+        // exercising `normalize_replacement_line_endings` and trimmed-line/CRLF preservation!
+        let old_block_file = if multi_line { "${old_line1}${eol}${old_line2}" } else { old_line1.clone() }
+        let old_block_lf = if multi_line { "${old_line1}\n${old_line2}" } else { old_line1.clone() }
+        let new_block_lf = if multi_line { "${new_line1}\n${new_line2}" } else { new_line1.clone() }
+
+        let doc = std.bytes.Bytes.with_capacity(256)
+        for i in 0..n_before {
+            doc.push_str("PRE_${i}_")
+            doc.push_str(gen_token_body(mut t, "P"))
+            doc.push_str(eol)
+        }
+        doc.push_str(old_block_file)
+        doc.push_str(eol)
+        for i in 0..n_after {
+            doc.push_str("POST_${i}_")
+            doc.push_str(gen_token_body(mut t, "Q"))
+            doc.push_str(eol)
+        }
+        let orig = doc.into_str_lossy()
+
+        // Forward edit: `a -> b`
+        let w1: Vec<str> = []
+        let fwd_res = try apply_single_edit(
+            orig,
+            EditSpec { search: old_block_lf.clone(), replace: new_block_lf.clone(), all: false },
+            0u64,
+            mut w1,
+        )
+        let .Ok(edited) = fwd_res else { return false }
+
+        // CRLF invariant: if original file was CRLF-only (0 bare LF), edited file MUST have 0 bare LF!
+        let crlf_ok = if use_crlf {
+            count_bare_lf(edited) == 0u64 && edited.contains("\r\n")
+        } else {
+            !edited.contains("\r\n")
+        }
+        let changed_ok = edited != orig && edited.contains(new_line1) && !edited.contains(old_line1)
+
+        // Reverse edit: `b -> a` must restore the EXACT byte-for-byte original document!
+        let w2: Vec<str> = []
+        let rev_res = try apply_single_edit(
+            edited,
+            EditSpec { search: new_block_lf, replace: old_block_lf, all: false },
+            0u64,
+            mut w2,
+        )
+        let .Ok(restored) = rev_res else { return false }
+
+        crlf_ok && changed_ok && restored == orig
+    }
+}

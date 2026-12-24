@@ -1,0 +1,347 @@
+# AGENTS.md — Operating & Developing `rpce-blood`
+
+`rpce-blood` is a 100% pure [Blood](https://github.com/anomalyco/blood) cross-platform (Linux `x86_64`/`arm64`, macOS `arm64`) RepoPrompt CE engine, dual-era MCP stdio server, and CLI with **32 canonical MCP tools** and zero Apple-only dependencies.
+
+Use this guide to install, configure models/providers, register as an MCP server, run day-to-day agent workflows, or contribute to `rpce-blood` itself.
+
+---
+
+## 1. Quick Install (Zero-Friction for Agents)
+
+### Option A — Prebuilt GitHub Release Tarball (Recommended)
+
+Targets: `linux-x86_64`, `linux-arm64`, `macos-arm64`.
+
+```sh
+# Download latest release tarball + SHA256SUMS.txt (using curl)
+TARGET="linux-x86_64" # or linux-arm64 | macos-arm64
+TAG="v0.1.0"
+curl -fsSLO "https://github.com/dsebban/rpce-blood/releases/latest/download/rpce-blood-${TAG}-${TARGET}.tar.gz"
+curl -fsSLO "https://github.com/dsebban/rpce-blood/releases/latest/download/SHA256SUMS.txt"
+
+# Verify SHA-256 (sha256sum on Linux, shasum -a 256 on macOS)
+grep "rpce-blood-${TAG}-${TARGET}.tar.gz" SHA256SUMS.txt | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+
+tar -xzf "rpce-blood-${TAG}-${TARGET}.tar.gz" rpce-blood
+install -m 0755 rpce-blood "${HOME}/.local/bin/rpce-blood"
+rpce-blood --version
+```
+
+Or using the GitHub CLI (`gh`), which automatically resolves the latest tag:
+
+```sh
+TARGET="macos-arm64" # or linux-x86_64 | linux-arm64
+gh release download -R dsebban/rpce-blood -p "rpce-blood-*-${TARGET}.tar.gz" -p "SHA256SUMS.txt"
+grep "${TARGET}.tar.gz" SHA256SUMS.txt | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+tar -xzf rpce-blood-*-"${TARGET}".tar.gz rpce-blood
+```
+
+### Option B — Docker One-Liner
+
+The runtime image runs non-root (`rpce`), sets `REPOPROMPT_STATE_DIR=/state`, `WORKDIR /workspace`, and defaults to `["--backend", "headless"]`:
+
+```sh
+docker run -i --rm \
+  -v "$PWD:/workspace" \
+  -v rpce-state:/state \
+  ghcr.io/dsebban/rpce-blood:latest --backend headless
+```
+
+Pass provider keys via `-e OPENAI_API_KEY` / `-e ANTHROPIC_API_KEY` (or mount/store `credentials.json` inside the `rpce-state` volume). For local Docker builds and smoke tests, see `make docker-build` and `make docker-smoke`.
+
+### Option C — Build from Source (Blood `0.0.22`)
+
+Prerequisites: `clang`, `lld`, `jq` on Linux; Xcode Command Line Tools + `jq` on macOS.
+
+```sh
+./tools/ci/install-blood.sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch
+make build
+./rpce-blood --version
+```
+
+---
+
+## 2. Registering as an MCP Server
+
+`rpce-blood` exposes a newline-delimited JSON-RPC 2.0 MCP stdio server when invoked with `--backend headless` (or whenever stdin is a pipe).
+
+### Generic MCP Client Config (Claude Code, Cursor, Codex, Pi, OpenCode, etc.)
+
+```json
+{
+  "mcpServers": {
+    "repoprompt": {
+      "command": "rpce-blood",
+      "args": ["--backend", "headless"],
+      "env": {
+        "REPOPROMPT_MCP_WORKING_DIRS": "/abs/path/to/repo",
+        "REPOPROMPT_STATE_DIR": "/abs/path/to/state"
+      }
+    }
+  }
+}
+```
+
+- `REPOPROMPT_MCP_WORKING_DIRS` *(optional)*: colon- (`:`), semicolon-, or newline-separated workspace root paths auto-bootstrapped into the headless store on startup.
+- `REPOPROMPT_STATE_DIR` *(optional)*: isolate or relocate state (workspace store, settings, oracle history, credentials).
+- **Docker MCP entry**: set `"command": "docker"` and `"args": ["run", "-i", "--rm", "-v", "/abs/path/to/repo:/workspace", "-v", "rpce-state:/state", "ghcr.io/dsebban/rpce-blood:latest", "--backend", "headless"]`.
+
+### Dual-Era MCP Conformance
+
+`rpce-blood` speaks both MCP protocol eras on the same stdio transport:
+- **Modern `2026-07-28`**: `server/discover`, per-request `_meta` (`io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientCapabilities`), `resultType: "complete"`, `_meta["io.modelcontextprotocol/serverInfo"]`, and JSON-RPC error `-32022` on unsupported protocol versions.
+- **Legacy `2025-11-25` / `2025-06-18` / `2024-11-05`**: classic `initialize` handshake.
+- **Strict JSON-RPC 2.0**: rejects `null` request IDs and batch arrays with `-32600`.
+
+---
+
+## 3. Configuring Models & Providers (Step-by-Step)
+
+### Step 1: Know Your State Directory
+
+`rp_core.state_root_dir()` resolves the state root in strict priority order:
+
+1. `REPOPROMPT_MCP_HEADLESS_PROFILE_DIR`
+2. `REPOPROMPT_STATE_DIR`
+3. `$XDG_DATA_HOME/repoprompt-ce`
+4. `$HOME/.local/share/repoprompt-ce`
+5. `${TMPDIR:-/tmp}/repoprompt-ce-state-<user>` (fallback when `XDG_DATA_HOME` and `HOME` are unset)
+
+Key files inside `<state_dir>`:
+- `<state_dir>/credentials.json` — optional stored API keys (zero Keychain dependencies)
+- `<state_dir>/providers.json` — base URL overrides, custom HTTP headers, CLI binary overrides
+- `<state_dir>/settings/direct-settings.json` — `app_settings` store (managed atomically via `rpce-blood -c app_settings`)
+
+### Step 2: Configure API Keys (Env Vars or `credentials.json`)
+
+Environment variables are checked **first** (in the exact order listed), falling back to `<state_dir>/credentials.json`.
+
+| Canonical Provider | Aliases Accepted | API Key Env Vars (Priority Order) | Base URL Override Env Var | Default Base URL |
+| :--- | :--- | :--- | :--- | :--- |
+| `openai` | `openai-responses`, `openai_responses` | `OPENAI_API_KEY` | `OPENAI_BASE_URL` | `https://api.openai.com/v1` |
+| `anthropic` | — | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com/v1` |
+| `gemini` | `google`, `google-gemini` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta/openai` |
+| `openrouter` | — | `OPENROUTER_API_KEY` | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` |
+| `deepseek` | — | `DEEPSEEK_API_KEY` | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` |
+| `grok` | `xai`, `x.ai` | `GROK_API_KEY`, `XAI_API_KEY` | `GROK_BASE_URL` | `https://api.x.ai/v1` |
+| `groq` | — | `GROQ_API_KEY` | `GROQ_BASE_URL` | `https://api.groq.com/openai/v1` |
+| `fireworks` | — | `FIREWORKS_API_KEY` | `FIREWORKS_BASE_URL` | `https://api.fireworks.ai/inference/v1` |
+| `zai` | `z.ai`, `z-ai`, `glm` | `ZAI_API_KEY` | `ZAI_BASE_URL` | `https://api.z.ai/api/paas/v4` |
+| `kimi` | `moonshot`, `kimicode` | `KIMI_API_KEY` | `KIMI_BASE_URL` | `https://api.moonshot.ai/v1` |
+| `azure` | `azure-openai`, `azure_openai` | `AZURE_OPENAI_API_KEY` | `AZURE_OPENAI_ENDPOINT` | *(required)* |
+| `ollama` | — | `OLLAMA_HOST`, `OLLAMA_API_KEY` | `OLLAMA_HOST` | `http://127.0.0.1:11434/v1` |
+| `custom` | — | `REPOPROMPT_CUSTOM_API_KEY` | `REPOPROMPT_CUSTOM_BASE_URL` | *(required)* |
+
+If storing keys on disk instead of env vars, create `<state_dir>/credentials.json` (`chmod 600`):
+
+```json
+{
+  "version": 1,
+  "api_keys": {
+    "openai": "sk-...",
+    "anthropic": "sk-ant-...",
+    "gemini": "AIza...",
+    "openrouter": "sk-or-...",
+    "custom": "my-gateway-token"
+  }
+}
+```
+
+### Step 3: Custom / Local OpenAI-Compatible Gateways (LiteLLM, Ollama, vLLM, Proxies)
+
+Base URL resolution precedence: explicit override > `<state_dir>/providers.json` `base_urls` > provider env var > built-in default.
+
+Create `<state_dir>/providers.json`:
+
+```json
+{
+  "base_urls": {
+    "custom": "http://localhost:8787/v1",
+    "ollama": "http://localhost:11434/v1"
+  },
+  "custom_headers": {
+    "custom": {
+      "X-Workspace": "agent-ci"
+    }
+  },
+  "cli_overrides": {
+    "claude": "/usr/local/bin/claude",
+    "codex": "/usr/local/bin/codex"
+  }
+}
+```
+
+Or configure the `custom` gateway purely via environment variables:
+
+```sh
+export REPOPROMPT_CUSTOM_BASE_URL="http://localhost:8787/v1"
+export REPOPROMPT_CUSTOM_API_KEY="sk-local-proxy"
+```
+
+Note: for `ollama`, if `OLLAMA_HOST` omits `/v1` (e.g. `127.0.0.1:11434`), `rpce-blood` automatically appends `/v1`.
+
+### Step 4: Set Oracle & Multi-Oracle Models via CLI (`app_settings`)
+
+Model identifiers use `<provider>/<model>` for HTTP providers (e.g. `anthropic/claude-opus-4-6`, `openai/o3`, `gemini/gemini-2.5-pro`, `google/gemini-2.5-pro`, `ollama/qwen2.5-coder:32b`, `custom/my-model`) and `<agent>:<model>` for CLI agent runners (e.g. `claudeCode:claude-opus-4-6`, `codexExec:gpt-5.3-codex`).
+
+```sh
+# Primary Oracle / planning model (used by ask_oracle, oracle_send, context_builder)
+rpce-blood -c app_settings -j '{"op":"set","key":"models.planning_model","value":"anthropic/claude-opus-4-6"}'
+# Examples: "openai/o3", "openai/gpt-5.2", "custom/my-model", "ollama/qwen2.5-coder:32b"
+
+# Parallel Multi-Oracle lanes (up to 4 unique additional models)
+rpce-blood -c app_settings -j '{"op":"set","key":"models.additional_oracle_models","value":["google/gemini-2.5-pro"]}'
+
+# Enable and set explicit sampling temperature (0.0..2.0)
+rpce-blood -c app_settings -j '{"op":"set","key":"models.temperature_enabled","value":true}'
+rpce-blood -c app_settings -j '{"op":"set","key":"models.temperature","value":0.3}'
+
+# Inspect all model settings
+rpce-blood -c app_settings -j '{"op":"get","group":"models"}'
+```
+
+Useful related keys in `app_settings`:
+- `models.preferred_compose_model` — fallback model when `models.planning_model` is `null`
+- `models.custom_planning_prompt` — extra system prompt appended in `plan` mode
+- `context_builder.agent` (`auto` | `codex` | `claude` | `gemini` | `builtin`) and `context_builder.model`
+
+### Step 5: CLI Provider Binary Overrides
+
+When using CLI agent backends (`claudeCode`, `codexExec`, `openCode`, `cursor`, `grokBuild`, `antigravity`, `devin`), override binary paths via environment variables (or `cli_overrides` in `providers.json`):
+
+| Agent Kind | Default Binary | Env Var Override |
+| :--- | :--- | :--- |
+| `claudeCode` / `claudeCodeGLM` / `kimiCode` / `customClaudeCompatible` | `claude` | `REPOPROMPT_CLAUDE_COMMAND` |
+| `codexExec` | `codex` | `REPOPROMPT_CODEX_COMMAND` |
+| `openCode` | `opencode` | `REPOPROMPT_OPENCODE_COMMAND` |
+| `cursor` | `cursor-agent` | `REPOPROMPT_CURSOR_COMMAND` |
+| `grokBuild` | `grok` | `REPOPROMPT_GROK_COMMAND` |
+| `antigravity` | `agy` | `REPOPROMPT_AGY_COMMAND` |
+| `devin` | `devin` | `REPOPROMPT_DEVIN_COMMAND` |
+
+### Step 6: Verify Model Configuration
+
+```sh
+rpce-blood -e 'oracle_utils op=models'
+```
+
+Inspect `planning_model`, `additional_oracle_models`, `available_count`, and each entry's `"available": true|false` status.
+
+---
+
+## 4. Essential CLI & MCP Workflows for Agents
+
+Every workflow works identically via MCP tool calls (`tools/call`), direct CLI JSON (`rpce-blood -c <tool> -j '<json>'`), or chained exec shorthand (`rpce-blood -e '<cmd1> && <cmd2>'`). Add `--raw-json` for machine-readable output and `--working-dir /path/to/repo` (or `--context-id <uuid>`) to target a workspace explicitly.
+
+### Workspace Binding (`bind_context`, `manage_workspaces`)
+
+```sh
+rpce-blood -c bind_context -j '{"op":"status"}'
+rpce-blood -c bind_context -j '{"op":"list"}'
+rpce-blood -c bind_context -j '{"op":"bind","working_dirs":["/abs/path/to/repo"]}'
+rpce-blood -c manage_workspaces -j '{"action":"create","name":"my-repo","folder_path":"/abs/path/to/repo","switch_to_created":true}'
+```
+
+### Explore: Tree, CodeMaps & Search (`get_file_tree`, `get_code_structure`, `file_search`, `read_file`)
+
+```sh
+rpce-blood -e 'tree --max-depth 2'
+rpce-blood -e 'structure pkg/core/lib.blood --expand used_by'
+rpce-blood -e 'structure pkg/core/lib.blood --expand both --depth 2'
+rpce-blood -e 'search "state_root_dir" --extensions .blood'
+rpce-blood -e 'read pkg/core/lib.blood 1 80'
+```
+
+Direct MCP equivalents: `get_file_tree`, `get_code_structure` (`paths`, `expand: "uses"|"used_by"|"both"`, `depth: 1..4`), `file_search` (`pattern`, `mode`, `filter: {"extensions":[...],"exclude":[...]}`), `read_file`.
+
+### Selection & Prompt Packaging (`manage_selection`, `workspace_context`, `prompt`)
+
+```sh
+# Replace selection, inspect token budget, and render packaged XML/markdown context
+rpce-blood -e 'select set pkg/core/lib.blood pkg/settings/catalog.blood && context'
+
+# Slice specific line ranges and export prompt/context (path-confined inside workspace)
+rpce-blood -e 'select add pkg/core/lib.blood:180-235 && context --all'
+rpce-blood -c prompt -j '{"op":"set","text":"Focus on state_root_dir precedence."}'
+```
+
+### Context Builder & Multi-Oracle (`context_builder`, `ask_oracle`, `oracle_send`)
+
+```sh
+# Autonomous file discovery + optional answer/plan/review response
+rpce-blood -e 'builder "Explain how settings CAS saving works" --response-type question'
+rpce-blood -c context_builder -j '{"instructions":"<task>Design a new provider adapter</task>","response_type":"plan","export_response":true}'
+rpce-blood -c context_builder -j '{"instructions":"<task>Review uncommitted changes</task>","response_type":"review"}'
+
+# Direct Oracle send/continue (modes: chat | plan | review; edit is rejected)
+rpce-blood -c ask_oracle -j '{"message":"Audit path confinement in pkg/fs","mode":"plan","new_chat":true}'
+rpce-blood -c oracle_send -j '{"message":"Now list concrete edge cases","chat_id":"<returned_uuid>","mode":"chat"}'
+```
+
+Note: for `review` mode with git diff context, publish diff artifacts first via `git`:
+
+```sh
+rpce-blood -c git -j '{"op":"diff","compare":"main","artifacts":true,"scope":"selected"}'
+```
+
+### Safe File Edits (`apply_edits`, `file_actions`)
+
+Provide **exactly one** mode (`rewrite`, `search`+`replace`, or `edits`):
+
+```sh
+rpce-blood -c apply_edits -j '{"path":"pkg/core/lib.blood","search":"old_fn","replace":"new_fn"}'
+rpce-blood -c apply_edits -j '{"path":"notes.md","rewrite":"# Notes\n","on_missing":"create"}'
+rpce-blood -c apply_edits -j '{"path":"src/app.ts","edits":[{"search":"a","replace":"b"},{"search":"c","replace":"d"}]}'
+```
+
+### Read-Only Git & Worktrees (`git`, `manage_worktree`)
+
+```sh
+rpce-blood -e 'git status'
+rpce-blood -e 'git diff --compare main --detail files'
+rpce-blood -c git -j '{"op":"log","count":10}'
+rpce-blood -c manage_worktree -j '{"op":"list"}'
+rpce-blood -c manage_worktree -j '{"op":"create","branch":"feat/my-change","path":"/abs/path/to/wt"}'
+```
+
+Discover all 32 tools and full schemas at any time:
+
+```sh
+rpce-blood --list-tools
+rpce-blood --describe <tool_name>
+rpce-blood --tools-schema=explore
+```
+
+---
+
+## 5. Developer & Contributor Guidelines (Modifying `rpce-blood`)
+
+If you are editing `.blood` source files in this repository, follow these Blood `0.0.22` language rules and workspace gates. Run `blood guide` (syntax/laws) and `blood guide std` (typed stdlib signatures) before guessing APIs.
+
+### Blood `0.0.22` Language Rules
+
+- **No `let mut`**: all `let` bindings are reassignable by default; write `let x = 0`, never `let mut x = 0`. Use `mut` only on function parameters and call-site arguments (`fn push(mut out: Bytes)` / `push(mut out)`).
+- **No block comments (`/* ... */`)**: use `//` and `///` line comments only.
+- **No parameter named `self`**: `self` is reserved/disallowed as a method parameter name; name receiver parameters descriptively (e.g. `doc: SettingsDocument`, `ctx: RuntimeContext`, `mut out: Bytes`).
+- **Dot-prefixed enum variants**: always write `.Some(x)` / `.None` (or `Option.Some(x)`), `.Ok`/`.Err`, and check with `is .Some(x)` or `match`.
+- **Capabilities & effects**: declare `needs { ... }` and `fails { ... }` accurately and keep `package.blood` capability grants minimal.
+- **12-package DAG**: respect architectural boundaries in `bandage.toml` (`rp_core` -> foundations -> services -> domain -> `rp_oracle` -> `rp_mcp` -> `rp_cli`). No upward or cyclic dependencies.
+
+### Required Verification Commands
+
+Before considering any code change done:
+
+```sh
+# Fast inner loop
+blood check && blood test && blood lint cli pkg && bandage --format human
+
+# Full local verification pipeline (check + lint + test + bandage + build + smoke)
+make verify
+
+# Audit only your branch delta against origin/main (fails on any new warnings/errors)
+make bandage-audit
+```
+
+If `bandage` is not yet installed, run `make install-bandage` first.

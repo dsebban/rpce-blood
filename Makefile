@@ -2,8 +2,10 @@ BLOOD ?= blood
 BANDAGE ?= $(shell command -v bandage 2>/dev/null || echo $(HOME)/.local/bin/bandage)
 BIN ?= ./rpce-blood
 BANDAGE_BASE ?= origin/main
+DOCKER ?= docker
+DOCKER_IMAGE ?= rpce-blood:local
 
-.PHONY: help check test lint bandage bandage-audit build bench smoke verify install-bandage clean
+.PHONY: help check test lint bandage bandage-audit build bench smoke verify install-bandage docker-build docker-smoke clean
 
 help:
 	@printf '%s\n' \
@@ -18,6 +20,8 @@ help:
 		'  make smoke            Run end-to-end CLI and dual-era MCP stdio smoke tests' \
 		'  make verify           Run check + lint + test + bandage + build + smoke' \
 		'  make install-bandage  Install pinned bandage binary into ~/.local/bin/bandage' \
+		'  make docker-build     Build local Docker image ($(DOCKER_IMAGE))' \
+		'  make docker-smoke     Smoke-test Docker image (--version, MCP 2026-07-28 & 2025-11-25)' \
 		'  make clean            Remove compiled binary and temporary artifacts'
 
 check:
@@ -62,6 +66,27 @@ verify: check lint test bandage build smoke
 
 install-bandage:
 	./tools/ci/install-bandage.sh
+
+docker-build:
+	$(DOCKER) build -t $(DOCKER_IMAGE) .
+
+docker-smoke:
+	@set -eu; \
+	ver="$$($(DOCKER) run --rm $(DOCKER_IMAGE) --version)"; \
+	printf '%s\n' "$$ver"; \
+	printf '%s' "$$ver" | grep -q 'repoprompt-blood'; \
+	modern="$$(printf '%s\n%s\n' \
+		'{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"protocolVersion":"2026-07-28","clientInfo":{"name":"docker-smoke","version":"1.0"}}}' \
+		'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+		| $(DOCKER) run -i --rm -v "$(CURDIR):/workspace:ro" $(DOCKER_IMAGE) --backend headless)"; \
+	printf '%s\n' "$$modern" | sed -n '1p' | jq -e '.id == 1 and .result.resultType == "complete" and (.result._meta["io.modelcontextprotocol/serverInfo"].name == "repoprompt-blood")' >/dev/null; \
+	tool_count="$$(printf '%s\n' "$$modern" | sed -n '2p' | jq -r '.result.tools | length')"; \
+	test "$$tool_count" -eq 32; \
+	legacy="$$(printf '%s\n' \
+		'{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"docker-smoke","version":"1.0"}}}' \
+		| $(DOCKER) run -i --rm -v "$(CURDIR):/workspace:ro" $(DOCKER_IMAGE) --backend headless)"; \
+	printf '%s\n' "$$legacy" | jq -e '.id == 3 and .result.protocolVersion == "2025-11-25" and .result.serverInfo.name == "repoprompt-blood"' >/dev/null; \
+	printf 'docker-smoke: all checks passed (%s, %s tools)\n' "$(DOCKER_IMAGE)" "$$tool_count"
 
 clean:
 	rm -f $(BIN) $(BIN)-* *.o *.a

@@ -6,6 +6,8 @@
 
 A 100% pure [Blood](https://github.com/anomalyco/blood) rewrite of the **RepoPrompt CE** backend, MCP server, and CLI — cross-platform (Linux `x86_64`/`arm64` and macOS `arm64`) with zero Apple-only dependencies.
 
+> **AI Agents & Fast Setup**: See [`AGENTS.md`](AGENTS.md) for copy-paste install commands, MCP registration snippets (Claude Code, Codex, Cursor, Pi, OpenCode), model/provider configuration, and contributor rules.
+
 ## Highlights
 
 - **32 canonical MCP tools**: full workspace/context binding, selection management, safe path-confined editing, CodeMaps, git & worktree tooling, oracle execution, agent sessions, workflows, and allowlisted settings.
@@ -16,7 +18,22 @@ A 100% pure [Blood](https://github.com/anomalyco/blood) rewrite of the **RepoPro
 
 ## Quickstart
 
-### Prerequisites
+### Prebuilt Binary or Docker
+
+Download a verified release tarball (`linux-x86_64`, `linux-arm64`, or `macos-arm64`) from [GitHub Releases](https://github.com/dsebban/rpce-blood/releases), or run via Docker:
+
+```sh
+docker run -i --rm \
+  -v "$PWD:/workspace" \
+  -v rpce-state:/state \
+  ghcr.io/dsebban/rpce-blood:latest --backend headless
+```
+
+See [`AGENTS.md`](AGENTS.md) for full tarball verification, MCP client registration, API key / local gateway setup (`credentials.json`, `providers.json`), and Oracle model configuration via `app_settings`.
+
+### Build from Source
+
+#### Prerequisites
 
 - **Blood `0.0.22`** (Linux `x86_64`, Linux `arm64`, or macOS `arm64`)
 - On Linux: `clang`, `lld`, and `jq`
@@ -75,6 +92,63 @@ Individual targets:
 | `make build` | Compile release binary (`--lto thin --opt 3`) to `./rpce-blood` |
 | `make smoke` | Run end-to-end CLI and dual-era MCP stdio smoke tests in an isolated temp state dir |
 | `make bench` | Run hot-path Blood benchmarks (`cli/bench.blood`) |
+| `make docker-build` | Build local Docker image (`rpce-blood:local`) from `Dockerfile` |
+| `make docker-smoke` | Smoke-test the Docker image (`--version`, MCP `2026-07-28` & `2025-11-25`, 32 tools) |
+
+## Benchmarks (`rpce-blood` vs Original Swift `rpce-cli`)
+
+<!-- BENCHMARKS -->
+Measured on Apple M2 Pro (12 cores, 32 GiB RAM, macOS `arm64`) using [`tools/bench/compare_rpce.sh`](tools/bench/compare_rpce.sh) (1 warmup + 7 measured iterations, median & p95, identical `--backend headless` JSON-RPC 2.0 stdio with isolated state dirs, all responses verified `isError: false`).
+
+### Footprint & Startup
+
+| Metric | `rpce-blood` (Pure Blood `0.0.22`) | `rpce-cli` (Swift App `1.10.0`) | Delta |
+| :--- | ---: | ---: | :--- |
+| Binary size on disk | **5.51 MiB** | 150.35 MiB (`74.08 MiB` arm64 slice) | **27.3x smaller** (13.5x vs arm64 slice) |
+| Dynamic libraries (`otool -L`) | **1** (`libSystem.B.dylib`) | 34 (Swift + Apple frameworks) | Zero Apple-only deps |
+| CLI `--help` latency (Peak RSS) | **3.77 ms** (`1.98 MiB`) | 14.77 ms (`9.03 MiB`) | **3.92x faster**, **4.55x less RSS** |
+| Cold MCP handshake (`initialize` + `tools/list`) | **4.39 ms** (`32` tools) | 158.48 ms (`21` tools) | **36.1x faster** |
+| Cold spawn + `read_file` (120 lines) | **5.42 ms** | 149.72 ms | **27.6x faster** |
+
+### Warm Persistent-Session MCP Workloads
+
+**Small repo — `repoprompt-blood` (118 tracked files):**
+
+| Operation | `rpce-blood` median | `rpce-cli` median | Relative Speed |
+| :--- | ---: | ---: | :--- |
+| `get_file_tree` (full) | **1.31 ms** | 3.01 ms | **2.30x faster** |
+| `file_search` literal (`RpError`) | **3.20 ms** | 11.88 ms | **3.72x faster** |
+| `read_file` (120-line slice) | **0.10 ms** | 3.04 ms | **30.0x faster** |
+| `get_code_structure` (`pkg/core/lib.blood`) | **6.37 ms** (`3,559 B`) | 3.04 ms (`57 B`, empty) | Native `.blood` grammar |
+| `workspace_context` (full breakdown vs metadata stub) | 27.97 ms (`718 B`) | **3.08 ms** (`202 B`) | Swift returns stub without token count |
+
+**Large repo — `repoprompt-ce` (4,122 tracked files):**
+
+| Operation | `rpce-blood` median | `rpce-cli` median | Relative Speed |
+| :--- | ---: | ---: | :--- |
+| `file_search` literal (`DirectHeadlessRuntime`) | **833.5 ms** | 6,206.0 ms | **7.45x faster** |
+| `file_search` regex (`func\s+resolve\(`, `.swift`) | **640.1 ms** | 931.8 ms | **1.46x faster** |
+| `read_file` (200-line slice / full 3,724-line file) | **0.88 ms / 1.75 ms** | 2.72 ms / 10.78 ms | **3.10x / 6.18x faster** |
+| `get_file_tree` (full) | 83.80 ms | **57.33 ms** | 1.46x faster (Swift) |
+| `get_code_structure` (1 Swift file) | 2,764.6 ms | **2.29 ms** | Swift caches per-file; Blood indexes whole repo |
+| Peak memory footprint (`phys_footprint` / `ru_maxrss`) | **218.9 MiB / 264.3 MiB** | 344.4 MiB / 364.2 MiB | **1.57x / 1.38x lower** |
+
+Re-run locally anytime with:
+
+```sh
+./tools/bench/compare_rpce.sh --iterations 7 --warmup 1
+make bench   # Blood -O3 microbenchmarks (wildmatch 868 ns, JSON repair 510 ns, Swift CodeMap 16.8 µs)
+```
+<!-- /BENCHMARKS -->
+
+## Formal Verification (`pkg/verify`) & Differential Parity
+
+`rpce-blood` uses Blood's native [`verify`](https://github.com/anomalyco/blood) formal verification library to exhaustively model-check safety invariants, enforce mutation break-gates, and prove conformance of the live implementations:
+
+- **Workspace, Tab & Root-Confinement Model (`pkg/context/verify_models_tests.blood`):** exhaustively `Proved` across **872 states** (>4,000 edges, deadlock-free); catches 3/3 injected mutation bugs (`SkipPruneOnRemoveFolder`, `AllowExportOutsideRoot`, `AllowZeroTabs`) via `verify.assert_all_break`; proves exact `spec.conform` & `spec.refine` against the real `rp_context` engine over `MemFs`.
+- **Dual-Era MCP Protocol Model (`pkg/mcp/verify_protocol_tests.blood`):** exhaustively `Proved` across **50 states / 550 edges** covering `2026-07-28` (`server/discover` + `_meta`), legacy `2025-11-25` `initialize`, `-32022`, and `-32600` rejections; catches 3/3 mutation bugs; proves `spec.conform` against real `rp_mcp.handle_jsonrpc_line` plus 32-tool catalog schema parity.
+- **Filesystem Confinement, Glob & Edit Properties (`pkg/fs/verify_fs_tests.blood`):** 1,600+ `verify.property` & `verify.compare` differential trials proving root confinement under adversarial `..`/prefix-collision paths, `rp_core.wildmatch` equivalence against an independent reference oracle, and CRLF-preserving edit round-trips.
+- **Live Differential Parity (`tools/bench/verify_parity.py`):** compares `./rpce-blood --backend headless` side-by-side against original `rpce-cli --backend headless` on this repository (**8/8 checks passing**: `initialize`, `tools/list` 21/21 overlap + 32 total tools, `get_file_tree`, `file_search`, `read_file`, `manage_selection`, `workspace_context`, and `get_code_structure`).
 
 ## Workspace Architecture
 
