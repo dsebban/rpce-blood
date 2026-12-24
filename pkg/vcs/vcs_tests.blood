@@ -467,3 +467,75 @@ test "worktree: blockers (same_worktree, source_dirty, target_dirty), detached c
         assert dirty_raw.contains("target_dirty")
     }
 }
+
+test "git_tool: artifacts=true writes latest.json and get_review_git_diff_with_state + list_git_changed_rel_paths resolve clean PR branch diffs" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-latest")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo_dir = std.path.join(base, "pr-repo")
+        let state_dir = std.path.join(base, "state")
+        init_test_repo(repo_dir)?
+
+        // Create a feature branch with committed PR changes and a clean working tree
+        let _ = run_git_checked(repo_dir, ["checkout", "-b", "fix/pr-branch"], 10)?
+        write_text_atomic(std.path.join(repo_dir, "src/app.txt"), "alpha\nbeta-pr-fix\ngamma\ndelta\n")?
+        write_text_atomic(std.path.join(repo_dir, "src/new_module.go"), "package main\nfunc NewModule() {}\n")?
+        let _ = run_git_checked(repo_dir, ["add", "."], 10)?
+        let _ = run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "committed PR changes"], 10)?
+
+        let canon_repo = git_top_level(repo_dir)?
+        let roots: [str; 1] = [repo_dir.clone()]
+
+        // Without latest.json or compare_override, uncommitted diff is empty on a clean branch
+        let empty_uncomm = get_review_git_diff_with_state(repo_dir, state_dir, [], .None)?
+        assert empty_uncomm.trim().is_empty()
+
+        // Explicit compare_override="main" works directly even before artifacts=true
+        let direct_cmp = get_review_git_diff_with_state(repo_dir, state_dir, [], .Some("main"))?
+        assert direct_cmp.contains("+beta-pr-fix")
+        assert direct_cmp.contains("src/new_module.go")
+
+        // Publish artifacts=true with compare="main" -> writes latest.json atomically
+        let diff_raw = handle_git_tool(
+            roots,
+            state_dir,
+            parse_json_ok("{\"op\":\"diff\",\"compare\":\"main\",\"detail\":\"summary\",\"artifacts\":true}")?,
+        )?
+        let diff_j = parse_json_ok(diff_raw)?
+        let snap_id = match diff_j.get_view("artifacts") {
+            .Some(av) => match av.get_view("snapshot_id") {
+                .Some(sv) => sv.as_str() ?? "",
+                .None => "",
+            },
+            .None => "",
+        }
+        assert snap_id.starts_with("snap-")
+
+        let latest_path = latest_diff_snapshot_path(state_dir, canon_repo)
+        assert std.sys.Fs.exists(latest_path)?
+        let latest_opt = load_latest_diff_snapshot(state_dir, canon_repo)
+        assert latest_opt is .Some(_)
+        if latest_opt is .Some(lat) {
+            assert lat.compare == "main"
+            assert lat.snap_id == snap_id
+            assert lat.patch_path.ends_with("/diff.patch")
+            assert std.sys.Fs.exists(lat.patch_path)?
+        }
+
+        // Now get_review_git_diff_with_state(..., .None) automatically falls back to saved `latest.json` compare="main"!
+        let fallback_diff = get_review_git_diff_with_state(repo_dir, state_dir, [], .None)?
+        assert fallback_diff.contains("+beta-pr-fix")
+        assert fallback_diff.contains("func NewModule()")
+
+        // Scoped filter_paths restricts the fallback branch diff to the requested file
+        let scoped_diff = get_review_git_diff_with_state(repo_dir, state_dir, ["src/new_module.go"], .None)?
+        assert scoped_diff.contains("func NewModule()")
+        assert !scoped_diff.contains("+beta-pr-fix")
+
+        // list_git_changed_rel_paths returns the changed files on the clean PR branch
+        let changed = list_git_changed_rel_paths(repo_dir, state_dir, .None)
+        assert changed.contains("src/app.txt")
+        assert changed.contains("src/new_module.go")
+    }
+}

@@ -29,6 +29,7 @@ pub struct OracleSession {
     pub context_id: str
     pub name: str
     pub mode: str
+    pub status: str = "completed"
     pub primary_model: str
     pub additional_models: Vec<str>
     pub lane_index: u64 = 0
@@ -48,6 +49,11 @@ pub struct OracleGroupLaneResult {
     pub status: str
     pub response: str
     pub error: str
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    pub cache_read_tokens: u64 = 0
+    pub cache_creation_tokens: u64 = 0
+    pub cache_hit_pct: u64 = 0
 }
 
 /// Aggregate result for a Multi-Oracle group execution (`2..5` lanes).
@@ -69,6 +75,25 @@ pub struct OracleSessionIndexEntry {
     pub context_id: str
     pub name: str
     pub mode: str
+    pub status: str = "completed"
+    pub primary_model: str
+    pub additional_models: Vec<str>
+    pub lane_index: u64 = 0
+    pub message_count: u64
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// Summary projection of an `OracleSession` with `status` defaulting to `"completed"` on JSON load.
+@derive(std.Eq, std.Show, std.Json)
+priv struct OracleSessionSummary {
+    pub id: str
+    pub short_id: str
+    pub workspace_id: str
+    pub context_id: str
+    pub name: str
+    pub mode: str
+    pub status: str = "completed"
     pub primary_model: str
     pub additional_models: Vec<str>
     pub lane_index: u64 = 0
@@ -220,6 +245,7 @@ pub fn save_oracle_index_at(oracle_dir: str, index: OracleSessionIndex) needs { 
 
 /// Build an index summary entry from a full `OracleSession`.
 pub fn session_to_index_entry(session: OracleSession) -> OracleSessionIndexEntry {
+    let eff_status = if session.status.trim().is_empty() { "completed" } else { session.status.clone() }
     OracleSessionIndexEntry {
         id: session.id.clone(),
         short_id: session.short_id.clone(),
@@ -227,6 +253,7 @@ pub fn session_to_index_entry(session: OracleSession) -> OracleSessionIndexEntry
         context_id: session.context_id.clone(),
         name: session.name.clone(),
         mode: session.mode.clone(),
+        status: move eff_status,
         primary_model: session.primary_model.clone(),
         additional_models: session.additional_models.clone(),
         lane_index: session.lane_index,
@@ -236,12 +263,132 @@ pub fn session_to_index_entry(session: OracleSession) -> OracleSessionIndexEntry
     }
 }
 
-/// Atomically save an `OracleSession` to `<oracle_dir>/sessions/<id>.json` and update `<oracle_dir>/index.json`.
-pub fn save_oracle_session_at(oracle_dir: str, session: OracleSession) needs { std.sys.Fs } fails { rp_core.RpError } {
+/// Stale lock threshold: 30 seconds in nanoseconds.
+priv const STALE_LOCK_NS: i64 = 30_000_000_000
+
+/// Maximum retry attempts when acquiring an atomic lockfile (~5 seconds total at 25ms backoff).
+priv const LOCK_MAX_ATTEMPTS: u64 = 200
+
+/// Retry sleep interval between lock acquisition attempts (25ms in nanoseconds).
+priv const LOCK_RETRY_NS: i64 = 25_000_000
+
+/// Compute integer prompt-cache hit percentage (`cache_read_tokens * 100 / total_input`).
+/// Handles both OpenAI-style (where `input_tokens` already includes cached tokens) and
+/// Anthropic-style (where `input_tokens` is uncached and total input is `input_tokens + cache_read_tokens + cache_creation_tokens`).
+pub fn compute_cache_hit_pct(
+    provider: str,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+) -> u64 {
+    if cache_read_tokens == 0 {
+        return 0
+    }
+    let norm = rp_providers.normalize_provider_id(provider)
+    let total_input = if norm == "anthropic" || cache_read_tokens > input_tokens {
+        input_tokens + cache_read_tokens + cache_creation_tokens
+    } else {
+        input_tokens
+    }
+    if total_input == 0 {
+        return 0
+    }
+    let pct = (cache_read_tokens * 100) / total_input
+    if pct > 100 { 100 } else { pct }
+}
+
+/// Acquire an atomic cross-process lockfile at `lock_path` using `OpenHow.CreateNew`
+/// with bounded retry and 30-second stale lock cleanup.
+pub fn acquire_file_lock(lock_path: str) needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(lock_path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent) && !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            err => {
+                fail rp_core.RpError.io("failed to create lock directory '$parent': ${err.kind}")
+            }
+        }
+    }
+
+    for attempt in 0..LOCK_MAX_ATTEMPTS {
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(lock_path, std.sys.OpenHow.CreateNew)
+        match opened {
+            .Ok { value } => {
+                let fd = move value
+                let stamp = rp_core.now_rfc3339()
+                let stamp_bytes: [u8] = stamp
+                let wrote = try {
+                    std.sys.Fs.write_all(fd, stamp_bytes)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                std.sys.Fs.close_quiet(move fd)
+                let _ = wrote
+                return
+            },
+            .Err { error } => {
+                if error.kind != std.sys.IoKind.Exists {
+                    fail rp_core.RpError.io("failed to acquire lock '$lock_path': ${error.kind}")
+                }
+                // Check for stale lock (>30s old) using wall-clock timestamp.
+                let now_ns = std.sys.Clock.wall().ns
+                let st_res = try std.sys.Fs.stat(lock_path)
+                if st_res is .Ok { value } {
+                    let mod_ns = value.modified.ns
+                    if mod_ns > 0 && now_ns > mod_ns && (now_ns - mod_ns) >= STALE_LOCK_NS {
+                        let removed = try {
+                            std.sys.Fs.remove(lock_path)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        if removed {
+                            continue
+                        }
+                    }
+                }
+                if attempt + 1 < LOCK_MAX_ATTEMPTS {
+                    std.sys.Clock.sleep(std.time.Duration { ns: LOCK_RETRY_NS })
+                }
+            },
+        }
+    }
+    fail rp_core.RpError.io("timed out waiting for lock '$lock_path'")
+}
+
+/// Release a previously acquired lockfile, ignoring `NotFound`.
+pub fn release_file_lock(lock_path: str) needs { std.sys.Fs } {
+    let removed = try {
+        std.sys.Fs.remove(lock_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = removed
+}
+
+/// Path to the oracle session index lockfile: `<oracle_dir>/.index.lock`.
+pub fn oracle_index_lock_path_at(oracle_dir: str) -> str {
+    std.path.join(oracle_dir, ".index.lock")
+}
+
+/// Atomically save an `OracleSession` to `<oracle_dir>/sessions/<id>.json` and update `<oracle_dir>/index.json`
+/// under an atomic cross-process lockfile (`<oracle_dir>/.index.lock`).
+pub fn save_oracle_session_at(oracle_dir: str, session: OracleSession) needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
     let valid_id = validate_chat_id(session.id)?
     let path = oracle_session_path_at(oracle_dir, valid_id)
     let encoded = std.json.encode_pretty<OracleSession>(session)
     write_text_atomic(path, encoded)?
+
+    let lock_path = oracle_index_lock_path_at(oracle_dir)
+    acquire_file_lock(lock_path)?
+    defer { release_file_lock(lock_path) }
 
     let index = load_oracle_index_at(oracle_dir)?
     let entry = session_to_index_entry(session)
@@ -262,11 +409,16 @@ pub fn save_oracle_session_at(oracle_dir: str, session: OracleSession) needs { s
     save_oracle_index_at(oracle_dir, index)?
 }
 
-/// Record or update an `OracleGroupResult` inside `<oracle_dir>/index.json` (for `oracle_chat_log op=collect`).
+/// Record or update an `OracleGroupResult` inside `<oracle_dir>/index.json` (for `oracle_chat_log op=collect`)
+/// under an atomic cross-process lockfile (`<oracle_dir>/.index.lock`).
 pub fn save_oracle_group_result_at(
     oracle_dir: str,
     group: OracleGroupResult,
-) needs { std.sys.Fs } fails { rp_core.RpError } {
+) needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let lock_path = oracle_index_lock_path_at(oracle_dir)
+    acquire_file_lock(lock_path)?
+    defer { release_file_lock(lock_path) }
+
     let index = load_oracle_index_at(oracle_dir)?
     let updated: Vec<OracleGroupResult> = Vec.with_capacity(index.groups.len() + 1)
     let replaced = false
@@ -418,6 +570,11 @@ pub fn latest_oracle_session_at(
     let entries = list_oracle_sessions_at(oracle_dir, workspace_id, context_id, .None)?
     if entries.is_empty() {
         return .None
+    }
+    for i in 0..entries.len() {
+        if entries[i].lane_index == 0 && entries[i].status == "completed" {
+            return .Some(load_oracle_session_at(oracle_dir, entries[i].id)?)
+        }
     }
     for i in 0..entries.len() {
         if entries[i].lane_index == 0 {
@@ -623,13 +780,14 @@ pub fn handle_oracle_chat_log(
                     break
                 }
             }
+            let eff_status = if session.status.trim().is_empty() { "completed" } else { session.status.clone() }
             let out = std.bytes.Bytes.with_capacity(512)
             out.push_byte('{')
             rp_core.json_push_bool_field(mut out, "ok", true, true)
             rp_core.json_push_str_field(mut out, "op", "collect", false)
             rp_core.json_push_str_field(mut out, "chat_id", session.id, false)
             rp_core.json_push_str_field(mut out, "short_id", session.short_id, false)
-            rp_core.json_push_str_field(mut out, "status", "completed", false)
+            rp_core.json_push_str_field(mut out, "status", eff_status, false)
             rp_core.json_push_str_field(mut out, "mode", session.mode, false)
             rp_core.json_push_str_field(mut out, "primary_model", session.primary_model, false)
             rp_core.json_push_str_field(mut out, "response", last_assistant, false)
@@ -661,12 +819,17 @@ pub fn handle_oracle_chat_log(
         out.push_byte(']')
         rp_core.json_push_key(mut out, "sessions", false)
         out.push_byte('[')
-        if include_finished {
-            let sorted = list_oracle_sessions_at(oracle_dir, .None, .None, .None)?
-            for i in 0..sorted.len() {
-                if i > 0 { out.push_byte(',') }
-                out.push_str(std.json.encode<OracleSessionIndexEntry>(sorted[i]))
+        let sorted = list_oracle_sessions_at(oracle_dir, .None, .None, .None)?
+        let s_emitted: u64 = 0
+        for i in 0..sorted.len() {
+            let se = sorted[i]
+            let se_done = se.status == "completed" || se.status == "failed"
+            if !include_finished && se_done {
+                continue
             }
+            if s_emitted > 0 { out.push_byte(',') }
+            out.push_str(std.json.encode<OracleSessionIndexEntry>(se))
+            s_emitted += 1
         }
         out.push_byte(']')
         out.push_byte('}')
@@ -720,12 +883,14 @@ pub fn handle_oracle_chat_log(
     let start_idx: u64 = if total_matching > limit { total_matching - limit } else { 0 }
     let tail = filtered.slice(start_idx, total_matching)
 
+    let eff_read_status = if session.status.trim().is_empty() { "completed" } else { session.status.clone() }
     let out = std.bytes.Bytes.with_capacity(1024)
     out.push_byte('{')
     rp_core.json_push_bool_field(mut out, "ok", true, true)
     rp_core.json_push_str_field(mut out, "op", "read", false)
     rp_core.json_push_str_field(mut out, "chat_id", session.id, false)
     rp_core.json_push_str_field(mut out, "short_id", session.short_id, false)
+    rp_core.json_push_str_field(mut out, "status", eff_read_status, false)
     rp_core.json_push_str_field(mut out, "mode", session.mode, false)
     rp_core.json_push_str_field(mut out, "primary_model", session.primary_model, false)
     rp_core.json_push_bool_field(mut out, "include_user", include_user, false)

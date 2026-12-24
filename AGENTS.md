@@ -306,12 +306,38 @@ rpce-blood -c manage_worktree -j '{"op":"list"}'
 rpce-blood -c manage_worktree -j '{"op":"create","branch":"feat/my-change","path":"/abs/path/to/wt"}'
 ```
 
-Discover all 32 tools and full schemas at any time:
+Discover all 32 tools, tool groups, and full schemas at any time:
 
 ```sh
 rpce-blood --list-tools
+rpce-blood --list-tools=groups
 rpce-blood --describe <tool_name>
 rpce-blood --tools-schema=explore
+rpce-blood -s tools-snapshot.json
+```
+
+### Installing & Managing RepoPrompt Workflow Skills (`skillsVersion = 65`)
+
+`rpce-blood` bundles all 9 official RepoPrompt workflow skills (`rp-orchestrate`, `rp-deep-plan`, `rp-optimize`, `rp-build`, `rp-review`, `rp-refactor`, `rp-investigate`, `rp-oracle-export`, `rp-reminder`) in both **MCP** (`/rp-build`) and **CLI** (`/rp-build-cli`) variants:
+
+```sh
+# Install MCP skills globally into ~/.agents/skills (works across Codex, Pi, OpenCode, Cursor, Claude)
+rpce-blood skills install --global --mcp --target agents
+
+# Install CLI skills (using `rpce-cli` or `rpce-blood`) into a project's .agents/skills and .claude/skills
+rpce-blood skills install --workspace . --cli --target agents,claude --cli-command rpce-cli
+
+# Inspect, update, render, or uninstall managed skills
+rpce-blood skills status --global --workspace . --target all
+rpce-blood skills update --global --target all
+rpce-blood skills render rp-orchestrate --cli --cli-command rpce-cli
+rpce-blood skills uninstall --global --target all
+```
+
+To install `rpce-blood` AND a drop-in `rpce-cli` symlink into `~/.local/bin`:
+
+```sh
+make install-cli
 ```
 
 ---

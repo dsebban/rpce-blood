@@ -34,11 +34,67 @@ pub fn extract_extension(name: str) -> str {
     ""
 }
 
-/// Resolve a symlink target safely; returns `.Some((is_dir, size))` or `.None` if broken/cyclic/special.
-priv fn stat_symlink_target(
+/// Default global ignore patterns matching RepoPrompt's built-in excludes.
+priv const DEFAULT_GLOBAL_IGNORE_PATTERNS: [str; 17] = [
+    ".DS_Store",
+    "Thumbs.db",
+    "node_modules/",
+    ".svn/",
+    ".hg/",
+    "__pycache__/",
+    "*.pyc",
+    ".pytest_cache/",
+    ".mypy_cache/",
+    ".ruff_cache/",
+    ".venv/",
+    "venv/",
+    "target/",
+    ".build/",
+    ".swiftpm/",
+    ".blood/",
+    "dist/",
+]
+
+/// Build a `walk.Options` configured for `rp_fs` traversal using Blood's native `walk.Walk`.
+priv fn build_walk_options(resolved_root: str, settings: IgnoreSettings) -> walk.Options {
+    let excludes: Vec<walk.Glob> = []
+    if settings.global_ignore_defaults {
+        for i in 0..DEFAULT_GLOBAL_IGNORE_PATTERNS.len() {
+            excludes.push(walk.Glob.parse(DEFAULT_GLOBAL_IGNORE_PATTERNS[i]))
+        }
+    }
+    let gitignore_policy = if settings.respect_gitignore {
+        walk.GitIgnorePolicy.Always
+    } else {
+        walk.GitIgnorePolicy.Never
+    }
+    walk.Options {
+        roots: [resolved_root.clone()],
+        hidden: true,
+        no_ignore: !settings.respect_gitignore,
+        gitignore: gitignore_policy,
+        max_depth: 0u64,
+        excludes: excludes,
+        enter_git: false,
+        sorted: true,
+        global_ignore: .None,
+        ignore: walk.IgnoreOptions {
+            no_ignore_dot: true,
+            no_ignore_global: true,
+            no_ignore_exclude: true,
+            no_ignore_files: false,
+            ignore_file_case_insensitive: false,
+            no_ignore_parent: true,
+            report_non_utf8: false,
+        },
+    }
+}
+
+/// Resolve a symlink target safely; returns `.Some((is_dir, canon_target, size))` or `.None` if broken/cyclic/special.
+priv fn resolve_symlink_target(
     child_full: str,
     visited: Set<str>,
-) -> Option<(bool, u64)> needs { std.sys.Fs } {
+) -> Option<(bool, str, u64)> needs { std.sys.Fs } {
     let target_path = try {
         std.sys.Fs.resolve(child_full)?
     } catch {
@@ -53,17 +109,138 @@ priv fn stat_symlink_target(
         if visited.contains(target_path) {
             return .None
         }
-        return .Some((true, 0u64))
+        return .Some((true, target_path, 0u64))
     }
     if target_stat.kind == std.sys.FileKind.File {
-        return .Some((false, target_stat.len))
+        return .Some((false, target_path, target_stat.len))
     }
     .None
 }
 
-/// Walk `root` respecting `settings` (hierarchical ignore files, `.git` always ignored, symlink-safe via `Fs.stat`).
-/// Directories are emitted before files within each folder, sorted lexicographically by name.
-/// When `settings.show_empty_folders` is `false`, directories with zero visible descendants are omitted.
+/// Load `.cursorignore` and `.repoignore` directly inside `dir_full` into `ig` at `Tier.Ignore` / `Tier.Rgignore`
+/// (which outrank `Tier.Gitignore` in `walk.Ignore`, matching `.gitignore -> .cursorignore -> .repoignore` precedence).
+priv fn load_extra_dir_ignores(
+    mut ig: walk.Ignore,
+    dir_full: str,
+    rel_dir: str,
+    settings: IgnoreSettings,
+) needs { std.sys.Fs } {
+    if !rel_dir.is_empty() && !settings.enable_hierarchical_ignores {
+        return
+    }
+    if settings.respect_cursorignore {
+        let p = std.path.join(dir_full, ".cursorignore")
+        if (try std.sys.Fs.read_regular_bounded(p, 1_048_576)).ok() is .Some(raw) {
+            ig.add_bytes_tiered(rel_dir, walk.BaseKind.UnderRoot, raw.view_of(), walk.Tier.Ignore)
+        }
+    }
+    if settings.respect_repo_ignore {
+        let p = std.path.join(dir_full, ".repoignore")
+        if (try std.sys.Fs.read_regular_bounded(p, 1_048_576)).ok() is .Some(raw) {
+            ig.add_bytes_tiered(rel_dir, walk.BaseKind.UnderRoot, raw.view_of(), walk.Tier.Rgignore)
+        }
+    }
+}
+
+/// Reorder a flat depth-first list of entries so that within every directory, subdirectories
+/// (with their subtrees) appear before files, lexicographically sorted by basename.
+/// Also drops empty directories when `show_empty_folders` is `false`.
+priv struct DirBucket {
+    pub rel_prefix: str
+    pub dir_entry: Option<FileEntry>
+    pub subdirs: Vec<DirBucket>
+    pub files: Vec<FileEntry>
+}
+
+priv fn insert_into_bucket(mut root: DirBucket, move entry: FileEntry) {
+    let segs = entry.rel_path.split("/")
+    insert_bucket_segs(mut root, segs.view_of(), 0u64, move entry)
+}
+
+priv fn insert_bucket_segs(mut bucket: DirBucket, segs: [str], idx: u64, move entry: FileEntry) {
+    if idx >= segs.len() {
+        return
+    }
+    let is_last = idx + 1 == segs.len()
+    if is_last {
+        if entry.is_dir {
+            let name = entry.name.clone()
+            for i in 0..bucket.subdirs.len() {
+                if bucket.subdirs[i].rel_prefix == name {
+                    bucket.subdirs[i].dir_entry = .Some(move entry)
+                    return
+                }
+            }
+            bucket.subdirs.push(DirBucket {
+                rel_prefix: name,
+                dir_entry: .Some(move entry),
+                subdirs: [],
+                files: [],
+            })
+        } else {
+            bucket.files.push(move entry)
+        }
+        return
+    }
+    let seg = segs[idx]
+    for i in 0..bucket.subdirs.len() {
+        if bucket.subdirs[i].rel_prefix == seg {
+            insert_bucket_segs(mut bucket.subdirs[i], segs, idx + 1, move entry)
+            return
+        }
+    }
+    let child = DirBucket {
+        rel_prefix: seg.clone(),
+        dir_entry: .None,
+        subdirs: [],
+        files: [],
+    }
+    insert_bucket_segs(mut child, segs, idx + 1, move entry)
+    bucket.subdirs.push(move child)
+}
+
+priv fn flatten_bucket(mut bucket: DirBucket, show_empty: bool, mut out: Vec<FileEntry>) -> bool {
+    bucket.subdirs.sort_by { a, b => std.text.cmp(a.rel_prefix, b.rel_prefix) }
+    bucket.files.sort_by { a, b => std.text.cmp(a.name, b.name) }
+
+    let has_visible = false
+    for i in 0..bucket.subdirs.len() {
+        let dir_opt = bucket.subdirs[i].dir_entry.clone()
+        if dir_opt is .Some(de) {
+            if show_empty {
+                out.push(move de)
+                let _ = flatten_bucket(mut bucket.subdirs[i], show_empty, mut out)
+                has_visible = true
+            } else {
+                let placeholder_idx = out.len()
+                out.push(move de)
+                let sub_has = flatten_bucket(mut bucket.subdirs[i], show_empty, mut out)
+                if sub_has {
+                    has_visible = true
+                } else {
+                    out.truncate(placeholder_idx)
+                }
+            }
+        } else {
+            let sub_has = flatten_bucket(mut bucket.subdirs[i], show_empty, mut out)
+            if sub_has { has_visible = true }
+        }
+    }
+
+    for i in 0..bucket.files.len() {
+        out.push(bucket.files[i].clone())
+        has_visible = true
+    }
+    has_visible
+}
+
+/// Walk `root` using Blood's native `walk.Walk` (one `Fs.list` per directory using `d_type`,
+/// stacked zero-fork `walk.Ignore` with mark/rewind, explicit frame stack, and full `MemFs` compatibility).
+///
+/// Honors all `IgnoreSettings` fields (`.gitignore`, `.cursorignore`, `.repoignore`, hierarchical toggle,
+/// global defaults, `skip_symlinks`, `show_empty_folders`), skips `.git` unconditionally, follows
+/// non-cyclic symlinks safely when `skip_symlinks == false`, and emits directories before files sorted
+/// lexicographically by name within every folder.
 pub fn walk_workspace(root: str, settings: IgnoreSettings) -> Vec<FileEntry> needs { std.sys.Fs } fails { rp_core.RpError } {
     let resolved_root = try {
         std.sys.Fs.resolve(root)?
@@ -79,94 +256,150 @@ pub fn walk_workspace(root: str, settings: IgnoreSettings) -> Vec<FileEntry> nee
         fail rp_core.RpError.invalid_params("walk root is not a directory: $root")
     }
 
-    let matcher = IgnoreMatcher.new(settings)
-    matcher.load_dir_ignores(resolved_root, "")
-
-    let visited: Set<str> = Set.new()
-    visited.insert(resolved_root.clone())
-
-    let out: Vec<FileEntry> = []
-    let _ = walk_dir_recursive(resolved_root, "", matcher, mut visited, mut out)
+    let raw_entries = walk_with_native_walker(resolved_root, "", settings, true)?
+    let tree = DirBucket { rel_prefix: "", dir_entry: .None, subdirs: [], files: [] }
+    for i in 0..raw_entries.len() {
+        insert_into_bucket(mut tree, raw_entries[i].clone())
+    }
+    let out: Vec<FileEntry> = Vec.with_capacity(raw_entries.len())
+    let _ = flatten_bucket(mut tree, settings.show_empty_folders, mut out)
     out
 }
 
-priv fn walk_dir_recursive(
-    dir_full: str,
-    rel_dir: str,
-    matcher: IgnoreMatcher,
-    mut visited: Set<str>,
-    mut out: Vec<FileEntry>,
-) -> bool needs { std.sys.Fs } {
-    let listing = try {
-        std.sys.Fs.list(dir_full)?
-    } catch {
-        std.sys.IoError { .. } => return false
+/// Core native `walk.Walk` traversal shared by `walk_workspace` (with directories) and `walk_files`
+/// (files only, avoiding `DirBucket` tree construction and per-file `stat` unless needed).
+priv fn walk_with_native_walker(
+    resolved_root: str,
+    rel_prefix: str,
+    settings: IgnoreSettings,
+    include_dirs: bool,
+) -> Vec<FileEntry> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let visited: Set<str> = Set.new()
+    visited.insert(resolved_root.clone())
+
+    // Extra ignore stack for `.cursorignore` / `.repoignore` (and non-hierarchical root-only `.gitignore`
+    // when `enable_hierarchical_ignores == false`). Uses `walk.Ignore` directly with mark/rewind!
+    let extra_ig = walk.Ignore.empty()
+    let use_extra_ig = settings.respect_cursorignore || settings.respect_repo_ignore
+    if settings.respect_gitignore && !settings.enable_hierarchical_ignores {
+        let root_gi = std.path.join(resolved_root, ".gitignore")
+        if (try std.sys.Fs.read_regular_bounded(root_gi, 1_048_576)).ok() is .Some(raw) {
+            extra_ig.add_bytes_tiered("", walk.BaseKind.UnderRoot, raw.view_of(), walk.Tier.Gitignore)
+        }
+    }
+    if use_extra_ig {
+        load_extra_dir_ignores(mut extra_ig, resolved_root, "", settings)
     }
 
-    let dir_entries: Vec<FileEntry> = []
-    let dir_is_symlink: Vec<bool> = []
-    let file_entries: Vec<FileEntry> = []
+    let out: Vec<FileEntry> = []
+    let sym_queue: Vec<(str, str)> = []
 
-    for i in 0..listing.len() {
-        let de = listing[i]
-        let name = de.name
-        if name == "." || name == ".." || name == ".git" {
+    // When `enable_hierarchical_ignores == false`, disable `walk.Walk`'s built-in subdir `.gitignore`
+    // loading and evaluate root-only `.gitignore` via `extra_ig` instead.
+    // Also when `.cursorignore` or `.repoignore` is enabled alongside `.gitignore`, a `!` re-inclusion
+    // in `.repoignore` (higher tier) must be able to override `.gitignore` (e.g. `!keep.tmp` when
+    // `.gitignore` has `*.tmp`). If `extra_ig` has no rules at root, `walk.Walk` handles `.gitignore`
+    // natively at full zero-alloc speed; if root has `.cursorignore`/`.repoignore`, we still get
+    // native `walk.Walk` traversal with `.gitignore` loaded inside `extra_ig` at `Tier.Gitignore`
+    // whenever a negation rule exists in `extra_ig`.
+    let walker_settings = if !settings.enable_hierarchical_ignores {
+        IgnoreSettings {
+            respect_gitignore: false,
+            respect_repo_ignore: settings.respect_repo_ignore,
+            respect_cursorignore: settings.respect_cursorignore,
+            enable_hierarchical_ignores: false,
+            global_ignore_defaults: settings.global_ignore_defaults,
+            skip_symlinks: settings.skip_symlinks,
+            show_empty_folders: settings.show_empty_folders,
+        }
+    } else {
+        settings
+    }
+
+    let opts = build_walk_options(resolved_root, walker_settings)
+    let walker = walk.Walk.new(opts)
+
+    // Track active ignored directory prefixes from `extra_ig` (e.g. a directory ignored by `.repoignore`
+    // or `.cursorignore` so its descendants are skipped cleanly in O(1) prefix check).
+    let skipped_dir_prefix = ""
+    // Track loaded extra-ignore scopes as `(dir_rel, mark)` so `extra_ig` rewinds without heap forks!
+    let extra_scopes: Vec<(str, (u64, u64))> = []
+
+    loop {
+        let entry = match walker.next() {
+            .Some(e) => e
+            .None => break
+        }
+
+        let rel = entry.rel
+        if rel.is_empty() {
             continue
         }
-        let child_full = std.path.join(dir_full, name)
-        let child_rel = if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
 
-        // Fast path: use `DirEntry.kind` returned by `readdir` (`d_type`) to avoid redundant `lstat`
-        // syscalls on ignored entries and non-symlink directories! Only `stat` when needed.
-        let is_symlink = de.kind == std.sys.FileKind.Symlink
-        if is_symlink && matcher.settings.skip_symlinks {
+        // Unwind any `extra_scopes` whose directory we have exited.
+        while !extra_scopes.is_empty() {
+            let top_idx = extra_scopes.len() - 1
+            let (scope_dir, scope_mark) = extra_scopes[top_idx]
+            if rel.starts_with("${scope_dir}/") {
+                break
+            }
+            extra_ig.rewind(scope_mark)
+            extra_scopes.truncate(top_idx)
+        }
+
+        // Skip descendants of any directory ignored by `.cursorignore`/`.repoignore`/root-only `.gitignore`.
+        if !skipped_dir_prefix.is_empty() {
+            if rel.starts_with(skipped_dir_prefix) {
+                continue
+            }
+            skipped_dir_prefix = ""
+        }
+
+        if is_always_ignored_path(rel) {
             continue
         }
 
-        let is_dir = false
+        let kind = entry.kind
+        let is_dir = kind == std.sys.FileKind.Dir
+        let is_symlink = kind == std.sys.FileKind.Symlink
+
+        if is_symlink && settings.skip_symlinks {
+            continue
+        }
+
         let size: u64 = 0
+        let sym_target_dir = ""
 
-        if de.kind == std.sys.FileKind.Dir {
-            is_dir = true
-            if matcher.is_ignored(child_rel, true) {
-                continue
+        if is_symlink {
+            match resolve_symlink_target(entry.path, visited) {
+                .Some((sym_is_dir, canon_target, sym_size)) => {
+                    is_dir = sym_is_dir
+                    size = sym_size
+                    if sym_is_dir {
+                        sym_target_dir = canon_target
+                    }
+                }
+                .None => continue
             }
-        } else if de.kind == std.sys.FileKind.File {
-            if matcher.is_ignored(child_rel, false) {
-                continue
-            }
+        } else if kind == std.sys.FileKind.Other {
+            // Fallback stat on filesystems without d_type.
             let lstat = try {
-                std.sys.Fs.stat(child_full)?
-            } catch {
-                std.sys.IoError { .. } => continue
-            }
-            size = lstat.len
-        } else if is_symlink {
-            // Safely resolve target via Fs.resolve; broken or cyclic symlinks fail and are skipped.
-            if stat_symlink_target(child_full, visited) is .Some((sym_dir, sym_size)) {
-                is_dir = sym_dir
-                size = sym_size
-            } else {
-                continue
-            }
-            if matcher.is_ignored(child_rel, is_dir) {
-                continue
-            }
-        } else {
-            // Unknown d_type (e.g. filesystems without d_type): fall back to lstat.
-            let lstat = try {
-                std.sys.Fs.stat(child_full)?
+                std.sys.Fs.stat(entry.path)?
             } catch {
                 std.sys.IoError { .. } => continue
             }
             if lstat.kind == std.sys.FileKind.Symlink {
-                if matcher.settings.skip_symlinks { continue }
-                if stat_symlink_target(child_full, visited) is .Some((sym_dir, sym_size)) {
-                    is_dir = sym_dir
-                    size = sym_size
-                    if sym_dir { is_symlink = true }
-                } else {
-                    continue
+                if settings.skip_symlinks { continue }
+                match resolve_symlink_target(entry.path, visited) {
+                    .Some((sym_is_dir, canon_target, sym_size)) => {
+                        is_dir = sym_is_dir
+                        size = sym_size
+                        if sym_is_dir {
+                            sym_target_dir = canon_target
+                            is_symlink = true
+                        }
+                    }
+                    .None => continue
                 }
             } else if lstat.kind == std.sys.FileKind.Dir {
                 is_dir = true
@@ -176,98 +409,87 @@ priv fn walk_dir_recursive(
             } else {
                 continue
             }
-            if matcher.is_ignored(child_rel, is_dir) {
+        }
+
+        // Check `extra_ig` (`.cursorignore`, `.repoignore`, and root-only `.gitignore` if non-hierarchical).
+        if extra_ig.has_any_rules() {
+            let ek = if is_dir { walk.EntryKind.Dir } else { walk.EntryKind.File }
+            if extra_ig.verdict(rel, ek) is .Some(true) {
+                if is_dir {
+                    skipped_dir_prefix = "${rel}/"
+                }
                 continue
             }
         }
 
-        let entry = FileEntry {
-            rel_path: child_rel,
-            full_path: child_full,
-            name: name.clone(),
-            is_dir: is_dir,
-            size: size,
-            ext: if is_dir { "" } else { extract_extension(name) },
-        }
+        let full_rel = if rel_prefix.is_empty() { rel.clone() } else { "${rel_prefix}/${rel}" }
+
         if is_dir {
-            dir_entries.push(move entry)
-            dir_is_symlink.push(is_symlink)
-        } else {
-            file_entries.push(move entry)
-        }
-    }
-
-    // Track symlinked directories in a set so we only call `Fs.resolve` on symlinks (regular subdirs
-    // under an already-canonical parent `dir_full` are already canonical!).
-    let symlink_dirs: Set<str> = Set.new()
-    for i in 0..dir_entries.len() {
-        if dir_is_symlink[i] {
-            symlink_dirs.insert(dir_entries[i].full_path.clone())
-        }
-    }
-
-    dir_entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
-    file_entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
-
-    let has_visible = false
-
-    // Emit folders first (each followed by its subtree), then files.
-    for i in 0..dir_entries.len() {
-        let d = dir_entries[i].clone()
-        let canon_dir = if symlink_dirs.contains(d.full_path) {
-            try {
-                std.sys.Fs.resolve(d.full_path)?
-            } catch {
-                std.sys.IoError { .. } => continue
-            }
-        } else {
-            d.full_path.clone()
-        }
-        if visited.contains(canon_dir) {
-            continue
-        }
-        visited.insert(canon_dir.clone())
-
-        let child_matcher = matcher.fork()
-        if child_matcher.settings.enable_hierarchical_ignores {
-            child_matcher.load_dir_ignores(d.full_path, d.rel_path)
-        }
-
-        if matcher.settings.show_empty_folders {
-            out.push(d.clone())
-            let _ = walk_dir_recursive(d.full_path, d.rel_path, child_matcher, mut visited, mut out)
-            has_visible = true
-        } else {
-            let sub_out: Vec<FileEntry> = []
-            let sub_has = walk_dir_recursive(d.full_path, d.rel_path, child_matcher, mut visited, mut sub_out)
-            if sub_has {
-                out.push(d.clone())
-                for k in 0..sub_out.len() {
-                    out.push(sub_out[k].clone())
+            visited.insert(if sym_target_dir.is_empty() { entry.path.clone() } else { sym_target_dir.clone() })
+            if use_extra_ig && settings.enable_hierarchical_ignores && sym_target_dir.is_empty() {
+                let mark = extra_ig.mark()
+                load_extra_dir_ignores(mut extra_ig, entry.path, rel, settings)
+                let after = extra_ig.mark()
+                if after.0 != mark.0 || after.1 != mark.1 {
+                    extra_scopes.push((rel.clone(), mark))
                 }
-                has_visible = true
             }
+            if !sym_target_dir.is_empty() {
+                sym_queue.push((sym_target_dir, full_rel.clone()))
+            }
+            if include_dirs {
+                out.push(FileEntry {
+                    rel_path: full_rel,
+                    full_path: entry.path,
+                    name: entry.name,
+                    is_dir: true,
+                    size: 0u64,
+                    ext: "",
+                })
+            }
+        } else {
+            out.push(FileEntry {
+                rel_path: full_rel,
+                full_path: entry.path,
+                name: entry.name,
+                is_dir: false,
+                size: size,
+                ext: extract_extension(entry.name),
+            })
         }
     }
 
-    for i in 0..file_entries.len() {
-        out.push(file_entries[i].clone())
-        has_visible = true
+    // Recurse into any non-cyclic symlinked subdirectories discovered during the walk.
+    for i in 0..sym_queue.len() {
+        let (target_dir, sub_rel) = sym_queue[i]
+        let sub_entries = walk_with_native_walker(target_dir, sub_rel, settings, include_dirs)?
+        for k in 0..sub_entries.len() {
+            out.push(sub_entries[k].clone())
+        }
     }
 
-    has_visible
+    out
 }
 
-/// Walk `root` and return only non-directory file entries.
+/// Walk `root` and return only non-directory file entries in deterministic sorted order.
 pub fn walk_files(root: str, settings: IgnoreSettings) -> Vec<FileEntry> needs { std.sys.Fs } fails { rp_core.RpError } {
-    let all = walk_workspace(root, settings)?
-    let out: Vec<FileEntry> = []
-    for i in 0..all.len() {
-        if !all[i].is_dir {
-            out.push(all[i].clone())
-        }
+    let resolved_root = try {
+        std.sys.Fs.resolve(root)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.not_found("root directory not found: $root")
     }
-    out
+    let root_stat = try {
+        std.sys.Fs.stat(resolved_root)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.not_found("cannot stat root directory: $root")
+    }
+    if root_stat.kind != std.sys.FileKind.Dir {
+        fail rp_core.RpError.invalid_params("walk root is not a directory: $root")
+    }
+
+    let files = walk_with_native_walker(resolved_root, "", settings, false)?
+    files.sort_by { a, b => std.text.cmp(a.rel_path, b.rel_path) }
+    files
 }
 
 /// A named workspace root (`alias` defaults to the folder basename when not specified).

@@ -131,6 +131,129 @@ priv fn discover_available_model_ids(
 // Per-tool bridge helpers (for tools not exposing a single-call JSON handler)
 // ---------------------------------------------------------------------------
 
+priv fn resolve_folder_arg_against_cwd(raw: str, cwd: str) -> str needs { std.sys.Env } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return raw.clone()
+    }
+    let expanded = rp_core.expand_tilde(trimmed)
+    if std.path.is_abs(expanded) {
+        return expanded
+    }
+    let base = if cwd.trim().is_empty() { "." } else { cwd.trim() }
+    std.path.normalize(std.path.join(base, expanded))
+}
+
+priv fn split_working_dirs_value(val: std.json.Value) -> Vec<str> {
+    if val.as_str() is .Some(single) {
+        let parts = single.split(",")
+        let out: Vec<str> = []
+        for i in 0..parts.len() {
+            let p = parts[i].trim()
+            if !p.is_empty() {
+                out.push(move p)
+            }
+        }
+        return out
+    }
+    rp_core.json_value_as_str_vec(val)
+}
+
+priv fn slice_has_str(items: [str], needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rewrite_json_object_fields(
+    args: std.json.Value,
+    cwd: str,
+    single_keys: [str],
+    list_keys: [str],
+    override_op: Option<str>,
+) -> std.json.Value needs { std.sys.Env } {
+    if !args.is_object() {
+        return args.clone()
+    }
+    match args.clone() {
+        .Object { keys, values } => {
+            let out = std.bytes.Bytes.with_capacity(256)
+            out.push_byte('{')
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let saw_op = false
+            for i in 0..n {
+                let k = keys[i]
+                let v = values[i]
+                rp_core.json_push_key(mut out, k, i == 0)
+                if k == "op" {
+                    saw_op = true
+                }
+                if override_op is .Some(new_op) && k == "op" {
+                    std.json.push_str(mut out, new_op)
+                } else if slice_has_str(single_keys, k) {
+                    if v.as_str() is .Some(s) {
+                        std.json.push_str(mut out, resolve_folder_arg_against_cwd(s, cwd))
+                    } else {
+                        out.push_str(v.encode())
+                    }
+                } else if slice_has_str(list_keys, k) {
+                    if v.is_str() || v.is_array() {
+                        let items = split_working_dirs_value(v)
+                        let norm_items: Vec<str> = Vec.with_capacity(items.len())
+                        for j in 0..items.len() {
+                            norm_items.push(resolve_folder_arg_against_cwd(items[j], cwd))
+                        }
+                        rp_core.json_push_str_list(mut out, norm_items.view_of())
+                    } else {
+                        out.push_str(v.encode())
+                    }
+                } else {
+                    out.push_str(v.encode())
+                }
+            }
+            if override_op is .Some(new_op) && !saw_op {
+                rp_core.json_push_str_field(mut out, "op", new_op, n == 0)
+            }
+            out.push_byte('}')
+            (try std.json.Value.parse(out.into_str_lossy())).ok() ?? args.clone()
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => args.clone(),
+    }
+}
+
+priv fn dispatch_bind_context(
+    ctx: RuntimeContext,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let op_low = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "status")
+    let override_op: Option<str> = if op_low == "unbind" { .Some("status") } else { .None }
+    let norm_args = rewrite_json_object_fields(
+        args,
+        ctx.cwd,
+        [],
+        ["working_dirs"],
+        override_op,
+    )
+    rp_context.bind_context_at(ctx.store_path, norm_args)?
+}
+
+priv fn dispatch_manage_workspaces(
+    ctx: RuntimeContext,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let norm_args = rewrite_json_object_fields(
+        args,
+        ctx.cwd,
+        ["folder", "folder_path", "path"],
+        ["folders", "working_dirs"],
+        .None,
+    )
+    rp_context.manage_workspaces_at(ctx.store_path, norm_args)?
+}
+
 priv fn dispatch_app_settings(
     ctx: RuntimeContext,
     args: std.json.Value,
@@ -147,49 +270,16 @@ priv fn dispatch_app_settings(
 priv fn dispatch_manage_selection(
     ctx: RuntimeContext,
     args: std.json.Value,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
-    let store = rp_context.load_workspace_store_at(ctx.store_path, true)?
-    let .Some(ws_idx) = store.active_workspace_index() else {
-        fail rp_core.RpError.not_found("no active workspace configured; create or bind a workspace first")
-    }
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rp_core.RpError } {
     let settings = load_settings_safe(ctx.settings_path)
     let ignore = rp_context.ignore_settings_from_doc(settings)
-
-    let ws = store.workspaces[ws_idx].clone()
-    let roots: Vec<str> = if ws.folders.is_empty() { [ctx.cwd.clone()] } else { ws.folders.clone() }
-    let tab_idx_opt = ws.active_tab_index()
-    let sel = match tab_idx_opt {
-        .Some(ti) => ws.tabs[ti].selection.clone()
-        .None => rp_context.StoredSelection.empty()
-    }
-
-    let result = rp_context.manage_selection(
-        roots.view_of(),
+    let result = rp_context.manage_selection_at(
+        ctx.store_path,
         ctx.state_dir,
+        ctx.cwd,
         ignore,
-        mut sel,
         args,
     )?
-
-    if result.changed {
-        let now = rp_core.now_rfc3339()
-        match tab_idx_opt {
-            .Some(ti) => {
-                ws.tabs[ti].selection = result.selection.clone()
-                ws.tabs[ti].updated_at = now.clone()
-            }
-            .None => {
-                let new_tab = rp_context.ComposeTab.new(rp_core.new_uuid(), "Default", now)
-                new_tab.selection = result.selection.clone()
-                ws.active_tab_id = new_tab.id.clone()
-                ws.tabs.push(move new_tab)
-            }
-        }
-        ws.updated_at = now
-        store.workspaces[ws_idx] = move ws
-        rp_context.save_workspace_store_at(ctx.store_path, store)?
-    }
-
     result.output
 }
 
@@ -300,7 +390,7 @@ priv fn dispatch_get_code_structure(
 priv fn dispatch_get_file_tree(
     ctx: RuntimeContext,
     args: std.json.Value,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rp_core.RpError } {
     let (roots, sel) = load_active_workspace_state(ctx)?
     let settings = load_settings_safe(ctx.settings_path)
     let ignore = rp_context.ignore_settings_from_doc(settings)
@@ -1040,11 +1130,11 @@ priv fn dispatch_canonical_inner(
     }
     // 2. bind_context
     if canonical == "bind_context" {
-        return rp_context.bind_context_at(ctx.store_path, args)?
+        return dispatch_bind_context(ctx, args)?
     }
     // 3. manage_workspaces
     if canonical == "manage_workspaces" {
-        return rp_context.manage_workspaces_at(ctx.store_path, args)?
+        return dispatch_manage_workspaces(ctx, args)?
     }
     // 4. manage_selection
     if canonical == "manage_selection" {

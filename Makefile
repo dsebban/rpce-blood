@@ -1,11 +1,13 @@
 BLOOD ?= blood
 BANDAGE ?= $(shell command -v bandage 2>/dev/null || echo $(HOME)/.local/bin/bandage)
 BIN ?= ./rpce-blood
+PREFIX ?= $(HOME)/.local
+BINDIR ?= $(PREFIX)/bin
 BANDAGE_BASE ?= origin/main
 DOCKER ?= docker
 DOCKER_IMAGE ?= rpce-blood:local
 
-.PHONY: help check test lint bandage bandage-audit build bench smoke verify install-bandage docker-build docker-smoke clean
+.PHONY: help check test lint bandage bandage-audit build bench smoke verify install install-cli install-skills uninstall install-bandage docker-build docker-smoke clean
 
 help:
 	@printf '%s\n' \
@@ -19,6 +21,10 @@ help:
 		'  make bench            Run Blood benchmark harness' \
 		'  make smoke            Run end-to-end CLI and dual-era MCP stdio smoke tests' \
 		'  make verify           Run check + lint + test + bandage + build + smoke' \
+		'  make install          Build and install rpce-blood to $(BINDIR)/rpce-blood' \
+		'  make install-cli      Install rpce-blood + drop-in symlink $(BINDIR)/rpce-cli -> rpce-blood' \
+		'  make install-skills   Install global RepoPrompt MCP skills into ~/.agents/skills' \
+		'  make uninstall        Remove installed $(BINDIR)/rpce-blood and $(BINDIR)/rpce-cli' \
 		'  make install-bandage  Install pinned bandage binary into ~/.local/bin/bandage' \
 		'  make docker-build     Build local Docker image ($(DOCKER_IMAGE))' \
 		'  make docker-smoke     Smoke-test Docker image (--version, MCP 2026-07-28 & 2025-11-25)' \
@@ -63,6 +69,19 @@ smoke:
 	./tools/ci/smoke.sh $(BIN)
 
 verify: check lint test bandage build smoke
+
+install: build
+	install -d "$(BINDIR)"
+	install -m 0755 "$(BIN)" "$(BINDIR)/rpce-blood"
+
+install-cli: install
+	ln -sfn rpce-blood "$(BINDIR)/rpce-cli"
+
+install-skills: build
+	$(BIN) skills install --global --mcp --target agents
+
+uninstall:
+	rm -f "$(BINDIR)/rpce-blood" "$(BINDIR)/rpce-cli"
 
 install-bandage:
 	./tools/ci/install-bandage.sh

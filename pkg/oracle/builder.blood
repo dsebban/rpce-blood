@@ -344,6 +344,53 @@ priv fn is_path_hint_byte(c: u8) -> bool {
     is_ident_byte(c) || c == '/' || c == '.' || c == '-'
 }
 
+priv fn is_brace_path_token_byte(c: u8) -> bool {
+    is_path_hint_byte(c) || c == '{' || c == '}' || c == ','
+}
+
+/// Expand single-level brace syntax (`dir/{a,b,c}.go` -> `dir/a.go`, `dir/b.go`, `dir/c.go`).
+/// If no balanced `{...,...}` is present, returns `[tok]`.
+priv fn expand_brace_path_token(tok: str) -> Vec<str> {
+    let open_opt: Option<u64> = try { .Some(tok.find("{")?) } catch { NotFound { .. } => .None }
+    let .Some(open_idx) = open_opt else {
+        return [tok.clone()]
+    }
+    let close_opt: Option<u64> = try { .Some(tok.find_from("}", open_idx + 1)?) } catch { NotFound { .. } => .None }
+    let .Some(close_idx) = close_opt else {
+        return [tok.clone()]
+    }
+    let prefix_v: view str = tok[0..open_idx]
+    let inner_v: view str = tok[(open_idx + 1)..close_idx]
+    let suffix_v: view str = tok[(close_idx + 1)..tok.len()]
+    let prefix = prefix_v.to_owned()
+    let suffix = trim_path_hint_token(suffix_v.to_owned())
+    let raw_suffix = suffix_v.to_owned()
+    let eff_suffix = if raw_suffix.starts_with(".") && !suffix.is_empty() {
+        ".${suffix}"
+    } else if raw_suffix.starts_with("/") && !suffix.is_empty() {
+        "/${suffix}"
+    } else {
+        suffix
+    }
+
+    let parts = inner_v.to_owned().split(",")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let item = trim_path_hint_token(parts[i].trim())
+        if item.is_empty() {
+            continue
+        }
+        let combined = trim_path_hint_token("${prefix}${item}${eff_suffix}")
+        if !combined.is_empty() {
+            out.push(move combined)
+        }
+    }
+    if out.is_empty() {
+        return [tok.clone()]
+    }
+    out
+}
+
 /// Extracted query hints from `<task>`, `<context>`, `<discovery_agent-guidelines>`, and raw instructions.
 priv struct DiscoveryHints {
     pub keywords: Vec<str>
@@ -445,27 +492,52 @@ priv fn extract_discovery_hints(instructions: str) -> DiscoveryHints {
     let symbol_hints: Vec<str> = []
     let sym_seen: Set<str> = Set.new()
 
-    // First scan path-like tokens (e.g. `src/auth/jwt.rs`, `pkg/oracle/runner.blood`, `auth.ts`).
+    // First scan path-like tokens (including brace expansions like `dir/{a,b,c}.go`, `src/auth/jwt.rs`, `auth.ts`).
     let i: u64 = 0
     while i < n {
-        if !is_path_hint_byte(raw[i]) {
+        if !is_path_hint_byte(raw[i]) && raw[i] != '{' {
             i += 1
             continue
         }
         let start = i
-        while i < n && is_path_hint_byte(raw[i]) {
+        let brace_depth: u64 = 0
+        while i < n && is_brace_path_token_byte(raw[i]) {
+            let c = raw[i]
+            if c == '{' {
+                brace_depth += 1
+                i += 1
+                continue
+            }
+            if c == '}' {
+                if brace_depth == 0 {
+                    break
+                }
+                brace_depth -= 1
+                i += 1
+                continue
+            }
+            if c == ',' && brace_depth == 0 {
+                break
+            }
             i += 1
+        }
+        if i == start {
+            i += 1
+            continue
         }
         // Skip closing XML tags such as `</context>` or `</task>` whose token starts with `/` right after `<`.
         if start > 0 && raw[start - 1] == '<' && raw[start] == '/' {
             continue
         }
         let tok_view: view str = instructions[start..i]
-        let tok = trim_path_hint_token(tok_view.trim())
-        if tok.contains("/") || tok.contains(".") {
-            let low = std.text.ascii_lower_str(tok)
-            if low.len() >= 3 && !low.starts_with("http") {
-                push_unique_str(mut path_hints, mut ph_seen, low)
+        let expanded = expand_brace_path_token(tok_view.trim())
+        for ei in 0..expanded.len() {
+            let tok = trim_path_hint_token(expanded[ei])
+            if tok.contains("/") || tok.contains(".") {
+                let low = std.text.ascii_lower_str(tok)
+                if low.len() >= 3 && !low.starts_with("http") && !low.contains("{") && !low.contains("}") {
+                    push_unique_str(mut path_hints, mut ph_seen, low)
+                }
             }
         }
     }
@@ -527,9 +599,9 @@ priv struct ScoredCandidate {
     pub est_tokens: u64
 }
 
-/// Read up to `max_bytes` from a regular file at `path`, truncating cleanly for larger files
-/// instead of failing when the file exceeds `max_bytes`.
-priv fn read_regular_prefix(path: str, max_bytes: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+/// Read up to `max_bytes` from a regular file at `path`, returning `(prefix_bytes, full_file_len)`
+/// and truncating cleanly for larger files instead of failing when the file exceeds `max_bytes`.
+priv fn read_regular_prefix_with_len(path: str, max_bytes: u64) -> Option<(std.bytes.Bytes, u64)> needs { std.sys.Fs } {
     try {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
         defer { std.sys.Fs.close_quiet(move fd) }
@@ -547,16 +619,18 @@ priv fn read_regular_prefix(path: str, max_bytes: u64) -> Option<std.bytes.Bytes
             }
             offset += got
         }
-        .Some(buf)
+        .Some((buf, st.len))
     } catch {
         std.sys.IoError { .. } => .None
     }
 }
 
-/// Score a workspace file against extracted `DiscoveryHints`.
+/// Score a workspace file against extracted `DiscoveryHints` and optional git-changed paths.
 priv fn score_candidate_file(
     entry: rp_fs.FileEntry,
     hints: DiscoveryHints,
+    git_changed_low: Set<str>,
+    is_review: bool,
 ) -> ScoredCandidate needs { std.sys.Fs } {
     let rel_low = std.text.ascii_lower_str(entry.rel_path)
     let name_low = std.text.ascii_lower_str(entry.name)
@@ -570,6 +644,11 @@ priv fn score_candidate_file(
             score: 0,
             est_tokens: rp_core.estimate_tokens(entry.size),
         }
+    }
+
+    // 0. Git-changed boost in review mode (+95 so modified PR files reliably enter review context).
+    if is_review && git_changed_low.contains(rel_low) {
+        score += 95
     }
 
     // 1. Path hints (strongest signal: direct directory or file match).
@@ -602,10 +681,12 @@ priv fn score_candidate_file(
         }
     }
 
-    // 4. Content scan for text files (reads up to MAX_DISCOVERY_SCAN_BYTES so large files are still scored).
-    let est_tokens = rp_core.estimate_tokens(entry.size)
-    let content_opt: Option<str> = match read_regular_prefix(entry.full_path, MAX_DISCOVERY_SCAN_BYTES) {
-        .Some(raw) => {
+    // 4. Content scan for text files (reads up to MAX_DISCOVERY_SCAN_BYTES and captures exact `st.len`
+    //    since `walk.Walk` skips eager per-file `stat` syscalls during directory listing).
+    let actual_size = entry.size
+    let content_opt: Option<str> = match read_regular_prefix_with_len(entry.full_path, MAX_DISCOVERY_SCAN_BYTES) {
+        .Some((raw, st_len)) => {
+            actual_size = st_len
             if rp_fs.looks_binary(raw.view_of()) {
                 .None
             } else {
@@ -614,6 +695,7 @@ priv fn score_candidate_file(
         },
         .None => .None,
     }
+    let est_tokens = rp_core.estimate_tokens(actual_size)
 
     if content_opt is .Some(body) {
         let body_low = std.text.ascii_lower_str(body)
@@ -633,23 +715,36 @@ priv fn score_candidate_file(
             }
         }
         // Small baseline boost for non-empty source files when hints are very generic.
-        if score == 0 && !body.trim().is_empty() && entry.size <= 32_768 {
+        if score == 0 && !body.trim().is_empty() && actual_size <= 32_768 {
             score = 1
         }
     }
 
-    // 5. Penalize metadata files and down-weight test files when the prompt does not mention tests,
-    //    unless explicitly named in `path_hints`, so core implementation files rank first.
+    // 5. Penalize metadata files and down-weight unhinted test files (`1/3` when tests are not mentioned;
+    //    mild `2/3` discount even when `"tests"` appears in prose) so core production files rank first
+    //    unless the test file itself was explicitly named in `path_hints` or symbol hints!
     let directly_hinted = is_explicitly_hinted(rel_low, name_low, hints.path_hints.view_of())
-    if !directly_hinted {
+    let test_symbol_named = is_test_file(rel_low, name_low) && (for si in 0..hints.symbol_hints.len() {
+        let s_low = std.text.ascii_lower_str(hints.symbol_hints[si])
+        if (s_low.contains("_test") || s_low.starts_with("test_")) && name_low.contains(s_low) {
+            break true
+        }
+    } else {
+        false
+    })
+    if !directly_hinted && !test_symbol_named {
         if is_metadata_filename(name_low) {
             if score > 1 {
                 let reduced = score / 8
                 score = if reduced == 0 { 1 } else { reduced }
             }
-        } else if !hints.mentions_tests && is_test_file(rel_low, name_low) {
+        } else if is_test_file(rel_low, name_low) {
             if score > 1 {
-                let reduced = score / 3
+                let reduced = if hints.mentions_tests {
+                    (score * 2) / 3
+                } else {
+                    score / 3
+                }
                 score = if reduced == 0 { 1 } else { reduced }
             }
         }
@@ -730,17 +825,45 @@ pub struct ContextDiscoveryResult {
 
 /// Execute autonomous file discovery across `roots`, returning top-scored files within
 /// `budget_tokens` plus 1-hop auto-codemap dependencies (parallelized via `std.tasks.par_map`).
-pub fn run_autonomous_discovery(
+priv fn run_autonomous_discovery(
     roots_raw: [str],
     raw_instructions: str,
     sanitized_instructions: str,
     response_type: ContextBuilderResponseType,
     ignore: rp_fs.IgnoreSettings,
 ) -> ContextDiscoveryResult needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+    run_autonomous_discovery_with_git(
+        roots_raw,
+        raw_instructions,
+        sanitized_instructions,
+        response_type,
+        ignore,
+        [],
+    )?
+}
+
+/// Execute autonomous file discovery across `roots` with optional pre-collected repo-relative
+/// git-changed file paths (boosted by `+95` when `response_type == .Review`).
+pub fn run_autonomous_discovery_with_git(
+    roots_raw: [str],
+    raw_instructions: str,
+    sanitized_instructions: str,
+    response_type: ContextBuilderResponseType,
+    ignore: rp_fs.IgnoreSettings,
+    git_changed_rel_paths: [str],
+) -> ContextDiscoveryResult needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
     let budget = context_builder_effective_budget(response_type)
     // Extract hints from raw instructions (including `<discovery_agent-guidelines>` leads!),
     // while keeping `sanitized_instructions` for the clarified prompt and follow-up Oracle.
     let hints = extract_discovery_hints(raw_instructions)
+    let is_review = response_type == .Review
+    let git_changed_low: Set<str> = Set.new()
+    for gi in 0..git_changed_rel_paths.len() {
+        let gp = std.text.ascii_lower_str(git_changed_rel_paths[gi].trim())
+        if !gp.is_empty() {
+            git_changed_low.insert(move gp)
+        }
+    }
 
     let all_entries: Vec<rp_fs.FileEntry> = []
     let seen_paths: Set<str> = Set.new()
@@ -764,23 +887,42 @@ pub fn run_autonomous_discovery(
     }
 
     let scanned = all_entries.len()
-    let all_candidates: Vec<ScoredCandidate> = std.tasks.par_map(all_entries.view_of()) { e =>
-        score_candidate_file(e, hints)
+    let all_candidates: Vec<ScoredCandidate> = Vec.with_capacity(scanned)
+    let chunk_size: u64 = 64
+    let start: u64 = 0
+    while start < scanned {
+        let end = if start + chunk_size < scanned { start + chunk_size } else { scanned }
+        let chunk_view = all_entries.view_of()[start..end]
+        let chunk_scored: Vec<ScoredCandidate> = std.tasks.par_map(chunk_view) { e =>
+            score_candidate_file(e, hints, git_changed_low, is_review)
+        }
+        for ci in 0..chunk_scored.len() {
+            all_candidates.push(chunk_scored[ci].clone())
+        }
+        start = end
     }
     all_candidates.sort_by { a, b => compare_scored_candidates(a, b) }
 
     // Select top relevant files within the effective token budget.
+    // Allow up to 40 full files within `budget` (`min_rel_score = (top_score * 20) / 100` when `top_score >= 40`, else `2`)
+    // while 1-hop auto-codemaps supply compact dependency signatures!
     let selected_paths: Vec<str> = []
     let selected_rels: Vec<str> = []
     let used_tokens: u64 = 0
-    let has_strong_hits = !all_candidates.is_empty() && all_candidates[0].score > 1
+    let top_score = if !all_candidates.is_empty() { all_candidates[0].score } else { 0u64 }
+    let has_strong_hits = top_score > 1
+    let min_rel_score: u64 = if top_score >= 40 { (top_score * 20) / 100 } else { 2u64 }
+    let max_full_files: u64 = 40
 
     for i in 0..all_candidates.len() {
         let cand = all_candidates[i]
         if cand.score == 0 {
             continue
         }
-        if has_strong_hits && cand.score <= 1 {
+        if has_strong_hits && cand.score < min_rel_score {
+            break
+        }
+        if selected_paths.len() >= max_full_files {
             break
         }
         if used_tokens + cand.est_tokens > budget {
@@ -830,13 +972,24 @@ pub fn run_autonomous_discovery(
     }
 }
 
+/// Extract `instructions` or aliases (`task`, `prompt`, `query`) from `args`.
+priv fn resolve_builder_instructions_arg(args: std.json.Value) -> str {
+    if rp_core.arg_opt_str(args, "instructions") is .Some(s) { return s }
+    if rp_core.arg_opt_str(args, "task") is .Some(s) { return s }
+    if rp_core.arg_opt_str(args, "prompt") is .Some(s) { return s }
+    if rp_core.arg_opt_str(args, "query") is .Some(s) { return s }
+    ""
+}
+
 /// Full `context_builder` handler with explicit store/settings/oracle directories.
 ///
 /// Parameters:
-/// - `instructions`: task description (may include `<task>`, `<context>`, `<discovery_agent-guidelines>`)
+/// - `instructions` (aliases: `task`, `prompt`, `query`): task description (may include `<task>`, `<context>`, `<discovery_agent-guidelines>`)
 /// - `response_type`: `clarify` (default) | `question` | `plan` | `review`
-/// - `export_response`: bool (requires a response-generating `response_type`)
-/// - `model`: optional primary model override for follow-up Oracle dispatch
+/// - `export_response` (alias: `export`): bool (requires a response-generating `response_type`)
+/// - `model`: optional primary model override for follow-up Oracle dispatch (falls back to `context_builder.model` when `models.planning_model` is unset, or as configured)
+/// - `compare` / `git_compare`: optional git diff compare spec for `review` discovery & diff attachment
+/// - `timeout` / `timeout_sec` / `timeout_ms`: optional follow-up Oracle timeout override
 /// - `context_pack_ref`: optional canonical `oracle-pack:sha256:<64 hex>` frozen context pack ref
 /// - `oracle_preset`: rejected in direct-headless mode
 pub fn handle_context_builder_at(
@@ -852,14 +1005,19 @@ pub fn handle_context_builder_at(
 
     let response_type_raw = rp_core.arg_opt_str(args, "response_type") ?? "clarify"
     let response_type = parse_context_builder_response_type(response_type_raw)?
-    let export_response = rp_core.arg_opt_bool(args, "export_response") ?? false
+    let export_response = match rp_core.arg_opt_bool(args, "export_response") {
+        .Some(b) => b,
+        .None => rp_core.arg_opt_bool(args, "export") ?? false,
+    }
     if export_response && !response_type.generates_response() {
         fail rp_core.RpError.invalid_params("export_response=true requires a response_type that generates a response ('question', 'plan', or 'review')")
     }
 
-    let raw_instructions = rp_core.arg_opt_str(args, "instructions") ?? ""
+    let raw_instructions = resolve_builder_instructions_arg(args)
     let pack_ref_arg = rp_core.arg_opt_str(args, "context_pack_ref")
     let model_override = rp_core.arg_opt_str(args, "model")
+    let compare_override = resolve_git_compare_arg(args)
+    let new_tab = rp_core.arg_opt_bool(args, "new_tab") ?? false
 
     if raw_instructions.is_empty() && pack_ref_arg.is_none() {
         fail rp_core.RpError.invalid_params("context_builder requires 'instructions' (or a 'context_pack_ref')")
@@ -875,14 +1033,17 @@ pub fn handle_context_builder_at(
     let settings = rp_settings.load_settings_at(settings_path)?
     let ignore = rp_context.ignore_settings_from_doc(settings)
     let store = rp_context.load_workspace_store_at(store_path, true)?
+    let state_dir = (try std.path.parent(oracle_dir)).ok() ?? oracle_dir.clone()
 
     // Branch 1: Explicit `context_pack_ref` resolves a frozen persisted blob directly.
     let frozen_pack_opt: Option<str> = match pack_ref_arg {
         .Some(pref) => .Some(load_context_pack_at(oracle_dir, pref)?),
         .None => .None,
     }
+    let discovery_mode = if frozen_pack_opt.is_some() { "frozen_pack" } else { "heuristic" }
 
     let packaged_pack_body_opt: Option<str> = .None
+    let created_tab_id_opt: Option<str> = .None
     let discovery_opt: Option<ContextDiscoveryResult> = if frozen_pack_opt.is_none() {
         let ws_idx_opt = store.active_workspace_index()
         let .Some(ws_idx) = ws_idx_opt else {
@@ -890,49 +1051,93 @@ pub fn handle_context_builder_at(
         }
         let target_ws_id = store.workspaces[ws_idx].id.clone()
         let roots = store.workspaces[ws_idx].folders.clone()
-        let disc = run_autonomous_discovery(
+        let git_changed: Vec<str> = if response_type == .Review || compare_override.is_some() {
+            let acc: Vec<str> = []
+            for ri in 0..roots.len() {
+                let paths = rp_vcs.list_git_changed_rel_paths(roots[ri], state_dir, compare_override)
+                for pi in 0..paths.len() {
+                    if !acc.contains(paths[pi]) {
+                        acc.push(paths[pi].clone())
+                    }
+                }
+            }
+            acc
+        } else {
+            []
+        }
+        let disc = run_autonomous_discovery_with_git(
             roots.view_of(),
             raw_instructions,
             sanitized_instructions,
             response_type,
             ignore,
+            git_changed.view_of(),
         )?
-
-        // Reload workspace store right before mutating & saving so concurrent updates during discovery aren't clobbered.
-        let fresh_store = rp_context.load_workspace_store_at(store_path, true)?
-        let fresh_ws_idx_opt = fresh_store.find_workspace_index(target_ws_id)
-        let effective_ws_idx_opt: Option<u64> = match fresh_ws_idx_opt {
-            .Some(idx) => .Some(idx),
-            .None => fresh_store.active_workspace_index(),
-        }
 
         let pack_roots = roots.clone()
         let pack_tab_opt: Option<rp_context.ComposeTab> = .None
-        let pack_custom_presets = fresh_store.custom_presets.clone()
+        let pack_custom_presets: Vec<rp_context.CopyPreset> = []
 
-        if effective_ws_idx_opt is .Some(f_ws_idx) {
-            pack_roots = fresh_store.workspaces[f_ws_idx].folders.clone()
-            let now = rp_core.now_rfc3339()
-            let tab_idx_opt = fresh_store.workspaces[f_ws_idx].active_tab_index()
-            if tab_idx_opt is .Some(t_idx) {
+        // Guard workspace-store read-modify-write with an atomic lockfile (`${store_path}.lock`)
+        // so concurrent `context_builder` processes on the same workspace never lose updates or collide.
+        let store_lock_path = "${store_path}.lock"
+        acquire_file_lock(store_lock_path)?
+        let mut_res = try {
+            let fresh_store = rp_context.load_workspace_store_at(store_path, true)?
+            let fresh_ws_idx_opt = fresh_store.find_workspace_index(target_ws_id)
+            let effective_ws_idx_opt: Option<u64> = match fresh_ws_idx_opt {
+                .Some(idx) => .Some(idx),
+                .None => fresh_store.active_workspace_index(),
+            }
+            pack_custom_presets = fresh_store.custom_presets.clone()
+
+            if effective_ws_idx_opt is .Some(f_ws_idx) {
+                pack_roots = fresh_store.workspaces[f_ws_idx].folders.clone()
+                let now = rp_core.now_rfc3339()
                 let new_sel = rp_context.StoredSelection {
                     selected_paths: disc.selected_paths.clone(),
                     manual_codemap_paths: [],
                     slices: Map.new(),
                     codemap_auto_enabled: true,
                 }
-                fresh_store.workspaces[f_ws_idx].tabs[t_idx].selection = move new_sel
-                fresh_store.workspaces[f_ws_idx].tabs[t_idx].prompt_text = disc.clarified_prompt.clone()
-                fresh_store.workspaces[f_ws_idx].tabs[t_idx].updated_at = now.clone()
-                fresh_store.workspaces[f_ws_idx].updated_at = now
-                let updated_tab = fresh_store.workspaces[f_ws_idx].tabs[t_idx].clone()
-                rp_context.save_workspace_store_at(store_path, fresh_store)?
-                pack_tab_opt = .Some(updated_tab)
+                if new_tab {
+                    let tab_id = rp_core.new_uuid()
+                    let tab_label = derive_session_name(
+                        match response_type {
+                            .Plan => .Plan
+                            .Review => .Review
+                            _ => .Chat
+                        },
+                        sanitized_instructions,
+                    )
+                    let isolated_tab = rp_context.ComposeTab.new(tab_id, tab_label, now)
+                    isolated_tab.selection = move new_sel
+                    isolated_tab.prompt_text = disc.clarified_prompt.clone()
+                    let saved_tab = isolated_tab.clone()
+                    fresh_store.workspaces[f_ws_idx].tabs.push(move isolated_tab)
+                    fresh_store.workspaces[f_ws_idx].updated_at = now
+                    rp_context.save_workspace_store_at(store_path, fresh_store)?
+                    created_tab_id_opt = .Some(tab_id)
+                    pack_tab_opt = .Some(saved_tab)
+                } else {
+                    let tab_idx_opt = fresh_store.workspaces[f_ws_idx].active_tab_index()
+                    if tab_idx_opt is .Some(t_idx) {
+                        fresh_store.workspaces[f_ws_idx].tabs[t_idx].selection = move new_sel
+                        fresh_store.workspaces[f_ws_idx].tabs[t_idx].prompt_text = disc.clarified_prompt.clone()
+                        fresh_store.workspaces[f_ws_idx].tabs[t_idx].updated_at = now.clone()
+                        fresh_store.workspaces[f_ws_idx].updated_at = now
+                        let updated_tab = fresh_store.workspaces[f_ws_idx].tabs[t_idx].clone()
+                        rp_context.save_workspace_store_at(store_path, fresh_store)?
+                        pack_tab_opt = .Some(updated_tab)
+                    }
+                }
             }
         }
+        release_file_lock(store_lock_path)
+        mut_res?
 
-        // Package full workspace context (file contents, codemaps, git diff for review, prompt)
-        // so the persisted `context_pack_ref` delivers complete reusable context.
+        // Package full workspace context (file tree, sorted codemaps, sorted file contents, git diff for review)
+        // in prefix-first order (shared repository context BEFORE per-task user instructions) for maximum KV cache hits.
         let pack_tab = match pack_tab_opt {
             .Some(t) => t,
             .None => {
@@ -950,15 +1155,25 @@ pub fn handle_context_builder_at(
         let preset = rp_context.find_copy_preset(pack_tab.preset_id, pack_custom_presets.view_of())
             ?? rp_context.default_copy_preset()
         let cfg = rp_context.packaging_config_from_settings(settings, preset)
-        if response_type == .Review {
-            cfg.include_git_diff = true
+        // Keep `<workspace_context>` free of `<git_diff>` (`cfg.include_git_diff = false`) so the frozen pack
+        // and follow-up `chat`/`plan`/`review` calls share an identical KV-cached repository prefix!
+        cfg.sections_order = ["file_tree", "codemaps", "file_contents", "user_instructions"]
+        cfg.duplicate_user_instructions_at_top = false
+        cfg.include_datetime_in_user_instructions = false
+        cfg.include_git_diff = false
+        if cfg.selected_files_sort_method == "manual" {
+            cfg.selected_files_sort_method = "path"
         }
         let cm_disabled = settings.get_bool("code_maps.globally_disabled", false)
-        let state_dir = (try std.path.parent(oracle_dir)).ok() ?? oracle_dir.clone()
+        // Package shared repo prefix without per-task `prompt_text` so concurrent/sequential tasks share an identical prefix.
+        let prefix_tab = pack_tab.clone()
+        prefix_tab.selection.selected_paths.sort()
+        prefix_tab.selection.manual_codemap_paths.sort()
+        prefix_tab.prompt_text = ""
         let packaged = rp_context.package_context(
             pack_roots.view_of(),
             state_dir,
-            pack_tab,
+            prefix_tab,
             cfg,
             ignore,
             cm_disabled,
@@ -997,7 +1212,11 @@ pub fn handle_context_builder_at(
         out.push_byte('{')
         rp_core.json_push_bool_field(mut out, "ok", true, true)
         rp_core.json_push_str_field(mut out, "response_type", "clarify", false)
+        rp_core.json_push_str_field(mut out, "discovery_mode", discovery_mode, false)
         rp_core.json_push_str_field(mut out, "context_pack_ref", saved_pack_ref, false)
+        if created_tab_id_opt is .Some(tid) {
+            rp_core.json_push_str_field(mut out, "tab_id", tid, false)
+        }
         if discovery_opt is .Some(disc) {
             rp_core.json_push_str_field(mut out, "prompt", disc.clarified_prompt, false)
             rp_core.json_push_u64_field(mut out, "selected_tokens", disc.selected_tokens, false)
@@ -1032,6 +1251,20 @@ pub fn handle_context_builder_at(
         "Respond based on the provided context pack."
     }
 
+    // Resolve follow-up model: explicit `model` arg -> `models.planning_model` (in runner) -> `context_builder.model` fallback.
+    let effective_model_override: Option<str> = match model_override {
+        .Some(m) => .Some(m),
+        .None => {
+            if settings.get_opt_str("models.planning_model") is .Some(pm) && !pm.trim().is_empty() {
+                .None
+            } else if settings.get_opt_str("context_builder.model") is .Some(cbm) && !cbm.trim().is_empty() {
+                .Some(cbm)
+            } else {
+                .None
+            }
+        },
+    }
+
     // Build JSON args for `execute_oracle_turn_at`.
     let turn_obj = std.json.object()
     turn_obj.push("op", std.json.Value.Str { value: "send" })
@@ -1039,13 +1272,33 @@ pub fn handle_context_builder_at(
     turn_obj.push("message", std.json.Value.Str { value: follow_up_msg })
     turn_obj.push("new_chat", std.json.Value.Bool { value: true })
     turn_obj.push("export_response", std.json.Value.Bool { value: export_response })
-    if model_override is .Some(m) {
+    if effective_model_override is .Some(m) {
         turn_obj.push("model", std.json.Value.Str { value: m })
+    }
+    if compare_override is .Some(cmp) {
+        turn_obj.push("compare", std.json.Value.Str { value: cmp })
+    }
+    if args.get_view("timeout_ms") is .Some(tv) {
+        turn_obj.push("timeout_ms", tv.clone())
+    }
+    if args.get_view("timeout_sec") is .Some(tv) {
+        turn_obj.push("timeout_sec", tv.clone())
+    }
+    if args.get_view("timeout") is .Some(tv) {
+        turn_obj.push("timeout", tv.clone())
     }
     if args.get_view("additional_oracles") is .Some(ao) {
         turn_obj.push("additional_oracles", ao.clone())
     }
     let turn_args = turn_obj.finish()
+
+    // Pass the already-packaged prefix-first context directly to `execute_oracle_turn_at` so:
+    // (a) `new_tab=true` uses its own isolated context (not the shared active tab), and
+    // (b) the shared repo prefix is guaranteed to appear before the per-task user query.
+    let turn_context_override: Option<str> = match frozen_pack_opt {
+        .Some(fpack) => .Some(fpack),
+        .None => packaged_pack_body_opt,
+    }
 
     let oracle_raw = execute_oracle_turn_at(
         turn_args,
@@ -1053,7 +1306,7 @@ pub fn handle_context_builder_at(
         settings_path,
         oracle_dir,
         .StartNew,
-        frozen_pack_opt,
+        turn_context_override,
     )?
 
     let oracle_json = try {
@@ -1070,7 +1323,14 @@ pub fn handle_context_builder_at(
     }
     rp_core.json_push_bool_field(mut out, "ok", ok_val, true)
     rp_core.json_push_str_field(mut out, "response_type", response_type.as_str(), false)
+    rp_core.json_push_str_field(mut out, "discovery_mode", discovery_mode, false)
     rp_core.json_push_str_field(mut out, "context_pack_ref", saved_pack_ref, false)
+    if created_tab_id_opt is .Some(tid) {
+        rp_core.json_push_str_field(mut out, "tab_id", tid, false)
+    }
+    if oracle_json.get_view("included_git_diff") is .Some(v) && v.as_bool() is .Some(b) {
+        rp_core.json_push_bool_field(mut out, "included_git_diff", b, false)
+    }
     if oracle_json.get_view("chat_id") is .Some(v) && v.as_str() is .Some(s) {
         rp_core.json_push_str_field(mut out, "chat_id", s, false)
     }
@@ -1085,6 +1345,21 @@ pub fn handle_context_builder_at(
     }
     if oracle_json.get_view("model") is .Some(v) && v.as_str() is .Some(s) {
         rp_core.json_push_str_field(mut out, "model", s, false)
+    }
+    if oracle_json.get_view("input_tokens") is .Some(v) {
+        rp_core.json_push_u64_field(mut out, "input_tokens", rp_core.json_value_as_u64(v.clone()) ?? 0, false)
+    }
+    if oracle_json.get_view("output_tokens") is .Some(v) {
+        rp_core.json_push_u64_field(mut out, "output_tokens", rp_core.json_value_as_u64(v.clone()) ?? 0, false)
+    }
+    if oracle_json.get_view("cache_read_tokens") is .Some(v) {
+        rp_core.json_push_u64_field(mut out, "cache_read_tokens", rp_core.json_value_as_u64(v.clone()) ?? 0, false)
+    }
+    if oracle_json.get_view("cache_creation_tokens") is .Some(v) {
+        rp_core.json_push_u64_field(mut out, "cache_creation_tokens", rp_core.json_value_as_u64(v.clone()) ?? 0, false)
+    }
+    if oracle_json.get_view("cache_hit_pct") is .Some(v) {
+        rp_core.json_push_u64_field(mut out, "cache_hit_pct", rp_core.json_value_as_u64(v.clone()) ?? 0, false)
     }
     if oracle_json.get_view("response") is .Some(v) && v.as_str() is .Some(s) {
         rp_core.json_push_str_field(mut out, "response", s, false)

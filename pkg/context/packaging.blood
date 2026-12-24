@@ -28,6 +28,7 @@ pub struct PackagingConfig {
     pub include_file_contents: bool
     pub include_git_diff: bool
     pub include_user_instructions: bool
+    pub git_compare: Option<str> = .None
 }
 
 /// Build `PackagingConfig` by combining a `SettingsDocument` with a `CopyPreset`.
@@ -54,6 +55,7 @@ pub fn packaging_config_from_settings(
         include_file_contents: preset.include_file_contents,
         include_git_diff: preset.include_git_diff,
         include_user_instructions: preset.include_user_instructions,
+        git_compare: .None,
     }
 }
 
@@ -512,10 +514,13 @@ priv fn render_codemaps_block(
     out.into_str_lossy()
 }
 
-/// Collect git diff across git-backed roots scoped to `selected_paths` when non-empty.
-priv fn collect_workspace_git_diff(
+/// Collect git diff across git-backed roots scoped to `selected_paths` when non-empty,
+/// consulting `compare_override` and `<state_dir>/_git_data/repos/<repo_key>/latest.json` fallback.
+pub fn collect_workspace_git_diff(
     roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
     selected_paths: [str],
+    compare_override: Option<str>,
 ) -> str needs { std.sys.Process, std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     let emitted: u64 = 0
@@ -534,7 +539,7 @@ priv fn collect_workspace_git_diff(
             continue
         }
         let diff_opt: Option<str> = try {
-            .Some(rp_vcs.get_review_git_diff(r.path, scoped.view_of())?)
+            .Some(rp_vcs.get_review_git_diff_with_state(r.path, state_dir, scoped.view_of(), compare_override)?)
         } catch {
             rp_core.RpError { .. } => .None
         }
@@ -554,7 +559,7 @@ priv fn collect_workspace_git_diff(
 }
 
 /// Build the `<git_diff>` XML block or Markdown section.
-priv fn render_git_diff_block(diff_text: str, is_markdown: bool) -> str {
+pub fn render_git_diff_block(diff_text: str, is_markdown: bool) -> str {
     if diff_text.trim().is_empty() {
         return ""
     }
@@ -583,7 +588,7 @@ pub fn package_context(
     config: PackagingConfig,
     ignore: rp_fs.IgnoreSettings,
     codemaps_globally_disabled: bool,
-) -> PackagedContext needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { rp_core.RpError } {
+) -> PackagedContext needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     let is_md = std.text.ascii_lower_str(config.format.trim()) == "markdown"
     let roots = build_workspace_roots(roots_raw)
     let now_iso = rp_core.now_rfc3339()
@@ -592,7 +597,7 @@ pub fn package_context(
     let auto_cm = if codemaps_globally_disabled || !config.include_codemaps {
         []
     } else {
-        compute_auto_codemap_paths(roots.view_of(), tab.selection, ignore)
+        compute_auto_codemap_paths_par(roots.view_of(), tab.selection, ignore)
     }
     let all_codemaps: Vec<str> = []
     if !codemaps_globally_disabled && config.include_codemaps {
@@ -666,7 +671,12 @@ pub fn package_context(
     }
 
     let git_diff_block = if config.include_git_diff && !roots.is_empty() {
-        let diff_txt = collect_workspace_git_diff(roots.view_of(), sorted_files.view_of())
+        let diff_txt = collect_workspace_git_diff(
+            roots.view_of(),
+            state_dir,
+            sorted_files.view_of(),
+            config.git_compare,
+        )
         render_git_diff_block(diff_txt, is_md)
     } else {
         ""
@@ -832,7 +842,7 @@ priv fn render_presets_list_json(
     out.into_str_lossy()
 }
 
-/// Apply optional per-call overrides (`format`, `include_file_tree`, `include_codemaps`, `include_file_contents`, `include_git_diff`, `tree_mode`, `path_display`) to `cfg`.
+/// Apply optional per-call overrides (`format`, `include_file_tree`, `include_codemaps`, `include_file_contents`, `include_git_diff`, `tree_mode`, `path_display`, `compare`/`git_compare`) to `cfg`.
 priv fn apply_packaging_overrides(mut cfg: PackagingConfig, args: std.json.Value) {
     if rp_core.arg_opt_str(args, "format") is .Some(f) {
         let low = std.text.ascii_lower_str(f)
@@ -847,6 +857,16 @@ priv fn apply_packaging_overrides(mut cfg: PackagingConfig, args: std.json.Value
     if rp_core.arg_opt_bool(args, "include_user_instructions") is .Some(v) { cfg.include_user_instructions = v }
     if rp_core.arg_opt_str(args, "tree_mode") is .Some(tm) { cfg.tree_mode = tm }
     if rp_core.arg_opt_str(args, "path_display") is .Some(pd) { cfg.file_path_display_option = pd }
+    let cmp_opt: Option<str> = match rp_core.arg_opt_str(args, "compare") {
+        .Some(c) => .Some(c),
+        .None => rp_core.arg_opt_str(args, "git_compare"),
+    }
+    if cmp_opt is .Some(cmp_spec) {
+        cfg.git_compare = .Some(cmp_spec)
+        if rp_core.arg_opt_bool(args, "include_git_diff").is_none() {
+            cfg.include_git_diff = true
+        }
+    }
 }
 
 /// Write exported context to `path` if `output_path` / `path` is supplied,
@@ -924,32 +944,28 @@ pub fn workspace_context_at(
     settings_path: str,
     state_dir: str,
     args: std.json.Value,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     if !args.is_object() {
         fail rp_core.RpError.invalid_params("workspace_context arguments must be a JSON object")
     }
     let op = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "snapshot")
-    let store = load_workspace_store_at(store_path, true)?
-    let doc = rp_settings.load_settings_at(settings_path)?
-    let (ws_idx, tab_idx) = resolve_active_ws_and_tab(store)?
-
-    if op == "list_presets" {
-        let active_pid = store.workspaces[ws_idx].tabs[tab_idx].preset_id.clone()
-        return render_presets_list_json("list_presets", active_pid, store.custom_presets.view_of())
-    }
-
     if op == "select_preset" {
+        let lock = acquire_store_lock(store_path)?
+        defer release_store_lock(lock)
+        let locked_store = load_workspace_store_at(store_path, true)?
+        let (l_ws_idx, l_tab_idx) = resolve_active_ws_and_tab(locked_store)?
+
         let target = ws_arg_str_any(args, "preset", "preset_id", "id")
         let .Some(needle) = target else {
             fail rp_core.RpError.invalid_params("op='select_preset' requires 'preset' or 'preset_id'")
         }
-        let .Some(preset) = find_copy_preset(needle, store.custom_presets.view_of()) else {
+        let .Some(preset) = find_copy_preset(needle, locked_store.custom_presets.view_of()) else {
             fail rp_core.RpError.not_found("unknown copy preset '$needle'")
         }
-        store.workspaces[ws_idx].tabs[tab_idx].preset_id = preset.id.clone()
-        store.workspaces[ws_idx].tabs[tab_idx].updated_at = rp_core.now_rfc3339()
-        store.workspaces[ws_idx].updated_at = rp_core.now_rfc3339()
-        save_workspace_store_at(store_path, store)?
+        locked_store.workspaces[l_ws_idx].tabs[l_tab_idx].preset_id = preset.id.clone()
+        locked_store.workspaces[l_ws_idx].tabs[l_tab_idx].updated_at = rp_core.now_rfc3339()
+        locked_store.workspaces[l_ws_idx].updated_at = rp_core.now_rfc3339()
+        save_workspace_store_at(store_path, locked_store)?
 
         let out = start_ok_json("op", "select_preset")
         rp_core.json_push_str_field(mut out, "preset_id", preset.id, false)
@@ -957,6 +973,15 @@ pub fn workspace_context_at(
         push_preset_json(mut out, preset)
         out.push_byte('}')
         return out.into_str_lossy()
+    }
+
+    let store = load_workspace_store_at(store_path, true)?
+    let doc = rp_settings.load_settings_at(settings_path)?
+    let (ws_idx, tab_idx) = resolve_active_ws_and_tab(store)?
+
+    if op == "list_presets" {
+        let active_pid = store.workspaces[ws_idx].tabs[tab_idx].preset_id.clone()
+        return render_presets_list_json("list_presets", active_pid, store.custom_presets.view_of())
     }
 
     let ws = store.workspaces[ws_idx].clone()
@@ -1041,7 +1066,7 @@ pub fn prompt_tool_at(
     settings_path: str,
     state_dir: str,
     args: std.json.Value,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     if !args.is_object() {
         fail rp_core.RpError.invalid_params("prompt arguments must be a JSON object")
     }
@@ -1051,10 +1076,9 @@ pub fn prompt_tool_at(
         return workspace_context_at(store_path, settings_path, state_dir, args)?
     }
 
-    let store = load_workspace_store_at(store_path, true)?
-    let (ws_idx, tab_idx) = resolve_active_ws_and_tab(store)?
-
     if op == "get" {
+        let store = load_workspace_store_at(store_path, true)?
+        let (ws_idx, tab_idx) = resolve_active_ws_and_tab(store)?
         let tab = store.workspaces[ws_idx].tabs[tab_idx].clone()
         let out = std.bytes.Bytes.with_capacity(512)
         out.push_byte('{')
@@ -1070,6 +1094,11 @@ pub fn prompt_tool_at(
         out.push_byte('}')
         return out.into_str_lossy()
     }
+
+    let lock = acquire_store_lock(store_path)?
+    defer release_store_lock(lock)
+    let store = load_workspace_store_at(store_path, true)?
+    let (ws_idx, tab_idx) = resolve_active_ws_and_tab(store)?
 
     if op == "set" {
         let text_in = pkg_arg_raw_str_any(args, "text", "prompt")

@@ -1,0 +1,1276 @@
+namespace rp_workflows
+
+/// Rendered folder-based skill bundle (`<dir_name>/SKILL.md` + `<dir_name>/agents/openai.yaml`).
+@derive(std.Eq, std.Show)
+pub struct SkillBundle {
+    pub id: WorkflowId
+    pub base_name: str
+    pub dir_name: str
+    pub skill_md: str
+    pub openai_yaml: str
+}
+
+/// Metadata parsed from a skill or prompt file's YAML frontmatter.
+@derive(std.Eq, std.Show)
+pub struct ManagedSkillMeta {
+    pub repoprompt_managed: bool
+    pub repoprompt_skills_version: Option<u64>
+    pub repoprompt_variant: Option<str>
+}
+
+/// Options controlling `execute_skills_command`.
+@derive(std.Eq, std.Show)
+pub struct SkillManageOptions {
+    /// Operation: `"install" | "update" | "uninstall" | "status" | "list" | "render"`.
+    pub op: str = "status"
+    /// Variant mode: `"mcp" | "cli" | "both"` (empty defaults to `"mcp"`, or `"both"` for `"uninstall"`/`"status"`/`"list"`).
+    pub variant_mode: str = ""
+    /// Target surface: `"agents" | "claude" | "codex" | "all"` (empty defaults to `"agents"`).
+    pub targets: str = "agents"
+    /// Install/manage global user skills (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/prompts`).
+    pub global: bool = false
+    /// Workspace directories to target (defaults to `[cwd]` for workspace targets when `global` is false and empty).
+    pub workspaces: Vec<str> = []
+    /// Override Codex home directory (`~/.codex` or `$CODEX_HOME` when empty).
+    pub codex_home: str = ""
+    /// CLI executable name substituted into `.Cli` skill templates (`"rpce-cli"` when empty).
+    pub cli_command: str = "rpce-cli"
+    /// Optional subset of workflow references (`rp-build`, `build`, `rp-build-cli`, etc.).
+    pub only_skills: Vec<str> = []
+    /// Overwrite unmanaged conflicting files/directories during `install`.
+    pub force: bool = false
+    /// Report planned mutations without writing or deleting files on disk.
+    pub dry_run: bool = false
+    /// Emit raw JSON output instead of human-readable text.
+    pub raw_json: bool = false
+}
+
+pub fn SkillManageOptions.default() -> SkillManageOptions {
+    SkillManageOptions {}
+}
+
+priv struct SkillActionRecord {
+    target: str
+    scope: str
+    skill: str
+    variant: str
+    path: str
+    action: str
+    version: Option<u64>
+    managed: bool
+}
+
+priv struct SkillStatusEntry {
+    target: str
+    scope: str
+    root_dir: str
+    skill: str
+    variant: str
+    path: str
+    installed: bool
+    managed: bool
+    has_policy: bool
+    version: Option<u64>
+    needs_update: bool
+}
+
+// MARK: - Bundle & Flat Prompt Rendering
+
+/// Render a folder-based skill bundle (`SKILL.md` + `agents/openai.yaml`) for `id` and `variant`.
+/// CLI bundles use `dir_name = "${base_name}-cli"` and rewrite frontmatter `name: "${base_name}-cli"`.
+/// `openai_yaml` sets `allow_implicit_invocation: true` ONLY for `Reminder` + `Mcp`.
+pub fn render_skill_bundle(
+    id: WorkflowId,
+    variant: WorkflowVariant,
+    cli_command: str
+) -> SkillBundle {
+    let base_name = id.skill_name()
+    let is_cli = variant == .Cli
+    let dir_name = if is_cli { "${base_name}-cli" } else { base_name.clone() }
+    let rendered = render_workflow_skill_with_cmd(
+        id,
+        variant,
+        HousekeepingOptions.default(),
+        cli_command
+    )
+    let skill_md = if is_cli {
+        let from_name = "name: \"${base_name}\""
+        let to_name = "name: \"${base_name}-cli\""
+        rendered.replace(from_name, to_name)
+    } else {
+        rendered
+    }
+    let allow_implicit = id == .Reminder && variant == .Mcp
+    let openai_yaml = if allow_implicit {
+        "policy:\n  allow_implicit_invocation: true"
+    } else {
+        "policy:\n  allow_implicit_invocation: false"
+    }
+    SkillBundle {
+        id: id,
+        base_name: base_name,
+        dir_name: dir_name,
+        skill_md: skill_md,
+        openai_yaml: openai_yaml,
+    }
+}
+
+/// Render a flat Codex prompt file `(file_name, markdown_content)` for `id` and `variant`.
+/// CLI prompts use `${base_name}-cli.md`; MCP/Agent prompts use `${base_name}.md`.
+pub fn render_codex_flat_prompt(
+    id: WorkflowId,
+    variant: WorkflowVariant,
+    cli_command: str
+) -> (str, str) {
+    let base_name = id.skill_name()
+    let file_name = if variant == .Cli {
+        "${base_name}-cli.md"
+    } else {
+        "${base_name}.md"
+    }
+    let content = render_workflow_skill_with_cmd(
+        id,
+        variant,
+        HousekeepingOptions.default(),
+        cli_command
+    )
+    (file_name, content)
+}
+
+// MARK: - Managed Frontmatter Parsing
+
+priv fn unquote_frontmatter_scalar(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        let inner: view str = t[1..(t.len() - 1)]
+        return inner.to_owned()
+    }
+    t
+}
+
+/// Parse RepoPrompt managed-skill markers from YAML frontmatter.
+/// Supports `repoprompt_managed`, `repoprompt_skills_version` (taking precedence over legacy
+/// `repoprompt_commands_version`), and `repoprompt_variant`.
+pub fn parse_managed_skill_meta(content: str) -> ManagedSkillMeta {
+    let empty = ManagedSkillMeta {
+        repoprompt_managed: false,
+        repoprompt_skills_version: .None,
+        repoprompt_variant: .None,
+    }
+    let lines = content.lines()
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return empty
+    }
+
+    let found_end = false
+    let end_idx: u64 = 1
+    while end_idx < lines.len() {
+        if lines[end_idx].trim() == "---" {
+            found_end = true
+            break
+        }
+        end_idx += 1
+    }
+    if !found_end {
+        return empty
+    }
+
+    let is_managed = false
+    let skills_ver: Option<u64> = .None
+    let legacy_ver: Option<u64> = .None
+    let variant: Option<str> = .None
+
+    for i in 1..end_idx {
+        let line = lines[i].trim()
+        if (try std.text.split_once(line, ":")).ok() is .Some(pair) {
+            let key = pair.before.trim()
+            let val = unquote_frontmatter_scalar(pair.after)
+            if key == "repoprompt_managed" {
+                is_managed = std.text.eq_ignore_ascii_case(val, "true")
+            } else if key == "repoprompt_skills_version" {
+                if (try std.text.parse_u64(val)).ok() is .Some(v) {
+                    skills_ver = .Some(v)
+                }
+            } else if key == "repoprompt_commands_version" {
+                if (try std.text.parse_u64(val)).ok() is .Some(v) {
+                    legacy_ver = .Some(v)
+                }
+            } else if key == "repoprompt_variant" {
+                if !val.is_empty() {
+                    variant = .Some(val)
+                }
+            }
+        }
+    }
+
+    let eff_ver = if skills_ver.is_some() { skills_ver } else { legacy_ver }
+    ManagedSkillMeta {
+        repoprompt_managed: is_managed,
+        repoprompt_skills_version: eff_ver,
+        repoprompt_variant: variant,
+    }
+}
+
+priv fn read_file_managed_meta(path: str) -> Option<ManagedSkillMeta> needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return .None
+    }
+    let text_opt = try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    if text_opt is .Some(text) {
+        return .Some(parse_managed_skill_meta(text))
+    }
+    .None
+}
+
+priv fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn write_text_atomic_checked(path: str, content: str) needs { std.sys.Fs } fails { rp_core.RpError } {
+    if (try std.path.parent(path)).ok() is .Some(parent) && !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { .. } => fail rp_core.RpError.io("failed to create directory '$parent'")
+        }
+    }
+    let bytes: [u8] = content
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.io("failed to atomically write '$path'")
+    }
+}
+
+priv fn remove_file_checked(path: str) needs { std.sys.Fs } fails { rp_core.RpError } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.io("failed to remove file '$path'")
+    }
+}
+
+priv fn remove_tree_checked(path: str) needs { std.sys.Fs } fails { rp_core.RpError } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.io("failed to remove directory '$path'")
+    }
+}
+
+// MARK: - Option Resolution Helpers
+
+priv fn parse_variants_for_op(op: str, raw_mode: str) -> Vec<WorkflowVariant> fails { rp_core.RpError } {
+    let mode = std.text.ascii_lower_str(raw_mode.trim())
+    if mode.is_empty() {
+        if op == "uninstall" || op == "status" || op == "list" {
+            return [.Mcp, .Cli]
+        }
+        return [.Mcp]
+    }
+    if mode == "mcp" {
+        return [.Mcp]
+    }
+    if mode == "cli" {
+        return [.Cli]
+    }
+    if mode == "both" || mode == "all" {
+        return [.Mcp, .Cli]
+    }
+    fail rp_core.RpError.invalid_params("invalid variant_mode '$raw_mode' (expected mcp, cli, or both)")
+}
+
+priv fn parse_targets_list(raw_targets: str) -> Vec<str> fails { rp_core.RpError } {
+    let t = std.text.ascii_lower_str(raw_targets.trim())
+    if t.is_empty() || t == "agents" {
+        return ["agents"]
+    }
+    if t == "claude" {
+        return ["claude"]
+    }
+    if t == "codex" {
+        return ["codex"]
+    }
+    if t == "all" {
+        return ["agents", "claude", "codex"]
+    }
+    let parts = t.split(",")
+    if parts.len() > 1 {
+        let out: Vec<str> = []
+        for part in parts {
+            let p = part.trim()
+            if p.is_empty() { continue }
+            if p == "all" {
+                for item in ["agents", "claude", "codex"] {
+                    if !out.contains(item) { out.push(item.clone()) }
+                }
+            } else if p == "agents" || p == "claude" || p == "codex" {
+                if !out.contains(p) { out.push(p) }
+            } else {
+                fail rp_core.RpError.invalid_params("invalid target '$p' (expected agents, claude, codex, or all)")
+            }
+        }
+        if !out.is_empty() {
+            return out
+        }
+    }
+    fail rp_core.RpError.invalid_params("invalid targets '$raw_targets' (expected agents, claude, codex, or all)")
+}
+
+priv fn resolve_selected_workflows(only_skills: [str]) -> Vec<WorkflowId> fails { rp_core.RpError } {
+    let order = install_order_workflows()
+    if only_skills.is_empty() {
+        return order
+    }
+    let selected: Vec<WorkflowId> = []
+    for raw_ref in only_skills {
+        let trimmed = raw_ref.trim()
+        if trimmed.is_empty() { continue }
+        let lower_ref = std.text.ascii_lower_str(trimmed)
+        let normalized_ref = if lower_ref.ends_with("-cli") && trimmed.len() > 4 {
+            let cut = trimmed.len() - 4
+            if trimmed.is_char_boundary(cut) {
+                let sub: view str = trimmed[0..cut]
+                sub.to_owned()
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        }
+        let resolved_opt = try {
+            resolve_workflow(.Some(normalized_ref.clone()), .None)?
+        } catch {
+            WorkflowResolutionError.ConflictingReferences => .None
+            WorkflowResolutionError.UnknownReference { .. } => .None
+        }
+        let .Some(meta) = resolved_opt else {
+            fail rp_core.RpError.invalid_params("unknown workflow skill '$trimmed'")
+        }
+        if !selected.contains(meta.id) {
+            selected.push(meta.id)
+        }
+    }
+    if selected.is_empty() {
+        return order
+    }
+    // Preserve canonical install order when filtering.
+    let ordered: Vec<WorkflowId> = []
+    for id in order {
+        if selected.contains(id) {
+            ordered.push(id)
+        }
+    }
+    ordered
+}
+
+priv fn resolve_home_dir() -> str needs { std.sys.Env } fails { rp_core.RpError } {
+    if std.sys.Env.var("HOME") is .Some(h) && !h.trim().is_empty() {
+        return std.path.normalize(h.trim())
+    }
+    fail rp_core.RpError.invalid_params("HOME environment variable is required for global/codex skill paths")
+}
+
+priv fn resolve_codex_prompts_dir(codex_home_opt: str) -> str needs { std.sys.Env } fails { rp_core.RpError } {
+    let trimmed = codex_home_opt.trim()
+    if !trimmed.is_empty() {
+        let expanded = rp_core.expand_tilde(trimmed)
+        return std.path.join(std.path.normalize(expanded), "prompts")
+    }
+    if std.sys.Env.var("CODEX_HOME") is .Some(ch) && !ch.trim().is_empty() {
+        let expanded = rp_core.expand_tilde(ch.trim())
+        return std.path.join(std.path.normalize(expanded), "prompts")
+    }
+    let home = resolve_home_dir()?
+    std.path.join(std.path.join(home, ".codex"), "prompts")
+}
+
+priv fn resolve_workspace_paths(workspaces: [str]) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { rp_core.RpError } {
+    let out: Vec<str> = []
+    if !workspaces.is_empty() {
+        for ws in workspaces {
+            let trimmed = ws.trim()
+            if trimmed.is_empty() { continue }
+            let expanded = rp_core.expand_tilde(trimmed)
+            let norm = std.path.normalize(expanded)
+            if !out.contains(norm) {
+                out.push(norm)
+            }
+        }
+        if !out.is_empty() {
+            return out
+        }
+    }
+    let cwd = try {
+        rp_core.current_dir()?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.invalid_params("unable to resolve current working directory; supply workspaces explicitly")
+    }
+    [std.path.normalize(cwd)]
+}
+
+// MARK: - Legacy Flat File Cleanup
+
+priv struct LegacyFlatCleanSpec {
+    flat_path: str
+    target: str
+    scope: str
+    skill_name: str
+    variant_name: str
+    dry_run: bool
+}
+
+priv fn clean_legacy_managed_flat_file(
+    spec: LegacyFlatCleanSpec,
+    mut actions: Vec<SkillActionRecord>
+) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let .Some(meta) = read_file_managed_meta(spec.flat_path) else {
+        return
+    }
+    if !meta.repoprompt_managed {
+        return
+    }
+    if !spec.dry_run {
+        remove_file_checked(spec.flat_path)?
+    }
+    actions.push(SkillActionRecord {
+        target: spec.target.clone(),
+        scope: spec.scope.clone(),
+        skill: spec.skill_name.clone(),
+        variant: spec.variant_name.clone(),
+        path: spec.flat_path.clone(),
+        action: if spec.dry_run { "would_clean_legacy" } else { "cleaned_legacy" },
+        version: meta.repoprompt_skills_version,
+        managed: true,
+    })
+}
+
+// MARK: - Folder Bundle Operations (.agents/skills & .claude/skills)
+
+priv fn install_or_update_folder_bundle(
+    skills_dir: str,
+    legacy_flat_dirs: [str],
+    target: str,
+    scope: str,
+    id: WorkflowId,
+    variant: WorkflowVariant,
+    options: SkillManageOptions,
+    is_update_only: bool,
+    mut actions: Vec<SkillActionRecord>
+) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let bundle = render_skill_bundle(id, variant, options.cli_command)
+    let subdir = std.path.join(skills_dir, bundle.dir_name)
+    let skill_md_path = std.path.join(subdir, "SKILL.md")
+    let policy_path = std.path.join(std.path.join(subdir, "agents"), "openai.yaml")
+    let v_name = variant.frontmatter_name()
+
+    if is_update_only {
+        // Update mode only updates existing RepoPrompt-managed skills with version < SKILLS_VERSION.
+        let .Some(meta) = read_file_managed_meta(skill_md_path) else {
+            return
+        }
+        if !meta.repoprompt_managed {
+            return
+        }
+        let needs_bump = match meta.repoprompt_skills_version {
+            .Some(ver) => ver < SKILLS_VERSION
+            .None => true
+        }
+        if !needs_bump {
+            actions.push(SkillActionRecord {
+                target: target.clone(),
+                scope: scope.clone(),
+                skill: bundle.dir_name,
+                variant: v_name,
+                path: skill_md_path,
+                action: "up_to_date",
+                version: meta.repoprompt_skills_version,
+                managed: true,
+            })
+            return
+        }
+        if !options.dry_run {
+            write_text_atomic_checked(skill_md_path, bundle.skill_md)?
+            write_text_atomic_checked(policy_path, bundle.openai_yaml)?
+        }
+        actions.push(SkillActionRecord {
+            target: target.clone(),
+            scope: scope.clone(),
+            skill: bundle.dir_name,
+            variant: v_name,
+            path: skill_md_path,
+            action: if options.dry_run { "would_update" } else { "updated" },
+            version: .Some(SKILLS_VERSION),
+            managed: true,
+        })
+        return
+    }
+
+    // Full install mode: check conflicts before mutating anything.
+    let subdir_exists = path_exists_quiet(subdir)
+    let skill_md_exists = path_exists_quiet(skill_md_path)
+    let existing_meta = read_file_managed_meta(skill_md_path)
+    let is_existing_managed = match existing_meta {
+        .Some(m) => m.repoprompt_managed
+        .None => false
+    }
+
+    if (subdir_exists || skill_md_exists) && !is_existing_managed && !options.force {
+        fail rp_core.RpError.conflict(
+            "refusing to overwrite unmanaged skill at '$subdir' (pass force=true to overwrite)"
+        )
+    }
+
+    // Clean legacy flat `<dir>/<dir_name>.md` files ONLY when `repoprompt_managed: true`.
+    let flat_name = "${bundle.dir_name}.md"
+    for ldir in legacy_flat_dirs {
+        let flat_path = std.path.join(ldir, flat_name)
+        clean_legacy_managed_flat_file(
+            LegacyFlatCleanSpec {
+                flat_path: flat_path,
+                target: target.clone(),
+                scope: scope.clone(),
+                skill_name: bundle.dir_name.clone(),
+                variant_name: v_name.clone(),
+                dry_run: options.dry_run,
+            },
+            mut actions
+        )?
+    }
+
+    // If subdir was a plain file (unmanaged + force), remove it before creating directory.
+    if subdir_exists && !options.dry_run {
+        let is_non_dir = try {
+            let st = std.sys.Fs.lstat(subdir)?
+            !(st.kind is .Dir)
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if is_non_dir {
+            remove_file_checked(subdir)?
+        }
+    }
+
+    if !options.dry_run {
+        write_text_atomic_checked(skill_md_path, bundle.skill_md)?
+        write_text_atomic_checked(policy_path, bundle.openai_yaml)?
+    }
+
+    let action_label = if is_existing_managed {
+        if options.dry_run { "would_overwrite" } else { "installed" }
+    } else {
+        if options.dry_run { "would_install" } else { "installed" }
+    }
+    actions.push(SkillActionRecord {
+        target: target.clone(),
+        scope: scope.clone(),
+        skill: bundle.dir_name,
+        variant: v_name,
+        path: skill_md_path,
+        action: action_label,
+        version: .Some(SKILLS_VERSION),
+        managed: true,
+    })
+}
+
+priv fn uninstall_folder_bundle(
+    skills_dir: str,
+    legacy_flat_dirs: [str],
+    target: str,
+    scope: str,
+    id: WorkflowId,
+    variant: WorkflowVariant,
+    dry_run: bool,
+    mut actions: Vec<SkillActionRecord>
+) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let base_name = id.skill_name()
+    let dir_name = if variant == .Cli { "${base_name}-cli" } else { base_name }
+    let subdir = std.path.join(skills_dir, dir_name)
+    let skill_md_path = std.path.join(subdir, "SKILL.md")
+    let v_name = variant.frontmatter_name()
+
+    if read_file_managed_meta(skill_md_path) is .Some(meta) && meta.repoprompt_managed {
+        if !dry_run {
+            remove_tree_checked(subdir)?
+        }
+        actions.push(SkillActionRecord {
+            target: target.clone(),
+            scope: scope.clone(),
+            skill: dir_name.clone(),
+            variant: v_name.clone(),
+            path: subdir,
+            action: if dry_run { "would_uninstall" } else { "uninstalled" },
+            version: meta.repoprompt_skills_version,
+            managed: true,
+        })
+    }
+
+    let flat_name = "${dir_name}.md"
+    for ldir in legacy_flat_dirs {
+        let flat_path = std.path.join(ldir, flat_name)
+        clean_legacy_managed_flat_file(
+            LegacyFlatCleanSpec {
+                flat_path: flat_path,
+                target: target.clone(),
+                scope: scope.clone(),
+                skill_name: dir_name.clone(),
+                variant_name: v_name.clone(),
+                dry_run: dry_run,
+            },
+            mut actions
+        )?
+    }
+}
+
+priv fn collect_folder_bundle_status(
+    skills_dir: str,
+    target: str,
+    scope: str,
+    id: WorkflowId,
+    variant: WorkflowVariant,
+    mut entries: Vec<SkillStatusEntry>
+) needs { std.sys.Fs } {
+    let base_name = id.skill_name()
+    let dir_name = if variant == .Cli { "${base_name}-cli" } else { base_name }
+    let subdir = std.path.join(skills_dir, dir_name)
+    let skill_md_path = std.path.join(subdir, "SKILL.md")
+    let policy_path = std.path.join(std.path.join(subdir, "agents"), "openai.yaml")
+    let installed = path_exists_quiet(skill_md_path)
+    let has_policy = path_exists_quiet(policy_path)
+    let meta_opt = read_file_managed_meta(skill_md_path)
+    let managed = match meta_opt {
+        .Some(m) => m.repoprompt_managed
+        .None => false
+    }
+    let version: Option<u64> = match meta_opt {
+        .Some(m) => m.repoprompt_skills_version
+        .None => .None
+    }
+    let needs_update = if managed {
+        match version {
+            .Some(v) => v < SKILLS_VERSION
+            .None => true
+        }
+    } else {
+        false
+    }
+    entries.push(SkillStatusEntry {
+        target: target.clone(),
+        scope: scope.clone(),
+        root_dir: skills_dir.clone(),
+        skill: dir_name,
+        variant: variant.frontmatter_name(),
+        path: skill_md_path,
+        installed: installed,
+        managed: managed,
+        has_policy: has_policy,
+        version: version,
+        needs_update: needs_update,
+    })
+}
+
+// MARK: - Codex Flat Prompt Operations (<codex_home>/prompts/*.md)
+
+priv fn install_or_update_codex_prompt(
+    prompts_dir: str,
+    id: WorkflowId,
+    variant: WorkflowVariant,
+    options: SkillManageOptions,
+    is_update_only: bool,
+    mut actions: Vec<SkillActionRecord>
+) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let (file_name, content) = render_codex_flat_prompt(id, variant, options.cli_command)
+    let file_path = std.path.join(prompts_dir, file_name)
+    let v_name = variant.frontmatter_name()
+    let skill_label = if variant == .Cli {
+        "${id.skill_name()}-cli"
+    } else {
+        id.skill_name()
+    }
+
+    if is_update_only {
+        let .Some(meta) = read_file_managed_meta(file_path) else {
+            return
+        }
+        if !meta.repoprompt_managed {
+            return
+        }
+        let needs_bump = match meta.repoprompt_skills_version {
+            .Some(ver) => ver < SKILLS_VERSION
+            .None => true
+        }
+        if !needs_bump {
+            actions.push(SkillActionRecord {
+                target: "codex",
+                scope: "global",
+                skill: skill_label,
+                variant: v_name,
+                path: file_path,
+                action: "up_to_date",
+                version: meta.repoprompt_skills_version,
+                managed: true,
+            })
+            return
+        }
+        if !options.dry_run {
+            write_text_atomic_checked(file_path, content)?
+        }
+        actions.push(SkillActionRecord {
+            target: "codex",
+            scope: "global",
+            skill: skill_label,
+            variant: v_name,
+            path: file_path,
+            action: if options.dry_run { "would_update" } else { "updated" },
+            version: .Some(SKILLS_VERSION),
+            managed: true,
+        })
+        return
+    }
+
+    let exists = path_exists_quiet(file_path)
+    let meta_opt = read_file_managed_meta(file_path)
+    let is_managed = match meta_opt {
+        .Some(m) => m.repoprompt_managed
+        .None => false
+    }
+    if exists && !is_managed && !options.force {
+        fail rp_core.RpError.conflict(
+            "refusing to overwrite unmanaged Codex prompt at '$file_path' (pass force=true to overwrite)"
+        )
+    }
+
+    if !options.dry_run {
+        write_text_atomic_checked(file_path, content)?
+    }
+    actions.push(SkillActionRecord {
+        target: "codex",
+        scope: "global",
+        skill: skill_label,
+        variant: v_name,
+        path: file_path,
+        action: if options.dry_run { "would_install" } else { "installed" },
+        version: .Some(SKILLS_VERSION),
+        managed: true,
+    })
+}
+
+priv fn uninstall_codex_prompt(
+    prompts_dir: str,
+    id: WorkflowId,
+    variant: WorkflowVariant,
+    dry_run: bool,
+    mut actions: Vec<SkillActionRecord>
+) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let base_name = id.skill_name()
+    let file_name = if variant == .Cli { "${base_name}-cli.md" } else { "${base_name}.md" }
+    let skill_label = if variant == .Cli { "${base_name}-cli" } else { base_name }
+    let file_path = std.path.join(prompts_dir, file_name)
+    let v_name = variant.frontmatter_name()
+
+    if read_file_managed_meta(file_path) is .Some(meta) && meta.repoprompt_managed {
+        if !dry_run {
+            remove_file_checked(file_path)?
+        }
+        actions.push(SkillActionRecord {
+            target: "codex",
+            scope: "global",
+            skill: skill_label,
+            variant: v_name,
+            path: file_path,
+            action: if dry_run { "would_uninstall" } else { "uninstalled" },
+            version: meta.repoprompt_skills_version,
+            managed: true,
+        })
+    }
+}
+
+priv fn collect_codex_prompt_status(
+    prompts_dir: str,
+    id: WorkflowId,
+    variant: WorkflowVariant,
+    mut entries: Vec<SkillStatusEntry>
+) needs { std.sys.Fs } {
+    let base_name = id.skill_name()
+    let file_name = if variant == .Cli { "${base_name}-cli.md" } else { "${base_name}.md" }
+    let skill_label = if variant == .Cli { "${base_name}-cli" } else { base_name }
+    let file_path = std.path.join(prompts_dir, file_name)
+    let installed = path_exists_quiet(file_path)
+    let meta_opt = read_file_managed_meta(file_path)
+    let managed = match meta_opt {
+        .Some(m) => m.repoprompt_managed
+        .None => false
+    }
+    let version: Option<u64> = match meta_opt {
+        .Some(m) => m.repoprompt_skills_version
+        .None => .None
+    }
+    let needs_update = if managed {
+        match version {
+            .Some(v) => v < SKILLS_VERSION
+            .None => true
+        }
+    } else {
+        false
+    }
+    entries.push(SkillStatusEntry {
+        target: "codex",
+        scope: "global",
+        root_dir: prompts_dir.clone(),
+        skill: skill_label,
+        variant: variant.frontmatter_name(),
+        path: file_path,
+        installed: installed,
+        managed: managed,
+        has_policy: true,
+        version: version,
+        needs_update: needs_update,
+    })
+}
+
+// MARK: - JSON & Text Serialization
+
+priv fn push_opt_u64_json(mut out: std.bytes.Bytes, key: str, val: Option<u64>, first: bool) {
+    rp_core.json_push_key(mut out, key, first)
+    match val {
+        .Some(v) => out.push_u64(v)
+        .None => out.push_str("null")
+    }
+}
+
+priv fn push_opt_str_json(mut out: std.bytes.Bytes, key: str, val: Option<str>, first: bool) {
+    rp_core.json_push_key(mut out, key, first)
+    match val {
+        .Some(s) => std.json.push_str(mut out, s)
+        .None => out.push_str("null")
+    }
+}
+
+priv fn format_actions_output(
+    op: str,
+    dry_run: bool,
+    actions: [SkillActionRecord],
+    raw_json: bool
+) -> str {
+    if raw_json {
+        let out = std.bytes.Bytes.with_capacity(1024)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", op, false)
+        rp_core.json_push_u64_field(mut out, "skills_version", SKILLS_VERSION, false)
+        rp_core.json_push_bool_field(mut out, "dry_run", dry_run, false)
+        rp_core.json_push_u64_field(mut out, "count", actions.len(), false)
+        rp_core.json_push_key(mut out, "actions", false)
+        out.push_byte('[')
+        for i in 0..actions.len() {
+            if i > 0 { out.push_byte(',') }
+            let a = actions[i]
+            out.push_byte('{')
+            rp_core.json_push_str_field(mut out, "target", a.target, true)
+            rp_core.json_push_str_field(mut out, "scope", a.scope, false)
+            rp_core.json_push_str_field(mut out, "skill", a.skill, false)
+            rp_core.json_push_str_field(mut out, "variant", a.variant, false)
+            rp_core.json_push_str_field(mut out, "path", a.path, false)
+            rp_core.json_push_str_field(mut out, "action", a.action, false)
+            push_opt_u64_json(mut out, "version", a.version, false)
+            rp_core.json_push_bool_field(mut out, "managed", a.managed, false)
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        return out.into_str_lossy()
+    }
+
+    let lines: Vec<str> = []
+    let mode_tag = if dry_run { " (dry-run)" } else { "" }
+    lines.push("Skills $op$mode_tag — version $SKILLS_VERSION (${actions.len()} action(s)):")
+    for a in actions {
+        lines.push("  [${a.action}] ${a.target}/${a.skill} (${a.variant}) -> ${a.path}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn format_status_output(entries: [SkillStatusEntry], raw_json: bool) -> str {
+    let installed_count: u64 = 0
+    let managed_count: u64 = 0
+    let outdated_count: u64 = 0
+    for e in entries {
+        if e.installed { installed_count += 1 }
+        if e.managed { managed_count += 1 }
+        if e.needs_update { outdated_count += 1 }
+    }
+
+    if raw_json {
+        let out = std.bytes.Bytes.with_capacity(2048)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "status", false)
+        rp_core.json_push_u64_field(mut out, "skills_version", SKILLS_VERSION, false)
+        rp_core.json_push_u64_field(mut out, "installed_count", installed_count, false)
+        rp_core.json_push_u64_field(mut out, "managed_count", managed_count, false)
+        rp_core.json_push_u64_field(mut out, "outdated_count", outdated_count, false)
+        rp_core.json_push_key(mut out, "entries", false)
+        out.push_byte('[')
+        for i in 0..entries.len() {
+            if i > 0 { out.push_byte(',') }
+            let e = entries[i]
+            out.push_byte('{')
+            rp_core.json_push_str_field(mut out, "target", e.target, true)
+            rp_core.json_push_str_field(mut out, "scope", e.scope, false)
+            rp_core.json_push_str_field(mut out, "root_dir", e.root_dir, false)
+            rp_core.json_push_str_field(mut out, "skill", e.skill, false)
+            rp_core.json_push_str_field(mut out, "variant", e.variant, false)
+            rp_core.json_push_str_field(mut out, "path", e.path, false)
+            rp_core.json_push_bool_field(mut out, "installed", e.installed, false)
+            rp_core.json_push_bool_field(mut out, "managed", e.managed, false)
+            rp_core.json_push_bool_field(mut out, "has_policy", e.has_policy, false)
+            push_opt_u64_json(mut out, "version", e.version, false)
+            rp_core.json_push_bool_field(mut out, "needs_update", e.needs_update, false)
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        return out.into_str_lossy()
+    }
+
+    let lines: Vec<str> = []
+    lines.push("Skills status (current version $SKILLS_VERSION): installed=$installed_count managed=$managed_count outdated=$outdated_count")
+    for e in entries {
+        let state = if !e.installed {
+            "missing"
+        } else if !e.managed {
+            "unmanaged"
+        } else if e.needs_update {
+            "outdated"
+        } else {
+            "installed"
+        }
+        lines.push("  [$state] ${e.target}/${e.skill} (${e.variant}) -> ${e.path}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn execute_list_op(
+    selected_ids: [WorkflowId],
+    state_dir: str,
+    raw_json: bool
+) -> str needs { std.sys.Fs } {
+    let customs = if state_dir.trim().is_empty() {
+        []
+    } else {
+        load_custom_workflows_from_state_dir(state_dir.trim())
+    }
+
+    if raw_json {
+        let out = std.bytes.Bytes.with_capacity(2048)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "list", false)
+        rp_core.json_push_u64_field(mut out, "skills_version", SKILLS_VERSION, false)
+        rp_core.json_push_key(mut out, "skills", false)
+        out.push_byte('[')
+        for i in 0..selected_ids.len() {
+            if i > 0 { out.push_byte(',') }
+            let id = selected_ids[i]
+            let meta = id.metadata()
+            let desc = workflow_prompt_descriptor(id)
+            out.push_byte('{')
+            rp_core.json_push_str_field(mut out, "id", meta.canonical_id, true)
+            rp_core.json_push_str_field(mut out, "raw_id", meta.raw_id, false)
+            rp_core.json_push_str_field(mut out, "skill_name", meta.skill_name, false)
+            rp_core.json_push_str_field(mut out, "cli_skill_name", "${meta.skill_name}-cli", false)
+            rp_core.json_push_str_field(mut out, "display_name", meta.display_name, false)
+            rp_core.json_push_str_field(mut out, "description", desc.description, false)
+            rp_core.json_push_bool_field(mut out, "is_agent_builtin", meta.is_agent_builtin, false)
+            rp_core.json_push_key(mut out, "arguments", false)
+            out.push_byte('[')
+            for j in 0..desc.arguments.len() {
+                if j > 0 { out.push_byte(',') }
+                let arg = desc.arguments[j]
+                out.push_byte('{')
+                rp_core.json_push_str_field(mut out, "name", arg.name, true)
+                rp_core.json_push_str_field(mut out, "description", arg.description, false)
+                rp_core.json_push_bool_field(mut out, "required", arg.required, false)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+        rp_core.json_push_key(mut out, "custom_workflows", false)
+        out.push_byte('[')
+        for k in 0..customs.len() {
+            if k > 0 { out.push_byte(',') }
+            let cw = customs[k]
+            out.push_byte('{')
+            rp_core.json_push_str_field(mut out, "id", cw.id, true)
+            rp_core.json_push_str_field(mut out, "name", cw.display_name, false)
+            push_opt_str_json(mut out, "description", cw.description, false)
+            rp_core.json_push_str_field(mut out, "path", cw.path, false)
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        return out.into_str_lossy()
+    }
+
+    let lines: Vec<str> = []
+    lines.push("RepoPrompt Managed Skills (version $SKILLS_VERSION):")
+    for id in selected_ids {
+        let meta = id.metadata()
+        let desc = workflow_prompt_descriptor(id)
+        lines.push("  - ${meta.skill_name} / ${meta.skill_name}-cli (${meta.display_name}): ${desc.description}")
+    }
+    if !customs.is_empty() {
+        lines.push("Custom Workflows (${customs.len()}):")
+        for cw in customs {
+            lines.push("  - ${cw.display_name} (${cw.id}) -> ${cw.path}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn execute_render_op(
+    selected_ids: [WorkflowId],
+    variants: [WorkflowVariant],
+    targets: [str],
+    opts: SkillManageOptions
+) -> str {
+    let codex_only = targets.len() == 1 && targets[0] == "codex"
+    if opts.raw_json {
+        let out = std.bytes.Bytes.with_capacity(4096)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "render", false)
+        rp_core.json_push_u64_field(mut out, "skills_version", SKILLS_VERSION, false)
+        rp_core.json_push_key(mut out, "bundles", false)
+        out.push_byte('[')
+        let first = true
+        for id in selected_ids {
+            for variant in variants {
+                if !first { out.push_byte(',') }
+                first = false
+                if codex_only {
+                    let (file_name, content) = render_codex_flat_prompt(id, variant, opts.cli_command)
+                    out.push_byte('{')
+                    rp_core.json_push_str_field(mut out, "format", "codex_flat", true)
+                    rp_core.json_push_str_field(mut out, "skill", id.skill_name(), false)
+                    rp_core.json_push_str_field(mut out, "variant", variant.frontmatter_name(), false)
+                    rp_core.json_push_str_field(mut out, "file_name", file_name, false)
+                    rp_core.json_push_str_field(mut out, "content", content, false)
+                    out.push_byte('}')
+                } else {
+                    let bundle = render_skill_bundle(id, variant, opts.cli_command)
+                    out.push_byte('{')
+                    rp_core.json_push_str_field(mut out, "format", "skill_bundle", true)
+                    rp_core.json_push_str_field(mut out, "base_name", bundle.base_name, false)
+                    rp_core.json_push_str_field(mut out, "dir_name", bundle.dir_name, false)
+                    rp_core.json_push_str_field(mut out, "variant", variant.frontmatter_name(), false)
+                    rp_core.json_push_str_field(mut out, "skill_md", bundle.skill_md, false)
+                    rp_core.json_push_str_field(mut out, "openai_yaml", bundle.openai_yaml, false)
+                    out.push_byte('}')
+                }
+            }
+        }
+        out.push_str("]}")
+        return out.into_str_lossy()
+    }
+
+    let chunks: Vec<str> = []
+    for id in selected_ids {
+        for variant in variants {
+            if codex_only {
+                let (_, content) = render_codex_flat_prompt(id, variant, opts.cli_command)
+                chunks.push(content)
+            } else {
+                let bundle = render_skill_bundle(id, variant, opts.cli_command)
+                chunks.push(bundle.skill_md)
+            }
+        }
+    }
+    std.text.join(chunks, "\n\n")
+}
+
+// MARK: - Main Entrypoint
+
+/// Execute a skills management operation (`install`, `update`, `uninstall`, `status`, `list`, `render`).
+pub fn execute_skills_command(
+    options: SkillManageOptions,
+    state_dir: str
+) -> str needs { std.sys.Fs, std.sys.Env } fails { rp_core.RpError } {
+    let op = std.text.ascii_lower_str(options.op.trim())
+    if op != "install" && op != "update" && op != "uninstall" && op != "status" && op != "list" && op != "render" {
+        fail rp_core.RpError.invalid_params(
+            "unsupported skills op '${options.op}' (expected install, update, uninstall, status, list, or render)"
+        )
+    }
+
+    let selected_ids = resolve_selected_workflows(options.only_skills.view_of())?
+    if op == "list" {
+        return execute_list_op(selected_ids.view_of(), state_dir, options.raw_json)
+    }
+
+    let variants = parse_variants_for_op(op, options.variant_mode)?
+    let targets = parse_targets_list(options.targets)?
+
+    if op == "render" {
+        return execute_render_op(selected_ids.view_of(), variants.view_of(), targets.view_of(), options)
+    }
+
+    let needs_folder_targets = targets.contains("agents") || targets.contains("claude")
+    let needs_codex = targets.contains("codex")
+
+    let global_home = if (needs_folder_targets && options.global) {
+        resolve_home_dir()?
+    } else {
+        ""
+    }
+    let workspace_dirs: Vec<str> = if needs_folder_targets && (!options.global || !options.workspaces.is_empty()) {
+        if options.global && options.workspaces.is_empty() {
+            []
+        } else {
+            resolve_workspace_paths(options.workspaces.view_of())?
+        }
+    } else {
+        []
+    }
+    let codex_prompts_dir = if needs_codex {
+        resolve_codex_prompts_dir(options.codex_home)?
+    } else {
+        ""
+    }
+
+    if op == "status" {
+        let entries: Vec<SkillStatusEntry> = []
+        for target in targets {
+            if target == "agents" {
+                if options.global {
+                    let gdir = std.path.join(std.path.join(global_home, ".agents"), "skills")
+                    for id in selected_ids {
+                        for variant in variants {
+                            collect_folder_bundle_status(gdir, "agents", "global", id, variant, mut entries)
+                        }
+                    }
+                }
+                for ws in workspace_dirs {
+                    let wdir = std.path.join(std.path.join(ws, ".agents"), "skills")
+                    for id in selected_ids {
+                        for variant in variants {
+                            collect_folder_bundle_status(wdir, "agents", ws, id, variant, mut entries)
+                        }
+                    }
+                }
+            } else if target == "claude" {
+                if options.global {
+                    let gdir = std.path.join(std.path.join(global_home, ".claude"), "skills")
+                    for id in selected_ids {
+                        for variant in variants {
+                            collect_folder_bundle_status(gdir, "claude", "global", id, variant, mut entries)
+                        }
+                    }
+                }
+                for ws in workspace_dirs {
+                    let wdir = std.path.join(std.path.join(ws, ".claude"), "skills")
+                    for id in selected_ids {
+                        for variant in variants {
+                            collect_folder_bundle_status(wdir, "claude", ws, id, variant, mut entries)
+                        }
+                    }
+                }
+            } else if target == "codex" {
+                for id in selected_ids {
+                    for variant in variants {
+                        collect_codex_prompt_status(codex_prompts_dir, id, variant, mut entries)
+                    }
+                }
+            }
+        }
+        return format_status_output(entries.view_of(), options.raw_json)
+    }
+
+    let actions: Vec<SkillActionRecord> = []
+    let is_update = op == "update"
+
+    for target in targets {
+        if target == "agents" {
+            if options.global {
+                let gdir = std.path.join(std.path.join(global_home, ".agents"), "skills")
+                let legacy_dirs: Vec<str> = [gdir.clone()]
+                for id in selected_ids {
+                    for variant in variants {
+                        if op == "uninstall" {
+                            uninstall_folder_bundle(gdir, legacy_dirs.view_of(), "agents", "global", id, variant, options.dry_run, mut actions)?
+                        } else {
+                            install_or_update_folder_bundle(gdir, legacy_dirs.view_of(), "agents", "global", id, variant, options, is_update, mut actions)?
+                        }
+                    }
+                }
+            }
+            for ws in workspace_dirs {
+                let wdir = std.path.join(std.path.join(ws, ".agents"), "skills")
+                let legacy_dirs: Vec<str> = [wdir.clone()]
+                for id in selected_ids {
+                    for variant in variants {
+                        if op == "uninstall" {
+                            uninstall_folder_bundle(wdir, legacy_dirs.view_of(), "agents", ws, id, variant, options.dry_run, mut actions)?
+                        } else {
+                            install_or_update_folder_bundle(wdir, legacy_dirs.view_of(), "agents", ws, id, variant, options, is_update, mut actions)?
+                        }
+                    }
+                }
+            }
+        } else if target == "claude" {
+            if options.global {
+                let gdir = std.path.join(std.path.join(global_home, ".claude"), "skills")
+                let gcmd = std.path.join(std.path.join(global_home, ".claude"), "commands")
+                let legacy_dirs: Vec<str> = [gdir.clone(), gcmd]
+                for id in selected_ids {
+                    for variant in variants {
+                        if op == "uninstall" {
+                            uninstall_folder_bundle(gdir, legacy_dirs.view_of(), "claude", "global", id, variant, options.dry_run, mut actions)?
+                        } else {
+                            install_or_update_folder_bundle(gdir, legacy_dirs.view_of(), "claude", "global", id, variant, options, is_update, mut actions)?
+                        }
+                    }
+                }
+            }
+            for ws in workspace_dirs {
+                let wdir = std.path.join(std.path.join(ws, ".claude"), "skills")
+                let wcmd = std.path.join(std.path.join(ws, ".claude"), "commands")
+                let legacy_dirs: Vec<str> = [wdir.clone(), wcmd]
+                for id in selected_ids {
+                    for variant in variants {
+                        if op == "uninstall" {
+                            uninstall_folder_bundle(wdir, legacy_dirs.view_of(), "claude", ws, id, variant, options.dry_run, mut actions)?
+                        } else {
+                            install_or_update_folder_bundle(wdir, legacy_dirs.view_of(), "claude", ws, id, variant, options, is_update, mut actions)?
+                        }
+                    }
+                }
+            }
+        } else if target == "codex" {
+            for id in selected_ids {
+                for variant in variants {
+                    if op == "uninstall" {
+                        uninstall_codex_prompt(codex_prompts_dir, id, variant, options.dry_run, mut actions)?
+                    } else {
+                        install_or_update_codex_prompt(codex_prompts_dir, id, variant, options, is_update, mut actions)?
+                    }
+                }
+            }
+        }
+    }
+
+    format_actions_output(op, options.dry_run, actions.view_of(), options.raw_json)
+}

@@ -1,5 +1,8 @@
 namespace rp_oracle
 
+/// Default HTTP/CLI Oracle turn timeout: 20 minutes (`1_200_000` ms) to accommodate deep reasoning models.
+pub const DEFAULT_ORACLE_TIMEOUT_MS: u64 = 1_200_000
+
 /// Strict Oracle conversation mode (`chat` | `plan` | `review`; `edit` is explicitly rejected).
 @derive(Copy, std.Eq, std.Show)
 pub enum OracleMode {
@@ -33,23 +36,89 @@ pub fn parse_oracle_mode(raw: str) -> OracleMode fails { rp_core.RpError } {
     fail rp_core.RpError.invalid_params("invalid oracle mode '$trimmed'; expected 'chat', 'plan', or 'review'")
 }
 
-/// Build the system prompt for a given `OracleMode`, honoring `models.custom_planning_prompt`.
+/// Build a mode-invariant shared system prompt so `chat`, `plan`, and `review` calls against
+/// the same repository context or `context_pack_ref` share a 100% identical LLM KV-cache prefix!
+/// Mode-specific guidance and `models.custom_planning_prompt` are appended AFTER `</workspace_context>`.
 pub fn build_oracle_system_prompt(
+    _mode: OracleMode,
+    _settings: rp_settings.SettingsDocument,
+) -> str {
+    "You are RepoPrompt Oracle, a staff software engineering assistant. Ground every statement in the provided <workspace_context>, citing concrete file paths, line numbers, and symbol names."
+}
+
+/// Build the per-turn mode directive appended after `</workspace_context>` (outside the cached repo prefix).
+priv fn build_oracle_mode_directive(
     mode: OracleMode,
     settings: rp_settings.SettingsDocument,
 ) -> str {
     let base = match mode {
-        .Chat => "You are RepoPrompt Oracle in chat mode. Answer technical questions about the provided codebase accurately, citing concrete file paths and symbols from the packaged context."
-        .Plan => "You are RepoPrompt Oracle in planning mode. Produce a thorough, actionable, step-by-step engineering implementation plan grounded in the packaged codebase context, calling out affected files, invariants, edge cases, and verification steps."
-        .Review => "You are RepoPrompt Oracle in code review mode. Carefully audit the packaged git diff and surrounding codebase context for correctness bugs, security or concurrency issues, regressions, and maintainability risks. Prioritize concrete findings with file paths and suggested fixes."
+        .Chat => "Mode: chat — Answer the question in <user_instructions> accurately and concisely, grounding every claim in the provided <workspace_context> with concrete file paths, line numbers, and symbol names."
+        .Plan => "Mode: plan — Produce a staff-level, decision-complete engineering plan grounded in <workspace_context> and <user_instructions>.\nStructure your response with:\n1. Summary — concise overview of the goal and chosen approach.\n2. Current-state / data-flow — how the relevant files, types, and functions currently interact (cite exact paths, line numbers, and symbol names).\n3. Design & invariants — target architecture, state transitions, invariants to preserve, and explicit non-goals.\n4. File-by-file impact — concrete changes per file and symbol.\n5. Risks / edge cases — concurrency, failure handling, security/confinement, and compatibility hazards.\n6. Implementation & verification order — ordered execution steps and specific tests/commands to validate each step.\nDo not emit raw unified diff patches or full-file rewrites unless explicitly requested in <user_instructions>."
+        .Review => "Mode: review — Conduct a rigorous staff-level code review grounded strictly in <workspace_context>, <git_diff> (when present), and <user_instructions>.\nRules:\n- Report only concrete, verifiable defects (correctness, concurrency/races, resource leaks, security/confinement, error handling, API/schema regressions). Do not speculate about unshown code or flag purely stylistic nitpicks.\n- Order findings by severity using `[P0]` (critical: data loss, security breach, crash, deadlock), `[P1]` (high: broken behavior, race condition, silent failure, regression), or `[P2]` (medium: edge-case bug, maintainability hazard, missing guard).\n- Format every finding with four fields:\n  - `[P0|P1|P2] <concise title>`\n  - `Location`: `<path>:<line_start>-<line_end>` (`<symbol>`)\n  - `Problem`: what goes wrong and under what condition\n  - `Evidence`: exact code/diff behavior from the provided context proving the issue\n  - `Fix`: minimal, concrete change to resolve it\n- Conclude with a final line in the exact format:\n  `Verdict: <No findings | Approve with fixes | Request changes> — <reason>`"
     }
-    let custom = settings.get_opt_str("models.custom_planning_prompt")
     if mode == .Plan {
-        if custom is .Some(extra) && !extra.trim().is_empty() {
+        if settings.get_opt_str("models.custom_planning_prompt") is .Some(extra) && !extra.trim().is_empty() {
             return "${base}\n\n${extra.trim()}"
         }
     }
     base
+}
+
+/// Parse optional timeout override from `timeout_ms`, `timeout_sec`, or `timeout` (seconds),
+/// defaulting to `DEFAULT_ORACLE_TIMEOUT_MS` (`1_200_000` ms).
+pub fn resolve_oracle_timeout_ms(args: std.json.Value) -> u64 fails { rp_core.RpError } {
+    if args.get_view("timeout_ms") is .Some(v) && !v.is_null() {
+        let .Some(ms) = rp_core.json_value_as_i64(v.clone()) else {
+            fail rp_core.RpError.invalid_params("timeout_ms must be a positive integer")
+        }
+        if ms < 1 {
+            fail rp_core.RpError.invalid_params("timeout_ms must be >= 1 (got $ms)")
+        }
+        return ms.to_u64()
+    }
+    if args.get_view("timeout_sec") is .Some(v) && !v.is_null() {
+        let .Some(sec) = rp_core.json_value_as_i64(v.clone()) else {
+            fail rp_core.RpError.invalid_params("timeout_sec must be a positive integer")
+        }
+        if sec < 1 {
+            fail rp_core.RpError.invalid_params("timeout_sec must be >= 1 (got $sec)")
+        }
+        return sec.to_u64() * 1_000u64
+    }
+    if args.get_view("timeout") is .Some(v) && !v.is_null() {
+        let .Some(sec) = rp_core.json_value_as_i64(v.clone()) else {
+            fail rp_core.RpError.invalid_params("timeout must be a positive integer (seconds)")
+        }
+        if sec < 1 {
+            fail rp_core.RpError.invalid_params("timeout must be >= 1 (got $sec)")
+        }
+        return sec.to_u64() * 1_000u64
+    }
+    DEFAULT_ORACLE_TIMEOUT_MS
+}
+
+/// Extract optional `"compare"` / `"git_compare"` git diff target from `args`.
+pub fn resolve_git_compare_arg(args: std.json.Value) -> Option<str> {
+    if rp_core.arg_opt_str(args, "compare") is .Some(c) {
+        return .Some(c)
+    }
+    rp_core.arg_opt_str(args, "git_compare")
+}
+/// Return true when SSE streaming should be enabled by default for `(provider_id, model_name)`.
+priv fn default_stream_for_oracle(provider_id: str, model_name: str) -> bool {
+    !rp_providers.should_use_openai_responses_api(provider_id, model_name)
+}
+
+/// Resolve effective timeout_ms using explicit `args` override or `models.timeout_seconds` setting.
+priv fn resolve_effective_oracle_timeout_ms(
+    args: std.json.Value,
+    settings: rp_settings.SettingsDocument,
+) -> u64 fails { rp_core.RpError } {
+    if args.get_view("timeout_ms").is_some() || args.get_view("timeout_sec").is_some() || args.get_view("timeout").is_some() {
+        return resolve_oracle_timeout_ms(args)?
+    }
+    let cfg_sec = settings.get_u64("models.timeout_seconds", 1_200u64)
+    if cfg_sec > 0 { cfg_sec * 1_000u64 } else { DEFAULT_ORACLE_TIMEOUT_MS }
 }
 
 /// Return the effective temperature override when `models.temperature_enabled` is true.
@@ -251,6 +320,7 @@ priv struct ResolvedOracleContext {
     pub roots: Vec<str>
     pub export_base_dir: str
     pub packaged_context: str
+    pub git_diff_text: str
     pub packaged_tokens: u64
     pub selected_count: u64
     pub codemap_count: u64
@@ -258,14 +328,16 @@ priv struct ResolvedOracleContext {
 }
 
 /// Load workspace store and package the active compose tab's context via `rp_context.package_context`.
-/// Automatically enables `include_git_diff` when `mode == .Review`.
+/// Keeps `<workspace_context>` free of `<git_diff>` (`cfg.include_git_diff = false`) for cross-mode
+/// KV-cache sharing, collecting `git_diff_text` separately when `mode == .Review`!
 priv fn package_active_workspace_context(
     store_path: str,
     settings: rp_settings.SettingsDocument,
     oracle_dir: str,
     mode: OracleMode,
     context_pack_override: Option<str>,
-) -> ResolvedOracleContext needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
+    compare_override: Option<str>,
+) -> ResolvedOracleContext needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     let store = rp_context.load_workspace_store_at(store_path, true)?
     let ws_opt = store.active_workspace()
     let (ws_id, ctx_id, roots, tab_opt): (str, str, Vec<str>, Option<rp_context.ComposeTab>) = match ws_opt {
@@ -285,21 +357,36 @@ priv fn package_active_workspace_context(
     } else {
         oracle_dir.clone()
     }
+    let state_dir = (try std.path.parent(oracle_dir)).ok() ?? oracle_dir.clone()
 
-    // If a pre-frozen context pack was supplied (e.g. from `context_builder`), use it directly.
+    // If a pre-frozen context pack was supplied (e.g. from `context_builder`), use it directly,
+    // collecting external `git_diff_text` for `.Review` unless the frozen pack already contains `<git_diff>`.
     if context_pack_override is .Some(frozen) {
-        let toks = rp_core.estimate_tokens_str(frozen)
-        let has_diff = frozen.contains("<git_diff>") || frozen.contains("## Git Diff")
+        let already_has_diff = frozen.contains("<git_diff>") || frozen.contains("## Git Diff")
+        let ext_diff = if mode == .Review && !already_has_diff && !roots.is_empty() {
+            let ws_roots = rp_context.build_workspace_roots(roots.view_of())
+            let sel_paths: Vec<str> = match tab_opt {
+                .Some(t) => t.selection.selected_paths.clone(),
+                .None => [],
+            }
+            rp_context.collect_workspace_git_diff(ws_roots.view_of(), state_dir, sel_paths.view_of(), compare_override)
+        } else {
+            ""
+        }
+        let has_ext_diff = !ext_diff.trim().is_empty()
+        let diff_toks = if has_ext_diff { rp_core.estimate_tokens_str(ext_diff) } else { 0u64 }
+        let toks = rp_core.estimate_tokens_str(frozen) + diff_toks
         return ResolvedOracleContext {
             workspace_id: ws_id,
             context_id: ctx_id,
             roots: roots,
             export_base_dir: export_base,
             packaged_context: frozen.clone(),
+            git_diff_text: move ext_diff,
             packaged_tokens: toks,
             selected_count: 0,
             codemap_count: 0,
-            included_git_diff: has_diff,
+            included_git_diff: already_has_diff || has_ext_diff,
         }
     }
 
@@ -310,6 +397,7 @@ priv fn package_active_workspace_context(
             roots: roots,
             export_base_dir: export_base,
             packaged_context: "",
+            git_diff_text: "",
             packaged_tokens: 0,
             selected_count: 0,
             codemap_count: 0,
@@ -320,21 +408,48 @@ priv fn package_active_workspace_context(
     let preset = rp_context.find_copy_preset(tab.preset_id, store.custom_presets.view_of())
         ?? rp_context.default_copy_preset()
     let cfg = rp_context.packaging_config_from_settings(settings, preset)
-    if mode == .Review {
-        cfg.include_git_diff = true
+    // Enforce deterministic prefix-first section ordering (file_tree -> codemaps -> file_contents)
+    // and keep `<workspace_context>` free of `<git_diff>` (`cfg.include_git_diff = false`) so `chat`,
+    // `plan`, and `review` share the exact same KV-cached repository prefix!
+    cfg.sections_order = ["file_tree", "codemaps", "file_contents", "user_instructions"]
+    cfg.duplicate_user_instructions_at_top = false
+    cfg.include_datetime_in_user_instructions = false
+    cfg.include_git_diff = false
+    if cfg.selected_files_sort_method == "manual" {
+        cfg.selected_files_sort_method = "path"
     }
     let ignore = rp_context.ignore_settings_from_doc(settings)
     let cm_disabled = settings.get_bool("code_maps.globally_disabled", false)
-    let state_dir = (try std.path.parent(oracle_dir)).ok() ?? oracle_dir.clone()
+
+    // Ensure codemaps and selected files are deterministically sorted before packaging for KV-cache prefix stability.
+    let sorted_tab = tab.clone()
+    sorted_tab.selection.selected_paths.sort()
+    sorted_tab.selection.manual_codemap_paths.sort()
+    // Omit per-task tab prompt_text from the shared repository prefix; the turn's user query is appended after `</workspace_context>`.
+    sorted_tab.prompt_text = ""
 
     let packaged = rp_context.package_context(
         roots.view_of(),
         state_dir,
-        tab,
+        sorted_tab,
         cfg,
         ignore,
         cm_disabled,
     )?
+
+    let diff_text = if mode == .Review && !roots.is_empty() {
+        let ws_roots = rp_context.build_workspace_roots(roots.view_of())
+        rp_context.collect_workspace_git_diff(
+            ws_roots.view_of(),
+            state_dir,
+            sorted_tab.selection.selected_paths.view_of(),
+            compare_override,
+        )
+    } else {
+        ""
+    }
+    let has_diff = !diff_text.trim().is_empty()
+    let diff_toks = if has_diff { rp_core.estimate_tokens_str(diff_text) } else { 0u64 }
 
     ResolvedOracleContext {
         workspace_id: ws_id,
@@ -342,23 +457,53 @@ priv fn package_active_workspace_context(
         roots: roots,
         export_base_dir: export_base,
         packaged_context: packaged.content,
-        packaged_tokens: packaged.breakdown.total_tokens,
+        git_diff_text: move diff_text,
+        packaged_tokens: packaged.breakdown.total_tokens + diff_toks,
         selected_count: packaged.selected_count,
         codemap_count: packaged.codemap_count,
-        included_git_diff: packaged.breakdown.git_diff_tokens > 0,
+        included_git_diff: has_diff,
     }
 }
 
-/// Build the user message text combining packaged workspace context (when non-empty) and the turn message.
-priv fn compose_user_turn_prompt(packaged_context: str, message: str, is_continuation: bool) -> str {
-    let trimmed_ctx = packaged_context.trim()
+priv struct UserTurnPromptParts {
+    pub packaged_context: str
+    pub git_diff_text: str
+    pub mode_directive: str
+    pub message: str
+    pub is_continuation: bool
+}
+
+/// Build the user message text combining packaged workspace context (when non-empty),
+/// optional `<git_diff>` block (emitted AFTER `</workspace_context>`), per-turn mode directive,
+/// and `<user_instructions>`. Placing `<git_diff>` and `mode_directive` AFTER `</workspace_context>`
+/// keeps the entire `[system_prompt + <workspace_context>...]` prefix 100% identical across `chat`, `plan`, and `review`!
+priv fn compose_user_turn_prompt(parts: UserTurnPromptParts) -> str {
+    let user_block = "<user_instructions>\n${parts.message}\n</user_instructions>"
+    let tail = std.bytes.Bytes.with_capacity(parts.git_diff_text.len() + parts.mode_directive.len() + user_block.len() + 64)
+    let trimmed_diff = parts.git_diff_text.trim()
+    if !trimmed_diff.is_empty() {
+        tail.push_str("<git_diff>\n")
+        tail.push_str(parts.git_diff_text)
+        if !parts.git_diff_text.ends_with("\n") {
+            tail.push_byte('\n')
+        }
+        tail.push_str("</git_diff>\n\n")
+    }
+    if !parts.mode_directive.is_empty() {
+        tail.push_str(parts.mode_directive)
+        tail.push_str("\n\n")
+    }
+    tail.push_str(user_block)
+    let suffix = tail.into_str_lossy()
+
+    let trimmed_ctx = parts.packaged_context.trim()
     if trimmed_ctx.is_empty() {
-        return message.clone()
+        return suffix
     }
-    if is_continuation {
-        return "<updated_workspace_context>\n${trimmed_ctx}\n</updated_workspace_context>\n\n${message}"
+    if parts.is_continuation {
+        return "<updated_workspace_context>\n${trimmed_ctx}\n</updated_workspace_context>\n\n${suffix}"
     }
-    "<workspace_context>\n${trimmed_ctx}\n</workspace_context>\n\n${message}"
+    "<workspace_context>\n${trimmed_ctx}\n</workspace_context>\n\n${suffix}"
 }
 
 /// Build provider `ChatMessage` history from persisted `OracleMessage`s plus the new user turn.
@@ -401,7 +546,17 @@ priv fn lane_result_from_prepared(
     status: str,
     response: str,
     error: str,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
 ) -> OracleGroupLaneResult {
+    let hit_pct = compute_cache_hit_pct(
+        lane.provider_id,
+        input_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+    )
     OracleGroupLaneResult {
         lane_index: lane.lane_index,
         role: lane.role.clone(),
@@ -411,13 +566,18 @@ priv fn lane_result_from_prepared(
         status: status.clone(),
         response: response.clone(),
         error: error.clone(),
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        cache_hit_pct: hit_pct,
     }
 }
 
 /// Execute one prepared lane using only the shareable `http.Client` service.
 priv fn execute_prepared_lane(lane: PreparedLane) -> OracleGroupLaneResult needs { http.Client } {
     if !lane.prep_error.is_empty() {
-        return lane_result_from_prepared(lane, "failed", "", lane.prep_error)
+        return lane_result_from_prepared(lane, "failed", "", lane.prep_error, 0, 0, 0, 0)
     }
 
     if lane.http_req is .Some(hreq) {
@@ -442,11 +602,20 @@ priv fn execute_prepared_lane(lane: PreparedLane) -> OracleGroupLaneResult needs
             } else {
                 rp_providers.parse_openai_chat_response(body_text, lane.provider_id, lane.fallback_model)?
             }
-            parsed.text
+            parsed
         }
         return match resp_res {
-            .Ok { value } => lane_result_from_prepared(lane, "completed", value, ""),
-            .Err { error } => lane_result_from_prepared(lane, "failed", "", error.message),
+            .Ok { value } => lane_result_from_prepared(
+                lane,
+                "completed",
+                value.text,
+                "",
+                value.input_tokens,
+                value.output_tokens,
+                value.cache_read_tokens,
+                value.cache_creation_tokens,
+            ),
+            .Err { error } => lane_result_from_prepared(lane, "failed", "", error.message, 0, 0, 0, 0),
         }
     }
 
@@ -455,6 +624,10 @@ priv fn execute_prepared_lane(lane: PreparedLane) -> OracleGroupLaneResult needs
         "failed",
         "",
         "no executable transport prepared for lane '${lane.model_id}'",
+        0,
+        0,
+        0,
+        0,
     )
 }
 
@@ -470,8 +643,10 @@ priv fn prepare_lane(
     messages: Vec<rp_providers.ChatMessage>,
     temperature: Option<f64>,
     cwd: str,
+    timeout_ms: u64,
     provider_cfg: rp_providers.ProviderConfig,
 ) -> PreparedLane needs { std.sys.Env, std.sys.Fs } {
+    let eff_timeout_ms = if timeout_ms > 0 { timeout_ms } else { DEFAULT_ORACLE_TIMEOUT_MS }
     if rp_providers.is_canonical_agent_kind(provider_id) {
         let prompt = if messages.len() == 1 {
             messages[0].content.clone()
@@ -484,6 +659,7 @@ priv fn prepare_lane(
             }
             b.into_str_lossy()
         }
+        let cli_timeout_sec = if eff_timeout_ms / 1000 > 0 { eff_timeout_ms / 1000 } else { 1u64 }
         let cli_req = rp_providers.CliRunRequest {
             agent: provider_id.clone(),
             model: model_name.clone(),
@@ -494,7 +670,7 @@ priv fn prepare_lane(
             reasoning_effort: "",
             mcp_config_path: "",
             resume_session_id: "",
-            timeout_sec: 600,
+            timeout_sec: cli_timeout_sec,
         }
         return PreparedLane {
             lane_index,
@@ -521,7 +697,8 @@ priv fn prepare_lane(
         reasoning_effort: "",
         base_url_override: "",
         api_key_override: "",
-        timeout_ms: 600_000,
+        timeout_ms: eff_timeout_ms,
+        stream: default_stream_for_oracle(provider_id, model_name),
     }
     let built = try rp_providers.build_http_client_request(comp_req, provider_cfg)
     match built {
@@ -557,17 +734,15 @@ priv fn prepare_lane(
     }
 }
 
-/// Run a multi-lane Oracle group concurrently across `2..=5` lanes using `std.tasks.par_map`.
-/// - Returns `status = "completed"` when every lane succeeds.
-/// - Returns `status = "failed"` when the primary lane (lane 0) fails.
-/// - Returns `status = "partial_failure"` when the primary lane succeeds and >=1 secondary lane fails.
-pub fn run_multi_oracle_lanes(
+/// Run a multi-lane Oracle group concurrently across `2..=5` lanes with an explicit `timeout_ms`.
+priv fn run_multi_oracle_lanes_with_timeout(
     oracle_group_id: str,
     lanes: Vec<(str, str, str, str)>,
     system_prompt: str,
     messages: Vec<rp_providers.ChatMessage>,
     temperature: Option<f64>,
     cwd: str,
+    timeout_ms: u64,
 ) -> OracleGroupResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let provider_cfg = rp_providers.load_provider_config()
     let prepared_http: Vec<PreparedLane> = []
@@ -588,6 +763,7 @@ pub fn run_multi_oracle_lanes(
             messages,
             temperature,
             cwd,
+            timeout_ms,
             provider_cfg,
         )
         if p.is_cli {
@@ -831,8 +1007,11 @@ pub fn execute_oracle_turn_at(
     let model_override = rp_core.arg_opt_str(args, "model")
     let has_additional_arg = args.get_view("additional_oracles") is .Some(av) && !av.is_null()
     let additional_override = parse_additional_oracles_arg(args)?
+    let compare_override = resolve_git_compare_arg(args)
 
     let settings = rp_settings.load_settings_at(settings_path)?
+    let timeout_ms = resolve_effective_oracle_timeout_ms(args, settings)?
+    let use_stream = rp_core.arg_opt_bool(args, "stream")
     let store_snap = rp_context.load_workspace_store_at(store_path, true)?
     let (snap_ws_id, snap_ctx_id): (str, str) = match store_snap.active_workspace() {
         .Some(ws) => {
@@ -888,9 +1067,11 @@ pub fn execute_oracle_turn_at(
         oracle_dir,
         mode,
         context_pack_override,
+        compare_override,
     )?
 
     let system_prompt = build_oracle_system_prompt(mode, settings)
+    let mode_directive = build_oracle_mode_directive(mode, settings)
     let temperature = resolve_oracle_temperature(settings)
     let cwd = if !ctx.roots.is_empty() { ctx.roots[0].clone() } else { "." }
     let now = rp_core.now_rfc3339()
@@ -898,8 +1079,34 @@ pub fn execute_oracle_turn_at(
     // --- Branch A: Continuation turn (always single-session on the continued session's primary model) ---
     if continue_session_opt is .Some(existing) {
         let (prov, model_name, display_id) = resolve_oracle_model_target(existing.primary_model, settings)?
-        let user_prompt = compose_user_turn_prompt(ctx.packaged_context, message, true)
+        let user_prompt = compose_user_turn_prompt(UserTurnPromptParts {
+            packaged_context: ctx.packaged_context.clone(),
+            git_diff_text: ctx.git_diff_text.clone(),
+            mode_directive: mode_directive,
+            message: message.clone(),
+            is_continuation: true,
+        })
         let prov_msgs = build_provider_messages(existing.messages.view_of(), user_prompt)
+
+        // Pre-flight persistence: record `"running"` status with the user turn before calling the upstream provider.
+        let running_msgs = existing.messages.clone()
+        running_msgs.push(OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() })
+        let running_session = OracleSession {
+            id: existing.id.clone(),
+            short_id: existing.short_id.clone(),
+            workspace_id: existing.workspace_id.clone(),
+            context_id: existing.context_id.clone(),
+            name: existing.name.clone(),
+            mode: mode.as_str(),
+            status: "running",
+            primary_model: display_id.clone(),
+            additional_models: existing.additional_models.clone(),
+            lane_index: existing.lane_index,
+            messages: move running_msgs,
+            created_at: existing.created_at.clone(),
+            updated_at: now.clone(),
+        }
+        save_oracle_session_at(oracle_dir, running_session)?
 
         let req = rp_providers.CompletionRequest {
             provider: prov.clone(),
@@ -911,9 +1118,40 @@ pub fn execute_oracle_turn_at(
             reasoning_effort: "",
             base_url_override: "",
             api_key_override: "",
-            timeout_ms: 600_000,
+            timeout_ms: timeout_ms,
+            stream: use_stream ?? default_stream_for_oracle(prov, model_name),
         }
-        let resp = rp_providers.dispatch_completion(req, cwd, "read-only")?
+        let resp_res = try rp_providers.dispatch_completion(req, cwd, "read-only")
+        let resp = match resp_res {
+            .Ok { value } => value,
+            .Err { error } => {
+                let failed_msgs = existing.messages.clone()
+                failed_msgs.push(OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() })
+                let failed_session = OracleSession {
+                    id: existing.id.clone(),
+                    short_id: existing.short_id.clone(),
+                    workspace_id: existing.workspace_id.clone(),
+                    context_id: existing.context_id.clone(),
+                    name: existing.name.clone(),
+                    mode: mode.as_str(),
+                    status: "failed",
+                    primary_model: display_id.clone(),
+                    additional_models: existing.additional_models.clone(),
+                    lane_index: existing.lane_index,
+                    messages: move failed_msgs,
+                    created_at: existing.created_at.clone(),
+                    updated_at: rp_core.now_rfc3339(),
+                }
+                let saved_fail = try {
+                    save_oracle_session_at(oracle_dir, failed_session)?
+                    true
+                } catch {
+                    rp_core.RpError { .. } => false
+                }
+                let _ = saved_fail
+                fail error
+            },
+        }
 
         let updated_msgs = existing.messages.clone()
         updated_msgs.push(OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() })
@@ -926,6 +1164,7 @@ pub fn execute_oracle_turn_at(
             context_id: existing.context_id.clone(),
             name: existing.name.clone(),
             mode: mode.as_str(),
+            status: "completed",
             primary_model: display_id.clone(),
             additional_models: existing.additional_models.clone(),
             lane_index: existing.lane_index,
@@ -968,12 +1207,48 @@ pub fn execute_oracle_turn_at(
 
     // --- Branch B: New Oracle conversation (single-Oracle or Multi-Oracle parallel group) ---
     let (primary_prov, primary_model_name, primary_display) = resolve_primary_oracle_model(model_override, settings)?
-    let additional_targets = resolve_additional_oracle_models(additional_override, primary_display, settings)?
-    let user_prompt = compose_user_turn_prompt(ctx.packaged_context, message, false)
+    // Single-Oracle guard: when an explicit `model` override is passed without `additional_oracles`,
+    // default `additional_targets` to `[]` (primary-only) so ad-hoc `--model` calls never silently fan out
+    // to stale global `models.additional_oracle_models`.
+    let additional_targets: Vec<(str, str, str)> = if model_override.is_some() && !has_additional_arg {
+        []
+    } else {
+        resolve_additional_oracle_models(additional_override, primary_display, settings)?
+    }
+    let user_prompt = compose_user_turn_prompt(UserTurnPromptParts {
+        packaged_context: ctx.packaged_context.clone(),
+        git_diff_text: ctx.git_diff_text.clone(),
+        mode_directive: mode_directive,
+        message: message.clone(),
+        is_continuation: false,
+    })
     let session_name = derive_session_name(mode, message)
 
     // Single-Oracle fast path
     if additional_targets.is_empty() {
+        let chat_id = rp_core.new_uuid()
+        let short_id = make_short_id(chat_id)
+
+        // Pre-flight persistence: write `"running"` session record before `dispatch_completion`.
+        let running_session = OracleSession {
+            id: chat_id.clone(),
+            short_id: short_id.clone(),
+            workspace_id: ctx.workspace_id.clone(),
+            context_id: ctx.context_id.clone(),
+            name: session_name.clone(),
+            mode: mode.as_str(),
+            status: "running",
+            primary_model: primary_display.clone(),
+            additional_models: [],
+            lane_index: 0,
+            messages: [
+                OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() },
+            ],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        }
+        save_oracle_session_at(oracle_dir, running_session)?
+
         let req = rp_providers.CompletionRequest {
             provider: primary_prov.clone(),
             model: primary_model_name.clone(),
@@ -984,12 +1259,41 @@ pub fn execute_oracle_turn_at(
             reasoning_effort: "",
             base_url_override: "",
             api_key_override: "",
-            timeout_ms: 600_000,
+            timeout_ms: timeout_ms,
+            stream: use_stream ?? default_stream_for_oracle(primary_prov, primary_model_name),
         }
-        let resp = rp_providers.dispatch_completion(req, cwd, "read-only")?
+        let resp_res = try rp_providers.dispatch_completion(req, cwd, "read-only")
+        let resp = match resp_res {
+            .Ok { value } => value,
+            .Err { error } => {
+                let failed_session = OracleSession {
+                    id: chat_id.clone(),
+                    short_id: short_id.clone(),
+                    workspace_id: ctx.workspace_id.clone(),
+                    context_id: ctx.context_id.clone(),
+                    name: session_name.clone(),
+                    mode: mode.as_str(),
+                    status: "failed",
+                    primary_model: primary_display.clone(),
+                    additional_models: [],
+                    lane_index: 0,
+                    messages: [
+                        OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() },
+                    ],
+                    created_at: now.clone(),
+                    updated_at: rp_core.now_rfc3339(),
+                }
+                let saved_fail = try {
+                    save_oracle_session_at(oracle_dir, failed_session)?
+                    true
+                } catch {
+                    rp_core.RpError { .. } => false
+                }
+                let _ = saved_fail
+                fail error
+            },
+        }
 
-        let chat_id = rp_core.new_uuid()
-        let short_id = make_short_id(chat_id)
         let finished_at = rp_core.now_rfc3339()
         let session = OracleSession {
             id: chat_id.clone(),
@@ -998,6 +1302,7 @@ pub fn execute_oracle_turn_at(
             context_id: ctx.context_id.clone(),
             name: session_name.clone(),
             mode: mode.as_str(),
+            status: "completed",
             primary_model: primary_display.clone(),
             additional_models: [],
             lane_index: 0,
@@ -1055,43 +1360,93 @@ pub fn execute_oracle_turn_at(
         lanes.push((lane_chat_id, aprov, amodel, adisp))
     }
 
-    let group_res = run_multi_oracle_lanes(
+    // Pre-flight persistence: write `"running"` session records and group entry before parallel dispatch.
+    let running_lane_entries: Vec<OracleGroupLaneResult> = Vec.with_capacity(lanes.len())
+    for i in 0..lanes.len() {
+        let (l_cid, l_prov, _, l_disp) = lanes[i].clone()
+        let lane_add = if i == 0 { add_display_list.clone() } else { [] }
+        let running_lane_sess = OracleSession {
+            id: l_cid.clone(),
+            short_id: make_short_id(l_cid),
+            workspace_id: ctx.workspace_id.clone(),
+            context_id: ctx.context_id.clone(),
+            name: if i == 0 { session_name.clone() } else { "${session_name} [lane ${i}]" },
+            mode: mode.as_str(),
+            status: "running",
+            primary_model: l_disp.clone(),
+            additional_models: move lane_add,
+            lane_index: i,
+            messages: [
+                OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() },
+            ],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        }
+        save_oracle_session_at(oracle_dir, running_lane_sess)?
+        running_lane_entries.push(OracleGroupLaneResult {
+            lane_index: i,
+            role: if i == 0 { "primary" } else { "secondary" },
+            chat_id: l_cid,
+            model_id: l_disp,
+            provider_id: l_prov,
+            status: "running",
+            response: "",
+            error: "",
+        })
+    }
+    let running_group = OracleGroupResult {
+        oracle_group_id: group_id.clone(),
+        status: "running",
+        oracle_count: lanes.len(),
+        lane_results: move running_lane_entries,
+        warnings: [],
+    }
+    save_oracle_group_result_at(oracle_dir, running_group)?
+
+    let group_res = run_multi_oracle_lanes_with_timeout(
         group_id,
         lanes,
         system_prompt,
         [rp_providers.ChatMessage { role: "user", content: user_prompt }],
         temperature,
         cwd,
+        timeout_ms,
     )
 
-    // Persist each completed lane as an OracleSession so callers can continue or read any lane.
+    // Update each lane's persisted OracleSession to `"completed"` or `"failed"` on finish.
     // Record each lane's `lane_index` (0 = primary, 1.. = secondary) so `ContinueCurrent` prefers
-    // lane 0 on timestamp ties and never auto-selects a failed-primary group's secondary lane over
+    // completed lane 0 sessions and never auto-selects a failed-primary group's secondary lane over
     // a completed primary session.
     let finished_at = rp_core.now_rfc3339()
     for i in 0..group_res.lane_results.len() {
         let lr = group_res.lane_results[i]
-        if lr.status == "completed" {
-            let lane_additional = if i == 0 { add_display_list.clone() } else { [] }
-            let lane_sess = OracleSession {
-                id: lr.chat_id.clone(),
-                short_id: make_short_id(lr.chat_id),
-                workspace_id: ctx.workspace_id.clone(),
-                context_id: ctx.context_id.clone(),
-                name: if i == 0 { session_name.clone() } else { "${session_name} [lane ${i}]" },
-                mode: mode.as_str(),
-                primary_model: lr.model_id.clone(),
-                additional_models: move lane_additional,
-                lane_index: lr.lane_index,
-                messages: [
-                    OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() },
-                    OracleMessage { role: "assistant", text: lr.response.clone(), timestamp: finished_at.clone() },
-                ],
-                created_at: now.clone(),
-                updated_at: finished_at.clone(),
-            }
-            save_oracle_session_at(oracle_dir, lane_sess)?
+        let lane_additional = if i == 0 { add_display_list.clone() } else { [] }
+        let lane_msgs: Vec<OracleMessage> = if lr.status == "completed" {
+            [
+                OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() },
+                OracleMessage { role: "assistant", text: lr.response.clone(), timestamp: finished_at.clone() },
+            ]
+        } else {
+            [
+                OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() },
+            ]
         }
+        let lane_sess = OracleSession {
+            id: lr.chat_id.clone(),
+            short_id: make_short_id(lr.chat_id),
+            workspace_id: ctx.workspace_id.clone(),
+            context_id: ctx.context_id.clone(),
+            name: if i == 0 { session_name.clone() } else { "${session_name} [lane ${i}]" },
+            mode: mode.as_str(),
+            status: if lr.status == "completed" { "completed" } else { "failed" },
+            primary_model: lr.model_id.clone(),
+            additional_models: move lane_additional,
+            lane_index: lr.lane_index,
+            messages: move lane_msgs,
+            created_at: now.clone(),
+            updated_at: finished_at.clone(),
+        }
+        save_oracle_session_at(oracle_dir, lane_sess)?
     }
     save_oracle_group_result_at(oracle_dir, group_res)?
 
@@ -1099,6 +1454,31 @@ pub fn execute_oracle_turn_at(
         group_res.lane_results[0].response.clone()
     } else {
         ""
+    }
+    let primary_in_tok: u64 = if !group_res.lane_results.is_empty() {
+        group_res.lane_results[0].input_tokens
+    } else {
+        0
+    }
+    let primary_out_tok: u64 = if !group_res.lane_results.is_empty() {
+        group_res.lane_results[0].output_tokens
+    } else {
+        0
+    }
+    let primary_cache_read: u64 = if !group_res.lane_results.is_empty() {
+        group_res.lane_results[0].cache_read_tokens
+    } else {
+        0
+    }
+    let primary_cache_create: u64 = if !group_res.lane_results.is_empty() {
+        group_res.lane_results[0].cache_creation_tokens
+    } else {
+        0
+    }
+    let primary_cache_hit_pct: u64 = if !group_res.lane_results.is_empty() {
+        group_res.lane_results[0].cache_hit_pct
+    } else {
+        0
     }
 
     let export_opt: Option<(str, str)> = .None
@@ -1132,6 +1512,11 @@ pub fn execute_oracle_turn_at(
     rp_core.json_push_u64_field(mut out, "oracle_count", group_res.oracle_count, false)
     rp_core.json_push_bool_field(mut out, "included_git_diff", ctx.included_git_diff, false)
     rp_core.json_push_u64_field(mut out, "context_tokens", ctx.packaged_tokens, false)
+    rp_core.json_push_u64_field(mut out, "input_tokens", primary_in_tok, false)
+    rp_core.json_push_u64_field(mut out, "output_tokens", primary_out_tok, false)
+    rp_core.json_push_u64_field(mut out, "cache_read_tokens", primary_cache_read, false)
+    rp_core.json_push_u64_field(mut out, "cache_creation_tokens", primary_cache_create, false)
+    rp_core.json_push_u64_field(mut out, "cache_hit_pct", primary_cache_hit_pct, false)
     rp_core.json_push_str_field(mut out, "response", primary_resp, false)
     rp_core.json_push_key(mut out, "lane_results", false)
     out.push_byte('[')
@@ -1186,8 +1571,17 @@ priv fn encode_single_oracle_response(
     rp_core.json_push_u64_field(mut out, "oracle_count", 1, false)
     rp_core.json_push_bool_field(mut out, "included_git_diff", ctx.included_git_diff, false)
     rp_core.json_push_u64_field(mut out, "context_tokens", ctx.packaged_tokens, false)
+    let cache_hit_pct = compute_cache_hit_pct(
+        provider,
+        resp.input_tokens,
+        resp.cache_read_tokens,
+        resp.cache_creation_tokens,
+    )
     rp_core.json_push_u64_field(mut out, "input_tokens", resp.input_tokens, false)
     rp_core.json_push_u64_field(mut out, "output_tokens", resp.output_tokens, false)
+    rp_core.json_push_u64_field(mut out, "cache_read_tokens", resp.cache_read_tokens, false)
+    rp_core.json_push_u64_field(mut out, "cache_creation_tokens", resp.cache_creation_tokens, false)
+    rp_core.json_push_u64_field(mut out, "cache_hit_pct", cache_hit_pct, false)
     rp_core.json_push_str_field(mut out, "response", resp.text, false)
     push_oracle_export_fields(mut out, export_opt, export_err_opt)
     out.push_byte('}')

@@ -212,7 +212,7 @@ priv fn build_graph_from_memory(root: str, files: [(str, str)]) -> CodeMapGraph 
 }
 
 /// Sequential `CodeMapGraph` builder needing only `std.sys.Fs`.
-pub fn build_graph_seq(root: str, files: [rp_fs.FileEntry]) -> CodeMapGraph needs { std.sys.Fs } {
+priv fn build_graph_seq(root: str, files: [rp_fs.FileEntry]) -> CodeMapGraph needs { std.sys.Fs } {
     let extracted: Vec<ExtractedFile> = []
     for i in 0..files.len() {
         let entry = files[i]
@@ -226,7 +226,694 @@ pub fn build_graph_seq(root: str, files: [rp_fs.FileEntry]) -> CodeMapGraph need
     build_graph_from_extracted(root, extracted.view_of())
 }
 
-/// Parallel `CodeMapGraph` builder using `std.tasks.par_map` across supported source files.
+/// Maximum number of files processed per parallel extraction chunk (keeps peak RSS bounded).
+priv const EXTRACT_CHUNK_SIZE: u64 = 16
+
+/// Default capacity for the bounded in-memory `CodeMapCache`.
+priv const DEFAULT_CODEMAP_CACHE_CAPACITY: u64 = 512
+
+/// Bounded in-memory LRU cache of extracted `CodeMapArtifact`s keyed by `"${full_path}:${mtime_ns}:${size}"`.
+priv struct CodeMapCache {
+    pub lru: cache.Lru<str, CodeMapArtifact>
+}
+
+priv fn new_codemap_cache(max_entries: u64) -> CodeMapCache fails { rp_core.RpError } {
+    let cap = if max_entries == 0 { DEFAULT_CODEMAP_CACHE_CAPACITY } else { max_entries }
+    let lru = try {
+        cache.Lru.new<str, CodeMapArtifact>(cap)?
+    } catch {
+        cache.Error.InvalidConfig => fail rp_core.RpError.invalid_params("invalid CodeMapCache capacity: ${cap}")
+    }
+    CodeMapCache { lru: move lru }
+}
+
+/// Extract a `CodeMapArtifact` from disk using a bounded `CodeMapCache` keyed by `"${full_path}:${mtime_ns}:${size}"`.
+priv fn extract_codemap_cached(
+    mut mem_cache: CodeMapCache,
+    full_path: str,
+) -> CodeMapArtifact needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(full_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let cache_key = match st_opt {
+        .Some(st) => "${full_path}:${st.modified.ns}:${st.len}"
+        .None => ""
+    }
+    if !cache_key.is_empty() {
+        if mem_cache.lru.get(cache_key) is .Some(hit) {
+            return hit
+        }
+    }
+    let art = extract_codemap_from_disk(full_path)
+    if !cache_key.is_empty() {
+        let _ = mem_cache.lru.put(move cache_key, art.clone())
+    }
+    art
+}
+
+/// Check whether `raw` contains a type declaration (`struct Name`, `class Name`, `enum Name`,
+/// `protocol Name`, `interface Name`, `trait Name`, `actor Name`, `typealias Name`, `type Name`, `typedef ... Name`)
+/// for ANY symbol in `needles` — zero heap allocations!
+/// Because `extract_codemap` only populates `defined_types` from type declarations, any file whose
+/// `defined_types` intersects `needles` MUST have a type declaration keyword preceding one of `needles`!
+priv fn is_type_decl_prefix_before(raw: [u8], hit: u64) -> bool {
+    // Walk backwards from `hit` across spaces/tabs/pointer-markers (`*`) on the same line
+    let p = hit
+    while p > 0 && (raw[p - 1] == ' ' || raw[p - 1] == '\t' || raw[p - 1] == '*') {
+        p -= 1
+    }
+    if p == 0 {
+        return false
+    }
+    // Extract the immediately preceding identifier token `raw[kw_lo..p]`
+    let kw_hi = p
+    while p > 0 && is_ident_char(raw[p - 1]) {
+        p -= 1
+    }
+    let kw_lo = p
+    if kw_lo == kw_hi {
+        // C `typedef struct { ... } MyType;` has `}` right before `MyType`!
+        if raw[kw_hi - 1] == '}' {
+            return true
+        }
+        return false
+    }
+    let kw_len = kw_hi - kw_lo
+    let kw = raw[kw_lo..kw_hi]
+    if kw_len == 4 && kw == b"type" { return true }
+    if kw_len == 4 && kw == b"enum" { return true }
+    if kw_len == 5 && kw == b"class" { return true }
+    if kw_len == 5 && kw == b"trait" { return true }
+    if kw_len == 5 && kw == b"actor" { return true }
+    if kw_len == 6 && kw == b"struct" { return true }
+    if kw_len == 6 && kw == b"record" { return true }
+    if kw_len == 6 && kw == b"module" { return true }
+    if kw_len == 6 && kw == b"object" { return true }
+    if kw_len == 6 && kw == b"bundle" { return true }
+    if kw_len == 7 && kw == b"service" { return true }
+    if kw_len == 7 && kw == b"typedef" { return true }
+    if kw_len == 8 && kw == b"protocol" { return true }
+    if kw_len == 9 && kw == b"interface" { return true }
+    if kw_len == 9 && kw == b"typealias" { return true }
+    if kw_len == 9 && kw == b"namespace" { return true }
+    // C `typedef OldType NewType;` — check if line starts with `typedef`!
+    let ls = kw_lo
+    while ls > 0 && raw[ls - 1] != '\n' {
+        ls -= 1
+    }
+    while ls < kw_lo && (raw[ls] == ' ' || raw[ls] == '\t') {
+        ls += 1
+    }
+    if ls + 7 <= kw_hi && raw[ls..(ls + 7)] == b"typedef" && !is_ident_char(raw[ls + 7]) {
+        return true
+    }
+    false
+}
+
+/// Zero-allocation whole-word identifier scan over raw file bytes using SIMD `std.bytes.find_byte`!
+/// When `require_type_decl` is `true` (used when only `needed_defs` is non-empty, e.g. `uses` and auto-codemaps!),
+/// requires the matched identifier to be preceded by a type-declaration keyword (`struct`, `class`, `enum`,
+/// `protocol`, `interface`, `trait`, `actor`, `type`, `typealias`, `typedef`, etc.) — filtering out 99% of
+/// mere usage files in nanoseconds with ZERO allocations!
+priv fn bytes_contain_any_whole_ident(raw: [u8], needles: [str], require_type_decl: bool) -> bool {
+    let n = raw.len()
+    let m = needles.len()
+    if n == 0 || m == 0 {
+        return false
+    }
+    for k in 0..m {
+        let needle = needles[k]
+        let nb: [u8] = needle
+        let nl = nb.len()
+        if nl == 0 || nl > n {
+            continue
+        }
+        let first = nb[0]
+        let limit = n - nl
+        let pos: u64 = 0
+        while pos <= limit {
+            let hit = std.bytes.find_byte(raw, pos, limit + 1, first)
+            if hit > limit {
+                break
+            }
+            let left_ok = hit == 0 || !is_ident_char(raw[hit - 1])
+            if left_ok {
+                let right_ok = (hit + nl == n) || !is_ident_char(raw[hit + nl])
+                if right_ok {
+                    let matched = true
+                    let j: u64 = 1
+                    while j < nl {
+                        if raw[hit + j] != nb[j] {
+                            matched = false
+                            break
+                        }
+                        j += 1
+                    }
+                    if matched {
+                        if !require_type_decl || is_type_decl_prefix_before(raw, hit) {
+                            return true
+                        }
+                    }
+                }
+            }
+            pos = hit + 1
+        }
+    }
+    false
+}
+
+/// Read regular file `path` into reusable `buf` (cleared first) with a single `open` + `stat_fd` + 8 KiB binary probe + `read_at`!
+/// Returns `true` if text read within `max_bytes`, or `false` on IO error / binary / non-regular / oversized file.
+priv fn read_candidate_into_buf(path: str, max_bytes: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    buf.clear()
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind != std.sys.FileKind.File || st.len > max_bytes {
+            return false
+        }
+        if st.len == 0 {
+            return true
+        }
+        let probe_len: u64 = if st.len < 8192 { st.len } else { 8192 }
+        if buf.cap() < probe_len + 1 {
+            buf.reserve(probe_len + 1)
+        }
+        let first_n = std.sys.Fs.read_at(fd, 0, probe_len, mut buf)?
+        if first_n == 0 {
+            return true
+        }
+        if rp_fs.looks_binary(buf.view_of()) {
+            buf.clear()
+            return false
+        }
+        if first_n >= st.len && st.len < max_bytes {
+            return true
+        }
+        if buf.cap() < st.len + 1 {
+            buf.reserve(st.len + 1)
+        }
+        let total: u64 = first_n
+        loop {
+            if total >= max_bytes {
+                let probe = std.bytes.Bytes.with_capacity(1)
+                let extra = std.sys.Fs.read_at(fd, total, 1, mut probe)?
+                if extra > 0 {
+                    buf.clear()
+                    return false
+                }
+                break
+            }
+            let rem = max_bytes - total
+            let want = if total < st.len { st.len - total } else if rem < 65_536 { rem + 1 } else { 65_536 }
+            let n = std.sys.Fs.read_at(fd, total, want, mut buf)?
+            if n == 0 {
+                break
+            }
+            if n > max_bytes - total || buf.len() > max_bytes {
+                buf.clear()
+                return false
+            }
+            total += n
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            buf.clear()
+            false
+        }
+    }
+}
+
+/// Number of long-lived parallel codemap scan stripes; each stripe reuses a single `Bytes` buffer!
+priv const CODEMAP_PAR_WORKERS: u64 = 8
+
+priv fn scan_candidate_file_into(
+    entry: rp_fs.FileEntry,
+    all_symbols: [str],
+    needed_defs: Set<str>,
+    needed_refs: Set<str>,
+    mut scratch: std.bytes.Bytes,
+) -> Option<ExtractedFile> needs { std.sys.Fs } {
+    if !supports_codemap(entry.rel_path) {
+        return .None
+    }
+    if !read_candidate_into_buf(entry.full_path, MAX_PARSE_UTF8_BYTES, mut scratch) {
+        return .None
+    }
+    let view_bytes = scratch.view_of()
+    let only_defs = needed_defs.len() > 0 && needed_refs.len() == 0
+    if !bytes_contain_any_whole_ident(view_bytes, all_symbols, only_defs) {
+        return .None
+    }
+    // Only allocate/validate UTF-8 `str` for the tiny fraction (<0.5%) of files that passed the whole-ident + type-decl byte filter!
+    let copy_buf = std.bytes.Bytes.with_capacity(view_bytes.len())
+    copy_buf.push_bytes(view_bytes)
+    let text = try {
+        copy_buf.into_str()?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let art = extract_codemap(entry.rel_path, text)
+    let relevant = false
+    if needed_defs.len() > 0 {
+        for i in 0..art.defined_types.len() {
+            if needed_defs.contains(art.defined_types[i]) {
+                relevant = true
+                break
+            }
+        }
+    }
+    if !relevant && needed_refs.len() > 0 {
+        for i in 0..art.referenced_types.len() {
+            if needed_refs.contains(art.referenced_types[i]) {
+                relevant = true
+                break
+            }
+        }
+    }
+    if !relevant {
+        return .None
+    }
+    .Some(ExtractedFile { rel_path: entry.rel_path.clone(), artifact: move art })
+}
+
+priv fn scan_candidates_par_striped(
+    candidates: [rp_fs.FileEntry],
+    all_symbols: [str],
+    needed_defs: Set<str>,
+    needed_refs: Set<str>,
+) -> Vec<ExtractedFile> needs { std.sys.Fs, std.tasks.Tasks } {
+    let total = candidates.len()
+    if total == 0 {
+        return []
+    }
+    let workers = if total < CODEMAP_PAR_WORKERS { total } else { CODEMAP_PAR_WORKERS }
+    let stripes = std.tasks.run_workers(workers, |w: u64| -> Vec<ExtractedFile> {
+        let lo = (total * w) / workers
+        let hi = (total * (w + 1)) / workers
+        let local_out: Vec<ExtractedFile> = []
+        let scratch = std.bytes.Bytes.with_capacity(65_536)
+        for idx in lo..hi {
+            if scan_candidate_file_into(candidates[idx], all_symbols, needed_defs, needed_refs, mut scratch) is .Some(ex) {
+                local_out.push(move ex)
+            }
+        }
+        local_out
+    })
+    let out: Vec<ExtractedFile> = []
+    for w in 0..stripes.len() {
+        let s = stripes[w]
+        for k in 0..s.len() {
+            out.push(s[k].clone())
+        }
+    }
+    out
+}
+
+/// Extract supported files from `root` matching `root_seeds` WITHOUT walking the entire repository.
+/// Regular file seeds extract ONLY that file; directory seeds walk ONLY that subdirectory.
+priv fn extract_seed_files_targeted(
+    root: str,
+    root_seeds: [str],
+    ignore: rp_fs.IgnoreSettings,
+) -> Vec<ExtractedFile> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<ExtractedFile> = []
+
+    for i in 0..root_seeds.len() {
+        let norm = normalize_rel_path(root_seeds[i])
+        let full = if norm.is_empty() || norm == "." {
+            std.path.join(root, ".")
+        } else {
+            std.path.join(root, norm)
+        }
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(full)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(st) = st_opt else { continue }
+        if st.kind == std.sys.FileKind.File {
+            if !norm.is_empty() && supports_codemap(norm) && !seen.contains(norm) {
+                seen.insert(norm.clone())
+                let art = extract_codemap_from_disk(full)
+                art.path = norm.clone()
+                out.push(ExtractedFile { rel_path: move norm, artifact: move art })
+            }
+        } else if st.kind == std.sys.FileKind.Dir {
+            let walked = try {
+                rp_fs.walk_files(full, ignore)?
+            } catch {
+                rp_core.RpError { .. } => []
+            }
+            for k in 0..walked.len() {
+                let entry = walked[k]
+                if entry.is_dir { continue }
+                let rel = if norm.is_empty() || norm == "." {
+                    entry.rel_path.clone()
+                } else {
+                    "${norm}/${entry.rel_path}"
+                }
+                if supports_codemap(rel) && !seen.contains(rel) {
+                    seen.insert(rel.clone())
+                    let art = extract_codemap_from_disk(entry.full_path)
+                    art.path = rel.clone()
+                    out.push(ExtractedFile { rel_path: move rel, artifact: move art })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Demand-driven `CodeMapGraph` builder for explicit `root_seeds` with `expand` (`"" | "uses" | "used_by" | "both"`)
+/// and `depth` (`1..=4`).
+/// - Fast Path A (`expand == ""`): extracts ONLY seed files / seed subdirectories without walking the full repo.
+/// - Fast Path B (`expand != ""`): extracts seeds first, then expands hop-by-hop using chunked (64-file) parallel
+///   byte prefiltering so only files containing a needed identifier are parsed.
+priv fn build_graph_targeted(
+    root: str,
+    root_seeds: [str],
+    expand: str,
+    depth: u64,
+    ignore: rp_fs.IgnoreSettings,
+) -> CodeMapGraph needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+    let eff_expand = normalize_expand(expand)
+    let eff_depth = if depth < 1 { 1 } else if depth > 4 { 4 } else { depth }
+
+    let seed_items = extract_seed_files_targeted(root, root_seeds, ignore)
+    if eff_expand.is_empty() || seed_items.is_empty() {
+        return build_graph_from_extracted(root, seed_items.view_of())
+    }
+
+    let kept_map: Map<str, ExtractedFile> = Map.new()
+    let frontier: Vec<ExtractedFile> = Vec.with_capacity(seed_items.len())
+    for i in 0..seed_items.len() {
+        let item = seed_items[i].clone()
+        kept_map.insert(item.rel_path.clone(), item.clone())
+        frontier.push(move item)
+    }
+
+    // Check if the initial frontier actually needs any symbols before walking the repo
+    let want_uses = eff_expand == "uses" || eff_expand == "both"
+    let want_used_by = eff_expand == "used_by" || eff_expand == "both"
+    let has_any_need = for i in 0..frontier.len() {
+        if want_uses && !frontier[i].artifact.referenced_types.is_empty() {
+            break true
+        }
+        if want_used_by && !frontier[i].artifact.defined_types.is_empty() {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_any_need {
+        return build_graph_from_extracted(root, seed_items.view_of())
+    }
+
+    // Walk supported source files once across all hops
+    let walked = rp_fs.walk_files(root, ignore)?
+    let supported: Vec<rp_fs.FileEntry> = []
+    for i in 0..walked.len() {
+        let e = walked[i]
+        if !e.is_dir && supports_codemap(e.rel_path) {
+            supported.push(e.clone())
+        }
+    }
+
+    // Also remember which symbols we already searched across the repo so we never re-scan for them
+    let searched_defs: Set<str> = Set.new()
+    let searched_refs: Set<str> = Set.new()
+
+    // For `used_by` ambiguity parity: if a frontier node is used_by a caller, we also know its defined_types;
+    // for `uses` ambiguity parity: searching all files for `needed_defs` finds EVERY defining file in the repo,
+    // so `type_defs.lookup(sym).len() > 1` is 100% identical to the full-repo graph!
+    for _hop in 0..eff_depth {
+        let needed_defs: Set<str> = Set.new()
+        let needed_refs: Set<str> = Set.new()
+        let symbol_set: Set<str> = Set.new()
+
+        for i in 0..frontier.len() {
+            let art = frontier[i].artifact
+            if want_uses {
+                for r in 0..art.referenced_types.len() {
+                    let sym = art.referenced_types[r]
+                    if !searched_defs.contains(sym) {
+                        needed_defs.insert(sym.clone())
+                        symbol_set.insert(sym.clone())
+                    }
+                }
+            }
+            if want_used_by {
+                for d in 0..art.defined_types.len() {
+                    let sym = art.defined_types[d]
+                    if !searched_refs.contains(sym) {
+                        needed_refs.insert(sym.clone())
+                        symbol_set.insert(sym.clone())
+                    }
+                }
+            }
+        }
+
+        // For `used_by` edges, if another file also defines one of the frontier's defined_types,
+        // that edge's `ambiguous_symbols` flag requires knowing whether another file defines the same type.
+        // Including `needed_refs` in `needed_defs` guarantees exact ambiguity parity for `used_by` edges too!
+        if want_used_by && needed_refs.len() > 0 {
+            let r_items = needed_refs.items_view()
+            for i in 0..r_items.len() {
+                let sym = r_items[i]
+                if !searched_defs.contains(sym) {
+                    needed_defs.insert(sym.clone())
+                }
+            }
+        }
+
+        if symbol_set.len() == 0 {
+            break
+        }
+
+        let def_items = needed_defs.items_view()
+        for i in 0..def_items.len() { searched_defs.insert(def_items[i].clone()) }
+        let ref_items = needed_refs.items_view()
+        for i in 0..ref_items.len() { searched_refs.insert(ref_items[i].clone()) }
+
+        let all_symbols: Vec<str> = Vec.with_capacity(symbol_set.len())
+        let s_items = symbol_set.items_view()
+        for i in 0..s_items.len() { all_symbols.push(s_items[i].clone()) }
+
+        // Remaining unparsed candidates
+        let candidates: Vec<rp_fs.FileEntry> = []
+        for i in 0..supported.len() {
+            if !kept_map.contains(supported[i].rel_path) {
+                candidates.push(supported[i].clone())
+            }
+        }
+        if candidates.is_empty() {
+            break
+        }
+
+        let next_frontier: Vec<ExtractedFile> = []
+        let hits = scan_candidates_par_striped(candidates.view_of(), all_symbols.view_of(), needed_defs, needed_refs)
+        for k in 0..hits.len() {
+            let ex = hits[k]
+            if !kept_map.contains(ex.rel_path) {
+                let owned = ex.clone()
+                kept_map.insert(owned.rel_path.clone(), owned.clone())
+                next_frontier.push(move owned)
+            }
+        }
+
+        if next_frontier.is_empty() {
+            break
+        }
+        frontier = move next_frontier
+    }
+
+    // Ensure `type_defs` parity for EVERY edge among the discovered nodes (including ambiguity flags
+    // on `uses` edges whose target was discovered via `used_by` or vice-versa):
+    // When `expand` is `uses`/`both`, all `needed_defs` from frontier nodes up to `eff_depth` were
+    // already scanned across all files. For `depth == eff_depth` leaf nodes in `kept_map`, if
+    // `query_code_structure` renders edges BETWEEN two nodes already in `kept_map`, a symbol defined
+    // in one leaf and referenced in another leaf might also be defined in an external unkept file.
+    // We already have exact ambiguity for all traversal edges; checking any remaining unsearched
+    // `defined_types` among `kept_map` nodes that are referenced by another node in `kept_map`
+    // guarantees 100% bit-for-bit identical ambiguity flags even on intra-leaf edges!
+    let intra_defs_needed: Set<str> = Set.new()
+    let kept_keys_check = kept_map.keys_view()
+    let all_kept_refs: Set<str> = Set.new()
+    for i in 0..kept_keys_check.len() {
+        if kept_map.lookup(kept_keys_check[i]) is .Some(ex) {
+            for r in 0..ex.artifact.referenced_types.len() {
+                all_kept_refs.insert(ex.artifact.referenced_types[r].clone())
+            }
+        }
+    }
+    for i in 0..kept_keys_check.len() {
+        if kept_map.lookup(kept_keys_check[i]) is .Some(ex) {
+            for d in 0..ex.artifact.defined_types.len() {
+                let sym = ex.artifact.defined_types[d]
+                if all_kept_refs.contains(sym) && !searched_defs.contains(sym) {
+                    intra_defs_needed.insert(sym.clone())
+                }
+            }
+        }
+    }
+    if intra_defs_needed.len() > 0 {
+        let extra_syms: Vec<str> = Vec.with_capacity(intra_defs_needed.len())
+        let id_items = intra_defs_needed.items_view()
+        for i in 0..id_items.len() { extra_syms.push(id_items[i].clone()) }
+        let empty_refs: Set<str> = Set.new()
+        let extra_candidates: Vec<rp_fs.FileEntry> = []
+        for i in 0..supported.len() {
+            if !kept_map.contains(supported[i].rel_path) {
+                extra_candidates.push(supported[i].clone())
+            }
+        }
+        let hits = scan_candidates_par_striped(extra_candidates.view_of(), extra_syms.view_of(), intra_defs_needed, empty_refs)
+        for k in 0..hits.len() {
+            let ex = hits[k]
+            if !kept_map.contains(ex.rel_path) {
+                let owned = ex.clone()
+                kept_map.insert(owned.rel_path.clone(), move owned)
+            }
+        }
+    }
+
+    let all_kept: Vec<ExtractedFile> = Vec.with_capacity(kept_map.len())
+    let kkeys = kept_map.keys_view()
+    for i in 0..kkeys.len() {
+        if kept_map.lookup(kkeys[i]) is .Some(ex) {
+            all_kept.push(move ex)
+        }
+    }
+    build_graph_from_extracted(root, all_kept.view_of())
+}
+
+/// Demand-driven 1-hop auto-codemap target resolution (parallel, chunked 64 files).
+/// Extracts ONLY `selected_rel_paths` first, collects their `referenced_types`, and scans candidate files
+/// with a zero-allocation whole-word byte prefilter before parsing.
+/// Returns unique sorted relative paths (excluding already-selected paths), 100% identical to full-graph resolution.
+pub fn resolve_auto_codemap_targets_targeted(
+    root: str,
+    selected_rel_paths: [str],
+    ignore: rp_fs.IgnoreSettings,
+) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    if selected_rel_paths.len() == 0 {
+        return []
+    }
+    let selected_set: Set<str> = Set.new()
+    let needed_defs: Set<str> = Set.new()
+    for i in 0..selected_rel_paths.len() {
+        let rel = normalize_rel_path(selected_rel_paths[i])
+        if rel.is_empty() { continue }
+        selected_set.insert(rel.clone())
+        if !supports_codemap(rel) { continue }
+        let full = std.path.join(root, rel)
+        let art = extract_codemap_from_disk(full)
+        for r in 0..art.referenced_types.len() {
+            needed_defs.insert(art.referenced_types[r].clone())
+        }
+    }
+    if needed_defs.len() == 0 {
+        return []
+    }
+
+    let walked = try {
+        rp_fs.walk_files(root, ignore)?
+    } catch {
+        rp_core.RpError { .. } => return []
+    }
+    let candidates: Vec<rp_fs.FileEntry> = []
+    for i in 0..walked.len() {
+        let e = walked[i]
+        if !e.is_dir && supports_codemap(e.rel_path) && !selected_set.contains(e.rel_path) {
+            candidates.push(e.clone())
+        }
+    }
+    if candidates.is_empty() {
+        return []
+    }
+
+    let all_symbols: Vec<str> = Vec.with_capacity(needed_defs.len())
+    let d_items = needed_defs.items_view()
+    for i in 0..d_items.len() { all_symbols.push(d_items[i].clone()) }
+    let empty_refs: Set<str> = Set.new()
+
+    let targets_set: Set<str> = Set.new()
+    let hits = scan_candidates_par_striped(candidates.view_of(), all_symbols.view_of(), needed_defs, empty_refs)
+    for k in 0..hits.len() {
+        targets_set.insert(hits[k].rel_path.clone())
+    }
+
+    let out: Vec<str> = Vec.with_capacity(targets_set.len())
+    let t_items = targets_set.items_view()
+    for i in 0..t_items.len() { out.push(t_items[i].clone()) }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+/// Sequential demand-driven 1-hop auto-codemap target resolution (needs only `std.sys.Fs`).
+priv fn resolve_auto_codemap_targets_targeted_seq(
+    root: str,
+    selected_rel_paths: [str],
+    ignore: rp_fs.IgnoreSettings,
+) -> Vec<str> needs { std.sys.Fs } {
+    if selected_rel_paths.len() == 0 {
+        return []
+    }
+    let selected_set: Set<str> = Set.new()
+    let needed_defs: Set<str> = Set.new()
+    for i in 0..selected_rel_paths.len() {
+        let rel = normalize_rel_path(selected_rel_paths[i])
+        if rel.is_empty() { continue }
+        selected_set.insert(rel.clone())
+        if !supports_codemap(rel) { continue }
+        let full = std.path.join(root, rel)
+        let art = extract_codemap_from_disk(full)
+        for r in 0..art.referenced_types.len() {
+            needed_defs.insert(art.referenced_types[r].clone())
+        }
+    }
+    if needed_defs.len() == 0 {
+        return []
+    }
+
+    let walked = try {
+        rp_fs.walk_files(root, ignore)?
+    } catch {
+        rp_core.RpError { .. } => return []
+    }
+
+    let all_symbols: Vec<str> = Vec.with_capacity(needed_defs.len())
+    let d_items = needed_defs.items_view()
+    for i in 0..d_items.len() { all_symbols.push(d_items[i].clone()) }
+    let empty_refs: Set<str> = Set.new()
+
+    let targets_set: Set<str> = Set.new()
+    let scratch = std.bytes.Bytes.with_capacity(65_536)
+    for i in 0..walked.len() {
+        let e = walked[i]
+        if e.is_dir || !supports_codemap(e.rel_path) || selected_set.contains(e.rel_path) {
+            continue
+        }
+        if scan_candidate_file_into(e, all_symbols.view_of(), needed_defs, empty_refs, mut scratch) is .Some(ex) {
+            targets_set.insert(ex.rel_path.clone())
+        }
+    }
+
+    let out: Vec<str> = Vec.with_capacity(targets_set.len())
+    let t_items = targets_set.items_view()
+    for i in 0..t_items.len() { out.push(t_items[i].clone()) }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+/// Parallel `CodeMapGraph` builder using chunked `std.tasks.par_map` (64 files per chunk)
+/// across supported source files to keep peak memory bounded even on whole-workspace scans.
 pub fn build_graph(
     root: str,
     files: [rp_fs.FileEntry],
@@ -239,18 +926,29 @@ pub fn build_graph(
         }
     }
 
-    let extracted = std.tasks.par_map(supported.view_of(), |entry: rp_fs.FileEntry| -> ExtractedFile {
-        let art = extract_codemap_from_disk(entry.full_path)
-        art.path = entry.rel_path.clone()
-        ExtractedFile { rel_path: entry.rel_path.clone(), artifact: art }
-    })
+    let total = supported.len()
+    let extracted: Vec<ExtractedFile> = Vec.with_capacity(total)
+    let offset: u64 = 0
+    while offset < total {
+        let end = if offset + EXTRACT_CHUNK_SIZE < total { offset + EXTRACT_CHUNK_SIZE } else { total }
+        let chunk = supported[offset..end]
+        let batch = std.tasks.par_map(chunk, |entry: rp_fs.FileEntry| -> ExtractedFile {
+            let art = extract_codemap_from_disk(entry.full_path)
+            art.path = entry.rel_path.clone()
+            ExtractedFile { rel_path: entry.rel_path.clone(), artifact: art }
+        })
+        for k in 0..batch.len() {
+            extracted.push(batch[k].clone())
+        }
+        offset = end
+    }
 
     build_graph_from_extracted(root, extracted.view_of())
 }
 
 /// Resolve 1-hop outgoing referenced definition targets for `selected_rel_paths`,
 /// excluding files that are already selected. Returned paths are unique and sorted by UTF-8 path.
-pub fn resolve_auto_codemap_targets(g: CodeMapGraph, selected_rel_paths: [str]) -> Vec<str> {
+priv fn resolve_auto_codemap_targets(g: CodeMapGraph, selected_rel_paths: [str]) -> Vec<str> {
     let selected_set: Set<str> = Set.new()
     for i in 0..selected_rel_paths.len() {
         selected_set.insert(normalize_rel_path(selected_rel_paths[i]))
@@ -877,8 +1575,12 @@ pub fn handle_get_code_structure(
             }
         }
 
-        let files = rp_fs.walk_files(wr.path, ignore)?
-        let g = build_graph(wr.path, files.view_of())
+        let g = if has_explicit_seeds {
+            build_graph_targeted(wr.path, root_seeds.view_of(), expand, depth, ignore)?
+        } else {
+            let files = rp_fs.walk_files(wr.path, ignore)?
+            build_graph(wr.path, files.view_of())
+        }
         let q = CodeStructureQuery {
             seeds: root_seeds,
             expand: expand.clone(),

@@ -187,7 +187,7 @@ pub fn xml_escape(text: str) -> str {
 /// 1. `REPOPROMPT_MCP_HEADLESS_PROFILE_DIR`
 /// 2. `REPOPROMPT_STATE_DIR`
 /// 3. `XDG_DATA_HOME/repoprompt-ce`
-/// 4. `HOME/.local/share/repoprompt-ce`
+/// 4. `HOME/.local/share/repoprompt-ce` (appends `/profiles/<slug>` when `REPOPROMPT_MCP_HEADLESS_PROFILE != "default"`)
 /// 5. `$TMPDIR` (or `/tmp`) + `/repoprompt-ce-state-${USER}`
 pub fn state_root_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("REPOPROMPT_MCP_HEADLESS_PROFILE_DIR") is .Some(dir) && !dir.is_empty() {
@@ -196,26 +196,34 @@ pub fn state_root_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("REPOPROMPT_STATE_DIR") is .Some(dir) && !dir.is_empty() {
         return std.path.normalize(dir)
     }
-    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) && !xdg.is_empty() {
-        return std.path.normalize(std.path.join(xdg, "repoprompt-ce"))
-    }
-    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
-        return std.path.normalize(std.path.join(home, ".local/share/repoprompt-ce"))
-    }
-    let tmp_base = if std.sys.Env.var("TMPDIR") is .Some(td) && !td.is_empty() {
-        td
+    let base = if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) && !xdg.is_empty() {
+        std.path.normalize(std.path.join(xdg, "repoprompt-ce"))
+    } else if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        std.path.normalize(std.path.join(home, ".local/share/repoprompt-ce"))
     } else {
-        "/tmp"
+        let tmp_base = if std.sys.Env.var("TMPDIR") is .Some(td) && !td.is_empty() {
+            td
+        } else {
+            "/tmp"
+        }
+        let raw_user = if std.sys.Env.var("USER") is .Some(u) && !u.is_empty() {
+            u
+        } else if std.sys.Env.var("LOGNAME") is .Some(u) && !u.is_empty() {
+            u
+        } else {
+            "unknown"
+        }
+        let user_slug = slugify(raw_user, 64)
+        std.path.normalize(std.path.join(tmp_base, "repoprompt-ce-state-${user_slug}"))
     }
-    let raw_user = if std.sys.Env.var("USER") is .Some(u) && !u.is_empty() {
-        u
-    } else if std.sys.Env.var("LOGNAME") is .Some(u) && !u.is_empty() {
-        u
-    } else {
-        "unknown"
+    let prof = profile_name()
+    if prof != "default" {
+        let prof_slug = slugify(prof, 64)
+        if !prof_slug.is_empty() {
+            return std.path.normalize(std.path.join(std.path.join(base, "profiles"), prof_slug))
+        }
     }
-    let user_slug = slugify(raw_user, 64)
-    std.path.normalize(std.path.join(tmp_base, "repoprompt-ce-state-${user_slug}"))
+    base
 }
 
 /// Active profile identifier (`REPOPROMPT_MCP_HEADLESS_PROFILE` or `"default"`).
@@ -510,152 +518,146 @@ priv fn wm_match_class(pat: [u8], pi: u64, tc: u8, icase: bool) -> (bool, u64) {
     (ok, j)
 }
 
-/// Advance one non-wildcard pattern atom starting at `pat[pi]` without consulting text.
-priv fn wm_next_atom(pat: [u8], pi: u64) -> u64 {
-    let pc = pat[pi]
-    if pc == '[' {
-        let j = pi + 1
-        if j < pat.len() && (pat[j] == '!' || pat[j] == '^') {
-            j += 1
-        }
-        while j < pat.len() {
-            if pat[j] == ']' {
-                return j + 1
-            }
-            if j + 2 < pat.len() && pat[j + 1] == '-' && pat[j + 2] != ']' {
-                j += 3
-            } else {
-                j += 1
-            }
-        }
-        return pi + 1
-    }
-    if pc == '\\' && pi + 1 < pat.len() {
-        return pi + 2
-    }
-    pi + 1
-}
-
-/// O(P * T) row-wise dynamic programming glob matcher (no exponential `*`/`**` backtracking).
+/// Zero-allocation iterative glob matcher supporting `*`, `?`, `**`, `**/`, `\x`, and `[...]` classes.
+///
+/// Uses a three-tier forward-only checkpoint scheme (zero heap allocations):
+/// 1. `star_*`: most recent single-segment `*` (matches non-`'/'` bytes).
+/// 2. `slash_*`: most recent `**/` (matches zero bytes or any prefix ending in `'/'`).
+/// 3. `dstar_*`: most recent `**` (matches any byte sequence including `'/'`).
+///
+/// Why three tiers instead of two:
+/// - `**/` cannot consume non-`'/'` bytes inside a segment, so it does NOT subsume a preceding
+///   single `*` (e.g. `*a**/` on `"aa"`) nor a preceding `**` (e.g. `**a**/` on `"ba/aa"`).
+/// - Plain `**` absorbs any byte including `'/'`, so it strictly subsumes every earlier `*`, `**/`,
+///   and `**` checkpoint.
+/// - Single `*` absorbs only within the current segment, so once it advances past `'/'` it is
+///   exhausted and falls back to `slash_*` and then `dstar_*`.
 priv fn wildmatch_bytes(pat: [u8], txt: [u8], icase: bool) -> bool {
     let plen = pat.len()
     let tlen = txt.len()
-    // cur[ti] == true iff the prefix of `pat` processed so far matches `txt[0..ti]`.
-    let cur: Vec<bool> = Vec.with_capacity(tlen + 1)
-    let nxt: Vec<bool> = Vec.with_capacity(tlen + 1)
-    for _i in 0..(tlen + 1) {
-        cur.push(false)
-        nxt.push(false)
-    }
-    cur[0] = true
+    let no_mark = plen + 1
 
     let pi: u64 = 0
-    while pi < plen {
-        let pc = pat[pi]
-        let any_true = false
-        for ti in 0..(tlen + 1) {
-            nxt[ti] = false
-        }
+    let ti: u64 = 0
 
-        if pc == '*' {
+    // Tier 1: most recent single-segment `*` checkpoint (cannot cross `'/'`).
+    let star_pi: u64 = no_mark
+    let star_ti: u64 = 0
+
+    // Tier 2: most recent `**/` checkpoint (advances only across `'/'` boundaries).
+    let slash_pi: u64 = no_mark
+    let slash_ti: u64 = 0
+
+    // Tier 3: most recent `**` checkpoint (advances across any byte, subsumes all earlier wildcards).
+    let dstar_pi: u64 = no_mark
+    let dstar_ti: u64 = 0
+
+    loop {
+        if pi < plen && pat[pi] == '*' {
             if pi + 1 < plen && pat[pi + 1] == '*' {
                 let next_pi = pi + 2
                 while next_pi < plen && pat[next_pi] == '*' {
                     next_pi += 1
                 }
                 if next_pi < plen && pat[next_pi] == '/' {
-                    // `**/` matches zero segments (stays at ti) or one or more segments ending in `/`
-                    let seen = false
-                    for ti in 0..(tlen + 1) {
-                        if cur[ti] {
-                            nxt[ti] = true
-                            any_true = true
-                            seen = true
-                        }
-                        if seen && ti < tlen && txt[ti] == '/' {
-                            nxt[ti + 1] = true
-                            any_true = true
-                        }
-                    }
                     pi = next_pi + 1
+                    slash_pi = pi
+                    slash_ti = ti
                 } else {
-                    // `**` matches any run including `/`
-                    let seen = false
-                    for ti in 0..(tlen + 1) {
-                        if cur[ti] {
-                            seen = true
-                        }
-                        if seen {
-                            nxt[ti] = true
-                            any_true = true
-                        }
-                    }
+                    // Plain `**` subsumes all earlier checkpoints.
+                    star_pi = no_mark
+                    slash_pi = no_mark
                     pi = next_pi
+                    if pi == plen {
+                        return true
+                    }
+                    dstar_pi = pi
+                    dstar_ti = ti
                 }
+                continue
             } else {
-                // Single `*` matches any run not crossing `/`
-                let run_active = false
-                for ti in 0..(tlen + 1) {
-                    if cur[ti] {
-                        run_active = true
-                    }
-                    if run_active {
-                        nxt[ti] = true
-                        any_true = true
-                    }
-                    if ti < tlen && txt[ti] == '/' {
-                        run_active = false
-                    }
-                }
                 pi += 1
+                star_pi = pi
+                star_ti = ti
+                continue
             }
-        } else if pc == '?' {
-            for ti in 0..tlen {
-                if cur[ti] && txt[ti] != '/' {
-                    nxt[ti + 1] = true
-                    any_true = true
-                }
-            }
-            pi += 1
-        } else if pc == '[' {
-            let next_pi = wm_next_atom(pat, pi)
-            for ti in 0..tlen {
-                if cur[ti] && txt[ti] != '/' {
-                    let (ok, _) = wm_match_class(pat, pi, txt[ti], icase)
-                    if ok {
-                        nxt[ti + 1] = true
-                        any_true = true
-                    }
-                }
-            }
-            pi = next_pi
-        } else if pc == '\\' && pi + 1 < plen {
-            let lit = pat[pi + 1]
-            for ti in 0..tlen {
-                if cur[ti] && wm_eq(lit, txt[ti], icase) {
-                    nxt[ti + 1] = true
-                    any_true = true
-                }
-            }
-            pi += 2
-        } else {
-            for ti in 0..tlen {
-                if cur[ti] && wm_eq(pc, txt[ti], icase) {
-                    nxt[ti + 1] = true
-                    any_true = true
-                }
-            }
-            pi += 1
         }
 
-        if !any_true {
-            return false
+        if pi < plen && ti < tlen {
+            let pc = pat[pi]
+            let tc = txt[ti]
+            if pc == '?' {
+                if tc != '/' {
+                    pi += 1
+                    ti += 1
+                    continue
+                }
+            } else if pc == '[' {
+                if tc != '/' {
+                    let (ok, next_pi) = wm_match_class(pat, pi, tc, icase)
+                    if ok {
+                        pi = next_pi
+                        ti += 1
+                        continue
+                    }
+                }
+            } else if pc == '\\' && pi + 1 < plen {
+                if wm_eq(pat[pi + 1], tc, icase) {
+                    if pat[pi + 1] == '/' {
+                        // Crossing a literal `'/'` commits any single-segment `*` before this slash.
+                        star_pi = no_mark
+                    }
+                    pi += 2
+                    ti += 1
+                    continue
+                }
+            } else if wm_eq(pc, tc, icase) {
+                if pc == '/' {
+                    // Crossing a literal `'/'` commits any single-segment `*` before this slash.
+                    star_pi = no_mark
+                }
+                pi += 1
+                ti += 1
+                continue
+            }
         }
-        for ti in 0..(tlen + 1) {
-            cur[ti] = nxt[ti]
+
+        if pi == plen && ti == tlen {
+            return true
         }
+
+        // Retry Tier 1: single-segment `*` (without crossing `'/'`).
+        if star_pi <= plen && star_ti < tlen && txt[star_ti] != '/' {
+            star_ti += 1
+            pi = star_pi
+            ti = star_ti
+            continue
+        }
+
+        // Retry Tier 2: `**/` (advance to the byte immediately after the next `'/'`).
+        if slash_pi <= plen {
+            let slash_pos = std.bytes.find_byte(txt, slash_ti, tlen, '/')
+            if slash_pos < tlen {
+                star_pi = no_mark
+                slash_ti = slash_pos + 1
+                pi = slash_pi
+                ti = slash_ti
+                continue
+            }
+        }
+
+        // Retry Tier 3: cross-slash `**` (advance by one byte).
+        if dstar_pi <= plen && dstar_ti < tlen {
+            star_pi = no_mark
+            slash_pi = no_mark
+            dstar_ti += 1
+            pi = dstar_pi
+            ti = dstar_ti
+            continue
+        }
+
+        return false
     }
-    cur[tlen]
 }
 
 /// Fast SIMD-accelerated ASCII newline counter (scans 16 bytes/step via `std.simd`).

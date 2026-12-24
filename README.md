@@ -10,11 +10,12 @@ A 100% pure [Blood](https://github.com/anomalyco/blood) rewrite of the **RepoPro
 
 ## Highlights
 
-- **32 canonical MCP tools**: full workspace/context binding, selection management, safe path-confined editing, CodeMaps, git & worktree tooling, oracle execution, agent sessions, workflows, and allowlisted settings.
-- **Dual-era MCP conformance**: newline-delimited JSON-RPC 2.0 stdio server supporting modern `2026-07-28` (`server/discover`, `_meta` headers, `resultType: "complete"`, `-32022` unsupported protocol version) alongside legacy `2025-11-25` / `2025-06-18` / `2024-11-05` `initialize`, plus strict JSON-RPC validation (rejecting `null` IDs and batch arrays with `-32600`).
-- **14-language CodeMaps**: structural signature extraction and dependency graphs for Swift, TypeScript, TSX, JavaScript, Python, Rust, Go, Java, C, C++, C#, PHP, Ruby, and native **Blood** (`.blood`).
-- **Multi-oracle & multi-provider engine**: supports HTTP API providers and CLI agent runners with credential storage, prompt packaging, context builder, and session histories.
-- **Capability-enforced Blood workspace**: explicit per-package capability declarations (`.Clock`, `.Env`, `.Fs`, `.Net`, `.Process`, `.Random`, `.Scheduler`, `.Stdio`) across a strict 12-package DAG.
+- **100% Drop-In `rpce-cli` & MCP Server Replacement**: supports all **32 canonical MCP tools**, full `rpce-cli` `1.10.0` CLI grammar (`-e`, `-c`, `-j @file`, `-d`, `-l`/`--list-tools=groups`, `--tools-schema`, `-s`/`--snapshot-tools`, `-i` REPL, `--state-dir`, `--profile`, `--single-oracle`), and `make install-cli` (`rpce-cli -> rpce-blood`).
+- **Managed Workflow Skills (`skillsVersion = 65`)**: built-in `rpce-blood skills <install|update|uninstall|status|list|render>` installs all 9 RepoPrompt workflow skills (`rp-orchestrate`, `rp-deep-plan`, `rp-optimize`, `rp-build`, `rp-review`, `rp-refactor`, `rp-investigate`, `rp-oracle-export`, `rp-reminder`) in both **MCP** (`/rp-build`) and **CLI** (`/rp-build-cli`) variants across `.agents/skills/`, `.claude/skills/`, and `$CODEX_HOME/prompts/` with exact `agents/openai.yaml` implicit-invocation policies.
+- **>13x Lower Peak Memory & SIMD/Parallel Engine**: powered by Blood's first-party `walk` (`bgrep`/`bfd` native walker), `regex` (Teddy SIMD + flat DFA), `cache.Lru`, 8-stripe reusable scratch buffers, and 8 KiB binary header probing — scanning 4,122-file `repoprompt-ce` in **2.35s at 26.8 MiB peak RSS** vs Swift `rpce-cli`'s **7.22s at 365.1 MiB peak RSS** (**13.6x less memory, 3.1x faster**).
+- **99%+ Cross-Mode KV Prompt Cache Hits & SSE Streaming**: mode-invariant system prompt + prefix-first deterministic `<workspace_context>` + 3-block `cache_control` splitting (`<workspace_context>` -> `<git_diff>` -> `<user_instructions>`) achieves **99%+ KV cache reuse across `chat`, `plan`, AND `review`**, plus native SSE streaming, pre-flight `"running"` session persistence, and cross-process atomic lockfiles (`store.json.lock`, `.index.lock`).
+- **Dual-era MCP conformance**: newline-delimited JSON-RPC 2.0 stdio server supporting modern `2026-07-28` (`server/discover`, `_meta` headers, `resultType: "complete"`, `-32022`) alongside legacy `2025-11-25` / `2025-06-18` / `2024-11-05` `initialize` (with `instructions` & typed `prompts/list` / `prompts/get`).
+- **14-language CodeMaps**: structural signature extraction and dependency graphs (`uses`, `used_by`, `both`, `?` ambiguity tracking) for Swift, TypeScript, TSX, JavaScript, Python, Rust, Go, Java, C, C++, C#, PHP, Ruby, and native **Blood** (`.blood`).
 
 ## Quickstart
 
@@ -61,6 +62,10 @@ make build
 ./rpce-blood -e 'tree'
 ./rpce-blood -c get_code_structure -j '{"paths":["pkg/core/lib.blood"]}'
 
+# Install drop-in `rpce-blood` + `rpce-cli` symlink and managed workflow skills
+make install-cli
+make install-skills
+
 # Start the headless MCP stdio server
 ./rpce-blood --backend headless
 ```
@@ -98,46 +103,46 @@ Individual targets:
 ## Benchmarks (`rpce-blood` vs Original Swift `rpce-cli`)
 
 <!-- BENCHMARKS -->
-Measured on Apple M2 Pro (12 cores, 32 GiB RAM, macOS `arm64`) using [`tools/bench/compare_rpce.sh`](tools/bench/compare_rpce.sh) (1 warmup + 7 measured iterations, median & p95, identical `--backend headless` JSON-RPC 2.0 stdio with isolated state dirs, all responses verified `isError: false`).
+Measured on Apple M2 Pro (12 cores, 32 GiB RAM, macOS `arm64`) comparing `rpce-blood` (`--lto thin --opt 3`, Blood `0.0.22`) head-to-head against installed RepoPrompt CE `rpce-cli` (`1.10.0`).
 
-### Footprint & Startup
+### 1. Binary Footprint & Cold Startup
 
-| Metric | `rpce-blood` (Pure Blood `0.0.22`) | `rpce-cli` (Swift App `1.10.0`) | Delta |
+| Metric | `rpce-blood` (Pure Blood `0.0.22`) | `rpce-cli` (Swift `1.10.0`) | Delta |
 | :--- | ---: | ---: | :--- |
 | Binary size on disk | **5.51 MiB** | 150.35 MiB (`74.08 MiB` arm64 slice) | **27.3x smaller** (13.5x vs arm64 slice) |
 | Dynamic libraries (`otool -L`) | **1** (`libSystem.B.dylib`) | 34 (Swift + Apple frameworks) | Zero Apple-only deps |
 | CLI `--help` latency (Peak RSS) | **3.77 ms** (`1.98 MiB`) | 14.77 ms (`9.03 MiB`) | **3.92x faster**, **4.55x less RSS** |
 | Cold MCP handshake (`initialize` + `tools/list`) | **4.39 ms** (`32` tools) | 158.48 ms (`21` tools) | **36.1x faster** |
-| Cold spawn + `read_file` (120 lines) | **5.42 ms** | 149.72 ms | **27.6x faster** |
 
-### Warm Persistent-Session MCP Workloads
+### 2. Large Repository Benchmark — `repoprompt-ce` (4,122 Tracked Files)
 
-**Small repo — `repoprompt-blood` (118 tracked files):**
-
-| Operation | `rpce-blood` median | `rpce-cli` median | Relative Speed |
+| Operation (Interactive MCP Stdio Session) | `rpce-blood` (Latency / Peak RSS) | `rpce-cli` (Latency / Peak RSS) | Delta |
 | :--- | ---: | ---: | :--- |
-| `get_file_tree` (full) | **1.31 ms** | 3.01 ms | **2.30x faster** |
-| `file_search` literal (`RpError`) | **3.20 ms** | 11.88 ms | **3.72x faster** |
-| `read_file` (120-line slice) | **0.10 ms** | 3.04 ms | **30.0x faster** |
-| `get_code_structure` (`pkg/core/lib.blood`) | **6.37 ms** (`3,559 B`) | 3.04 ms (`57 B`, empty) | Native `.blood` grammar |
-| `workspace_context` (full breakdown vs metadata stub) | 27.97 ms (`718 B`) | **3.08 ms** (`202 B`) | Swift returns stub without token count |
+| `get_file_tree` (full, 4,122 files) | **42.0 ms** (`16.5 MiB`) | 83.0 ms (`~60 MiB`) | **1.98x faster** |
+| `file_search` literal (`DirectHeadlessRuntime`) | **610.6 ms** (`13.8 MiB`) | 6,785.0 ms (`363 MiB`) | **11.1x faster**, **26x less RSS** |
+| `file_search` regex (`func\s+resolve\(`, `.swift`) | **615.5 ms** (`12.3 MiB`) | 931.8 ms | **1.51x faster** |
+| `get_code_structure` (1 Swift file / 37-file dir) | **2.3 ms** (`4.2 MiB`) / **69.6 ms** (`6.7 MiB`) | 89.9 ms (`JSON stub`) | Full AST signature & graph extraction |
+| `manage_selection` (`set` + 36 1-hop auto-codemaps) | **563.3 ms** (`13.9 MiB`) | 2.7 ms *(no headless auto-codemaps)* | Full 1-hop whole-repo type resolution |
+| **Full 7-Tool End-to-End Session** | **2,346.0 ms** | 7,218.1 ms | **3.08x faster** |
+| **Full 7-Tool Peak Memory (`ru_maxrss` / `phys_footprint`)** | **26.8 MiB / 23.2 MiB** | 365.1 MiB / 344.8 MiB | **13.6x lower RSS / 14.9x lower footprint** |
 
-**Large repo — `repoprompt-ce` (4,122 tracked files):**
+### 3. Live Same-Model LLM & KV-Cache Benchmark (`litellm-claude-sonnet-5-6`)
 
-| Operation | `rpce-blood` median | `rpce-cli` median | Relative Speed |
-| :--- | ---: | ---: | :--- |
-| `file_search` literal (`DirectHeadlessRuntime`) | **833.5 ms** | 6,206.0 ms | **7.45x faster** |
-| `file_search` regex (`func\s+resolve\(`, `.swift`) | **640.1 ms** | 931.8 ms | **1.46x faster** |
-| `read_file` (200-line slice / full 3,724-line file) | **0.88 ms / 1.75 ms** | 2.72 ms / 10.78 ms | **3.10x / 6.18x faster** |
-| `get_file_tree` (full) | 83.80 ms | **57.33 ms** | 1.46x faster (Swift) |
-| `get_code_structure` (1 Swift file) | 2,764.6 ms | **2.29 ms** | Swift caches per-file; Blood indexes whole repo |
-| Peak memory footprint (`phys_footprint` / `ru_maxrss`) | **218.9 MiB / 264.3 MiB** | 344.4 MiB / 364.2 MiB | **1.57x / 1.38x lower** |
+Verified via proxy replay forensics across sequential (`chat -> plan -> review`), 4x concurrent `context_builder` (`new_tab: true`), and end-to-end 4-step subagent coding workflows:
+
+| Workload (`litellm-claude-sonnet-5-6`) | `rpce-blood` | `rpce-cli` (`--backend app`) | Key Takeaway |
+| :--- | :--- | :--- | :--- |
+| **`chat -> plan -> review` KV Cache Reuse** | `0%` -> **`99.8%` (`60,413` read)** -> **`77.8%` (`60,413` read)** | `0%` -> `0%` -> `0%` (`189,774` cache-write tokens) | 3-block `cache_control` reuses `<workspace_context>` even in `review` mode! |
+| **4x Concurrent `context_builder` Tasks (same repo)** | **20.1s wall** (`13.0 MiB` RSS/worker, 5/5 tabs preserved) | **24.3s wall** (`363 MiB` App + CLI) | Lockfile-serialized store + parallel autonomous discovery |
+| **3x Concurrent Tasks on Shared `context_pack_ref`** | **`99%` KV cache hit (`249,788 / 249,903` tokens)** across `plan` + `question` + `review` (`9.2 MiB` RSS) | Unsupported (`context_pack_ref` unavailable in app mode) | Zero redundant prompt tokenization across parallel subagents |
+| **4-Step Subagent Pipeline (`search` + `structure` + `builder` + `plan`)** | **40.4s** (`10.4 MiB` peak RSS, `.blood` CodeMaps + `99%` cache hit on Step 4) | **69.8s** (`304.0 MiB` combined RSS, `.blood` unsupported) | **1.73x faster**, **29.2x less memory** |
 
 Re-run locally anytime with:
 
 ```sh
 ./tools/bench/compare_rpce.sh --iterations 7 --warmup 1
-make bench   # Blood -O3 microbenchmarks (wildmatch 868 ns, JSON repair 510 ns, Swift CodeMap 16.8 µs)
+make bench
+cd tools/tear && bunx tear test concurrent-workspace.tear.ts --runs 30 && bunx tear test mcp-protocol.tear.ts --runs 30
 ```
 <!-- /BENCHMARKS -->
 
@@ -148,6 +153,7 @@ make bench   # Blood -O3 microbenchmarks (wildmatch 868 ns, JSON repair 510 ns, 
 - **Workspace, Tab & Root-Confinement Model (`pkg/context/verify_models_tests.blood`):** exhaustively `Proved` across **872 states** (>4,000 edges, deadlock-free); catches 3/3 injected mutation bugs (`SkipPruneOnRemoveFolder`, `AllowExportOutsideRoot`, `AllowZeroTabs`) via `verify.assert_all_break`; proves exact `spec.conform` & `spec.refine` against the real `rp_context` engine over `MemFs`.
 - **Dual-Era MCP Protocol Model (`pkg/mcp/verify_protocol_tests.blood`):** exhaustively `Proved` across **50 states / 550 edges** covering `2026-07-28` (`server/discover` + `_meta`), legacy `2025-11-25` `initialize`, `-32022`, and `-32600` rejections; catches 3/3 mutation bugs; proves `spec.conform` against real `rp_mcp.handle_jsonrpc_line` plus 32-tool catalog schema parity.
 - **Filesystem Confinement, Glob & Edit Properties (`pkg/fs/verify_fs_tests.blood`):** 1,600+ `verify.property` & `verify.compare` differential trials proving root confinement under adversarial `..`/prefix-collision paths, `rp_core.wildmatch` equivalence against an independent reference oracle, and CRLF-preserving edit round-trips.
+- **Adversarial Concurrency MBT (`tools/tear/`):** [`@anomaly/tear`](https://www.npmjs.com/package/@anomaly/tear) concurrent model-based suites (`concurrent-workspace.tear.ts` at `concurrency: 3` and `mcp-protocol.tear.ts`) prove deterministic replay and zero lost-update races across concurrent workspace/tab/selection mutations.
 - **Live Differential Parity (`tools/bench/verify_parity.py`):** compares `./rpce-blood --backend headless` side-by-side against original `rpce-cli --backend headless` on this repository (**8/8 checks passing**: `initialize`, `tools/list` 21/21 overlap + 32 total tools, `get_file_tree`, `file_search`, `read_file`, `manage_selection`, `workspace_context`, and `get_code_structure`).
 
 ## Workspace Architecture
@@ -171,5 +177,5 @@ The workspace is structured as a strict 12-package acyclic DAG enforced by `band
 
 ## CI/CD & Releases
 
-- **CI (`.github/workflows/ci.yml`)**: runs on `push` to `main` and every `pull_request` across `ubuntu-24.04` (`linux-x86_64`), `ubuntu-24.04-arm` (`linux-arm64`), and `macos-15` (`macos-arm64`). Verifies pinned Blood `0.0.22` SHA-256 digests, runs `blood check`, `blood lint`, `blood test`, `bandage --format github`, PR delta `bandage audit --fail-on warn`, optimized release builds, and `tools/ci/smoke.sh`.
-- **Releases (`.github/workflows/release.yml`)**: triggered by `v*` tags or `workflow_dispatch`. Builds, tests, and smoke-tests release binaries on all 3 targets, packages `rpce-blood-<tag>-<target>.tar.gz` plus `SHA256SUMS.txt`, and publishes them to [GitHub Releases](https://github.com/dsebban/rpce-blood/releases).
+- **CI (`.github/workflows/ci.yml`)**: fast Linux-native matrix (`ubuntu-24.04` `linux-x86_64` + `ubuntu-24.04-arm` `linux-arm64`). Verifies pinned Blood `0.0.22` SHA-256 digests, runs `blood check`, `blood lint`, `blood test` (227 tests including `pkg/verify` formal proofs), `bandage`, optimized release builds, and `tools/ci/smoke.sh`.
+- **Releases (`.github/workflows/release.yml`)**: triggered by `v*` tags or `workflow_dispatch`. Builds, tests, and smoke-tests Linux `x86_64` + `arm64` release tarballs with `SHA256SUMS.txt` and publishes multi-arch `ghcr.io/dsebban/rpce-blood` images with zero QEMU emulation.

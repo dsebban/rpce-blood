@@ -19,7 +19,8 @@ pub struct CompletionRequest {
     pub reasoning_effort: str
     pub base_url_override: str
     pub api_key_override: str
-    pub timeout_ms: u64
+    pub timeout_ms: u64 = 1_200_000
+    pub stream: bool = false
 }
 
 /// Provider-agnostic completion response.
@@ -30,6 +31,8 @@ pub struct CompletionResponse {
     pub provider: str
     pub input_tokens: u64
     pub output_tokens: u64
+    pub cache_read_tokens: u64 = 0
+    pub cache_creation_tokens: u64 = 0
     pub finish_reason: str
     pub reasoning_summary: str
 }
@@ -46,7 +49,8 @@ priv fn simple_completion_request(provider: str, model: str, prompt: str) -> Com
         reasoning_effort: "",
         base_url_override: "",
         api_key_override: "",
-        timeout_ms: 600_000,
+        timeout_ms: 1_200_000,
+        stream: false,
     }
 }
 
@@ -100,13 +104,115 @@ pub fn parse_anthropic_thinking(model: str, reasoning_effort: str) -> (str, bool
     (eff_model, enabled, budget)
 }
 
-/// Push a JSON message object `{"role":...,"content":...}` into `out`.
-priv fn push_role_content_msg(mut out: std.bytes.Bytes, m: ChatMessage) {
+/// Return true when `model` is a Claude/Anthropic model routed via OpenAI-compatible gateways
+/// (LiteLLM, OpenRouter, custom proxy) that support Anthropic ephemeral `cache_control` blocks.
+priv fn model_supports_cache_control_blocks(model: str) -> bool {
+    let low = std.text.ascii_lower_str(model.trim())
+    low.contains("claude") || low.contains("sonnet") || low.contains("opus") || low.contains("haiku") || low.contains("fable")
+}
+
+/// Split a user message containing `<workspace_context>...</workspace_context>` (or
+/// `<updated_workspace_context>...</updated_workspace_context>`) into up to 3 blocks:
+/// - When `<git_diff>...</git_diff>` sits inside `<workspace_context>` (or immediately after
+///   `</workspace_context>`), extracts Block 0 = `<workspace_context>...</workspace_context>`
+///   (with `<git_diff>` hoisted out so `review` shares 100% of `chat`/`plan`'s KV prefix),
+///   Block 1 = `\n\n<git_diff>...</git_diff>`, and Block 2 = remaining suffix!
+/// - Otherwise returns `(prefix_part, .None, suffix_part)` for 2-block caching.
+priv fn split_cached_workspace_blocks(content: str) -> Option<(str, Option<str>, str)> {
+    let open_ws = "<workspace_context>\n"
+    let close_ws = "</workspace_context>"
+    let close_ws_sep = "</workspace_context>\n\n"
+    let open_upd = "<updated_workspace_context>\n"
+    let close_upd = "</updated_workspace_context>"
+    let close_upd_sep = "</updated_workspace_context>\n\n"
+
+    let (open_tag, close_tag, close_idx): (str, str, u64) = match (try content.find(close_ws_sep)).ok() {
+        .Some(idx) => (open_ws, close_ws, idx),
+        .None => match (try content.find(close_upd_sep)).ok() {
+            .Some(idx) => (open_upd, close_upd, idx),
+            .None => return .None,
+        },
+    }
+
+    let split_at = close_idx + close_tag.len()
+    if split_at >= content.len() {
+        return .None
+    }
+    let raw_prefix_view: view str = content[0..split_at]
+    let raw_suffix_view: view str = content[split_at..content.len()]
+
+    // Case A: `</workspace_context>` already followed directly by `\n\n<git_diff>...</git_diff>\n\n`.
+    if raw_suffix_view.starts_with("\n\n<git_diff>") {
+        if (try raw_suffix_view.find("</git_diff>\n\n")).ok() is .Some(gd_end_rel) {
+            if split_at >= 1_024 {
+                let gd_end = gd_end_rel + 11u64 // `</git_diff>`
+                let gd_view: view str = raw_suffix_view[0..gd_end]
+                let rem_view: view str = raw_suffix_view[gd_end..raw_suffix_view.len()]
+                return .Some((raw_prefix_view.to_owned(), .Some(gd_view.to_owned()), rem_view.to_owned()))
+            }
+        }
+    }
+
+    // Case B: `<git_diff>...</git_diff>` was packaged at the end of `<workspace_context>` just before
+    // `</workspace_context>`. Hoist it out into Block 1 so Block 0 matches `chat`/`plan` byte-for-byte!
+    if content.starts_with(open_tag) {
+        let inner_end_tag = "\n</git_diff>\n${close_tag}"
+        if raw_prefix_view.ends_with(inner_end_tag) {
+            if (try raw_prefix_view.find("\n\n<git_diff>\n")).ok() is .Some(gd_start) {
+                let before_gd_view: view str = raw_prefix_view[0..gd_start]
+                let rebuilt_prefix = "${before_gd_view}\n${close_tag}"
+                if rebuilt_prefix.len() >= 1_024 {
+                    let gd_stop = raw_prefix_view.len() - close_tag.len() - 1u64 // strip `\n` + close_tag, keep `\n\n<git_diff>...</git_diff>`
+                    let gd_view: view str = raw_prefix_view[gd_start..gd_stop]
+                    return .Some((move rebuilt_prefix, .Some(gd_view.to_owned()), raw_suffix_view.to_owned()))
+                }
+            }
+        }
+    }
+
+    if split_at >= 1_024 {
+        return .Some((raw_prefix_view.to_owned(), .None, raw_suffix_view.to_owned()))
+    }
+    .None
+}
+
+/// Push a JSON message object `{"role":...,"content":...}` into `out`, attaching `cache_control`
+/// breakpoints on `</workspace_context>` (and optional `<git_diff>`) when `use_cache_blocks` is true!
+priv fn push_role_content_msg_cached(mut out: std.bytes.Bytes, m: ChatMessage, use_cache_blocks: bool) {
     let role = if m.role.is_empty() { "user" } else { m.role }
     out.push_byte('{')
     rp_core.json_push_str_field(mut out, "role", role, true)
+    if use_cache_blocks && role == "user" {
+        if split_cached_workspace_blocks(m.content) is .Some((prefix_part, git_diff_opt, suffix_part)) {
+            rp_core.json_push_key(mut out, "content", false)
+            out.push_str("[{\"type\":\"text\",\"text\":")
+            out.push_str(std.json.encode(prefix_part))
+            out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}},")
+            if git_diff_opt is .Some(gd_part) {
+                out.push_str("{\"type\":\"text\",\"text\":")
+                out.push_str(std.json.encode(gd_part))
+                out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}},")
+            }
+            out.push_str("{\"type\":\"text\",\"text\":")
+            out.push_str(std.json.encode(suffix_part))
+            out.push_str("}]}")
+            return
+        }
+        if m.content.len() >= 1_024 {
+            rp_core.json_push_key(mut out, "content", false)
+            out.push_str("[{\"type\":\"text\",\"text\":")
+            out.push_str(std.json.encode(m.content))
+            out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}}]}")
+            return
+        }
+    }
     rp_core.json_push_str_field(mut out, "content", m.content, false)
     out.push_byte('}')
+}
+
+/// Push a JSON message object `{"role":...,"content":...}` into `out`.
+priv fn push_role_content_msg(mut out: std.bytes.Bytes, m: ChatMessage) {
+    push_role_content_msg_cached(mut out, m, false)
 }
 
 /// Parse an OpenAI-family JSON response and reject any non-null top-level `"error"` object.
@@ -142,6 +248,7 @@ priv fn append_content_part_text(mut buf: std.bytes.Bytes, part: std.json.Value)
 
 /// Encode OpenAI Chat Completions (`/v1/chat/completions`) JSON request body.
 pub fn encode_openai_chat_request(req: CompletionRequest) -> str {
+    let use_cache_blocks = model_supports_cache_control_blocks(req.model)
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_byte('{')
     rp_core.json_push_str_field(mut out, "model", req.model, true)
@@ -152,13 +259,21 @@ pub fn encode_openai_chat_request(req: CompletionRequest) -> str {
     if !req.system_prompt.is_empty() {
         out.push_byte('{')
         rp_core.json_push_str_field(mut out, "role", "system", true)
-        rp_core.json_push_str_field(mut out, "content", req.system_prompt, false)
+        if use_cache_blocks && req.system_prompt.len() >= 1_024 {
+            rp_core.json_push_key(mut out, "content", false)
+            out.push_str("[{\"type\":\"text\",\"text\":")
+            out.push_str(std.json.encode(req.system_prompt))
+            out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}}]")
+        } else {
+            rp_core.json_push_str_field(mut out, "content", req.system_prompt, false)
+        }
         out.push_byte('}')
         first_msg = false
     }
     for i in 0..req.messages.len() {
         if !first_msg { out.push_byte(',') }
-        push_role_content_msg(mut out, req.messages[i].clone())
+        let cache_this = use_cache_blocks && (i + 1 == req.messages.len())
+        push_role_content_msg_cached(mut out, req.messages[i].clone(), cache_this)
         first_msg = false
     }
     out.push_byte(']')
@@ -169,10 +284,17 @@ pub fn encode_openai_chat_request(req: CompletionRequest) -> str {
     }
     if req.max_tokens is .Some(mt) && mt > 0 {
         rp_core.json_push_u64_field(mut out, "max_tokens", mt, false)
+    } else if req.max_tokens.is_none() && use_cache_blocks {
+        rp_core.json_push_u64_field(mut out, "max_tokens", 32_768, false)
     }
     let effort = req.reasoning_effort.trim()
     if !effort.is_empty() {
         rp_core.json_push_str_field(mut out, "reasoning_effort", effort, false)
+    }
+    if req.stream {
+        rp_core.json_push_bool_field(mut out, "stream", true, false)
+        rp_core.json_push_key(mut out, "stream_options", false)
+        out.push_str("{\"include_usage\":true}")
     }
     out.push_byte('}')
     out.into_str_lossy()
@@ -241,7 +363,14 @@ pub fn encode_anthropic_messages_request(req: CompletionRequest) -> str {
     }
     let sys_text = sys_buf.into_str_lossy()
     if !sys_text.is_empty() {
-        rp_core.json_push_str_field(mut out, "system", sys_text, false)
+        if sys_text.len() > 1_024 {
+            rp_core.json_push_key(mut out, "system", false)
+            out.push_str("[{\"type\":\"text\",\"text\":")
+            out.push_str(std.json.encode(sys_text))
+            out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}}]")
+        } else {
+            rp_core.json_push_str_field(mut out, "system", sys_text, false)
+        }
     }
 
     rp_core.json_push_key(mut out, "messages", false)
@@ -251,11 +380,12 @@ pub fn encode_anthropic_messages_request(req: CompletionRequest) -> str {
         let m = req.messages[i].clone()
         if m.role == "system" { continue }
         if !first_msg { out.push_byte(',') }
-        let role = if m.role == "assistant" { "assistant" } else { "user" }
-        out.push_byte('{')
-        rp_core.json_push_str_field(mut out, "role", role, true)
-        rp_core.json_push_str_field(mut out, "content", m.content, false)
-        out.push_byte('}')
+        let normalized_m = ChatMessage {
+            role: if m.role == "assistant" { "assistant" } else { "user" },
+            content: m.content,
+        }
+        let cache_this = i + 1 == req.messages.len()
+        push_role_content_msg_cached(mut out, normalized_m, cache_this)
         first_msg = false
     }
     out.push_byte(']')
@@ -271,16 +401,398 @@ pub fn encode_anthropic_messages_request(req: CompletionRequest) -> str {
         out.push_str(std.json.encode(temp))
     }
 
+    if req.stream {
+        rp_core.json_push_bool_field(mut out, "stream", true, false)
+    }
+
     out.push_byte('}')
     out.into_str_lossy()
 }
 
-/// Parse OpenAI Chat Completions JSON response body.
+/// Return true if `raw` begins as a Server-Sent Events (`text/event-stream`) payload
+/// (`data:`, `event:`, or leading `:` keepalive comment lines before `data:`/`event:`).
+priv fn is_sse_payload(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("data:") || trimmed.starts_with("event:") {
+        return true
+    }
+    if trimmed.starts_with(":") {
+        let lines = trimmed.lines()
+        for i in 0..lines.len() {
+            let l = lines[i].trim()
+            if l.is_empty() || l.starts_with(":") {
+                continue
+            }
+            return l.starts_with("data:") || l.starts_with("event:")
+        }
+    }
+    false
+}
+
+/// Extract the JSON payload slice after a `data:` prefix on an SSE line.
+priv fn strip_sse_data_line(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("data:") {
+        return .None
+    }
+    let rest_view: view str = trimmed[5..]
+    let payload = rest_view.trim()
+    if payload.is_empty() || payload == "[DONE]" {
+        return .None
+    }
+    .Some(payload)
+}
+
+/// Accumulate OpenAI/LiteLLM/Anthropic token & prompt-cache usage fields from a `usage` JSON object.
+priv fn update_usage_counters(
+    usage: std.json.Value,
+    input_in: u64,
+    output_in: u64,
+    cache_read_in: u64,
+    cache_create_in: u64,
+) -> (u64, u64, u64, u64) {
+    let input_tokens = input_in
+    let output_tokens = output_in
+    let cache_read_tokens = cache_read_in
+    let cache_creation_tokens = cache_create_in
+
+    if usage.get_view("prompt_tokens") is .Some(v) {
+        if rp_core.json_value_as_u64(v.clone()) is .Some(n) {
+            input_tokens = n
+        }
+    } else if usage.get_view("input_tokens") is .Some(v) {
+        if rp_core.json_value_as_u64(v.clone()) is .Some(n) {
+            input_tokens = n
+        }
+    }
+
+    if usage.get_view("completion_tokens") is .Some(v) {
+        if rp_core.json_value_as_u64(v.clone()) is .Some(n) {
+            output_tokens = n
+        }
+    } else if usage.get_view("output_tokens") is .Some(v) {
+        if rp_core.json_value_as_u64(v.clone()) is .Some(n) {
+            output_tokens = n
+        }
+    }
+
+    if usage.get_view("cache_read_input_tokens") is .Some(v) {
+        if rp_core.json_value_as_u64(v.clone()) is .Some(n) {
+            cache_read_tokens = n
+        }
+    } else if usage.get_view("prompt_tokens_details") is .Some(det) {
+        if det.get_view("cached_tokens") is .Some(v) {
+            if rp_core.json_value_as_u64(v.clone()) is .Some(n) {
+                cache_read_tokens = n
+            }
+        }
+    } else if usage.get_view("input_tokens_details") is .Some(det) {
+        if det.get_view("cached_tokens") is .Some(v) {
+            if rp_core.json_value_as_u64(v.clone()) is .Some(n) {
+                cache_read_tokens = n
+            }
+        }
+    }
+
+    if usage.get_view("cache_creation_input_tokens") is .Some(v) {
+        if rp_core.json_value_as_u64(v.clone()) is .Some(n) {
+            cache_creation_tokens = n
+        }
+    } else if usage.get_view("prompt_tokens_details") is .Some(det) {
+        if det.get_view("cache_creation_tokens") is .Some(v) {
+            if rp_core.json_value_as_u64(v.clone()) is .Some(n) {
+                cache_creation_tokens = n
+            }
+        } else if det.get_view("cache_write_tokens") is .Some(v) {
+            if rp_core.json_value_as_u64(v.clone()) is .Some(n) {
+                cache_creation_tokens = n
+            }
+        }
+    }
+
+    (input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens)
+}
+
+/// Extract a non-empty trimmed string field from a JSON object, if present.
+priv fn opt_nonempty_json_str(obj: std.json.Value, key: str) -> Option<str> {
+    if obj.get_view(key) is .Some(v) && !v.is_null() {
+        if v.as_str() is .Some(s) && !s.is_empty() {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Append reasoning/thinking delta text from a delta or message JSON object.
+priv fn append_reasoning_delta(mut reason_buf: std.bytes.Bytes, obj: std.json.Value) {
+    if obj.get_view("reasoning_content") is .Some(rc) {
+        if rc.as_str() is .Some(rs) {
+            reason_buf.push_str(rs)
+        }
+    } else if obj.get_view("reasoning") is .Some(rc) {
+        if rc.as_str() is .Some(rs) {
+            reason_buf.push_str(rs)
+        }
+    } else if obj.get_view("thinking") is .Some(rc) {
+        if rc.as_str() is .Some(rs) {
+            reason_buf.push_str(rs)
+        }
+    }
+}
+
+/// Accumulate content, reasoning, and `finish_reason` from one OpenAI SSE `choices[0]` entry.
+priv fn apply_openai_sse_choice(
+    first: std.json.Value,
+    mut text_buf: std.bytes.Bytes,
+    mut reason_buf: std.bytes.Bytes,
+    finish_in: str,
+) -> str {
+    let finish_reason = match opt_nonempty_json_str(first, "finish_reason") {
+        .Some(frs) => frs,
+        .None => finish_in,
+    }
+    if first.get_view("delta") is .Some(delta) {
+        if delta.get_view("content") is .Some(cv) && !cv.is_null() {
+            append_content_text(mut text_buf, cv.clone())
+        }
+        append_reasoning_delta(mut reason_buf, delta.clone())
+    } else if first.get_view("message") is .Some(msg) {
+        if msg.get_view("content") is .Some(cv) && !cv.is_null() {
+            append_content_text(mut text_buf, cv.clone())
+        }
+        append_reasoning_delta(mut reason_buf, msg.clone())
+    }
+    finish_reason
+}
+
+/// Parse an OpenAI Chat Completions Server-Sent Events (`data: {...}`) stream into a `CompletionResponse`.
+pub fn parse_sse_chat_response(
+    raw: str,
+    provider: str,
+    fallback_model: str,
+) -> CompletionResponse fails { rp_core.RpError } {
+    let lines = raw.lines()
+    let model = fallback_model.clone()
+    let model_set = false
+    let finish_reason = ""
+    let text_buf = std.bytes.Bytes.new()
+    let reason_buf = std.bytes.Bytes.new()
+    let input_tokens: u64 = 0
+    let output_tokens: u64 = 0
+    let cache_read_tokens: u64 = 0
+    let cache_creation_tokens: u64 = 0
+    let parsed_chunks: u64 = 0
+
+    for i in 0..lines.len() {
+        let .Some(payload) = strip_sse_data_line(lines[i]) else { continue }
+        let chunk = try {
+            rp_core.parse_json_repaired(payload)?
+        } catch {
+            std.json.Bad { .. } => continue
+        }
+        parsed_chunks += 1
+
+        if chunk.get_view("error") is .Some(err_v) && !err_v.is_null() {
+            let msg = extract_api_error_message(err_v.clone())
+            fail rp_core.RpError.internal("provider '$provider' returned SSE error: $msg")
+        }
+
+        if !model_set {
+            if opt_nonempty_json_str(chunk, "model") is .Some(ms) {
+                model = move ms
+                model_set = true
+            }
+        }
+
+        if chunk.get_view("choices") is .Some(choices) && choices.is_array() && choices.len() > 0 {
+            if choices.at_view(0) is .Some(first) {
+                finish_reason = apply_openai_sse_choice(first.clone(), mut text_buf, mut reason_buf, finish_reason)
+            }
+        }
+
+        if chunk.get_view("usage") is .Some(usage) && !usage.is_null() {
+            let (in_t, out_t, cr_t, cc_t) = update_usage_counters(
+                usage.clone(),
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+            )
+            input_tokens = in_t
+            output_tokens = out_t
+            cache_read_tokens = cr_t
+            cache_creation_tokens = cc_t
+        }
+    }
+
+    if parsed_chunks == 0 {
+        fail rp_core.RpError.internal("failed to parse OpenAI SSE chat stream from '$provider'")
+    }
+
+    CompletionResponse {
+        text: text_buf.into_str_lossy(),
+        model: move model,
+        provider: normalize_provider_id(provider),
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        finish_reason: move finish_reason,
+        reasoning_summary: reason_buf.into_str_lossy(),
+    }
+}
+
+/// Accumulate initial or delta text/thinking from an Anthropic SSE `content_block_start` or `content_block_delta`.
+priv fn apply_anthropic_sse_block(
+    ev_type: str,
+    ev: std.json.Value,
+    mut text_buf: std.bytes.Bytes,
+    mut reason_buf: std.bytes.Bytes,
+) {
+    if ev_type == "content_block_start" {
+        if ev.get_view("content_block") is .Some(cb) {
+            let cb_type = opt_nonempty_json_str(cb.clone(), "type") ?? ""
+            if cb_type == "text" {
+                if opt_nonempty_json_str(cb.clone(), "text") is .Some(s) {
+                    text_buf.push_str(s)
+                }
+            } else if cb_type == "thinking" {
+                if opt_nonempty_json_str(cb.clone(), "thinking") is .Some(s) {
+                    reason_buf.push_str(s)
+                }
+            }
+        }
+    } else if ev_type == "content_block_delta" {
+        if ev.get_view("delta") is .Some(delta) {
+            let dtype = opt_nonempty_json_str(delta.clone(), "type") ?? ""
+            if dtype == "thinking_delta" {
+                if delta.get_view("thinking") is .Some(th) {
+                    if th.as_str() is .Some(s) {
+                        reason_buf.push_str(s)
+                    }
+                }
+            } else if dtype == "text_delta" || dtype.is_empty() {
+                if delta.get_view("text") is .Some(tv) {
+                    if tv.as_str() is .Some(s) {
+                        text_buf.push_str(s)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parse an Anthropic Messages API Server-Sent Events (`event: ...` / `data: {...}`) stream.
+priv fn parse_sse_anthropic_messages_response(
+    raw: str,
+    fallback_model: str,
+) -> CompletionResponse fails { rp_core.RpError } {
+    let lines = raw.lines()
+    let model = fallback_model.clone()
+    let model_set = false
+    let finish_reason = ""
+    let text_buf = std.bytes.Bytes.new()
+    let reason_buf = std.bytes.Bytes.new()
+    let input_tokens: u64 = 0
+    let output_tokens: u64 = 0
+    let cache_read_tokens: u64 = 0
+    let cache_creation_tokens: u64 = 0
+    let parsed_chunks: u64 = 0
+
+    for i in 0..lines.len() {
+        let .Some(payload) = strip_sse_data_line(lines[i]) else { continue }
+        let ev = try {
+            rp_core.parse_json_repaired(payload)?
+        } catch {
+            std.json.Bad { .. } => continue
+        }
+        parsed_chunks += 1
+
+        let ev_type = opt_nonempty_json_str(ev, "type") ?? ""
+        if ev_type == "error" || (ev.get_view("error") is .Some(err_chk) && !err_chk.is_null()) {
+            if ev.get_view("error") is .Some(err_v) && !err_v.is_null() {
+                let msg = extract_api_error_message(err_v.clone())
+                fail rp_core.RpError.internal("provider 'anthropic' returned error: $msg")
+            }
+            fail rp_core.RpError.internal("provider 'anthropic' returned SSE error event")
+        }
+
+        if ev_type == "message_start" {
+            if ev.get_view("message") is .Some(msg) {
+                if !model_set {
+                    if opt_nonempty_json_str(msg.clone(), "model") is .Some(ms) {
+                        model = move ms
+                        model_set = true
+                    }
+                }
+                if opt_nonempty_json_str(msg.clone(), "stop_reason") is .Some(sr) {
+                    finish_reason = move sr
+                }
+                if msg.get_view("usage") is .Some(usage) && !usage.is_null() {
+                    let (in_t, out_t, cr_t, cc_t) = update_usage_counters(
+                        usage.clone(),
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_creation_tokens,
+                    )
+                    input_tokens = in_t
+                    output_tokens = out_t
+                    cache_read_tokens = cr_t
+                    cache_creation_tokens = cc_t
+                }
+            }
+        } else if ev_type == "content_block_start" || ev_type == "content_block_delta" {
+            apply_anthropic_sse_block(ev_type, ev, mut text_buf, mut reason_buf)
+        } else if ev_type == "message_delta" {
+            if ev.get_view("delta") is .Some(delta) {
+                if opt_nonempty_json_str(delta.clone(), "stop_reason") is .Some(sr) {
+                    finish_reason = move sr
+                }
+            }
+        }
+
+        if ev.get_view("usage") is .Some(top_usage) && !top_usage.is_null() {
+            let (in_t, out_t, cr_t, cc_t) = update_usage_counters(
+                top_usage.clone(),
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+            )
+            input_tokens = in_t
+            output_tokens = out_t
+            cache_read_tokens = cr_t
+            cache_creation_tokens = cc_t
+        }
+    }
+
+    if parsed_chunks == 0 {
+        fail rp_core.RpError.internal("failed to parse Anthropic SSE response stream")
+    }
+
+    CompletionResponse {
+        text: text_buf.into_str_lossy(),
+        model: move model,
+        provider: "anthropic",
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        finish_reason: move finish_reason,
+        reasoning_summary: reason_buf.into_str_lossy(),
+    }
+}
+
+/// Parse OpenAI Chat Completions JSON (or auto-detected SSE) response body.
 pub fn parse_openai_chat_response(
     raw: str,
     provider: str,
     fallback_model: str,
 ) -> CompletionResponse fails { rp_core.RpError } {
+    if is_sse_payload(raw) {
+        return parse_sse_chat_response(raw, provider, fallback_model)?
+    }
     let root = parse_openai_response_root(raw, provider, "failed to parse OpenAI chat response JSON")?
 
     let model = match root.get_view("model") {
@@ -316,13 +828,14 @@ pub fn parse_openai_chat_response(
 
     let input_tokens: u64 = 0
     let output_tokens: u64 = 0
-    if root.get_view("usage") is .Some(usage) {
-        if usage.get_view("prompt_tokens") is .Some(v) {
-            input_tokens = rp_core.json_value_as_u64(v.clone()) ?? 0
-        }
-        if usage.get_view("completion_tokens") is .Some(v) {
-            output_tokens = rp_core.json_value_as_u64(v.clone()) ?? 0
-        }
+    let cache_read_tokens: u64 = 0
+    let cache_creation_tokens: u64 = 0
+    if root.get_view("usage") is .Some(usage) && !usage.is_null() {
+        let (in_t, out_t, cr_t, cc_t) = update_usage_counters(usage.clone(), 0, 0, 0, 0)
+        input_tokens = in_t
+        output_tokens = out_t
+        cache_read_tokens = cr_t
+        cache_creation_tokens = cc_t
     }
 
     CompletionResponse {
@@ -331,6 +844,8 @@ pub fn parse_openai_chat_response(
         provider: normalize_provider_id(provider),
         input_tokens,
         output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
         finish_reason: move finish_reason,
         reasoning_summary: reason_buf.into_str_lossy(),
     }
@@ -401,6 +916,8 @@ pub fn parse_openai_responses_response(
 
     let input_tokens: u64 = 0
     let output_tokens: u64 = 0
+    let cache_read_tokens: u64 = 0
+    let cache_creation_tokens: u64 = 0
     if root.get_view("usage") is .Some(usage) {
         if usage.get_view("input_tokens") is .Some(v) {
             input_tokens = rp_core.json_value_as_u64(v.clone()) ?? 0
@@ -412,6 +929,19 @@ pub fn parse_openai_responses_response(
         } else if usage.get_view("completion_tokens") is .Some(v) {
             output_tokens = rp_core.json_value_as_u64(v.clone()) ?? 0
         }
+        if usage.get_view("input_tokens_details") is .Some(det) {
+            if det.get_view("cached_tokens") is .Some(v) {
+                cache_read_tokens = rp_core.json_value_as_u64(v.clone()) ?? 0
+            }
+        }
+        if cache_read_tokens == 0 {
+            if usage.get_view("cache_read_input_tokens") is .Some(v) {
+                cache_read_tokens = rp_core.json_value_as_u64(v.clone()) ?? 0
+            }
+        }
+        if usage.get_view("cache_creation_input_tokens") is .Some(v) {
+            cache_creation_tokens = rp_core.json_value_as_u64(v.clone()) ?? 0
+        }
     }
 
     CompletionResponse {
@@ -420,16 +950,21 @@ pub fn parse_openai_responses_response(
         provider: normalize_provider_id(provider),
         input_tokens,
         output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
         finish_reason: move finish_reason,
         reasoning_summary: reason_buf.into_str_lossy(),
     }
 }
 
-/// Parse Anthropic Messages API (`/v1/messages`) JSON response body.
+/// Parse Anthropic Messages API (`/v1/messages`) JSON (or auto-detected SSE) response body.
 pub fn parse_anthropic_messages_response(
     raw: str,
     fallback_model: str,
 ) -> CompletionResponse fails { rp_core.RpError } {
+    if is_sse_payload(raw) {
+        return parse_sse_anthropic_messages_response(raw, fallback_model)?
+    }
     let root = try {
         rp_core.parse_json_repaired(raw)?
     } catch {
@@ -481,13 +1016,14 @@ pub fn parse_anthropic_messages_response(
 
     let input_tokens: u64 = 0
     let output_tokens: u64 = 0
-    if root.get_view("usage") is .Some(usage) {
-        if usage.get_view("input_tokens") is .Some(v) {
-            input_tokens = rp_core.json_value_as_u64(v.clone()) ?? 0
-        }
-        if usage.get_view("output_tokens") is .Some(v) {
-            output_tokens = rp_core.json_value_as_u64(v.clone()) ?? 0
-        }
+    let cache_read_tokens: u64 = 0
+    let cache_creation_tokens: u64 = 0
+    if root.get_view("usage") is .Some(usage) && !usage.is_null() {
+        let (in_t, out_t, cr_t, cc_t) = update_usage_counters(usage.clone(), 0, 0, 0, 0)
+        input_tokens = in_t
+        output_tokens = out_t
+        cache_read_tokens = cr_t
+        cache_creation_tokens = cc_t
     }
 
     CompletionResponse {
@@ -496,6 +1032,8 @@ pub fn parse_anthropic_messages_response(
         provider: "anthropic",
         input_tokens,
         output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
         finish_reason: move finish_reason,
         reasoning_summary: reason_buf.into_str_lossy(),
     }
@@ -543,9 +1081,7 @@ pub fn build_http_client_request(
     } else {
         resolve_api_key(norm) ?? ""
     }
-    let is_local_http = base.starts_with("http://localhost")
-        || base.starts_with("http://127.0.0.1")
-        || base.starts_with("http://[::1]")
+    let is_local_http = is_local_http_url(base)
     if api_key.is_empty() && norm != "ollama" && !(norm == "custom" && is_local_http) {
         fail rp_core.RpError.denied("missing API key for provider '${req.provider}'")
     }
@@ -575,7 +1111,7 @@ pub fn build_http_client_request(
         encode_openai_chat_request(req)
     }
 
-    let total_ms = if req.timeout_ms > 0 { req.timeout_ms } else { 600_000 }
+    let total_ms = if req.timeout_ms > 0 { req.timeout_ms } else { 1_200_000 }
     let timeout = http.ClientTimeout {
         connect_ms: if total_ms < 10_000 { total_ms } else { 10_000 },
         headers_ms: total_ms,
@@ -587,8 +1123,13 @@ pub fn build_http_client_request(
         .with_json_body(body)
         .with_timeout(timeout)
 
+    let accept_val = if req.stream && wire_mode != "openai_responses" {
+        "text/event-stream, application/json"
+    } else {
+        "application/json"
+    }
     let http_req = try {
-        let r = http_req.with_header("Accept", "application/json")?
+        let r = http_req.with_header("Accept", accept_val)?
         let r = if wire_mode == "anthropic" {
             let r1 = r.with_header("x-api-key", api_key)?
             r1.with_header("anthropic-version", "2023-06-01")?

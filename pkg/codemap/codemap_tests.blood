@@ -699,3 +699,157 @@ test "handle_get_code_structure handles empty selection without scanning whole w
         assert stale_out.contains("LiveService")
     }
 }
+
+// =============================================================================
+// 5. Targeted extraction parity, multi-hop expansion, and CodeMapCache (LRU)
+// =============================================================================
+
+test "targeted extraction matches full-repo graph 100% across uses, used_by, both, ambiguity, and depth=2" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-codemap-targeted-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        std.sys.Fs.make_dir_all(std.path.join(root, "src/sub"))?
+        // Chain: entry.blood -> mid.blood (uses MidService) -> leaf.blood (uses LeafRecord)
+        // Plus ambiguous SharedConfig defined in BOTH ambig_a.blood and ambig_b.blood
+        // Plus unrelated noise files (should be skipped by byte prefilter)
+        std.sys.write_text(
+            std.path.join(root, "src/leaf.blood"),
+            "namespace leaf\npub struct LeafRecord {\n    pub id: u64\n}\n",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "src/mid.blood"),
+            "namespace mid\npub struct MidService {\n    pub ready: bool\n}\npub fn MidService.load(cfg: SharedConfig) -> LeafRecord {\n    LeafRecord { id: 1 }\n}\n",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "src/entry.blood"),
+            "namespace entry\npub fn boot(svc: MidService) -> u64 {\n    0\n}\n",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "src/ambig_a.blood"),
+            "namespace aa\npub struct SharedConfig {\n    pub a: u64\n}\n",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "src/ambig_b.blood"),
+            "namespace ab\npub struct SharedConfig {\n    pub b: u64\n}\n",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "src/sub/noise.blood"),
+            "namespace noise\npub struct UnrelatedNoise {\n    pub z: u64\n}\npub fn MidServiceExtra() -> u64 { 0 }\n",
+        )?
+
+        let ignore = rp_fs.IgnoreSettings { global_ignore_defaults: false }
+        let walked = rp_fs.walk_files(root, ignore)?
+        let full_graph = build_graph(root, walked.view_of())
+
+        // 1. Auto-codemap targeted (parallel & sequential) matches full graph 100%
+        let sel_mid: [str; 1] = ["src/mid.blood"]
+        let full_auto = resolve_auto_codemap_targets(full_graph, sel_mid)
+        let targeted_auto = resolve_auto_codemap_targets_targeted(root, sel_mid, ignore)
+        let targeted_auto_seq = resolve_auto_codemap_targets_targeted_seq(root, sel_mid, ignore)
+        assert targeted_auto == full_auto
+        assert targeted_auto_seq == full_auto
+        assert targeted_auto == ["src/ambig_a.blood", "src/ambig_b.blood", "src/leaf.blood"]
+
+        // Whole-word scan must NOT falsely pull `noise.blood` which only has `MidServiceExtra`
+        let sel_entry: [str; 1] = ["src/entry.blood"]
+        assert resolve_auto_codemap_targets_targeted(root, sel_entry, ignore) == ["src/mid.blood"]
+
+        // 2. Fast Path A (`expand=""`) renders exact same output as full graph query
+        let q_none = CodeStructureQuery {
+            seeds: ["src/entry.blood"],
+            expand: "",
+            depth: 1,
+            signatures: true,
+            size: "medium",
+        }
+        let expected_none = query_code_structure(full_graph, q_none)
+        let targeted_none_g = build_graph_targeted(root, ["src/entry.blood"], "", 1, ignore)?
+        let actual_none = query_code_structure(targeted_none_g, q_none)
+        assert actual_none == expected_none
+
+        // 3. Fast Path B (`expand="uses"`, `depth=2`) matches full graph output bit-for-bit (including `?` ambiguity!)
+        let q_uses2 = CodeStructureQuery {
+            seeds: ["src/entry.blood"],
+            expand: "uses",
+            depth: 2,
+            signatures: true,
+            size: "medium",
+        }
+        let expected_uses2 = query_code_structure(full_graph, q_uses2)
+        let targeted_uses2_g = build_graph_targeted(root, ["src/entry.blood"], "uses", 2, ignore)?
+        let actual_uses2 = query_code_structure(targeted_uses2_g, q_uses2)
+        assert actual_uses2 == expected_uses2
+        assert actual_uses2.contains("SharedConfig?")
+        assert !actual_uses2.contains("UnrelatedNoise")
+
+        // 4. Fast Path B (`expand="both"`, `depth=1` from `src/mid.blood`) matches full graph bit-for-bit
+        let q_both = CodeStructureQuery {
+            seeds: ["src/mid.blood"],
+            expand: "both",
+            depth: 1,
+            signatures: true,
+            size: "medium",
+        }
+        let expected_both = query_code_structure(full_graph, q_both)
+        let targeted_both_g = build_graph_targeted(root, ["src/mid.blood"], "both", 1, ignore)?
+        let actual_both = query_code_structure(targeted_both_g, q_both)
+        assert actual_both == expected_both
+
+        // 5. Fast Path B (`expand="used_by"`, `depth=1` from `src/ambig_a.blood`) preserves ambiguity on `used_by` edge
+        let q_used_by = CodeStructureQuery {
+            seeds: ["src/ambig_a.blood"],
+            expand: "used_by",
+            depth: 1,
+            signatures: false,
+            size: "medium",
+        }
+        let expected_ub = query_code_structure(full_graph, q_used_by)
+        let targeted_ub_g = build_graph_targeted(root, ["src/ambig_a.blood"], "used_by", 1, ignore)?
+        let actual_ub = query_code_structure(targeted_ub_g, q_used_by)
+        assert actual_ub == expected_ub
+        assert actual_ub.contains("SharedConfig?")
+    }
+}
+
+test "CodeMapCache wraps cache.Lru, hits on unchanged file, and invalidates on content/size change" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-codemap-lru-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        let f1 = std.path.join(root, "alpha.blood")
+        let f2 = std.path.join(root, "beta.blood")
+        let f3 = std.path.join(root, "gamma.blood")
+        std.sys.write_text(f1, "namespace a\npub struct Alpha {\n    pub x: u64\n}\n")?
+        std.sys.write_text(f2, "namespace b\npub struct Beta {\n    pub y: u64\n}\n")?
+        std.sys.write_text(f3, "namespace c\npub struct Gamma {\n    pub z: u64\n}\n")?
+
+        let mem_cache = new_codemap_cache(2)?
+        assert mem_cache.lru.len() == 0
+
+        let a1 = extract_codemap_cached(mut mem_cache, f1)
+        assert a1.defined_types == ["Alpha"]
+        assert mem_cache.lru.len() == 1
+
+        // Second call hits cache with identical result
+        let a1_hit = extract_codemap_cached(mut mem_cache, f1)
+        assert a1_hit == a1
+        assert mem_cache.lru.len() == 1
+
+        // Bounded eviction at capacity 2
+        let _ = extract_codemap_cached(mut mem_cache, f2)
+        assert mem_cache.lru.len() == 2
+        let _ = extract_codemap_cached(mut mem_cache, f3)
+        assert mem_cache.lru.len() == 2
+
+        // Modifying file size/mtime yields a new cache key and fresh symbols
+        std.sys.write_text(f3, "namespace c\npub struct GammaRenamed {\n    pub z: u64\n    pub w: u64\n}\n")?
+        let a3_updated = extract_codemap_cached(mut mem_cache, f3)
+        assert a3_updated.defined_types == ["GammaRenamed"]
+
+        mem_cache.lru.clear()
+        assert mem_cache.lru.len() == 0
+    }
+}

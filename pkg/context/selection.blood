@@ -671,46 +671,8 @@ priv fn collect_root_selected_rels(root: rp_fs.WorkspaceRoot, sel: StoredSelecti
     rels
 }
 
-priv fn append_codemap_targets(
-    mut out: Vec<str>,
-    root_path: str,
-    g: rp_codemap.CodeMapGraph,
-    root_selected_rels: [str],
-    excluded: Set<str>,
-) {
-    let rel_targets = rp_codemap.resolve_auto_codemap_targets(g, root_selected_rels)
-    for k in 0..rel_targets.len() {
-        let abs = std.path.join(root_path, rel_targets[k])
-        if !excluded.contains(abs) && !out.contains(abs) {
-            out.push(move abs)
-        }
-    }
-}
-
-/// Collect `(root_path, selected_rels, walked_files)` for each workspace root that has selected files.
-priv fn collect_auto_codemap_root_inputs(
-    roots: [rp_fs.WorkspaceRoot],
-    sel: StoredSelection,
-    ignore: rp_fs.IgnoreSettings,
-) -> Vec<(str, Vec<str>, Vec<rp_fs.FileEntry>)> needs { std.sys.Fs } {
-    let items: Vec<(str, Vec<str>, Vec<rp_fs.FileEntry>)> = []
-    for r in 0..roots.len() {
-        let root = roots[r]
-        let root_selected_rels = collect_root_selected_rels(root, sel)
-        if root_selected_rels.is_empty() {
-            continue
-        }
-        let files = try {
-            rp_fs.walk_files(root.path, ignore)?
-        } catch {
-            rp_core.RpError { .. } => continue
-        }
-        items.push((root.path.clone(), move root_selected_rels, move files))
-    }
-    items
-}
-
-/// Parallel auto-codemap resolution across `roots` using `rp_codemap.build_graph` (`std.tasks.par_map`).
+/// Parallel auto-codemap resolution across `roots` using demand-driven targeted extraction
+/// (`rp_codemap.resolve_auto_codemap_targets_targeted`).
 pub fn compute_auto_codemap_paths_par(
     roots: [rp_fs.WorkspaceRoot],
     sel: StoredSelection,
@@ -720,34 +682,20 @@ pub fn compute_auto_codemap_paths_par(
         return []
     }
     let excluded = build_codemap_excluded_set(sel)
-    let inputs = collect_auto_codemap_root_inputs(roots, sel, ignore)
     let out: Vec<str> = []
-    for i in 0..inputs.len() {
-        let (root_path, rels, files) = inputs[i].clone()
-        let g = rp_codemap.build_graph(root_path, files.view_of())
-        append_codemap_targets(mut out, root_path, g, rels.view_of(), excluded)
-    }
-    out.sort_by { a, b => std.text.cmp(a, b) }
-    out
-}
-
-/// Compute auto-codemap absolute paths for `sel` across `roots` using `rp_codemap.build_graph_seq`
-/// and `rp_codemap.resolve_auto_codemap_targets`. Excludes already-selected and manual codemap paths.
-pub fn compute_auto_codemap_paths(
-    roots: [rp_fs.WorkspaceRoot],
-    sel: StoredSelection,
-    ignore: rp_fs.IgnoreSettings,
-) -> Vec<str> needs { std.sys.Fs } {
-    if !sel.codemap_auto_enabled || sel.selected_paths.is_empty() {
-        return []
-    }
-    let excluded = build_codemap_excluded_set(sel)
-    let inputs = collect_auto_codemap_root_inputs(roots, sel, ignore)
-    let out: Vec<str> = []
-    for i in 0..inputs.len() {
-        let (root_path, rels, files) = inputs[i].clone()
-        let g = rp_codemap.build_graph_seq(root_path, files.view_of())
-        append_codemap_targets(mut out, root_path, g, rels.view_of(), excluded)
+    for r in 0..roots.len() {
+        let root = roots[r]
+        let rels = collect_root_selected_rels(root, sel)
+        if rels.is_empty() {
+            continue
+        }
+        let rel_targets = rp_codemap.resolve_auto_codemap_targets_targeted(root.path, rels.view_of(), ignore)
+        for k in 0..rel_targets.len() {
+            let abs = std.path.join(root.path, rel_targets[k])
+            if !excluded.contains(abs) && !out.contains(abs) {
+                out.push(move abs)
+            }
+        }
     }
     out.sort_by { a, b => std.text.cmp(a, b) }
     out
@@ -818,6 +766,61 @@ pub struct ManageSelectionResult {
     pub output: str
 }
 
+/// Locked read-modify-write helper for executing `manage_selection` directly against a persisted
+/// workspace store file at `store_path`. Acquires the cross-process store lockfile before reading
+/// and holds it through `save_workspace_store_at` so concurrent processes never lose updates.
+pub fn manage_selection_at(
+    store_path: str,
+    state_dir: str,
+    fallback_cwd: str,
+    ignore: rp_fs.IgnoreSettings,
+    args: std.json.Value,
+) -> ManageSelectionResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rp_core.RpError } {
+    let lock = acquire_store_lock(store_path)?
+    defer release_store_lock(lock)
+
+    let store = load_workspace_store_at(store_path, true)?
+    let .Some(ws_idx) = store.active_workspace_index() else {
+        fail rp_core.RpError.not_found("no active workspace configured; create or bind a workspace first")
+    }
+    let ws = store.workspaces[ws_idx].clone()
+    let roots: Vec<str> = if ws.folders.is_empty() { [fallback_cwd.clone()] } else { ws.folders.clone() }
+    let tab_idx_opt = ws.active_tab_index()
+    let sel = match tab_idx_opt {
+        .Some(ti) => ws.tabs[ti].selection.clone()
+        .None => StoredSelection.empty()
+    }
+
+    let result = manage_selection(
+        roots.view_of(),
+        state_dir,
+        ignore,
+        mut sel,
+        args,
+    )?
+
+    if result.changed {
+        let now = rp_core.now_rfc3339()
+        match tab_idx_opt {
+            .Some(ti) => {
+                ws.tabs[ti].selection = result.selection.clone()
+                ws.tabs[ti].updated_at = now.clone()
+            }
+            .None => {
+                let new_tab = ComposeTab.new(rp_core.new_uuid(), "Default", now)
+                new_tab.selection = result.selection.clone()
+                ws.active_tab_id = new_tab.id.clone()
+                ws.tabs.push(move new_tab)
+            }
+        }
+        ws.updated_at = now
+        store.workspaces[ws_idx] = move ws
+        save_workspace_store_at(store_path, store)?
+    }
+
+    result
+}
+
 /// Full RepoPrompt `manage_selection` implementation.
 ///
 /// Supported `op`:
@@ -844,7 +847,7 @@ pub fn manage_selection(
     ignore: rp_fs.IgnoreSettings,
     mut sel: StoredSelection,
     args: std.json.Value,
-) -> ManageSelectionResult needs { std.sys.Fs } fails { rp_core.RpError } {
+) -> ManageSelectionResult needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
     let op = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "get")
     let mode = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "mode") ?? "full")
     let view_opt = rp_core.arg_opt_str(args, "view")
@@ -1337,12 +1340,12 @@ pub fn render_selection_view(
     view: str,
     path_display: str,
     warnings: [str],
-) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
     if view != "summary" && view != "files" && view != "content" && view != "codemaps" {
         fail rp_core.RpError.invalid_params("invalid selection view '${view}'; expected summary|files|content|codemaps")
     }
 
-    let auto_codemaps = compute_auto_codemap_paths(roots, sel, ignore)
+    let auto_codemaps = compute_auto_codemap_paths_par(roots, sel, ignore)
     let out = std.bytes.Bytes.with_capacity(512)
 
     let total_file_tokens: u64 = 0

@@ -15,11 +15,11 @@ test "ignore always ignores .git regardless of settings" {
         show_empty_folders: true,
     }
     let m = IgnoreMatcher.new(settings)
-    assert m.is_ignored(".git", true)
-    assert m.is_ignored(".git/config", false)
-    assert m.is_ignored("sub/.git/HEAD", false)
-    assert !m.is_ignored(".gitignore", false)
-    assert !m.is_ignored("src/main.blood", false)
+    assert ignore_matches(m, ".git", true)
+    assert ignore_matches(m, ".git/config", false)
+    assert ignore_matches(m, "sub/.git/HEAD", false)
+    assert !ignore_matches(m, ".gitignore", false)
+    assert !ignore_matches(m, "src/main.blood", false)
 }
 
 test "ignore parser handles comments, negation, dir_only, anchoring, and wildstar" {
@@ -27,19 +27,19 @@ test "ignore parser handles comments, negation, dir_only, anchoring, and wildsta
         global_ignore_defaults: false,
     }
     let m = IgnoreMatcher.new(settings)
-    m.add_rules_from_content("", "# comment line\n*.log\n!important.log\nbuild/\n/root_only.txt\nsrc/**/gen/*.blood\n")
+    ignore_add_rules_from_content(mut m, "", "# comment line\n*.log\n!important.log\nbuild/\n/root_only.txt\nsrc/**/gen/*.blood\n")
 
-    assert m.is_ignored("debug.log", false)
-    assert m.is_ignored("nested/app.log", false)
-    assert !m.is_ignored("important.log", false)
-    assert !m.is_ignored("nested/important.log", false)
-    assert m.is_ignored("build", true)
-    assert !m.is_ignored("build", false)
-    assert m.is_ignored("root_only.txt", false)
-    assert !m.is_ignored("sub/root_only.txt", false)
-    assert m.is_ignored("src/gen/a.blood", false)
-    assert m.is_ignored("src/deep/pkg/gen/b.blood", false)
-    assert !m.is_ignored("other/gen/b.blood", false)
+    assert ignore_matches(m, "debug.log", false)
+    assert ignore_matches(m, "nested/app.log", false)
+    assert !ignore_matches(m, "important.log", false)
+    assert !ignore_matches(m, "nested/important.log", false)
+    assert ignore_matches(m, "build", true)
+    assert !ignore_matches(m, "build", false)
+    assert ignore_matches(m, "root_only.txt", false)
+    assert !ignore_matches(m, "sub/root_only.txt", false)
+    assert ignore_matches(m, "src/gen/a.blood", false)
+    assert ignore_matches(m, "src/deep/pkg/gen/b.blood", false)
+    assert !ignore_matches(m, "other/gen/b.blood", false)
 }
 
 test "ignore hierarchical scoping respects .gitignore, .cursorignore, and .repoignore" {
@@ -54,18 +54,18 @@ test "ignore hierarchical scoping respects .gitignore, .cursorignore, and .repoi
         std.sys.write_text(std.path.join(root, "sub/.gitignore"), "local_only.txt\n")?
 
         let m = IgnoreMatcher.new(IgnoreSettings { global_ignore_defaults: false })
-        m.load_dir_ignores(root, "")
-        assert m.is_ignored("a.tmp", false)
-        assert !m.is_ignored("keep.tmp", false)
-        assert m.is_ignored("x.cur", false)
-        assert m.is_ignored("secret.key", false)
+        ignore_load_dir(mut m, root, "")
+        assert ignore_matches(m, "a.tmp", false)
+        assert !ignore_matches(m, "keep.tmp", false)
+        assert ignore_matches(m, "x.cur", false)
+        assert ignore_matches(m, "secret.key", false)
 
-        let sub_m = m.fork()
-        sub_m.load_dir_ignores(std.path.join(root, "sub"), "sub")
-        assert sub_m.is_ignored("sub/local_only.txt", false)
-        assert !sub_m.is_ignored("local_only.txt", false)
+        let sub_m = ignore_fork(m)
+        ignore_load_dir(mut sub_m, std.path.join(root, "sub"), "sub")
+        assert ignore_matches(sub_m, "sub/local_only.txt", false)
+        assert !ignore_matches(sub_m, "local_only.txt", false)
         // Sibling / parent matcher must not be polluted by fork
-        assert !m.is_ignored("sub/local_only.txt", false)
+        assert !ignore_matches(m, "sub/local_only.txt", false)
     }
 }
 
@@ -841,3 +841,121 @@ test "search_workspace applies extensions, exclude, and filter_paths pre-cap bef
         assert res.content_matches[1].rel_path == "src/sub/target.blood"
     }
 }
+
+test "search_workspace_par handles chunk boundaries (>128 files), whole-buffer pre-scan, BOM, CRLF, and context" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-chunk-search-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "files"))?
+
+        // Create 140 files (> SEARCH_PAR_CHUNK_SIZE=128) to exercise multi-chunk par_map folding
+        for i in 0..140u64 {
+            let fname = if i < 10 {
+                "f00${i}.txt"
+            } else if i < 100 {
+                "f0${i}.txt"
+            } else {
+                "f${i}.txt"
+            }
+            let path = std.path.join(root, "files/${fname}")
+            if i == 5u64 {
+                // UTF-8 BOM + CRLF + match on line 2 with surrounding context
+                let b = std.bytes.Bytes.new()
+                b.push_byte(0xEFu8)
+                b.push_byte(0xBBu8)
+                b.push_byte(0xBFu8)
+                b.push_str("ctx_before_a\r\nTARGET_TOKEN here\r\nctx_after_a\r\n")
+                std.sys.Fs.write_atomic(path, b.view_of())?
+            } else if i == 135u64 {
+                // Match in second chunk (past index 128), lowercase for case-insensitive test
+                std.sys.write_text(path, "first\nsecond target_token end\nthird\n")?
+            } else {
+                std.sys.write_text(path, "nothing interesting in file ${i}\nline two\n")?
+            }
+        }
+
+        // Case-insensitive literal search across both chunks with context_lines = 1
+        let ci_res = search_workspace_par(root, SearchOptions {
+            pattern: "TARGET_TOKEN",
+            mode: SearchMode.Content,
+            case_insensitive: true,
+            context_lines: 1,
+            ignore: IgnoreSettings { global_ignore_defaults: false },
+        })?
+        assert ci_res.files_scanned == 140
+        assert ci_res.files_matched == 2
+        assert ci_res.total_matches == 2
+        assert ci_res.content_matches.len() == 2
+        assert ci_res.content_matches[0].rel_path == "files/f005.txt"
+        assert ci_res.content_matches[0].line_number == 2
+        assert ci_res.content_matches[0].column == 1
+        assert ci_res.content_matches[0].line == "TARGET_TOKEN here"
+        assert ci_res.content_matches[0].context_before.len() == 1
+        assert ci_res.content_matches[0].context_before[0] == (1u64, "ctx_before_a")
+        assert ci_res.content_matches[0].context_after.len() == 1
+        assert ci_res.content_matches[0].context_after[0] == (3u64, "ctx_after_a")
+
+        assert ci_res.content_matches[1].rel_path == "files/f135.txt"
+        assert ci_res.content_matches[1].line_number == 2
+        assert ci_res.content_matches[1].column == 8
+        assert ci_res.content_matches[1].context_before[0] == (1u64, "first")
+        assert ci_res.content_matches[1].context_after[0] == (3u64, "third")
+
+        // Regex search across both chunks
+        let rx_res = search_workspace_par(root, SearchOptions {
+            pattern: "(?i)target_[a-z]+",
+            mode: SearchMode.Content,
+            ignore: IgnoreSettings { global_ignore_defaults: false },
+        })?
+        assert rx_res.files_scanned == 140
+        assert rx_res.files_matched == 2
+        assert rx_res.total_matches == 2
+    }
+}
+
+test "walk_workspace respects .cursorignore, .repoignore, and non-hierarchical ignore toggle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-walk-extra-ig-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        std.sys.write_text(std.path.join(root, ".cursorignore"), "*.cur\n")?
+        std.sys.write_text(std.path.join(root, ".repoignore"), "secret.key\n")?
+        std.sys.write_text(std.path.join(root, "sub/.gitignore"), "sub_ignored.txt\n")?
+        std.sys.write_text(std.path.join(root, "a.cur"), "cur")?
+        std.sys.write_text(std.path.join(root, "secret.key"), "sec")?
+        std.sys.write_text(std.path.join(root, "keep.txt"), "ok")?
+        std.sys.write_text(std.path.join(root, "sub/sub_ignored.txt"), "no")?
+        std.sys.write_text(std.path.join(root, "sub/sub_keep.txt"), "yes")?
+
+        let hier = walk_files(root, IgnoreSettings { global_ignore_defaults: false, enable_hierarchical_ignores: true })?
+        let has_cur = false
+        let has_sec = false
+        let has_sub_ig = false
+        let has_keep = false
+        let has_sub_keep = false
+        for i in 0..hier.len() {
+            let rp = hier[i].rel_path
+            if rp == "a.cur" { has_cur = true }
+            if rp == "secret.key" { has_sec = true }
+            if rp == "sub/sub_ignored.txt" { has_sub_ig = true }
+            if rp == "keep.txt" { has_keep = true }
+            if rp == "sub/sub_keep.txt" { has_sub_keep = true }
+        }
+        assert !has_cur
+        assert !has_sec
+        assert !has_sub_ig
+        assert has_keep
+        assert has_sub_keep
+
+        // With enable_hierarchical_ignores = false, sub/.gitignore does not apply
+        let flat = walk_files(root, IgnoreSettings { global_ignore_defaults: false, enable_hierarchical_ignores: false })?
+        let saw_sub_ig_flat = false
+        for i in 0..flat.len() {
+            if flat[i].rel_path == "sub/sub_ignored.txt" { saw_sub_ig_flat = true }
+        }
+        assert saw_sub_ig_flat
+    }
+}
+

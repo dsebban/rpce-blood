@@ -794,6 +794,94 @@ pub fn load_workspace_store_at(
     store
 }
 
+/// Maximum spin-wait time (5 seconds) while contending for a workspace store lockfile.
+pub const STORE_LOCK_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// Stale-lock eviction threshold (30 seconds): lockfiles older than this are presumed abandoned by a crashed process.
+pub const STORE_LOCK_STALE_NS: i64 = 30_000_000_000
+
+/// Poll interval while waiting for another process to release the workspace store lockfile (10 ms).
+priv const STORE_LOCK_POLL_MS: i64 = 10
+
+/// Acquire an atomic cross-process lockfile at `${store_path}.lock` using `std.sys.OpenHow.CreateNew` (`O_CREAT | O_EXCL`).
+/// Spins with bounded sleep up to 5 seconds, evicting any stale lockfile whose mtime is older than 30 seconds.
+/// Returns the lockfile path to pass to `release_store_lock` (typically via `defer release_store_lock(lock)`).
+pub fn acquire_store_lock(
+    store_path: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let lock_path = "${store_path}.lock"
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(lock_path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent_dir) && !parent_dir.is_empty() && parent_dir != "." {
+        try {
+            std.sys.Fs.make_dir_all(parent_dir)?
+        } catch {
+            std.sys.IoError { .. } => fail rp_core.RpError.io("failed to create workspace store directory '$parent_dir'")
+        }
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let max_attempts: u64 = 600
+    for _attempt in 0..max_attempts {
+        let opened = try {
+            let fd = std.sys.Fs.open(lock_path, std.sys.OpenHow.CreateNew)?
+            let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.Exists {
+                    false
+                } else {
+                    fail rp_core.RpError.io("failed to create workspace store lockfile '$lock_path'")
+                }
+            }
+        }
+        if opened {
+            return lock_path
+        }
+
+        // Check for stale lockfile (mtime > 30s older than current wall clock)
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(lock_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if st_opt is .Some(st) {
+            let wall_ns = std.sys.Clock.wall().ns
+            let mtime_ns = st.modified.ns
+            if mtime_ns > 0i64 && wall_ns > mtime_ns && (wall_ns - mtime_ns) > STORE_LOCK_STALE_NS {
+                let _ = try { std.sys.Fs.remove(lock_path)?; true } catch { std.sys.IoError { .. } => false }
+                continue
+            }
+        }
+
+        let now_ns = std.sys.Clock.now()
+        let elapsed = if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+        if elapsed >= STORE_LOCK_TIMEOUT_NS {
+            fail rp_core.RpError.conflict("timed out waiting for workspace store lock '$lock_path'")
+        }
+        std.sys.Clock.sleep(std.time.millis(STORE_LOCK_POLL_MS))
+    }
+
+    fail rp_core.RpError.conflict("timed out waiting for workspace store lock '$lock_path'")
+}
+
+/// Release a lockfile previously acquired via `acquire_store_lock`, ignoring missing-file errors.
+pub fn release_store_lock(lock_path: str) needs { std.sys.Fs } {
+    if lock_path.is_empty() {
+        return
+    }
+    let _ = try {
+        std.sys.Fs.remove(lock_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 /// Atomically persist `WorkspaceStore` to an explicit path.
 pub fn save_workspace_store_at(
     path: str,
@@ -995,13 +1083,13 @@ pub fn bind_context_at(
     let op = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "status")
     let include_hidden = ws_arg_bool(args, "include_hidden", false)
 
-    let store = load_workspace_store_at(store_path, true)?
-
     if op == "list" {
+        let store = load_workspace_store_at(store_path, true)?
         return render_workspace_list_json("op", "active_context_id", "contexts", store, include_hidden)
     }
 
     if op == "status" {
+        let store = load_workspace_store_at(store_path, true)?
         let out = std.bytes.Bytes.with_capacity(512)
         out.push_byte('{')
         rp_core.json_push_bool_field(mut out, "ok", true, true)
@@ -1028,6 +1116,10 @@ pub fn bind_context_at(
     }
 
     if op == "bind" {
+        let lock = acquire_store_lock(store_path)?
+        defer release_store_lock(lock)
+        let store = load_workspace_store_at(store_path, true)?
+
         let ctx_id_opt = ws_arg_str_any(args, "context_id", "workspace", "id")
         let raw_dirs = ws_arg_str_list(args, "working_dirs")
 
@@ -1121,11 +1213,35 @@ pub fn manage_workspaces_at(
     let action = std.text.ascii_lower_str(ws_arg_str_any(args, "action", "op", "") ?? "list")
     let include_hidden = ws_arg_bool(args, "include_hidden", false)
 
-    let store = load_workspace_store_at(store_path, true)?
-
     if action == "list" {
+        let store = load_workspace_store_at(store_path, true)?
         return render_workspace_list_json("action", "active_workspace_id", "workspaces", store, include_hidden)
     }
+
+    if action == "list_tabs" {
+        let store = load_workspace_store_at(store_path, true)?
+        let ws_idx = resolve_target_workspace_index(store, rp_core.arg_opt_str(args, "workspace"))?
+        let ws = store.workspaces[ws_idx].clone()
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "action", "list_tabs", false)
+        rp_core.json_push_str_field(mut out, "workspace_id", ws.id, false)
+        rp_core.json_push_str_field(mut out, "active_tab_id", ws.active_tab_id, false)
+        rp_core.json_push_key(mut out, "tabs", false)
+        out.push_byte('[')
+        for i in 0..ws.tabs.len() {
+            if i > 0 { out.push_byte(',') }
+            push_tab_summary_json(mut out, ws.tabs[i], ws.tabs[i].id == ws.active_tab_id)
+        }
+        out.push_byte(']')
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    let lock = acquire_store_lock(store_path)?
+    defer release_store_lock(lock)
+    let store = load_workspace_store_at(store_path, true)?
 
     if action == "switch" {
         let target = ws_arg_str_any(args, "workspace", "id", "name")
@@ -1354,25 +1470,6 @@ pub fn manage_workspaces_at(
         let ws_rem = store.workspaces[ws_idx].clone()
         let is_act = is_active_ws_id(store.active_workspace_id, ws_rem.id)
         push_workspace_summary_json(mut out, ws_rem, is_act)
-        out.push_byte('}')
-        return out.into_str_lossy()
-    }
-
-    if action == "list_tabs" {
-        let ws = store.workspaces[ws_idx].clone()
-        let out = std.bytes.Bytes.with_capacity(512)
-        out.push_byte('{')
-        rp_core.json_push_bool_field(mut out, "ok", true, true)
-        rp_core.json_push_str_field(mut out, "action", "list_tabs", false)
-        rp_core.json_push_str_field(mut out, "workspace_id", ws.id, false)
-        rp_core.json_push_str_field(mut out, "active_tab_id", ws.active_tab_id, false)
-        rp_core.json_push_key(mut out, "tabs", false)
-        out.push_byte('[')
-        for i in 0..ws.tabs.len() {
-            if i > 0 { out.push_byte(',') }
-            push_tab_summary_json(mut out, ws.tabs[i], ws.tabs[i].id == ws.active_tab_id)
-        }
-        out.push_byte(']')
         out.push_byte('}')
         return out.into_str_lossy()
     }

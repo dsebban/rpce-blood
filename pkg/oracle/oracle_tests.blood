@@ -1108,3 +1108,649 @@ test "M4 and M6: export failure preserves paid Oracle response, and included_git
         assert r_j.get_view("oracle_export_error") is .Some(v) && !(v.as_str() ?? "").is_empty()
     }
 }
+
+// ---------------------------------------------------------------------------
+// 7. Prompt Cache Telemetry, Prefix-First Ordering, and Concurrent Safety Tests
+// ---------------------------------------------------------------------------
+
+test "oracle and context_builder responses emit cache_read_tokens, cache_creation_tokens, and cache_hit_pct" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-stub")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-stub")
+        let root = "/repo"
+        let store_path = "/state/workspaces/store.json"
+        let settings_path = "/state/settings.json"
+        let oracle_dir = "/state/oracle"
+        let _ = seed_workspace_in_mem(root, store_path, settings_path)?
+
+        // 1. Single-Oracle OpenAI Responses API with cached tokens (800 / 1000 = 80%).
+        http.ClientStubCtrl.on_post(
+            "/v1/responses",
+            200u16,
+            "{\"model\":\"gpt-5.2\",\"status\":\"completed\",\"output_text\":\"cached-single\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":50,\"input_tokens_details\":{\"cached_tokens\":800},\"cache_creation_input_tokens\":100}}",
+        )
+        let s_raw = handle_ask_oracle_at(
+            parse_json_t("{\"message\":\"Explain JWT flow\",\"model\":\"openai/gpt-5.2\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let s_j = parse_json_t(s_raw)?
+        assert s_j.get_view("input_tokens") is .Some(v) && v.as_u64() == .Some(1000)
+        assert s_j.get_view("output_tokens") is .Some(v) && v.as_u64() == .Some(50)
+        assert s_j.get_view("cache_read_tokens") is .Some(v) && v.as_u64() == .Some(800)
+        assert s_j.get_view("cache_creation_tokens") is .Some(v) && v.as_u64() == .Some(100)
+        assert s_j.get_view("cache_hit_pct") is .Some(v) && v.as_u64() == .Some(80)
+
+        // 2. Multi-Oracle group with OpenAI (80% hit) + Anthropic (1800 / (200+1800+0) = 90% hit).
+        http.ClientStubCtrl.on_post(
+            "/v1/messages",
+            200u16,
+            "{\"model\":\"claude-opus-4-6\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"cached-anthropic\"}],\"usage\":{\"input_tokens\":200,\"output_tokens\":40,\"cache_read_input_tokens\":1800,\"cache_creation_input_tokens\":0}}",
+        )
+        let m_raw = handle_ask_oracle_at(
+            parse_json_t("{\"message\":\"Compare approaches\",\"model\":\"openai/gpt-5.2\",\"additional_oracles\":[\"anthropic/claude-opus-4-6\"]}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let m_j = parse_json_t(m_raw)?
+        assert m_j.get_view("cache_read_tokens") is .Some(v) && v.as_u64() == .Some(800)
+        assert m_j.get_view("cache_creation_tokens") is .Some(v) && v.as_u64() == .Some(100)
+        assert m_j.get_view("cache_hit_pct") is .Some(v) && v.as_u64() == .Some(80)
+        if m_j.get_view("lane_results") is .Some(lanes) && lanes.len() == 2 {
+            if lanes.at_view(1) is .Some(l1) {
+                assert l1.get_view("input_tokens") is .Some(v) && v.as_u64() == .Some(200)
+                assert l1.get_view("output_tokens") is .Some(v) && v.as_u64() == .Some(40)
+                assert l1.get_view("cache_read_tokens") is .Some(v) && v.as_u64() == .Some(1800)
+                assert l1.get_view("cache_hit_pct") is .Some(v) && v.as_u64() == .Some(90)
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // 3. context_builder response_type=question surfaces cache telemetry and supports explicit model override.
+        let cb_raw = handle_context_builder_at(
+            parse_json_t("{\"instructions\":\"How does verify_jwt_token work?\",\"response_type\":\"question\",\"model\":\"anthropic/claude-opus-4-6\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let cb_j = parse_json_t(cb_raw)?
+        assert cb_j.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert cb_j.get_view("model") is .Some(v) && v.as_str() == .Some("anthropic/claude-opus-4-6")
+        assert cb_j.get_view("input_tokens") is .Some(v) && v.as_u64() == .Some(200)
+        assert cb_j.get_view("output_tokens") is .Some(v) && v.as_u64() == .Some(40)
+        assert cb_j.get_view("cache_read_tokens") is .Some(v) && v.as_u64() == .Some(1800)
+        assert cb_j.get_view("cache_creation_tokens") is .Some(v) && v.as_u64() == .Some(0)
+        assert cb_j.get_view("cache_hit_pct") is .Some(v) && v.as_u64() == .Some(90)
+    }
+}
+
+test "prefix-first prompt ordering places shared repository context before per-task query even with duplicate_user_instructions_at_top" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-stub")
+        let root = "/repo"
+        let store_path = "/state/workspaces/store.json"
+        let settings_path = "/state/settings.json"
+        let oracle_dir = "/state/oracle"
+        let _ = seed_workspace_in_mem(root, store_path, settings_path)?
+
+        // Enable settings that would normally put user_instructions at the top; Oracle/builder must enforce prefix-first.
+        let sdoc = rp_settings.load_settings_at(settings_path)?
+        let _ = sdoc.set_value("prompt_packaging.duplicate_user_instructions_at_top", std.json.Value.Bool { value: true })?
+        let _ = sdoc.set_value("prompt_packaging.include_datetime_in_user_instructions", std.json.Value.Bool { value: true })?
+        let _ = rp_settings.save_settings_at(settings_path, mut sdoc)?
+
+        http.ClientStubCtrl.on_post(
+            "/v1/responses",
+            200u16,
+            "{\"model\":\"gpt-5.2\",\"status\":\"completed\",\"output_text\":\"ok\",\"usage\":{\"input_tokens\":500,\"output_tokens\":10}}",
+        )
+
+        let _ = handle_ask_oracle_at(
+            parse_json_t("{\"message\":\"TASK_ALPHA_UNIQUE_QUERY\",\"model\":\"openai/gpt-5.2\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let _ = handle_ask_oracle_at(
+            parse_json_t("{\"message\":\"TASK_BETA_UNIQUE_QUERY\",\"model\":\"openai/gpt-5.2\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        let b1 = std.json.Value.parse(request_body_str(reqs[0])?)?
+        let b2 = std.json.Value.parse(request_body_str(reqs[1])?)?
+        let content1 = match b1.get_view("input") {
+            .Some(arr) => match arr.at_view(0) {
+                .Some(m) => match m.get_view("content") {
+                    .Some(cv) => cv.as_str() ?? ""
+                    .None => ""
+                }
+                .None => ""
+            }
+            .None => ""
+        }
+        let content2 = match b2.get_view("input") {
+            .Some(arr) => match arr.at_view(0) {
+                .Some(m) => match m.get_view("content") {
+                    .Some(cv) => cv.as_str() ?? ""
+                    .None => ""
+                }
+                .None => ""
+            }
+            .None => ""
+        }
+
+        let fm_pos = content1.find("<file_map>")?
+        let fc_pos = content1.find("<file_contents>")?
+        let ctx_end = content1.find("</workspace_context>")?
+        let ui_pos = content1.find("<user_instructions>")?
+        let q1_pos = content1.find("TASK_ALPHA_UNIQUE_QUERY")?
+        assert fm_pos < fc_pos
+        assert fc_pos < ctx_end
+        assert ctx_end < ui_pos
+        assert ui_pos < q1_pos
+
+        // Both tasks share the exact byte-identical repository prefix before `</workspace_context>`
+        // (with `<user_instructions>` strictly outside `<workspace_context>`).
+        let prefix1: view str = content1[0..ctx_end]
+        assert !prefix1.to_owned().contains("<user_instructions")
+        let ctx_end2 = content2.find("</workspace_context>")?
+        let prefix2: view str = content2[0..ctx_end2]
+        assert prefix1 == prefix2
+    }
+}
+
+test "context_builder new_tab=true isolates tabs and atomic lockfiles preserve concurrent index/store writes" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-stub")
+        let root = "/repo"
+        let store_path = "/state/workspaces/store.json"
+        let settings_path = "/state/settings.json"
+        let oracle_dir = "/state/oracle"
+        let _ = seed_workspace_in_mem(root, store_path, settings_path)?
+
+        // Capture initial active tab selection & prompt.
+        let before_store = rp_context.load_workspace_store_at(store_path, false)?
+        assert before_store.workspaces[0].tabs.len() == 1
+        let orig_tab_id = before_store.workspaces[0].active_tab_id.clone()
+        let orig_prompt = before_store.workspaces[0].tabs[0].prompt_text.clone()
+
+        http.ClientStubCtrl.on_post(
+            "/v1/responses",
+            200u16,
+            "{\"model\":\"gpt-5.2\",\"status\":\"completed\",\"output_text\":\"isolated-ok\",\"usage\":{\"input_tokens\":400,\"output_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":300}}}",
+        )
+
+        // Run two `context_builder` tasks with `new_tab: true` on different parts of the repo.
+        let cb1_raw = handle_context_builder_at(
+            parse_json_t("{\"instructions\":\"Audit verify_jwt_token in src/auth/jwt.blood\",\"response_type\":\"question\",\"new_tab\":true,\"model\":\"openai/gpt-5.2\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let cb1 = parse_json_t(cb1_raw)?
+        let tab1_id = match cb1.get_view("tab_id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        assert !tab1_id.is_empty()
+        assert tab1_id != orig_tab_id
+
+        let cb2_raw = handle_context_builder_at(
+            parse_json_t("{\"instructions\":\"Audit render_invoice in src/billing/invoice.blood\",\"response_type\":\"question\",\"new_tab\":true,\"model\":\"openai/gpt-5.2\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let cb2 = parse_json_t(cb2_raw)?
+        let tab2_id = match cb2.get_view("tab_id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        assert !tab2_id.is_empty()
+        assert tab2_id != orig_tab_id
+        assert tab2_id != tab1_id
+
+        // Original active tab must remain untouched and all 3 tabs must be persisted.
+        let after_store = rp_context.load_workspace_store_at(store_path, false)?
+        assert after_store.workspaces[0].active_tab_id == orig_tab_id
+        assert after_store.workspaces[0].tabs.len() == 3
+        assert after_store.workspaces[0].tabs[0].prompt_text == orig_prompt
+        assert after_store.workspaces[0].tabs[1].id == tab1_id
+        assert after_store.workspaces[0].tabs[2].id == tab2_id
+
+        // Verify lockfiles were cleaned up after release.
+        assert !std.sys.Fs.exists("${store_path}.lock")?
+        assert !std.sys.Fs.exists(oracle_index_lock_path_at(oracle_dir))?
+
+        // Verify concurrent `save_oracle_session_at` across 6 parallel tasks never drops any session from index.json.
+        let sessions_to_save: Vec<OracleSession> = []
+        for i in 0..6 {
+            let sid = "00000000-0000-4000-8000-00000000000${i}"
+            sessions_to_save.push(OracleSession {
+                id: sid.clone(),
+                short_id: "0000000${i}",
+                workspace_id: "ws-par",
+                context_id: "tab-par-${i}",
+                name: "Parallel Session ${i}",
+                mode: "chat",
+                primary_model: "openai/gpt-5.2",
+                additional_models: [],
+                lane_index: 0,
+                messages: [
+                    OracleMessage { role: "user", text: "q${i}", timestamp: "2026-01-01T00:00:0${i}Z" },
+                ],
+                created_at: "2026-01-01T00:00:0${i}Z",
+                updated_at: "2026-01-01T00:00:0${i}Z",
+            })
+        }
+        let save_ok: Vec<bool> = std.tasks.par_map(sessions_to_save.view_of(), |s: OracleSession| -> bool {
+            (try save_oracle_session_at(oracle_dir, s)).is_ok()
+        })
+        for i in 0..save_ok.len() {
+            assert save_ok[i]
+        }
+        let listed = list_oracle_sessions_at(oracle_dir, .Some("ws-par"), .None, .None)?
+        assert listed.len() == 6
+        assert !std.sys.Fs.exists(oracle_index_lock_path_at(oracle_dir))?
+    }
+}
+
+test "acquire_file_lock cleans up stale lockfiles older than 30 seconds" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("rp-oracle-stale-lock-")?
+        let dir = td.path()
+        let lock_path = std.path.join(dir, ".index.lock")
+        let run_err: Option<str> = try {
+            // Create a lockfile and backdate its mtime by 60 seconds (> 30s stale threshold).
+            std.sys.write_text(lock_path, "stale-holder")?
+            let now_ns = std.sys.Clock.wall().ns
+            let old_ts = std.time.Timestamp { ns: now_ns - 60_000_000_000 }
+            std.sys.Fs.set_times(lock_path, std.sys.FileTime.At { value: old_ts }, std.sys.FileTime.At { value: old_ts })?
+
+            // acquire_file_lock must detect the stale lock, remove it, and acquire cleanly.
+            acquire_file_lock(lock_path)?
+            assert std.sys.Fs.exists(lock_path)?
+            release_file_lock(lock_path)
+            assert !std.sys.Fs.exists(lock_path)?
+            .None
+        } catch {
+            std.sys.IoError { .. } => .Some("io error in stale lock test"),
+            rp_core.RpError { message, .. } => .Some(message),
+        }
+        std.r#test.TempDir.close(move td)?
+        assert run_err.is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Dogfood Fixes B, C, D, E, F & Staff Prompt Tightening Tests
+// ---------------------------------------------------------------------------
+
+test "dogfood C + KV cache: review mode emits <git_diff> AFTER </workspace_context>, wraps <user_instructions>, and picks up latest.json branch diff" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-ora-dogfood-c-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let base_dir = tmp.path()
+
+        let repo_dir = std.path.join(base_dir, "repo")
+        let state_dir = std.path.join(base_dir, "state")
+        let store_path = std.path.join(state_dir, "workspaces/store.json")
+        let settings_path = std.path.join(state_dir, "settings.json")
+        let oracle_dir = std.path.join(state_dir, "oracle")
+        std.sys.Fs.make_dir_all(repo_dir)?
+
+        let _ = rp_vcs.run_git_checked(repo_dir, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.name", "RP Test"], 10)?
+
+        let app_file = std.path.join(repo_dir, "service.go")
+        write_text_atomic(app_file, "package svc\nfunc Compute() int { return 1 }\n")?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["add", "service.go"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "init"], 10)?
+
+        // Switch to a clean PR branch with committed changes (no uncommitted edits!)
+        let _ = rp_vcs.run_git_checked(repo_dir, ["checkout", "-b", "fix/pr-branch"], 10)?
+        write_text_atomic(app_file, "package svc\nfunc Compute() int { return 99 }\n")?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["add", "service.go"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "committed PR fix"], 10)?
+
+        // Publish `git op=diff compare=main artifacts=true` so `<state_dir>/_git_data/repos/<key>/latest.json` is written
+        let roots_arr: [str; 1] = [repo_dir.clone()]
+        let _ = rp_vcs.handle_git_tool(
+            roots_arr,
+            state_dir,
+            parse_json_t("{\"op\":\"diff\",\"compare\":\"main\",\"artifacts\":true}")?,
+        )?
+
+        let canon_app = std.sys.Fs.resolve(app_file)?
+        let ws = rp_context.create_workspace_record("PRRepo", [repo_dir])
+        let ws_id = ws.id.clone()
+        ws.tabs[0].selection.selected_paths = [canon_app]
+        let store = rp_context.WorkspaceStore {
+            version: rp_context.WORKSPACE_STORE_VERSION,
+            workspaces: [ws],
+            active_workspace_id: .Some(ws_id),
+            custom_presets: [],
+        }
+        rp_context.save_workspace_store_at(store_path, store)?
+
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Verdict: No findings — clean change\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        // Call 1: plan mode
+        let _ = handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"plan\",\"message\":\"Plan follow-up work\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        // Call 2: review mode (picks up latest.json `compare: "main"` automatically on clean branch!)
+        let rev_raw = handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"review\",\"message\":\"Audit PR branch\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let rev_j = parse_json_t(rev_raw)?
+        assert rev_j.get_view("included_git_diff") is .Some(v) && v.as_bool() == .Some(true)
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        let plan_body = request_body_str(reqs[0])?
+        let rev_body = request_body_str(reqs[1])?
+
+        // Verify staff plan & review rubrics + <user_instructions> wrapper
+        assert plan_body.contains("Current-state / data-flow")
+        assert plan_body.contains("File-by-file impact")
+        assert plan_body.contains("Implementation & verification order")
+        assert plan_body.contains("<user_instructions>\\nPlan follow-up work\\n</user_instructions>")
+
+        assert rev_body.contains("[P0]") && rev_body.contains("[P1]") && rev_body.contains("[P2]")
+        assert rev_body.contains("Location") && rev_body.contains("Evidence")
+        assert rev_body.contains("Verdict:")
+        assert rev_body.contains("<user_instructions>\\nAudit PR branch\\n</user_instructions>")
+
+        // Verify `<git_diff>` is emitted AFTER `</workspace_context>` so `plan` and `review` share a 100% identical `<workspace_context>` prefix!
+        let plan_j = std.json.Value.parse(plan_body)?
+        let rev_req_j = std.json.Value.parse(rev_body)?
+        let plan_user = match plan_j.get_view("messages") {
+            .Some(ms) => match ms.at_view(1) {
+                .Some(m) => match m.get_view("content") { .Some(cv) => cv.as_str() ?? "", .None => "" },
+                .None => "",
+            },
+            .None => "",
+        }
+        let rev_user = match rev_req_j.get_view("messages") {
+            .Some(ms) => match ms.at_view(1) {
+                .Some(m) => match m.get_view("content") { .Some(cv) => cv.as_str() ?? "", .None => "" },
+                .None => "",
+            },
+            .None => "",
+        }
+        let plan_ctx_end = plan_user.find("</workspace_context>")?
+        let rev_ctx_end = rev_user.find("</workspace_context>")?
+        let diff_pos = rev_user.find("<git_diff>")?
+        let ui_pos = rev_user.find("<user_instructions>")?
+        assert rev_ctx_end < diff_pos
+        assert diff_pos < ui_pos
+        assert rev_user.contains("+func Compute() int { return 99 }")
+
+        let plan_prefix: view str = plan_user[0..plan_ctx_end]
+        let rev_prefix: view str = rev_user[0..rev_ctx_end]
+        assert plan_prefix == rev_prefix
+        assert !rev_prefix.to_owned().contains("<git_diff>")
+    }
+}
+
+test "dogfood D & F: pre-flight running/failed session persistence, timeout args, and single-oracle --model guard" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-stub")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-stub")
+
+        let root = "/repo"
+        let store_path = "/state/workspaces/store.json"
+        let settings_path = "/state/settings.json"
+        let oracle_dir = "/state/oracle"
+        let _ = seed_workspace_in_mem(root, store_path, settings_path)?
+
+        // Configure global `models.additional_oracle_models` with a secondary model (Issue F scenario).
+        let sdoc = rp_settings.load_settings_at(settings_path)?
+        let _ = sdoc.set_value("models.planning_model", std.json.Value.Str { value: "openai/gpt-4.1" })?
+        let _ = sdoc.set_value(
+            "models.additional_oracle_models",
+            parse_json_t("[\"anthropic/claude-opus-4-6\"]")?,
+        )?
+        let _ = rp_settings.save_settings_at(settings_path, mut sdoc)?
+
+        // Verify `resolve_oracle_timeout_ms` defaults to 1_200_000 and parses timeout/timeout_sec/timeout_ms.
+        assert resolve_oracle_timeout_ms(parse_json_t("{}")?)? == 1_200_000u64
+        assert resolve_oracle_timeout_ms(parse_json_t("{\"timeout\":900}")?)? == 900_000u64
+        assert resolve_oracle_timeout_ms(parse_json_t("{\"timeout_sec\":750}")?)? == 750_000u64
+        assert resolve_oracle_timeout_ms(parse_json_t("{\"timeout_ms\":45000}")?)? == 45_000u64
+        assert (try resolve_oracle_timeout_ms(parse_json_t("{\"timeout\":0}")?)).is_err()
+
+        // 1. Issue F guard: passing an explicit `model` override WITHOUT `additional_oracles`
+        //    must run primary-only (`oracle_count == 1`), NOT fan out to `anthropic/claude-opus-4-6`!
+        http.ClientStubCtrl.on_post(
+            "/v1/responses",
+            200u16,
+            "{\"model\":\"gpt-5.2\",\"status\":\"completed\",\"output_text\":\"single-override-ok\"}",
+        )
+        let single_raw = handle_ask_oracle_at(
+            parse_json_t("{\"message\":\"Ad-hoc single model check\",\"model\":\"openai/gpt-5.2\",\"timeout_sec\":900}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let single_j = parse_json_t(single_raw)?
+        assert single_j.get_view("oracle_count") is .Some(v) && v.as_u64() == .Some(1)
+        assert http.ClientStubCtrl.requests().len() == 1
+        let ok_cid = match single_j.get_view("chat_id") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let ok_sess = load_oracle_session_at(oracle_dir, ok_cid)?
+        assert ok_sess.status == "completed"
+
+        // 2. Issue D: when the upstream provider fails mid-flight (e.g. HTTP 504 gateway timeout),
+        //    the pre-flight session record is already persisted and updated to `status == "failed"`!
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post(
+            "/v1/responses",
+            504u16,
+            "{\"error\":{\"message\":\"upstream gateway timeout\"}}",
+        )
+        let fail_res = try handle_ask_oracle_at(
+            parse_json_t("{\"message\":\"Long reasoning turn that times out\",\"model\":\"openai/gpt-5.2\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )
+        assert fail_res.is_err()
+
+        // Inspect sessions via `oracle_utils op=sessions`: the failed session is visible on disk with `status: "failed"`!
+        let listed = list_oracle_sessions_at(oracle_dir, .None, .None, .None)?
+        assert listed.len() == 2
+        let found_failed = false
+        for i in 0..listed.len() {
+            if listed[i].status == "failed" {
+                found_failed = true
+                let loaded_fail = load_oracle_session_at(oracle_dir, listed[i].id)?
+                assert loaded_fail.status == "failed"
+                assert loaded_fail.messages.len() == 1
+                assert loaded_fail.messages[0].text == "Long reasoning turn that times out"
+            }
+        }
+        assert found_failed
+
+        // Also verify backward-compatible JSON load of legacy session/summary records without `"status"` defaults to `"completed"`.
+        let legacy_json = "{\"id\":\"99999999-9999-4999-8999-999999999999\",\"short_id\":\"99999999\",\"workspace_id\":\"ws-1\",\"context_id\":\"tab-1\",\"name\":\"Legacy\",\"mode\":\"chat\",\"primary_model\":\"openai/gpt-5.2\",\"additional_models\":[],\"lane_index\":0,\"messages\":[],\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}"
+        let decoded_legacy = std.json.decode<OracleSession>(legacy_json)?
+        assert decoded_legacy.status == "completed"
+        let legacy_summary_json = "{\"id\":\"99999999-9999-4999-8999-999999999999\",\"short_id\":\"99999999\",\"workspace_id\":\"ws-1\",\"context_id\":\"tab-1\",\"name\":\"Legacy\",\"mode\":\"chat\",\"primary_model\":\"openai/gpt-5.2\",\"additional_models\":[],\"lane_index\":0,\"message_count\":0,\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}"
+        let decoded_summary = std.json.decode<OracleSessionSummary>(legacy_summary_json)?
+        assert decoded_summary.status == "completed"
+    }
+}
+
+test "dogfood B & E: brace expansion, 40-file cap, mild 2/3 test discount, git-changed +95 review boost, discovery_mode, aliases, and context_builder.model" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-ora-dogfood-be-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let base_dir = tmp.path()
+
+        let repo_dir = std.path.join(base_dir, "repo")
+        let state_dir = std.path.join(base_dir, "state")
+        let store_path = std.path.join(state_dir, "workspaces/store.json")
+        let settings_path = std.path.join(state_dir, "settings.json")
+        let oracle_dir = std.path.join(state_dir, "oracle")
+        std.sys.Fs.make_dir_all(repo_dir)?
+
+        let _ = rp_vcs.run_git_checked(repo_dir, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.name", "RP Test"], 10)?
+
+        // Create brace-hinted files, 16 production files (> old 12 cap), an unhinted test file, and a git-changed file.
+        write_text_atomic(std.path.join(repo_dir, "internal/hvla/hvla.go"), "package hvla\nfunc RunHvla() {}\n")?
+        write_text_atomic(std.path.join(repo_dir, "internal/hvla/fold.go"), "package hvla\nfunc FoldShard() {}\n")?
+        write_text_atomic(std.path.join(repo_dir, "internal/hvla/export.go"), "package hvla\nfunc ExportShard() {}\n")?
+        write_text_atomic(std.path.join(repo_dir, "internal/hvla/fold_test.go"), "package hvla\nfunc TestFoldShard() { FoldShard(); RunHvla(); ExportShard() }\n")?
+        for idx in 0..15 {
+            write_text_atomic(
+                std.path.join(repo_dir, "internal/mod/prod_${idx}.go"),
+                "package mod\nfunc FoldShardHelper${idx}() { RunHvla() }\n",
+            )?
+        }
+        write_text_atomic(std.path.join(repo_dir, "internal/quiet/untouched_name.go"), "package quiet\nfunc Untouched() int { return 1 }\n")?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "init"], 10)?
+
+        // Modify `internal/quiet/untouched_name.go` on a feature branch (zero keyword overlap with prompt, so only +95 git-changed boost finds it!)
+        let _ = rp_vcs.run_git_checked(repo_dir, ["checkout", "-b", "fix/pr"], 10)?
+        write_text_atomic(std.path.join(repo_dir, "internal/quiet/untouched_name.go"), "package quiet\nfunc Untouched() int { return 2 }\n")?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "quiet fix"], 10)?
+
+        let ws = rp_context.create_workspace_record("DogfoodRepo", [repo_dir.clone()])
+        let ws_id = ws.id.clone()
+        let store = rp_context.WorkspaceStore {
+            version: rp_context.WORKSPACE_STORE_VERSION,
+            workspaces: [ws],
+            active_workspace_id: .Some(ws_id),
+            custom_presets: [],
+        }
+        rp_context.save_workspace_store_at(store_path, store)?
+
+        // Configure `context_builder.model` (with `models.planning_model` unset) to verify Issue B fallback wiring!
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = settings.set_value("context_builder.model", std.json.Value.Str { value: "ollama/cb-custom-model" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+        // 1. Verify brace expansion in `extract_discovery_hints`
+        let hints = extract_discovery_hints("Audit internal/hvla/{hvla,fold,export}.go and their tests.")
+        assert hints.path_hints.contains("internal/hvla/hvla.go")
+        assert hints.path_hints.contains("internal/hvla/fold.go")
+        assert hints.path_hints.contains("internal/hvla/export.go")
+
+        // 2. Verify > 12 files selected (up to 40 cap), production files rank above unhinted `fold_test.go` even when `"tests"` is in prose,
+        //    and git-changed `untouched_name.go` gets boosted into selection in `review` mode!
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"model\":\"cb-custom-model\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Verdict: No findings — LGTM\"},\"finish_reason\":\"stop\"}]}",
+        )
+        let cb_raw = handle_context_builder_at(
+            parse_json_t("{\"task\":\"Review internal/hvla/{hvla,fold,export}.go, FoldShardHelper, RunHvla, and their tests.\",\"response_type\":\"review\",\"compare\":\"main\",\"export\":true}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let cb_j = parse_json_t(cb_raw)?
+        assert cb_j.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert cb_j.get_view("discovery_mode") is .Some(v) && v.as_str() == .Some("heuristic")
+        assert cb_j.get_view("model") is .Some(v) && v.as_str() == .Some("ollama/cb-custom-model")
+        assert cb_j.get_view("included_git_diff") is .Some(v) && v.as_bool() == .Some(true)
+        assert cb_j.get_view("oracle_export_path") is .Some(v) && !(v.as_str() ?? "").is_empty()
+
+        let sel_arr = match cb_j.get_view("selected_paths") {
+            .Some(v) => rp_core.json_value_as_str_vec(v.clone()),
+            .None => [],
+        }
+        // More than the old 12-file hard cap were selected!
+        assert sel_arr.len() > 12
+        let has_fold = false
+        let has_hvla = false
+        let has_export = false
+        let has_git_changed = false
+        let fold_rank: u64 = 999
+        let test_rank: u64 = 999
+        for i in 0..sel_arr.len() {
+            if sel_arr[i].ends_with("internal/hvla/fold.go") {
+                has_fold = true
+                fold_rank = i
+            }
+            if sel_arr[i].ends_with("internal/hvla/hvla.go") { has_hvla = true }
+            if sel_arr[i].ends_with("internal/hvla/export.go") { has_export = true }
+            if sel_arr[i].ends_with("internal/quiet/untouched_name.go") { has_git_changed = true }
+            if sel_arr[i].ends_with("internal/hvla/fold_test.go") { test_rank = i }
+        }
+        assert has_fold && has_hvla && has_export && has_git_changed
+        assert fold_rank < test_rank
+    }
+}

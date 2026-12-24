@@ -40,6 +40,46 @@ pub struct DiffArtifacts {
     pub manifest_alias: str
 }
 
+/// Active diff snapshot pointer persisted at `<state_dir>/_git_data/repos/<repo_key>/latest.json`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LatestDiffSnapshot {
+    pub compare: str = ""
+    pub snap_id: str = ""
+    pub patch_path: str = ""
+}
+
+/// Path to `<state_dir>/_git_data/repos/<repo_key>/latest.json` for `repo_root`.
+pub fn latest_diff_snapshot_path(state_dir: str, repo_root: str) -> str {
+    let rkey = repo_key_for(repo_root)
+    std.path.join(state_dir, "_git_data/repos/${rkey}/latest.json")
+}
+
+/// Load `<state_dir>/_git_data/repos/<repo_key>/latest.json` if present and valid.
+pub fn load_latest_diff_snapshot(
+    state_dir: str,
+    repo_root: str,
+) -> Option<LatestDiffSnapshot> needs { std.sys.Fs } {
+    let trimmed_state = state_dir.trim()
+    if trimmed_state.is_empty() {
+        return .None
+    }
+    let path = latest_diff_snapshot_path(trimmed_state, repo_root)
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    if raw.trim().is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.json.decode<LatestDiffSnapshot>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
 /// Extract `path` and/or `paths` filters from JSON args.
 priv fn arg_paths(args: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
@@ -500,6 +540,16 @@ pub fn write_diff_artifacts(
     write_text_atomic(diff_patch_path, patch_text)?
     write_text_atomic(manifest_path, manifest_str)?
 
+    if !state_dir.trim().is_empty() {
+        let latest = LatestDiffSnapshot {
+            compare: compare_label.clone(),
+            snap_id: snap_id.clone(),
+            patch_path: diff_patch_path.clone(),
+        }
+        let latest_path = std.path.join(state_dir, "_git_data/repos/${rkey}/latest.json")
+        write_text_atomic(latest_path, std.json.encode_pretty<LatestDiffSnapshot>(latest))?
+    }
+
     DiffArtifacts {
         repo_key: move rkey,
         snapshot_id: move snap_id,
@@ -515,30 +565,30 @@ pub fn write_diff_artifacts(
     }
 }
 
-/// Generate a focused git diff for Oracle review and `<git_diff>` context injection.
-/// Scoped to `selected_paths` when non-empty, comparing working tree + index vs HEAD (or unstaged fallback).
-pub fn get_review_git_diff(
-    repo_dir: str,
-    selected_paths: [str],
-) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
-    let root = git_top_level(repo_dir)?
-    let spec = resolve_compare_spec(root, "uncommitted")?
-
-    // Normalize any absolute selected paths to repo-relative paths
+/// Normalize any absolute selected paths to repo-relative paths confined within `root`.
+priv fn normalize_repo_filter_paths(root: str, filter_paths: [str]) -> Vec<str> {
     let rel_paths: Vec<str> = []
-    for i in 0..selected_paths.len() {
-        let p = selected_paths[i].trim()
+    for i in 0..filter_paths.len() {
+        let p = filter_paths[i].trim()
         if p.is_empty() { continue }
         if std.path.is_abs_in(std.path.host_flavor(), p) {
             let rel = std.path.relative(root, p)
-            if !rel.starts_with("..") && !rel.is_empty() {
+            if !rel.starts_with("..") && !rel.is_empty() && rel != "." {
                 rel_paths.push(move rel)
             }
         } else {
             rel_paths.push(move p)
         }
     }
+    rel_paths
+}
 
+/// Render unified diff plus any untracked files (when compare mode includes working-tree untracked files).
+priv fn render_review_diff_for_spec(
+    root: str,
+    spec: CompareSpec,
+    rel_paths: [str],
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
     let args: Vec<str> = ["diff", "--no-ext-diff", "--unified=3", "-M"]
     for i in 0..spec.args.len() { args.push(spec.args[i].clone()) }
     if rel_paths.len() > 0 {
@@ -548,8 +598,12 @@ pub fn get_review_git_diff(
     let out = run_git_checked(root, args.view_of(), 20)?
     let patch = out.stdout
 
-    // Also include untracked selected files as synthetic diff headers if present
-    let untracked = collect_untracked_files(root, rel_paths.view_of())
+    let include_untracked = spec.mode == "uncommitted" || spec.mode == "unstaged" || spec.mode == "uncommitted_ref"
+    if !include_untracked {
+        return patch
+    }
+
+    let untracked = collect_untracked_files(root, rel_paths)
     if untracked.is_empty() {
         return patch
     }
@@ -579,6 +633,146 @@ pub fn get_review_git_diff(
         }
     }
     buf.into_str_lossy()
+}
+
+/// Generate a focused git diff for Oracle review and `<git_diff>` context injection,
+/// consulting `compare_override` when set, otherwise `"uncommitted"`, and falling back
+/// to `<state_dir>/_git_data/repos/<repo_key>/latest.json`'s saved `compare` spec when
+/// `"uncommitted"` is empty (so committed PR branches automatically populate `<git_diff>`).
+pub fn get_review_git_diff_with_state(
+    repo_dir: str,
+    state_dir: str,
+    filter_paths: [str],
+    compare_override: Option<str>,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let root = git_top_level(repo_dir)?
+    let rel_paths = normalize_repo_filter_paths(root, filter_paths)
+
+    if compare_override is .Some(cmp_raw) && !cmp_raw.trim().is_empty() {
+        let spec = resolve_compare_spec(root, cmp_raw)?
+        return render_review_diff_for_spec(root, spec, rel_paths.view_of())?
+    }
+
+    let uncomm_spec = resolve_compare_spec(root, "uncommitted")?
+    let uncomm_diff = render_review_diff_for_spec(root, uncomm_spec, rel_paths.view_of())?
+    if !uncomm_diff.trim().is_empty() {
+        return uncomm_diff
+    }
+
+    if load_latest_diff_snapshot(state_dir, root) is .Some(latest) {
+        let saved_cmp = latest.compare.trim()
+        if !saved_cmp.is_empty() && std.text.ascii_lower_str(saved_cmp) != "uncommitted" {
+            let saved_spec_opt: Option<CompareSpec> = try {
+                .Some(resolve_compare_spec(root, saved_cmp)?)
+            } catch {
+                rp_core.RpError { .. } => .None
+            }
+            if saved_spec_opt is .Some(saved_spec) {
+                let saved_diff_opt: Option<str> = try {
+                    .Some(render_review_diff_for_spec(root, saved_spec, rel_paths.view_of())?)
+                } catch {
+                    rp_core.RpError { .. } => .None
+                }
+                if saved_diff_opt is .Some(sdiff) && !sdiff.trim().is_empty() {
+                    return sdiff
+                }
+            }
+        }
+    }
+
+    uncomm_diff
+}
+
+priv fn changed_rel_paths_for_spec(root: str, spec: CompareSpec) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let stats_opt: Option<Vec<DiffFileStat>> = try {
+        .Some(collect_diff_file_stats(root, spec, true, [])?)
+    } catch {
+        rp_core.RpError { .. } => .None
+    }
+    if stats_opt is .Some(stats) {
+        for i in 0..stats.len() {
+            let p = stats[i].path.trim()
+            if !p.is_empty() && !seen.contains(p) {
+                seen.insert(p.clone())
+                out.push(move p)
+            }
+        }
+    }
+    let include_untracked = spec.mode == "uncommitted" || spec.mode == "unstaged" || spec.mode == "uncommitted_ref"
+    if include_untracked {
+        let untracked = collect_untracked_files(root, [])
+        for i in 0..untracked.len() {
+            let u = untracked[i].trim()
+            if !u.is_empty() && !seen.contains(u) {
+                seen.insert(u.clone())
+                out.push(move u)
+            }
+        }
+    }
+    out
+}
+
+/// List repo-relative changed file paths for `repo_dir` using the same compare resolution
+/// as `get_review_git_diff_with_state` (`compare_override` -> `"uncommitted"` -> `latest.json` `compare` -> `"main"` fallback).
+pub fn list_git_changed_rel_paths(
+    repo_dir: str,
+    state_dir: str,
+    compare_override: Option<str>,
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
+    if !is_git_repo(repo_dir) {
+        return []
+    }
+    let root = match (try git_top_level(repo_dir)) {
+        .Ok(r) => r
+        .Err(_) => return []
+    }
+
+    if compare_override is .Some(cmp_raw) && !cmp_raw.trim().is_empty() {
+        if (try resolve_compare_spec(root, cmp_raw)).ok() is .Some(spec) {
+            return changed_rel_paths_for_spec(root, spec)
+        }
+        return []
+    }
+
+    if (try resolve_compare_spec(root, "uncommitted")).ok() is .Some(uncomm_spec) {
+        let uncomm_paths = changed_rel_paths_for_spec(root, uncomm_spec)
+        if !uncomm_paths.is_empty() {
+            return uncomm_paths
+        }
+    }
+
+    if load_latest_diff_snapshot(state_dir, root) is .Some(latest) {
+        let saved_cmp = latest.compare.trim()
+        if !saved_cmp.is_empty() && std.text.ascii_lower_str(saved_cmp) != "uncommitted" {
+            if (try resolve_compare_spec(root, saved_cmp)).ok() is .Some(saved_spec) {
+                let saved_paths = changed_rel_paths_for_spec(root, saved_spec)
+                if !saved_paths.is_empty() {
+                    return saved_paths
+                }
+            }
+        }
+    }
+
+    // Fallback when working tree is clean and no snapshot exists: check branch diff vs `main`.
+    if (try resolve_compare_spec(root, "main")).ok() is .Some(main_spec) {
+        let main_paths = changed_rel_paths_for_spec(root, main_spec)
+        if !main_paths.is_empty() {
+            return main_paths
+        }
+    }
+
+    []
+}
+
+/// Generate a focused git diff for Oracle review and `<git_diff>` context injection.
+/// Scoped to `selected_paths` when non-empty, comparing working tree + index vs HEAD (or unstaged fallback).
+priv fn get_review_git_diff(
+    repo_dir: str,
+    selected_paths: [str],
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    get_review_git_diff_with_state(repo_dir, "", selected_paths, .None)?
 }
 
 /// Handle `git` MCP tool `op=status`.
