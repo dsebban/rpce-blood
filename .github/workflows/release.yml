@@ -24,23 +24,19 @@ jobs:
   build:
     name: Build ${{ matrix.label }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
-            os: linux
             label: linux-x86_64
+            arch: amd64
             blood_sha256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
           - runner: ubuntu-24.04-arm
-            os: linux
             label: linux-arm64
+            arch: arm64
             blood_sha256: 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
-          - runner: macos-15
-            os: macos
-            label: macos-arm64
-            blood_sha256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
 
     steps:
       - name: Checkout
@@ -59,10 +55,9 @@ jobs:
           printf 'value=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Install Linux build dependencies
-        if: matrix.os == 'linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld jq
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends clang lld jq
 
       - name: Cache Blood toolchains and packages
         uses: actions/cache@v4
@@ -105,11 +100,11 @@ jobs:
         run: |
           mkdir -p dist
           ARCHIVE="dist/rpce-blood-${TAG}-${LABEL}.tar.gz"
-          FILES=(rpce-blood README.md)
+          FILES="rpce-blood README.md"
           if [ -f AGENTS.md ]; then
-            FILES+=(AGENTS.md)
+            FILES="$FILES AGENTS.md"
           fi
-          tar -czf "$ARCHIVE" "${FILES[@]}"
+          tar -czf "$ARCHIVE" $FILES
           ls -lh "$ARCHIVE"
 
       - name: Upload archive artifact
@@ -119,10 +114,46 @@ jobs:
           path: dist/rpce-blood-*.tar.gz
           retention-days: 7
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push native ${{ matrix.arch }} image by digest (zero QEMU)
+        id: docker_build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            BIN_PATH=rpce-blood
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export image digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.docker_build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload image digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
   publish:
-    name: Publish GitHub Release
+    name: Publish GitHub Release & Multi-Arch GHCR Manifest
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Resolve release tag
         id: tag
@@ -133,6 +164,8 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           printf 'value=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+          MINOR="$(printf '%s' "$TAG" | sed -E 's/^(v[0-9]+\.[0-9]+)\..*$/\1/')"
+          printf 'minor=%s\n' "$MINOR" >> "$GITHUB_OUTPUT"
 
       - name: Download release artifacts
         uses: actions/download-artifact@v4
@@ -147,7 +180,7 @@ jobs:
           sha256sum rpce-blood-*.tar.gz | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.value }}
@@ -156,53 +189,36 @@ jobs:
             dist/rpce-blood-*.tar.gz
             dist/SHA256SUMS.txt
 
-  docker:
-    name: Publish GHCR multi-arch container
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Download image digests
+        uses: actions/download-artifact@v4
         with:
-          persist-credentials: false
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+          pattern: digest-*
+          merge-multiple: true
+          path: /tmp/digests
 
       - name: Log in to GitHub Container Registry
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=semver,pattern={{version}},prefix=v
-            type=semver,pattern={{major}}.{{minor}},prefix=v
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
-
-      - name: Build and push multi-arch container image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            BLOOD_VERSION=${{ env.BLOOD_VERSION }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Create multi-arch GHCR manifest list (amd64 + arm64)
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+          MINOR: ${{ steps.tag.outputs.minor }}
+        run: |
+          set -euo pipefail
+          IMAGE="$(printf '%s/%s' "${REGISTRY}" "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+          SOURCES="$(cd /tmp/digests && printf "${IMAGE}@sha256:%s " *)"
+          TAGS="-t ${IMAGE}:${TAG}"
+          if [ -n "$MINOR" ] && [ "$MINOR" != "$TAG" ]; then
+            TAGS="${TAGS} -t ${IMAGE}:${MINOR}"
+          fi
+          case "$TAG" in
+            v*-*) ;;
+            v*) TAGS="${TAGS} -t ${IMAGE}:latest" ;;
+          esac
+          echo "Publishing manifest list: ${TAGS} from ${SOURCES}"
+          docker buildx imagetools create ${TAGS} ${SOURCES}
+          docker buildx imagetools inspect "${IMAGE}:${TAG}"
