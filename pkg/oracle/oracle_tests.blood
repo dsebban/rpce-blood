@@ -1776,3 +1776,277 @@ test "dogfood B & E: brace expansion, 40-file cap, mild 2/3 test discount, git-c
         assert fold_rank < test_rank
     }
 }
+
+test "multi-turn KV cache anchoring: Turn 1 mentioning <workspace_context> preserves context, frozen Turn 1 snapshot replays unchanged, and edits emit <updated_workspace_context> within <=4 cache_control blocks" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-stub")
+
+        let root = "/repo"
+        let store_path = "/state/workspaces/store.json"
+        let settings_path = "/state/settings.json"
+        let oracle_dir = "/state/oracle"
+        let _ = seed_workspace_in_mem(root, store_path, settings_path)?
+
+        // Make `src/auth/jwt.blood` > 1_024 bytes so Anthropic `cache_control` blocks activate!
+        let big_pad = std.bytes.Bytes.with_capacity(1400)
+        big_pad.push_str("namespace auth\n// V1_SNAPSHOT_MARKER\n")
+        for k in 0..35 {
+            big_pad.push_str("pub fn helper_${k}(x: u64) -> u64 { x + ${k} }\n")
+        }
+        write_text_atomic("/repo/src/auth/jwt.blood", big_pad.into_str_lossy())?
+
+        let sdoc = rp_settings.load_settings_at(settings_path)?
+        let _ = sdoc.set_value("models.planning_model", std.json.Value.Str { value: "anthropic/claude-sonnet-4-6" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut sdoc)?
+
+        http.ClientStubCtrl.on_post(
+            "/v1/messages",
+            200u16,
+            "{\"model\":\"claude-sonnet-4-6\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"ok-reply\"}]}",
+        )
+
+        // Turn 1: user message itself literally mentions `<workspace_context>`!
+        let t1_raw = handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"chat\",\"message\":\"How does <workspace_context> get split?\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let t1 = parse_json_t(t1_raw)?
+        let cid = match t1.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert !cid.is_empty()
+
+        // Turn 2 (unchanged files): Turn 1 must STILL have `<workspace_context>` with `V1_SNAPSHOT_MARKER`,
+        // and Turn 2 must NOT duplicate `<updated_workspace_context>`!
+        let _ = handle_oracle_send_at(
+            parse_json_t("{\"chat_id\":\"${cid}\",\"message\":\"Follow-up with unchanged repo\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let reqs_t2 = http.ClientStubCtrl.requests()
+        let body_t2 = request_body_str(reqs_t2[1])?
+        assert body_t2.contains("V1_SNAPSHOT_MARKER")
+        assert !body_t2.contains("<updated_workspace_context>")
+
+        // Now modify `src/auth/jwt.blood` on disk before Turn 3!
+        let v2_pad = std.bytes.Bytes.with_capacity(1400)
+        v2_pad.push_str("namespace auth\n// V2_EDITED_MARKER\n")
+        for k in 0..35 {
+            v2_pad.push_str("pub fn helper_${k}(x: u64) -> u64 { x + ${k} + 1 }\n")
+        }
+        write_text_atomic("/repo/src/auth/jwt.blood", v2_pad.into_str_lossy())?
+
+        // Turn 3 (files edited): Turn 1 message MUST still replay `V1_SNAPSHOT_MARKER` unchanged,
+        // while Turn 3 message carries `<updated_workspace_context>` with `V2_EDITED_MARKER`,
+        // and total `"cache_control"` occurrences across the request MUST be <= 4!
+        let _ = handle_oracle_send_at(
+            parse_json_t("{\"chat_id\":\"${cid}\",\"message\":\"Re-review after V2 edit\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let reqs_t3 = http.ClientStubCtrl.requests()
+        let body_t3 = request_body_str(reqs_t3[2])?
+        assert body_t3.contains("V1_SNAPSHOT_MARKER")
+        assert body_t3.contains("<updated_workspace_context>")
+        assert body_t3.contains("V2_EDITED_MARKER")
+        let cc_parts = body_t3.split("\"cache_control\"")
+        let cc_count = if cc_parts.len() > 0 { cc_parts.len() - 1 } else { 0u64 }
+        assert cc_count >= 2 && cc_count <= 4
+
+        // Turn 4 (post-edit follow-up with NO further edits): intermediate V2 `<updated_workspace_context>`
+        // gets its own `cache_control` breakpoint AND Turn 4 omits duplicate context!
+        let _ = handle_oracle_send_at(
+            parse_json_t("{\"chat_id\":\"${cid}\",\"message\":\"Follow-up after V2 edit\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let reqs_t4 = http.ClientStubCtrl.requests()
+        let body_t4 = request_body_str(reqs_t4[3])?
+        let t4_j = std.json.Value.parse(body_t4)?
+        // Verify messages[0] (Turn 1 V1) AND messages[4] (Turn 3 V2 update) both carry array content with cache_control!
+        let m0_is_arr = match t4_j.get_view("messages") {
+            .Some(ms) => match ms.at_view(0) {
+                .Some(m) => match m.get_view("content") { .Some(cv) => cv.is_array(), .None => false },
+                .None => false,
+            },
+            .None => false,
+        }
+        let m4_is_arr = match t4_j.get_view("messages") {
+            .Some(ms) => match ms.at_view(4) {
+                .Some(m) => match m.get_view("content") { .Some(cv) => cv.is_array(), .None => false },
+                .None => false,
+            },
+            .None => false,
+        }
+        assert m0_is_arr && m4_is_arr
+
+        // Turn 5 & Turn 6 (two more edits V3 -> V4): V2 intermediate snapshot is superseded by `<updated_workspace_context_superseded .../>`
+        // so history stays bounded to [Turn 1 V1, latest prior V3, new Turn 6 V4]!
+        let v3_pad = std.bytes.Bytes.with_capacity(1400)
+        v3_pad.push_str("namespace auth\n// V3_SUPERSEDED_MARKER\n")
+        for k in 0..35 { v3_pad.push_str("pub fn helper_${k}(x: u64) -> u64 { x + ${k} + 2 }\n") }
+        write_text_atomic("/repo/src/auth/jwt.blood", v3_pad.into_str_lossy())?
+        let _ = handle_oracle_send_at(
+            parse_json_t("{\"chat_id\":\"${cid}\",\"message\":\"Review V3\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+
+        let v4_pad = std.bytes.Bytes.with_capacity(1400)
+        v4_pad.push_str("namespace auth\n// V4_LATEST_MARKER\n")
+        for k in 0..35 { v4_pad.push_str("pub fn helper_${k}(x: u64) -> u64 { x + ${k} + 3 }\n") }
+        write_text_atomic("/repo/src/auth/jwt.blood", v4_pad.into_str_lossy())?
+        let _ = handle_oracle_send_at(
+            parse_json_t("{\"chat_id\":\"${cid}\",\"message\":\"Review V4\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let reqs_t6 = http.ClientStubCtrl.requests()
+        let body_t6 = request_body_str(reqs_t6[5])?
+        assert body_t6.contains("V1_SNAPSHOT_MARKER")
+        assert !body_t6.contains("V2_EDITED_MARKER")
+        assert body_t6.contains("updated_workspace_context_superseded")
+        assert body_t6.contains("V3_SUPERSEDED_MARKER")
+        assert body_t6.contains("V4_LATEST_MARKER")
+        let cc_parts_t6 = body_t6.split("\"cache_control\"")
+        let cc_count_t6 = if cc_parts_t6.len() > 0 { cc_parts_t6.len() - 1 } else { 0u64 }
+        assert cc_count_t6 <= 4
+
+        // Legacy session (empty `context_pack_ref`) + missing snapshot (`Unavailable`) + assistant-only history:
+        // must NEVER fabricate current code onto Turn 1!
+        let legacy_sess = OracleSession {
+            id: "11111111-2222-4333-8444-555555555555",
+            short_id: "11111111",
+            workspace_id: "",
+            context_id: "",
+            name: "Legacy",
+            mode: "chat",
+            status: "completed",
+            primary_model: "anthropic/claude-sonnet-4-6",
+            additional_models: [],
+            lane_index: 0,
+            messages: [
+                OracleMessage { role: "user", text: "Old Turn 1 question", timestamp: "2026-01-01T00:00:00Z", context_pack_ref: "" },
+                OracleMessage { role: "assistant", text: "Old Turn 1 answer", timestamp: "2026-01-01T00:00:01Z" },
+            ],
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:01Z",
+        }
+        save_oracle_session_at(oracle_dir, legacy_sess)?
+        let _ = handle_oracle_send_at(
+            parse_json_t("{\"chat_id\":\"11111111\",\"message\":\"Continue legacy session\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let reqs_leg = http.ClientStubCtrl.requests()
+        let body_leg = request_body_str(reqs_leg[6])?
+        let leg_j = std.json.Value.parse(body_leg)?
+        let leg_m0 = match leg_j.get_view("messages") {
+            .Some(ms) => match ms.at_view(0) {
+                .Some(m) => match m.get_view("content") { .Some(cv) => cv.as_str() ?? "", .None => "" },
+                .None => "",
+            },
+            .None => "",
+        }
+        assert leg_m0 == "Old Turn 1 question"
+        assert body_leg.contains("<updated_workspace_context>")
+        assert body_leg.contains("V4_LATEST_MARKER")
+
+        // Missing pack ref emits `<workspace_context_unavailable .../>` on Turn 1 and attaches `<updated_workspace_context>` on Turn 2
+        let missing_sess = OracleSession {
+            id: "22222222-2222-4333-8444-555555555555",
+            short_id: "22222222",
+            workspace_id: "",
+            context_id: "",
+            name: "MissingPack",
+            mode: "chat",
+            status: "completed",
+            primary_model: "anthropic/claude-sonnet-4-6",
+            additional_models: [],
+            lane_index: 0,
+            messages: [
+                OracleMessage {
+                    role: "user",
+                    text: "Question with deleted pack",
+                    timestamp: "2026-01-01T00:00:00Z",
+                    context_pack_ref: "oracle-pack:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                },
+                OracleMessage { role: "assistant", text: "Prior answer", timestamp: "2026-01-01T00:00:01Z" },
+            ],
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:01Z",
+        }
+        save_oracle_session_at(oracle_dir, missing_sess)?
+        let _ = handle_oracle_send_at(
+            parse_json_t("{\"chat_id\":\"22222222\",\"message\":\"Continue after pack cleanup\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let reqs_miss = http.ClientStubCtrl.requests()
+        let body_miss = request_body_str(reqs_miss[7])?
+        assert body_miss.contains("workspace_context_unavailable")
+        assert body_miss.contains("<updated_workspace_context>")
+
+        // Unreadable latest update (`last_upd`) followed by revert to Turn 1's snapshot MUST still emit `<updated_workspace_context>`!
+        let persisted_after_t6 = load_oracle_session_at(oracle_dir, cid)?
+        let v4_pack_ref = persisted_after_t6.messages[persisted_after_t6.messages.len() - 2].context_pack_ref.clone()
+        assert !v4_pack_ref.is_empty()
+        let revert_sess = OracleSession {
+            id: "33333333-2222-4333-8444-555555555555",
+            short_id: "33333333",
+            workspace_id: "",
+            context_id: "",
+            name: "RevertAfterMissingUpdate",
+            mode: "chat",
+            status: "completed",
+            primary_model: "anthropic/claude-sonnet-4-6",
+            additional_models: [],
+            lane_index: 0,
+            messages: [
+                OracleMessage {
+                    role: "user",
+                    text: "Turn 1 on V4",
+                    timestamp: "2026-01-01T00:00:00Z",
+                    context_pack_ref: v4_pack_ref,
+                },
+                OracleMessage { role: "assistant", text: "Saw V4", timestamp: "2026-01-01T00:00:01Z" },
+                OracleMessage {
+                    role: "user",
+                    text: "Turn 2 on deleted V5",
+                    timestamp: "2026-01-01T00:00:02Z",
+                    context_pack_ref: "oracle-pack:sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                },
+                OracleMessage { role: "assistant", text: "Saw V5", timestamp: "2026-01-01T00:00:03Z" },
+            ],
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:03Z",
+        }
+        save_oracle_session_at(oracle_dir, revert_sess)?
+        let _ = handle_oracle_send_at(
+            parse_json_t("{\"chat_id\":\"33333333\",\"message\":\"Reverted back to V4 after V5 pack deleted\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let reqs_rev = http.ClientStubCtrl.requests()
+        let body_rev = request_body_str(reqs_rev[8])?
+        assert body_rev.contains("updated_workspace_context_unavailable")
+        assert body_rev.contains("<updated_workspace_context>")
+    }
+}
+

@@ -1,36 +1,41 @@
 BLOOD ?= blood
 BANDAGE ?= $(shell command -v bandage 2>/dev/null || echo $(HOME)/.local/bin/bandage)
 BIN ?= ./rpce-blood
+DEBUG_BIN ?= ./rpce-blood-debug
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 BANDAGE_BASE ?= origin/main
 DOCKER ?= docker
 DOCKER_IMAGE ?= rpce-blood:local
 
-.PHONY: help check test lint bandage bandage-audit build bench smoke parity tear verify install install-cli install-skills uninstall install-bandage docker-build docker-smoke clean
+.PHONY: help check test lint bandage bandage-audit build build-debug bench smoke parity tear verify install install-cli install-debug-cli uninstall-debug-cli debug-cli-status install-skills uninstall install-bandage docker-build docker-smoke clean
 
 help:
 	@printf '%s\n' \
 		'Targets:' \
-		'  make check            Typecheck and ownership-check workspace' \
-		'  make lint             Run blood lint on workspace packages (fails on non-advice warnings/errors)' \
-		'  make test             Run full Blood test suite' \
-		'  make bandage          Run bandage dead-code, architecture, duplication, and complexity checks' \
-		'  make bandage-audit    Run bandage audit against $(BANDAGE_BASE) (fails on new warnings/errors)' \
-		'  make build            Build optimized release binary ($(BIN))' \
-		'  make bench            Run Blood benchmark harness' \
-		'  make smoke            Run end-to-end CLI and dual-era MCP stdio smoke tests' \
-		'  make parity           Run 32-tool differential parity validator against rpce-cli (or standalone)' \
-		'  make tear             Run @anomaly/tear black-box model & concurrency suites' \
-		'  make verify           Run check + lint + test + bandage + build + smoke + parity' \
-		'  make install          Build and install rpce-blood to $(BINDIR)/rpce-blood' \
-		'  make install-cli      Install rpce-blood + drop-in symlink $(BINDIR)/rpce-cli -> rpce-blood' \
-		'  make install-skills   Install global RepoPrompt MCP skills into ~/.agents/skills' \
-		'  make uninstall        Remove installed $(BINDIR)/rpce-blood and $(BINDIR)/rpce-cli' \
-		'  make install-bandage  Install pinned bandage binary into ~/.local/bin/bandage' \
-		'  make docker-build     Build local Docker image ($(DOCKER_IMAGE))' \
-		'  make docker-smoke     Smoke-test Docker image (--version, MCP 2026-07-28 & 2025-11-25)' \
-		'  make clean            Remove compiled binary and temporary artifacts'
+		'  make check                Typecheck and ownership-check workspace' \
+		'  make lint                 Run blood lint on workspace packages (fails on non-advice warnings/errors)' \
+		'  make test                 Run full Blood test suite' \
+		'  make bandage              Run bandage dead-code, architecture, duplication, and complexity checks' \
+		'  make bandage-audit        Run bandage audit against $(BANDAGE_BASE) (fails on new warnings/errors)' \
+		'  make build                Build optimized release binary ($(BIN))' \
+		'  make build-debug          Build isolated debug-flavor binary ($(DEBUG_BIN))' \
+		'  make bench                Run Blood benchmark harness' \
+		'  make smoke                Run end-to-end CLI and dual-era MCP stdio smoke tests' \
+		'  make parity               Run 32-tool differential parity validator against rpce-cli (or standalone)' \
+		'  make tear                 Run @anomaly/tear black-box model & concurrency suites' \
+		'  make verify               Run check + lint + test + bandage + build + smoke + parity' \
+		'  make install              Build and install rpce-blood to $(BINDIR)/rpce-blood' \
+		'  make install-cli          Install rpce-blood + drop-in symlink $(BINDIR)/rpce-cli -> rpce-blood' \
+		'  make install-debug-cli    Build and install isolated two-hop $(BINDIR)/rpce-blood-debug' \
+		'  make uninstall-debug-cli  Uninstall $(BINDIR)/rpce-blood-debug (keeps debug state)' \
+		'  make debug-cli-status     Show two-hop rpce-blood-debug symlink & target status' \
+		'  make install-skills       Install global RepoPrompt MCP skills into ~/.agents/skills' \
+		'  make uninstall            Remove installed $(BINDIR)/rpce-blood and $(BINDIR)/rpce-cli' \
+		'  make install-bandage      Install pinned bandage binary into ~/.local/bin/bandage' \
+		'  make docker-build         Build local Docker image ($(DOCKER_IMAGE))' \
+		'  make docker-smoke         Smoke-test Docker image (--version, MCP 2026-07-28 & 2025-11-25)' \
+		'  make clean                Remove compiled binary and temporary artifacts'
 
 check:
 	$(BLOOD) check
@@ -62,16 +67,19 @@ bandage-audit:
 	$(BANDAGE) audit --base "$(BANDAGE_BASE)" --format human --fail-on warn
 
 build:
-	$(BLOOD) build rp_cli.main --lto thin --opt 3 -o $(BIN)
+	$(BLOOD) build rp_cli.main --lto thin --opt 3 -o "$(BIN)"
+
+build-debug:
+	$(BLOOD) build rp_cli.main --lto thin --opt 3 -o "$(DEBUG_BIN)"
 
 bench:
 	$(BLOOD) bench
 
 smoke:
-	./tools/ci/smoke.sh $(BIN)
+	./tools/ci/smoke.sh "$(BIN)"
 
 parity:
-	python3 ./tools/bench/verify_parity.py --blood-bin $(BIN)
+	python3 ./tools/bench/verify_parity.py --blood-bin "$(BIN)"
 
 tear:
 	cd tools/tear && bun run test:all
@@ -85,8 +93,17 @@ install: build
 install-cli: install
 	ln -sfn rpce-blood "$(BINDIR)/rpce-cli"
 
+install-debug-cli: build-debug
+	RPCE_BLOOD_DEBUG_BIN="$(abspath $(DEBUG_BIN))" RPCE_BLOOD_DEBUG_PATH_LINK="$(BINDIR)/rpce-blood-debug" ./tools/ci/install-debug-cli.sh install
+
+uninstall-debug-cli:
+	RPCE_BLOOD_DEBUG_BIN="$(abspath $(DEBUG_BIN))" RPCE_BLOOD_DEBUG_PATH_LINK="$(BINDIR)/rpce-blood-debug" ./tools/ci/install-debug-cli.sh uninstall
+
+debug-cli-status:
+	RPCE_BLOOD_DEBUG_BIN="$(abspath $(DEBUG_BIN))" RPCE_BLOOD_DEBUG_PATH_LINK="$(BINDIR)/rpce-blood-debug" ./tools/ci/install-debug-cli.sh status
+
 install-skills: build
-	$(BIN) skills install --global --mcp --target agents
+	"$(BIN)" skills install --global --mcp --target agents
 
 uninstall:
 	rm -f "$(BINDIR)/rpce-blood" "$(BINDIR)/rpce-cli"
@@ -116,4 +133,4 @@ docker-smoke:
 	printf 'docker-smoke: all checks passed (%s, %s tools)\n' "$(DOCKER_IMAGE)" "$$tool_count"
 
 clean:
-	rm -f $(BIN) $(BIN)-* *.o *.a
+	rm -f "$(BIN)" *.o *.a

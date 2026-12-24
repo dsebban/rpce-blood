@@ -118,7 +118,38 @@ priv fn model_supports_cache_control_blocks(model: str) -> bool {
 ///   (with `<git_diff>` hoisted out so `review` shares 100% of `chat`/`plan`'s KV prefix),
 ///   Block 1 = `\n\n<git_diff>...</git_diff>`, and Block 2 = remaining suffix!
 /// - Otherwise returns `(prefix_part, .None, suffix_part)` for 2-block caching.
-priv fn split_cached_workspace_blocks(content: str) -> Option<(str, Option<str>, str)> {
+priv fn hoist_inner_git_diff_blocks(
+    raw_prefix_view: view str,
+    raw_suffix_view: view str,
+    close_tag: str,
+    allow_git_diff_split: bool,
+) -> Option<(str, Option<str>, str)> {
+    let inner_end_tag = "\n</git_diff>\n${close_tag}"
+    if !raw_prefix_view.ends_with(inner_end_tag) {
+        return .None
+    }
+    let .Some(gd_start) = (try raw_prefix_view.find("\n\n<git_diff>\n")).ok() else {
+        return .None
+    }
+    let before_gd_view: view str = raw_prefix_view[0..gd_start]
+    let rebuilt_prefix = "${before_gd_view}\n${close_tag}"
+    if rebuilt_prefix.len() < 1_024 {
+        return .None
+    }
+    let gd_stop = raw_prefix_view.len() - close_tag.len() - 1u64
+    let gd_view: view str = raw_prefix_view[gd_start..gd_stop]
+    if allow_git_diff_split {
+        return .Some((move rebuilt_prefix, .Some(gd_view.to_owned()), raw_suffix_view.to_owned()))
+    }
+    let merged_suffix = "${gd_view}${raw_suffix_view}"
+    .Some((move rebuilt_prefix, .None, move merged_suffix))
+}
+
+/// Split a user message containing `<workspace_context>...</workspace_context>` (or
+/// `<updated_workspace_context>...</updated_workspace_context>`) into up to 3 blocks.
+/// When `allow_git_diff_split` is false, always returns 2 blocks `(prefix_part, .None, suffix_part)`
+/// (1 `cache_control` breakpoint) to stay within Anthropic's strict 4-breakpoint cap!
+priv fn split_cached_workspace_blocks(content: str, allow_git_diff_split: bool) -> Option<(str, Option<str>, str)> {
     let open_ws = "<workspace_context>\n"
     let close_ws = "</workspace_context>"
     let close_ws_sep = "</workspace_context>\n\n"
@@ -142,31 +173,20 @@ priv fn split_cached_workspace_blocks(content: str) -> Option<(str, Option<str>,
     let raw_suffix_view: view str = content[split_at..content.len()]
 
     // Case A: `</workspace_context>` already followed directly by `\n\n<git_diff>...</git_diff>\n\n`.
-    if raw_suffix_view.starts_with("\n\n<git_diff>") {
+    if allow_git_diff_split && split_at >= 1_024 && raw_suffix_view.starts_with("\n\n<git_diff>") {
         if (try raw_suffix_view.find("</git_diff>\n\n")).ok() is .Some(gd_end_rel) {
-            if split_at >= 1_024 {
-                let gd_end = gd_end_rel + 11u64 // `</git_diff>`
-                let gd_view: view str = raw_suffix_view[0..gd_end]
-                let rem_view: view str = raw_suffix_view[gd_end..raw_suffix_view.len()]
-                return .Some((raw_prefix_view.to_owned(), .Some(gd_view.to_owned()), rem_view.to_owned()))
-            }
+            let gd_end = gd_end_rel + 11u64 // `</git_diff>`
+            let gd_view: view str = raw_suffix_view[0..gd_end]
+            let rem_view: view str = raw_suffix_view[gd_end..raw_suffix_view.len()]
+            return .Some((raw_prefix_view.to_owned(), .Some(gd_view.to_owned()), rem_view.to_owned()))
         }
     }
 
     // Case B: `<git_diff>...</git_diff>` was packaged at the end of `<workspace_context>` just before
     // `</workspace_context>`. Hoist it out into Block 1 so Block 0 matches `chat`/`plan` byte-for-byte!
     if content.starts_with(open_tag) {
-        let inner_end_tag = "\n</git_diff>\n${close_tag}"
-        if raw_prefix_view.ends_with(inner_end_tag) {
-            if (try raw_prefix_view.find("\n\n<git_diff>\n")).ok() is .Some(gd_start) {
-                let before_gd_view: view str = raw_prefix_view[0..gd_start]
-                let rebuilt_prefix = "${before_gd_view}\n${close_tag}"
-                if rebuilt_prefix.len() >= 1_024 {
-                    let gd_stop = raw_prefix_view.len() - close_tag.len() - 1u64 // strip `\n` + close_tag, keep `\n\n<git_diff>...</git_diff>`
-                    let gd_view: view str = raw_prefix_view[gd_start..gd_stop]
-                    return .Some((move rebuilt_prefix, .Some(gd_view.to_owned()), raw_suffix_view.to_owned()))
-                }
-            }
+        if hoist_inner_git_diff_blocks(raw_prefix_view, raw_suffix_view, close_tag, allow_git_diff_split) is .Some(res) {
+            return .Some(res)
         }
     }
 
@@ -178,12 +198,14 @@ priv fn split_cached_workspace_blocks(content: str) -> Option<(str, Option<str>,
 
 /// Push a JSON message object `{"role":...,"content":...}` into `out`, attaching `cache_control`
 /// breakpoints on `</workspace_context>` (and optional `<git_diff>`) when `use_cache_blocks` is true!
-priv fn push_role_content_msg_cached(mut out: std.bytes.Bytes, m: ChatMessage, use_cache_blocks: bool) {
+/// Push a JSON message object `{"role":...,"content":...}` into `out`, attaching up to `cache_budget`
+/// (`0`, `1`, or `2`) `cache_control` breakpoints so total breakpoints across system + messages <= 4!
+priv fn push_role_content_msg_cached(mut out: std.bytes.Bytes, m: ChatMessage, cache_budget: u64) {
     let role = if m.role.is_empty() { "user" } else { m.role }
     out.push_byte('{')
     rp_core.json_push_str_field(mut out, "role", role, true)
-    if use_cache_blocks && role == "user" {
-        if split_cached_workspace_blocks(m.content) is .Some((prefix_part, git_diff_opt, suffix_part)) {
+    if cache_budget > 0 && role == "user" {
+        if split_cached_workspace_blocks(m.content, cache_budget >= 2) is .Some((prefix_part, git_diff_opt, suffix_part)) {
             rp_core.json_push_key(mut out, "content", false)
             out.push_str("[{\"type\":\"text\",\"text\":")
             out.push_str(std.json.encode(prefix_part))
@@ -210,9 +232,59 @@ priv fn push_role_content_msg_cached(mut out: std.bytes.Bytes, m: ChatMessage, u
     out.push_byte('}')
 }
 
+/// Find the index of the latest intermediate user message carrying `<updated_workspace_context>\n`
+/// strictly between `first_user_idx` and the final message (`msgs.len() - 1`), or `msgs.len()` if none.
+priv fn find_latest_prior_update_idx(msgs: [ChatMessage], first_user_idx: u64) -> u64 {
+    let found = msgs.len()
+    if msgs.len() <= 2 {
+        return found
+    }
+    for k in 0..(msgs.len() - 1) {
+        if k != first_user_idx && msgs[k].role == "user" && msgs[k].content.starts_with("<updated_workspace_context>\n") {
+            found = k
+        }
+    }
+    found
+}
+
+/// Allocate `cache_control` breakpoint budgets per message so total breakpoints across
+/// `system` (<=1) + `messages` NEVER exceeds Anthropic's 4-breakpoint limit:
+/// - Single-turn (`first_user_idx == last`): budget `2` (`</workspace_context>` + optional `</git_diff>`).
+/// - Multi-turn without intermediate update (`prior_upd_idx >= total`): `1` on `first_user_idx` + `2` on `last` (<=4 total).
+/// - Multi-turn WITH a replayed `<updated_workspace_context>` (`prior_upd_idx < total`):
+///   `1` on `first_user_idx` + `1` on `prior_upd_idx` + `1` on `last` (<=4 total, caching BOTH snapshots + tail!).
+priv fn msg_cache_budget(
+    enabled: bool,
+    idx: u64,
+    first_user_idx: u64,
+    prior_upd_idx: u64,
+    total: u64,
+) -> u64 {
+    if !enabled { return 0u64 }
+    let is_last = idx + 1 == total
+    if idx == first_user_idx {
+        if is_last { 2u64 } else { 1u64 }
+    } else if idx == prior_upd_idx {
+        1u64
+    } else if is_last {
+        if prior_upd_idx < total { 1u64 } else { 2u64 }
+    } else {
+        0u64
+    }
+}
+
+priv fn find_first_user_msg_idx(msgs: [ChatMessage]) -> u64 {
+    for k in 0..msgs.len() {
+        if msgs[k].role == "user" {
+            return k
+        }
+    }
+    msgs.len()
+}
+
 /// Push a JSON message object `{"role":...,"content":...}` into `out`.
 priv fn push_role_content_msg(mut out: std.bytes.Bytes, m: ChatMessage) {
-    push_role_content_msg_cached(mut out, m, false)
+    push_role_content_msg_cached(mut out, m, 0u64)
 }
 
 /// Parse an OpenAI-family JSON response and reject any non-null top-level `"error"` object.
@@ -270,10 +342,12 @@ pub fn encode_openai_chat_request(req: CompletionRequest) -> str {
         out.push_byte('}')
         first_msg = false
     }
+    let first_user_idx = find_first_user_msg_idx(req.messages.view_of())
+    let prior_upd_idx = find_latest_prior_update_idx(req.messages.view_of(), first_user_idx)
     for i in 0..req.messages.len() {
         if !first_msg { out.push_byte(',') }
-        let cache_this = use_cache_blocks && (i + 1 == req.messages.len())
-        push_role_content_msg_cached(mut out, req.messages[i].clone(), cache_this)
+        let budget = msg_cache_budget(use_cache_blocks, i, first_user_idx, prior_upd_idx, req.messages.len())
+        push_role_content_msg_cached(mut out, req.messages[i].clone(), budget)
         first_msg = false
     }
     out.push_byte(']')
@@ -336,6 +410,20 @@ pub fn encode_openai_responses_request(req: CompletionRequest) -> str {
     out.into_str_lossy()
 }
 
+priv fn collect_anthropic_system_text(system_prompt: str, msgs: [ChatMessage]) -> str {
+    let sys_buf = std.bytes.Bytes.new()
+    if !system_prompt.is_empty() {
+        sys_buf.push_str(system_prompt)
+    }
+    for i in 0..msgs.len() {
+        if msgs[i].role == "system" && !msgs[i].content.is_empty() {
+            if !sys_buf.is_empty() { sys_buf.push_str("\n\n") }
+            sys_buf.push_str(msgs[i].content)
+        }
+    }
+    sys_buf.into_str_lossy()
+}
+
 /// Encode Anthropic Messages API (`/v1/messages`) JSON request body.
 pub fn encode_anthropic_messages_request(req: CompletionRequest) -> str {
     let (eff_model, thinking_on, budget) = parse_anthropic_thinking(req.model, req.reasoning_effort)
@@ -350,18 +438,7 @@ pub fn encode_anthropic_messages_request(req: CompletionRequest) -> str {
     rp_core.json_push_str_field(mut out, "model", eff_model, true)
     rp_core.json_push_u64_field(mut out, "max_tokens", max_tok, false)
 
-    // Collect top-level system prompt (explicit `system_prompt` + any `system` messages).
-    let sys_buf = std.bytes.Bytes.new()
-    if !req.system_prompt.is_empty() {
-        sys_buf.push_str(req.system_prompt)
-    }
-    for i in 0..req.messages.len() {
-        if req.messages[i].role == "system" && !req.messages[i].content.is_empty() {
-            if !sys_buf.is_empty() { sys_buf.push_str("\n\n") }
-            sys_buf.push_str(req.messages[i].content)
-        }
-    }
-    let sys_text = sys_buf.into_str_lossy()
+    let sys_text = collect_anthropic_system_text(req.system_prompt, req.messages.view_of())
     if !sys_text.is_empty() {
         if sys_text.len() > 1_024 {
             rp_core.json_push_key(mut out, "system", false)
@@ -376,6 +453,8 @@ pub fn encode_anthropic_messages_request(req: CompletionRequest) -> str {
     rp_core.json_push_key(mut out, "messages", false)
     out.push_byte('[')
     let first_msg = true
+    let first_user_idx = find_first_user_msg_idx(req.messages.view_of())
+    let prior_upd_idx = find_latest_prior_update_idx(req.messages.view_of(), first_user_idx)
     for i in 0..req.messages.len() {
         let m = req.messages[i].clone()
         if m.role == "system" { continue }
@@ -384,8 +463,8 @@ pub fn encode_anthropic_messages_request(req: CompletionRequest) -> str {
             role: if m.role == "assistant" { "assistant" } else { "user" },
             content: m.content,
         }
-        let cache_this = i + 1 == req.messages.len()
-        push_role_content_msg_cached(mut out, normalized_m, cache_this)
+        let budget = msg_cache_budget(true, i, first_user_idx, prior_upd_idx, req.messages.len())
+        push_role_content_msg_cached(mut out, normalized_m, budget)
         first_msg = false
     }
     out.push_byte(']')

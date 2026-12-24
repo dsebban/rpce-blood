@@ -506,23 +506,185 @@ priv fn compose_user_turn_prompt(parts: UserTurnPromptParts) -> str {
     "<workspace_context>\n${trimmed_ctx}\n</workspace_context>\n\n${suffix}"
 }
 
-/// Build provider `ChatMessage` history from persisted `OracleMessage`s plus the new user turn.
-priv fn build_provider_messages(
-    prior: [OracleMessage],
-    new_user_content: str,
-) -> Vec<rp_providers.ChatMessage> {
-    let out: Vec<rp_providers.ChatMessage> = Vec.with_capacity(prior.len() + 1)
-    for i in 0..prior.len() {
-        out.push(rp_providers.ChatMessage {
-            role: prior[i].role.clone(),
-            content: prior[i].text.clone(),
-        })
+@derive(std.Eq, std.Show)
+priv enum TurnSnapshotLoad {
+    Empty
+    Loaded { body: str }
+    Unavailable { pack_ref: str }
+}
+
+/// Load a turn's persisted context snapshot, distinguishing legacy `""` (`Empty`) from missing/corrupt (`Unavailable`).
+priv fn load_turn_snapshot(oracle_dir: str, pack_ref: str) -> TurnSnapshotLoad needs { std.sys.Fs } {
+    let trimmed_ref = pack_ref.trim()
+    if trimmed_ref.is_empty() {
+        return .Empty
     }
+    match (try load_context_pack_at(oracle_dir, trimmed_ref)) {
+        .Ok { value } => {
+            let trimmed_val = value.trim()
+            if trimmed_val.is_empty() {
+                .Empty
+            } else {
+                .Loaded { body: trimmed_val.clone() }
+            }
+        },
+        .Err { .. } => .Unavailable { pack_ref: trimmed_ref.clone() },
+    }
+}
+
+/// Persist a trimmed context snapshot and return its `oracle-pack:sha256:...` ref (or `""` if empty).
+priv fn save_turn_pack_ref_if_nonempty(
+    oracle_dir: str,
+    packaged_context: str,
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    let trimmed = packaged_context.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    save_context_pack_at(oracle_dir, trimmed)?
+}
+
+/// Find `(first_user_idx, latest_prior_update_idx)` across persisted `OracleMessage`s (`prior.len()` if none).
+priv fn find_prior_snapshot_indices(prior: [OracleMessage]) -> (u64, u64) {
+    let first_u = prior.len()
+    let last_upd = prior.len()
+    for i in 0..prior.len() {
+        if prior[i].role == "user" {
+            if first_u == prior.len() {
+                first_u = i
+            } else if !prior[i].context_pack_ref.trim().is_empty() {
+                last_upd = i
+            }
+        }
+    }
+    (first_u, last_upd)
+}
+
+/// Render one prior user turn during continuation, bounding intermediate snapshots to `[Turn 1, latest prior update]`.
+priv fn format_prior_user_turn(
+    oracle_dir: str,
+    m: OracleMessage,
+    idx: u64,
+    first_u: u64,
+    last_upd: u64,
+) -> (str, Option<str>) needs { std.sys.Fs } {
+    let snap = load_turn_snapshot(oracle_dir, m.context_pack_ref)
+    if idx == first_u {
+        return match snap {
+            .Loaded { body } => {
+                let b_copy = body.clone()
+                let w = compose_user_turn_prompt(UserTurnPromptParts {
+                    packaged_context: move body,
+                    git_diff_text: "",
+                    mode_directive: "",
+                    message: m.text.clone(),
+                    is_continuation: false,
+                })
+                (w, .Some(b_copy))
+            },
+            .Unavailable { pack_ref } => {
+                let note = "<workspace_context_unavailable ref=\"${pack_ref}\" />\n\n<user_instructions>\n${m.text}\n</user_instructions>"
+                (note, .None)
+            },
+            .Empty => (m.text.clone(), .None),
+        }
+    }
+    if idx == last_upd {
+        return match snap {
+            .Loaded { body } => {
+                let b_copy = body.clone()
+                let w = compose_user_turn_prompt(UserTurnPromptParts {
+                    packaged_context: move body,
+                    git_diff_text: "",
+                    mode_directive: "",
+                    message: m.text.clone(),
+                    is_continuation: true,
+                })
+                (w, .Some(b_copy))
+            },
+            .Unavailable { pack_ref } => {
+                let note = "<updated_workspace_context_unavailable ref=\"${pack_ref}\" />\n\n<user_instructions>\n${m.text}\n</user_instructions>"
+                (note, .None)
+            },
+            .Empty => (m.text.clone(), .None),
+        }
+    }
+    if !m.context_pack_ref.trim().is_empty() {
+        let sup = "<updated_workspace_context_superseded ref=\"${m.context_pack_ref.trim()}\" />\n\n<user_instructions>\n${m.text}\n</user_instructions>"
+        return (sup, .None)
+    }
+    (m.text.clone(), .None)
+}
+
+priv struct ContinuationPromptInput {
+    pub oracle_dir: str
+    pub current_context: str
+    pub git_diff_text: str
+    pub mode_directive: str
+    pub message: str
+}
+
+/// Build provider `ChatMessage` history + current turn from persisted `OracleMessage`s:
+/// - Replays Turn 1's frozen `<workspace_context>` snapshot on `first_u` when recorded (never fabricating
+///   current code onto Turn 1 for legacy/missing snapshots!),
+/// - Bounds history growth by replaying at most ONE prior `<updated_workspace_context>` (`last_upd`) and
+///   replacing older intermediate snapshots with a lightweight `<updated_workspace_context_superseded .../>` marker,
+/// - Emits `<updated_workspace_context>` on the new turn whenever `current_context` differs from the latest
+///   loaded snapshot (or when legacy/missing snapshots left `latest_ctx` unanchored)!
+priv fn build_continuation_messages_and_ref(
+    prior: [OracleMessage],
+    inp: ContinuationPromptInput,
+) -> (Vec<rp_providers.ChatMessage>, str) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let out: Vec<rp_providers.ChatMessage> = Vec.with_capacity(prior.len() + 1)
+    let trimmed_curr = inp.current_context.trim()
+    let (first_u, last_upd) = find_prior_snapshot_indices(prior)
+    let has_prior_user = first_u < prior.len()
+    let latest_ctx_opt: Option<str> = .None
+
+    for i in 0..prior.len() {
+        let m = prior[i]
+        if m.role == "user" {
+            let (content_txt, snap_opt) = format_prior_user_turn(inp.oracle_dir, m, i, first_u, last_upd)
+            if snap_opt is .Some(s) {
+                latest_ctx_opt = .Some(s)
+            } else if i == last_upd {
+                latest_ctx_opt = .None
+            }
+            out.push(rp_providers.ChatMessage {
+                role: "user",
+                content: move content_txt,
+            })
+        } else {
+            out.push(rp_providers.ChatMessage {
+                role: m.role.clone(),
+                content: m.text.clone(),
+            })
+        }
+    }
+
+    let need_ctx = !trimmed_curr.is_empty() && match latest_ctx_opt {
+        .Some(prev) => prev != trimmed_curr,
+        .None => true,
+    }
+    let (new_turn_ctx, is_cont_wrap, new_pack_ref): (str, bool, str) = if need_ctx {
+        let pref = save_turn_pack_ref_if_nonempty(inp.oracle_dir, trimmed_curr)?
+        (trimmed_curr.clone(), has_prior_user, pref)
+    } else {
+        ("", true, "")
+    }
+
+    let new_user_content = compose_user_turn_prompt(UserTurnPromptParts {
+        packaged_context: move new_turn_ctx,
+        git_diff_text: inp.git_diff_text.clone(),
+        mode_directive: inp.mode_directive.clone(),
+        message: inp.message.clone(),
+        is_continuation: is_cont_wrap,
+    })
     out.push(rp_providers.ChatMessage {
         role: "user",
-        content: new_user_content.clone(),
+        content: move new_user_content,
     })
-    out
+    (out, new_pack_ref)
 }
 
 /// Pre-built lane work item so `std.tasks.par_map` workers use only `shareable` services
@@ -1079,18 +1241,26 @@ pub fn execute_oracle_turn_at(
     // --- Branch A: Continuation turn (always single-session on the continued session's primary model) ---
     if continue_session_opt is .Some(existing) {
         let (prov, model_name, display_id) = resolve_oracle_model_target(existing.primary_model, settings)?
-        let user_prompt = compose_user_turn_prompt(UserTurnPromptParts {
-            packaged_context: ctx.packaged_context.clone(),
-            git_diff_text: ctx.git_diff_text.clone(),
-            mode_directive: mode_directive,
-            message: message.clone(),
-            is_continuation: true,
-        })
-        let prov_msgs = build_provider_messages(existing.messages.view_of(), user_prompt)
+        let (prov_msgs, cont_pack_ref) = build_continuation_messages_and_ref(
+            existing.messages.view_of(),
+            ContinuationPromptInput {
+                oracle_dir: oracle_dir.clone(),
+                current_context: ctx.packaged_context.clone(),
+                git_diff_text: ctx.git_diff_text.clone(),
+                mode_directive: mode_directive.clone(),
+                message: message.clone(),
+            },
+        )?
+        let new_user_msg = OracleMessage {
+            role: "user",
+            text: message.clone(),
+            timestamp: now.clone(),
+            context_pack_ref: cont_pack_ref.clone(),
+        }
 
         // Pre-flight persistence: record `"running"` status with the user turn before calling the upstream provider.
         let running_msgs = existing.messages.clone()
-        running_msgs.push(OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() })
+        running_msgs.push(new_user_msg.clone())
         let running_session = OracleSession {
             id: existing.id.clone(),
             short_id: existing.short_id.clone(),
@@ -1126,7 +1296,7 @@ pub fn execute_oracle_turn_at(
             .Ok { value } => value,
             .Err { error } => {
                 let failed_msgs = existing.messages.clone()
-                failed_msgs.push(OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() })
+                failed_msgs.push(new_user_msg.clone())
                 let failed_session = OracleSession {
                     id: existing.id.clone(),
                     short_id: existing.short_id.clone(),
@@ -1154,7 +1324,7 @@ pub fn execute_oracle_turn_at(
         }
 
         let updated_msgs = existing.messages.clone()
-        updated_msgs.push(OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() })
+        updated_msgs.push(move new_user_msg)
         updated_msgs.push(OracleMessage { role: "assistant", text: resp.text.clone(), timestamp: rp_core.now_rfc3339() })
 
         let updated_session = OracleSession {
@@ -1215,6 +1385,13 @@ pub fn execute_oracle_turn_at(
     } else {
         resolve_additional_oracle_models(additional_override, primary_display, settings)?
     }
+    let initial_pack_ref = save_turn_pack_ref_if_nonempty(oracle_dir, ctx.packaged_context)?
+    let initial_user_msg = OracleMessage {
+        role: "user",
+        text: message.clone(),
+        timestamp: now.clone(),
+        context_pack_ref: initial_pack_ref,
+    }
     let user_prompt = compose_user_turn_prompt(UserTurnPromptParts {
         packaged_context: ctx.packaged_context.clone(),
         git_diff_text: ctx.git_diff_text.clone(),
@@ -1242,7 +1419,7 @@ pub fn execute_oracle_turn_at(
             additional_models: [],
             lane_index: 0,
             messages: [
-                OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() },
+                initial_user_msg.clone(),
             ],
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -1278,7 +1455,7 @@ pub fn execute_oracle_turn_at(
                     additional_models: [],
                     lane_index: 0,
                     messages: [
-                        OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() },
+                        initial_user_msg.clone(),
                     ],
                     created_at: now.clone(),
                     updated_at: rp_core.now_rfc3339(),
@@ -1307,7 +1484,7 @@ pub fn execute_oracle_turn_at(
             additional_models: [],
             lane_index: 0,
             messages: [
-                OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() },
+                initial_user_msg.clone(),
                 OracleMessage { role: "assistant", text: resp.text.clone(), timestamp: finished_at.clone() },
             ],
             created_at: now.clone(),
@@ -1377,7 +1554,7 @@ pub fn execute_oracle_turn_at(
             additional_models: move lane_add,
             lane_index: i,
             messages: [
-                OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() },
+                initial_user_msg.clone(),
             ],
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -1423,12 +1600,12 @@ pub fn execute_oracle_turn_at(
         let lane_additional = if i == 0 { add_display_list.clone() } else { [] }
         let lane_msgs: Vec<OracleMessage> = if lr.status == "completed" {
             [
-                OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() },
+                initial_user_msg.clone(),
                 OracleMessage { role: "assistant", text: lr.response.clone(), timestamp: finished_at.clone() },
             ]
         } else {
             [
-                OracleMessage { role: "user", text: message.clone(), timestamp: now.clone() },
+                initial_user_msg.clone(),
             ]
         }
         let lane_sess = OracleSession {

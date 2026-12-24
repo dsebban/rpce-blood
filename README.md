@@ -110,6 +110,7 @@ Individual targets:
 | `make bandage` | Run dead-code, architecture boundary, duplication, and complexity checks |
 | `make bandage-audit` | Audit only PR/branch changes against `origin/main` (`--fail-on warn`) |
 | `make build` | Compile release binary (`--lto thin --opt 3`) to `./rpce-blood` |
+| `make install-debug-cli` | Build `./rpce-blood-debug` and install isolated two-hop `~/.local/bin/rpce-blood-debug` (`make debug-cli-status` / `make uninstall-debug-cli`) |
 | `make smoke` | Run end-to-end CLI and dual-era MCP stdio smoke tests in an isolated temp state dir |
 | `make bench` | Run hot-path Blood benchmarks (`cli/bench.blood`) |
 | `make docker-build` | Build local Docker image (`rpce-blood:local`) from `Dockerfile` |

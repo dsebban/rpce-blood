@@ -2,8 +2,106 @@ namespace rp_cli
 
 pub const RP_CLI_VERSION: str = "0.2.0-blood"
 
+/// Structured version, build-flavor, binary-target, and state-isolation metadata for `--version`.
+@derive(std.Eq, std.Show)
+pub struct VersionInfo {
+    pub version: str
+    pub flavor: str
+    pub invoked_command: str
+    pub binary_path: str
+    pub state_dir: str
+    pub state_source: str
+}
+
 pub fn render_version() -> str {
     "repoprompt-blood $RP_CLI_VERSION (rpce-cli 1.10.0 compatible, pure Blood, zero Apple deps, 32 canonical MCP tools)"
+}
+
+pub fn render_version_details(info: VersionInfo) -> str {
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str(render_version())
+    out.push_str("\nflavor: ")
+    out.push_str(info.flavor)
+    out.push_str("\ninvoked: ")
+    out.push_str(info.invoked_command)
+    out.push_str("\nbinary: ")
+    out.push_str(info.binary_path)
+    out.push_str("\nstate_dir: ")
+    out.push_str(info.state_dir)
+    out.push_str("\nstate_source: ")
+    out.push_str(info.state_source)
+    out.into_str_lossy()
+}
+
+pub fn render_version_json(info: VersionInfo) -> str {
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "name", "repoprompt-blood", true)
+    rp_core.json_push_str_field(mut out, "version", info.version, false)
+    rp_core.json_push_str_field(mut out, "compat", "rpce-cli 1.10.0", false)
+    rp_core.json_push_str_field(mut out, "flavor", info.flavor, false)
+    rp_core.json_push_str_field(mut out, "invoked_command", info.invoked_command, false)
+    rp_core.json_push_str_field(mut out, "binary_path", info.binary_path, false)
+    rp_core.json_push_str_field(mut out, "state_dir", info.state_dir, false)
+    rp_core.json_push_str_field(mut out, "state_source", info.state_source, false)
+    rp_core.json_push_u64_field(mut out, "canonical_tools", 32, false)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn search_path_for_cmd(cmd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path_env) = std.sys.Env.var("PATH") else { return cmd.clone() }
+    let dirs = path_env.split(":")
+    for i in 0..dirs.len() {
+        let d = dirs[i].trim()
+        if d.is_empty() { continue }
+        let cand = std.path.join(d, cmd)
+        if (try std.sys.Fs.resolve(cand)) is .Ok(resolved) {
+            if (try std.sys.Fs.stat(resolved)) is .Ok(st) && st.kind == std.sys.FileKind.File {
+                return resolved
+            }
+        }
+    }
+    cmd.clone()
+}
+
+priv fn resolve_invoked_binary_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if (try std.sys.Fs.exists("/proc/self/exe")).ok() == .Some(true) {
+        if (try std.sys.Fs.resolve("/proc/self/exe")) is .Ok(proc_exe)
+            && !proc_exe.is_empty()
+            && proc_exe != "/proc/self/exe" {
+            return proc_exe
+        }
+    }
+    let .Some(a0) = rp_core.raw_argv0() else { return "unknown" }
+    let trimmed = a0.trim()
+    if trimmed.contains("/") {
+        return (try std.sys.Fs.resolve(trimmed)).ok() ?? trimmed
+    }
+    search_path_for_cmd(trimmed)
+}
+
+pub fn collect_version_info(opts: CliOptions) -> VersionInfo needs { std.sys.Env, std.sys.Fs } {
+    let ctx = build_runtime_context(opts)
+    let state_source = if opts.state_dir.is_some() {
+        "flag"
+    } else if opts.profile.is_some() {
+        "profile"
+    } else if (std.sys.Env.var("REPOPROMPT_MCP_HEADLESS_PROFILE_DIR") is .Some(p) && !p.is_empty())
+        || (std.sys.Env.var("REPOPROMPT_STATE_DIR") is .Some(s) && !s.is_empty())
+        || rp_core.profile_name() != "default" {
+        "env"
+    } else {
+        "default"
+    }
+    VersionInfo {
+        version: RP_CLI_VERSION.clone(),
+        flavor: if rp_core.is_debug_flavor() { "debug" } else { "release" },
+        invoked_command: rp_core.invoked_command_name(),
+        binary_path: resolve_invoked_binary_path(),
+        state_dir: ctx.state_dir,
+        state_source,
+    }
 }
 
 pub fn render_help(topic: str) -> str {
@@ -205,9 +303,10 @@ HEADLESS STATE ISOLATION & MULTI-ORACLE CONTROL:
     Environment fallbacks (when --state-dir / --profile are omitted):
       1. REPOPROMPT_MCP_HEADLESS_PROFILE_DIR
       2. REPOPROMPT_STATE_DIR
-      3. $XDG_DATA_HOME/repoprompt-ce  (or ~/.local/share/repoprompt-ce)
+      3. $XDG_DATA_HOME/repoprompt-ce  (or ~/.local/share/repoprompt-ce; `-debug` uses `repoprompt-ce-debug`)
       4. REPOPROMPT_MCP_HEADLESS_PROFILE  (profile name when != "default")
-      5. REPOPROMPT_MCP_WORKING_DIRS      (colon-separated workspace roots auto-bootstrapped)
+      5. REPOPROMPT_BLOOD_FLAVOR          (`debug` | `release`; auto-detected when invoked as `*-debug`)
+      6. REPOPROMPT_MCP_WORKING_DIRS      (colon-separated workspace roots auto-bootstrapped)
 
 DUAL-ERA MCP STDIO SERVER:
     rpce-blood                                        Auto-starts MCP server when stdin is a pipe
@@ -433,28 +532,10 @@ priv fn resolve_user_path(raw: str, cwd: str) -> str needs { std.sys.Env } {
     std.path.normalize(std.path.join(cwd, expanded))
 }
 
-/// Resolve the base XDG/home state directory (ignoring profile env vars so `--profile` can layer cleanly).
+/// Resolve the base XDG/home state directory (delegating to `rp_core.default_state_base_dir()`
+/// so `debug` vs `release` flavor isolation is honored consistently across `--profile` and default runs).
 priv fn resolve_base_state_dir() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) && !xdg.is_empty() {
-        return std.path.normalize(std.path.join(xdg, "repoprompt-ce"))
-    }
-    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
-        return std.path.normalize(std.path.join(home, ".local/share/repoprompt-ce"))
-    }
-    let tmp_base = if std.sys.Env.var("TMPDIR") is .Some(td) && !td.is_empty() {
-        td
-    } else {
-        "/tmp"
-    }
-    let raw_user = if std.sys.Env.var("USER") is .Some(u) && !u.is_empty() {
-        u
-    } else if std.sys.Env.var("LOGNAME") is .Some(u) && !u.is_empty() {
-        u
-    } else {
-        "unknown"
-    }
-    let user_slug = rp_core.slugify(raw_user, 64)
-    std.path.normalize(std.path.join(tmp_base, "repoprompt-ce-state-${user_slug}"))
+    rp_core.default_state_base_dir()
 }
 
 /// Build `RuntimeContext` from CLI options (`--state-dir` / `--profile-dir`, `--profile`, `--cwd`, `--raw-json`) and environment.
@@ -1327,7 +1408,13 @@ pub fn run_cli_with_args(
 
     match opts.mode {
         CliMode.Version => {
-            write_stdout_line_quiet(render_version())
+            let info = collect_version_info(opts)
+            let out = if opts.raw_json {
+                maybe_format_output(render_version_json(info), opts.pretty_json)
+            } else {
+                render_version_details(info)
+            }
+            write_stdout_line_quiet(out)
             return 0u8
         },
         CliMode.Help { topic } => {
@@ -1380,8 +1467,12 @@ pub fn run_cli_with_args(
         _ => {},
     }
 
+    let detected_debug = rp_core.is_debug_flavor()
     let ctx = build_runtime_context(opts)
     let env_patch = std.sys.EnvPatch.new()
+    if detected_debug {
+        env_patch = (try env_patch.clone().set("REPOPROMPT_BLOOD_FLAVOR", "debug")).ok() ?? env_patch
+    }
     if opts.state_dir.is_some() || opts.profile.is_some() {
         env_patch = (try env_patch.clone().set("REPOPROMPT_STATE_DIR", ctx.state_dir)).ok() ?? env_patch
         env_patch = (try env_patch.clone().set("REPOPROMPT_MCP_HEADLESS_PROFILE_DIR", ctx.state_dir)).ok() ?? env_patch

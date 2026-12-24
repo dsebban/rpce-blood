@@ -106,8 +106,13 @@ Prerequisites: `clang`, `lld`, `jq` on Linux; Xcode Command Line Tools + `jq` on
 export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
 blood pkg fetch
 make install-cli install-skills   # installs ~/.local/bin/rpce-blood, ~/.local/bin/rpce-cli, and ~/.agents/skills
+make install-debug-cli            # installs isolated ~/.local/bin/rpce-blood-debug -> ~/.local/share/repoprompt-ce-debug/bin/rpce-blood-debug -> ./rpce-blood-debug
 rpce-blood --version
+rpce-blood-debug --version --raw-json
+make debug-cli-status
 ```
+
+When invoked via `rpce-blood-debug` (or `REPOPROMPT_BLOOD_FLAVOR=debug`), `rpce-blood` automatically isolates its default state directory under `~/.local/share/repoprompt-ce-debug` (or `$XDG_DATA_HOME/repoprompt-ce-debug`) so local dogfooding and testing never touch production `~/.local/share/repoprompt-ce` workspaces, settings, or sessions.
 
 ---
 
