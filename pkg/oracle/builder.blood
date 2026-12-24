@@ -643,8 +643,8 @@ priv fn score_candidate_file(
     let name_low = std.text.ascii_lower_str(entry.name)
     let score: u64 = 0
 
-    // Skip obviously noisy / binary extensions.
-    if rp_context.is_auto_bad_ext(entry.ext) {
+    // Skip obviously noisy / binary extensions and lockfiles/minified bundles.
+    if rp_context.is_auto_bad_ext(entry.ext) || rp_context.is_auto_bad_filename(entry.name) {
         return ScoredCandidate {
             full_path: entry.full_path.clone(),
             rel_path: entry.rel_path.clone(),
@@ -857,11 +857,11 @@ priv fn scan_discovery_candidates(
     }
 
     let ws_roots = rp_context.build_workspace_roots(roots_raw)
-    let multi_root = roots_raw.len() > 1
+    let multi_root = ws_roots.len() > 1
     let all_entries: Vec<rp_fs.FileEntry> = []
     let seen_paths: Set<str> = Set.new()
-    for r in 0..roots_raw.len() {
-        let root_dir = roots_raw[r]
+    for r in 0..ws_roots.len() {
+        let root_dir = ws_roots[r].path.clone()
         let walked_opt: Option<Vec<rp_fs.FileEntry>> = try {
             .Some(rp_fs.walk_files(root_dir, ignore)?)
         } catch {
@@ -874,7 +874,7 @@ priv fn scan_discovery_candidates(
                     continue
                 }
                 seen_paths.insert(e.full_path.clone())
-                if multi_root && r < ws_roots.len() {
+                if multi_root {
                     e.rel_path = "${ws_roots[r].alias}/${e.rel_path}"
                 }
                 all_entries.push(move e)
@@ -1199,7 +1199,9 @@ priv fn discover_builder_context(
     let scan_timer = std.time.Timer.start()
     let (cands, scanned) = scan_discovery_candidates(roots_raw, raw_instructions, response_type, ignore, git_changed_rel_paths)
     let (h_paths, h_rels, h_used) = pick_heuristic_candidates(cands.view_of(), budget)
-    rp_providers.debug_log("builder.heuristic", "ms=${scan_timer.elapsed_ms()} scanned=$scanned candidates=${cands.len()} selected=${h_rels.len()} tokens=$h_used budget=$budget top=${rp_providers.debug_snippet(std.text.join(h_rels, ","), 300)}")
+    if rp_providers.debug_log_enabled() {
+        rp_providers.debug_log("builder.heuristic", "ms=${scan_timer.elapsed_ms()} scanned=$scanned candidates=${cands.len()} selected=${h_rels.len()} tokens=$h_used budget=$budget top=${rp_providers.debug_snippet(std.text.join(h_rels, ","), 300)}")
+    }
 
     let .Some(target) = context_builder_agent_target(settings) else {
         if cands.is_empty() && roots_raw.is_empty() {
@@ -1235,13 +1237,95 @@ priv fn discover_builder_context(
         },
     }
     let (a_paths, a_rels, a_used, unknown) = select_agent_candidates(picks.view_of(), cands.view_of(), budget)
-    rp_providers.debug_log("builder.agent", "ms=${agent_timer.elapsed_ms()} model=${target.agent}:${target.model} picked=${picks.len()} accepted=${a_rels.len()} unknown=${rp_providers.debug_snippet(std.text.join(unknown, ","), 200)} tokens=$a_used files=${rp_providers.debug_snippet(std.text.join(a_rels, ","), 300)}")
+    if rp_providers.debug_log_enabled() {
+        rp_providers.debug_log("builder.agent", "ms=${agent_timer.elapsed_ms()} model=${target.agent}:${target.model} picked=${picks.len()} accepted=${a_rels.len()} unknown=${rp_providers.debug_snippet(std.text.join(unknown, ","), 200)} tokens=$a_used files=${rp_providers.debug_snippet(std.text.join(a_rels, ","), 300)}")
+    }
     if picks.is_empty() || a_rels.is_empty() {
         return (finish_discovery(roots_raw, move h_paths, h_rels, h_used, budget, scanned, sanitized_instructions, response_type, ignore)?, "heuristic")
     }
     (finish_discovery(roots_raw, move a_paths, a_rels, a_used, budget, scanned, sanitized_instructions, response_type, ignore)?, "agent")
 }
 
+priv fn build_followup_oracle_turn_args(
+    args: std.json.Value,
+    oracle_mode_str: str,
+    follow_up_msg: str,
+    export_response: bool,
+    created_tab_id_opt: Option<str>,
+    discovery_opt: Option<ContextDiscoveryResult>,
+    effective_model_override: Option<str>,
+    compare_override: Option<str>,
+) -> std.json.Value {
+    let turn_obj = std.json.object()
+    turn_obj.push("op", std.json.Value.Str { value: "send" })
+    turn_obj.push("mode", std.json.Value.Str { value: oracle_mode_str.clone() })
+    turn_obj.push("message", std.json.Value.Str { value: follow_up_msg.clone() })
+    turn_obj.push("new_chat", std.json.Value.Bool { value: true })
+    turn_obj.push("export_response", std.json.Value.Bool { value: export_response })
+    if created_tab_id_opt is .Some(tid) {
+        turn_obj.push("_target_tab_id", std.json.Value.Str { value: tid.clone() })
+    }
+    if discovery_opt is .Some(disc) {
+        let up_buf = std.bytes.Bytes.with_capacity(256)
+        rp_core.json_push_str_list(mut up_buf, disc.selected_paths.view_of())
+        if (try std.json.Value.parse(up_buf.into_str_lossy())).ok() is .Some(up_val) {
+            turn_obj.push("_untracked_paths", up_val)
+        }
+    }
+    if effective_model_override is .Some(m) {
+        turn_obj.push("model", std.json.Value.Str { value: m.clone() })
+    }
+    if compare_override is .Some(cmp) {
+        turn_obj.push("compare", std.json.Value.Str { value: cmp.clone() })
+    }
+    if args.get_view("timeout_ms") is .Some(tv) { turn_obj.push("timeout_ms", tv.clone()) }
+    if args.get_view("timeout_sec") is .Some(tv) { turn_obj.push("timeout_sec", tv.clone()) }
+    if args.get_view("timeout") is .Some(tv) { turn_obj.push("timeout", tv.clone()) }
+    if args.get_view("additional_oracles") is .Some(ao) { turn_obj.push("additional_oracles", ao.clone()) }
+    turn_obj.finish()
+}
+
+priv fn push_forwarded_oracle_fields(mut out: std.bytes.Bytes, oracle_json: std.json.Value) {
+    if oracle_json.get_view("included_git_diff") is .Some(v) && v.as_bool() is .Some(b) {
+        rp_core.json_push_bool_field(mut out, "included_git_diff", b, false)
+    }
+    let str_keys: [str; 8] = [
+        "chat_id",
+        "short_id",
+        "oracle_group_id",
+        "status",
+        "model",
+        "response",
+        "oracle_export_path",
+        "oracle_export_instruction",
+    ]
+    for i in 0..str_keys.len() {
+        let k = str_keys[i]
+        if oracle_json.get_view(k) is .Some(v) && v.as_str() is .Some(s) {
+            rp_core.json_push_str_field(mut out, k, s, false)
+        }
+    }
+    if oracle_json.get_view("oracle_export_error") is .Some(v) && v.as_str() is .Some(s) {
+        rp_core.json_push_str_field(mut out, "oracle_export_error", s, false)
+    }
+    let u64_keys: [str; 5] = [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+        "cache_hit_pct",
+    ]
+    for i in 0..u64_keys.len() {
+        let k = u64_keys[i]
+        if oracle_json.get_view(k) is .Some(v) {
+            rp_core.json_push_u64_field(mut out, k, rp_core.json_value_as_u64(v.clone()) ?? 0, false)
+        }
+    }
+    if oracle_json.get_view("lane_results") is .Some(lr) {
+        rp_core.json_push_key(mut out, "lane_results", false)
+        out.push_str(lr.encode())
+    }
+}
 /// Extract `instructions` or aliases (`task`, `prompt`, `query`) from `args`.
 priv fn resolve_builder_instructions_arg(args: std.json.Value) -> str {
     if rp_core.arg_opt_str(args, "instructions") is .Some(s) { return s }
@@ -1311,7 +1395,9 @@ pub fn handle_context_builder_at(
         .None => .None,
     }
     let discovery_mode = if frozen_pack_opt.is_some() { "frozen_pack" } else { "heuristic" }
-    rp_providers.debug_log("builder.start", "response_type=${response_type.as_str()} discovery_agent=${settings.get_opt_str("context_builder.model") ?? "none"} instructions_chars=${raw_instructions.len()} compare=${compare_override ?? "default"}")
+    if rp_providers.debug_log_enabled() {
+        rp_providers.debug_log("builder.start", "response_type=${response_type.as_str()} discovery_agent=${settings.get_opt_str("context_builder.model") ?? "none"} instructions_chars=${raw_instructions.len()} compare=${compare_override ?? "default"}")
+    }
 
     let packaged_pack_body_opt: Option<str> = .None
     let created_tab_id_opt: Option<str> = .None
@@ -1326,10 +1412,10 @@ pub fn handle_context_builder_at(
         let git_changed: Vec<str> = if response_type == .Review || compare_override.is_some() {
             let ws_roots_git = rp_context.build_workspace_roots(roots.view_of())
             let acc: Vec<str> = []
-            for ri in 0..roots.len() {
-                let paths = rp_vcs.list_git_changed_rel_paths(roots[ri], state_dir, compare_override)
+            for ri in 0..ws_roots_git.len() {
+                let paths = rp_vcs.list_git_changed_rel_paths(ws_roots_git[ri].path, state_dir, compare_override)
                 for pi in 0..paths.len() {
-                    let qual = if roots.len() > 1 && ri < ws_roots_git.len() {
+                    let qual = if ws_roots_git.len() > 1 {
                         "${ws_roots_git[ri].alias}/${paths[pi]}"
                     } else {
                         paths[pi].clone()
@@ -1343,7 +1429,9 @@ pub fn handle_context_builder_at(
         } else {
             []
         }
-        rp_providers.debug_log("builder.git_changed", "ms=${git_timer.elapsed_ms()} compare=${compare_override ?? "default"} files=${git_changed.len()} paths=${rp_providers.debug_snippet(std.text.join(git_changed, ","), 300)}")
+        if rp_providers.debug_log_enabled() {
+            rp_providers.debug_log("builder.git_changed", "ms=${git_timer.elapsed_ms()} compare=${compare_override ?? "default"} files=${git_changed.len()} paths=${rp_providers.debug_snippet(std.text.join(git_changed, ","), 300)}")
+        }
         let (disc, mode_used) = discover_builder_context(
             roots.view_of(),
             raw_instructions,
@@ -1534,33 +1622,16 @@ pub fn handle_context_builder_at(
     }
 
     let effective_model_override = resolve_builder_followup_model(model_override, settings)
-
-    // Build JSON args for `execute_oracle_turn_at`.
-    let turn_obj = std.json.object()
-    turn_obj.push("op", std.json.Value.Str { value: "send" })
-    turn_obj.push("mode", std.json.Value.Str { value: oracle_mode_str })
-    turn_obj.push("message", std.json.Value.Str { value: follow_up_msg })
-    turn_obj.push("new_chat", std.json.Value.Bool { value: true })
-    turn_obj.push("export_response", std.json.Value.Bool { value: export_response })
-    if effective_model_override is .Some(m) {
-        turn_obj.push("model", std.json.Value.Str { value: m })
-    }
-    if compare_override is .Some(cmp) {
-        turn_obj.push("compare", std.json.Value.Str { value: cmp })
-    }
-    if args.get_view("timeout_ms") is .Some(tv) {
-        turn_obj.push("timeout_ms", tv.clone())
-    }
-    if args.get_view("timeout_sec") is .Some(tv) {
-        turn_obj.push("timeout_sec", tv.clone())
-    }
-    if args.get_view("timeout") is .Some(tv) {
-        turn_obj.push("timeout", tv.clone())
-    }
-    if args.get_view("additional_oracles") is .Some(ao) {
-        turn_obj.push("additional_oracles", ao.clone())
-    }
-    let turn_args = turn_obj.finish()
+    let turn_args = build_followup_oracle_turn_args(
+        args,
+        oracle_mode_str,
+        follow_up_msg,
+        export_response,
+        created_tab_id_opt,
+        discovery_opt,
+        effective_model_override,
+        compare_override,
+    )
 
     // Pass the already-packaged prefix-first context directly to `execute_oracle_turn_at` so:
     // (a) `new_tab=true` uses its own isolated context (not the shared active tab), and
@@ -1598,55 +1669,7 @@ pub fn handle_context_builder_at(
     if created_tab_id_opt is .Some(tid) {
         rp_core.json_push_str_field(mut out, "tab_id", tid, false)
     }
-    if oracle_json.get_view("included_git_diff") is .Some(v) && v.as_bool() is .Some(b) {
-        rp_core.json_push_bool_field(mut out, "included_git_diff", b, false)
-    }
-    if oracle_json.get_view("chat_id") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "chat_id", s, false)
-    }
-    if oracle_json.get_view("short_id") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "short_id", s, false)
-    }
-    if oracle_json.get_view("oracle_group_id") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "oracle_group_id", s, false)
-    }
-    if oracle_json.get_view("status") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "status", s, false)
-    }
-    if oracle_json.get_view("model") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "model", s, false)
-    }
-    if oracle_json.get_view("input_tokens") is .Some(v) {
-        rp_core.json_push_u64_field(mut out, "input_tokens", rp_core.json_value_as_u64(v.clone()) ?? 0, false)
-    }
-    if oracle_json.get_view("output_tokens") is .Some(v) {
-        rp_core.json_push_u64_field(mut out, "output_tokens", rp_core.json_value_as_u64(v.clone()) ?? 0, false)
-    }
-    if oracle_json.get_view("cache_read_tokens") is .Some(v) {
-        rp_core.json_push_u64_field(mut out, "cache_read_tokens", rp_core.json_value_as_u64(v.clone()) ?? 0, false)
-    }
-    if oracle_json.get_view("cache_creation_tokens") is .Some(v) {
-        rp_core.json_push_u64_field(mut out, "cache_creation_tokens", rp_core.json_value_as_u64(v.clone()) ?? 0, false)
-    }
-    if oracle_json.get_view("cache_hit_pct") is .Some(v) {
-        rp_core.json_push_u64_field(mut out, "cache_hit_pct", rp_core.json_value_as_u64(v.clone()) ?? 0, false)
-    }
-    if oracle_json.get_view("response") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "response", s, false)
-    }
-    if oracle_json.get_view("oracle_export_path") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "oracle_export_path", s, false)
-    }
-    if oracle_json.get_view("oracle_export_instruction") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "oracle_export_instruction", s, false)
-    }
-    if oracle_json.get_view("oracle_export_error") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "oracle_export_error", s, false)
-    }
-    if oracle_json.get_view("lane_results") is .Some(lr) {
-        rp_core.json_push_key(mut out, "lane_results", false)
-        out.push_str(lr.encode())
-    }
+    push_forwarded_oracle_fields(mut out, oracle_json)
     if discovery_opt is .Some(disc) {
         rp_core.json_push_str_field(mut out, "prompt", disc.clarified_prompt, false)
         rp_core.json_push_u64_field(mut out, "selected_tokens", disc.selected_tokens, false)

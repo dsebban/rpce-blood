@@ -151,4 +151,37 @@ grep -q 'allow_implicit_invocation: false' "$FAKE_HOME/.agents/skills/rp-reminde
 jq -e '.tools | length == 32' "$TMPSTATE/snap.json" >/dev/null || fail "-s snapshot tool count != 32"
 pass "Managed skills installer (v65 MCP+CLI) & drop-in CLI flags (--list-tools=groups, -s)"
 
+# 8. `review.sh` state isolation when REPOPROMPT_MCP_HEADLESS_PROFILE_DIR is set in caller env
+CALLER_PROF="$(mktemp -d)"
+MOCK_CLAUDE="$TMPSTATE/mock-claude.sh"
+cat > "$MOCK_CLAUDE" <<'EOF'
+#!/bin/sh
+echo '{"type":"result","subtype":"success","session_id":"smoke-rev","result":"Verdict: No findings — clean smoke test"}'
+EOF
+chmod +x "$MOCK_CLAUDE"
+REVIEW_REPO="$TMPSTATE/review-repo"
+mkdir -p "$REVIEW_REPO"
+(
+    cd "$REVIEW_REPO"
+    git init -q -b main
+    git config user.email "smoke@repoprompt.dev"
+    git config user.name "Smoke"
+    git config commit.gpgsign false
+    printf 'v1\n' > a.txt
+    git add a.txt
+    git commit -q --no-gpg-sign -m "init"
+    printf 'v2\n' > a.txt
+    git commit -q -a --no-gpg-sign -m "second"
+    REPOPROMPT_MCP_HEADLESS_PROFILE_DIR="$CALLER_PROF" \
+    REPOPROMPT_MCP_HEADLESS_PROFILE="caller-prof" \
+    REPOPROMPT_CLAUDE_COMMAND="$MOCK_CLAUDE" \
+    ANTHROPIC_API_KEY="sk-ant-smoke-dummy" \
+    OPENAI_API_KEY="" \
+    "$OLDPWD/tools/ci/review.sh" "$OLDPWD/$BIN" "HEAD~1" "$TMPSTATE/review-out.md" "$TMPSTATE/review-debug.log" >/dev/null 2>&1
+)
+[ -z "$(ls -A "$CALLER_PROF")" ] || { rm -rf "$CALLER_PROF"; fail "review.sh mutated caller REPOPROMPT_MCP_HEADLESS_PROFILE_DIR!"; }
+rm -rf "$CALLER_PROF"
+grep -q 'Verdict: No findings' "$TMPSTATE/review-out.md" || fail "review.sh did not emit expected markdown review"
+pass "review.sh isolates REPOPROMPT_MCP_HEADLESS_PROFILE_DIR and REPOPROMPT_STATE_DIR"
+
 printf 'smoke: all checks passed!\n'

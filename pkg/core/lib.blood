@@ -906,34 +906,68 @@ pub fn debug_log_file_path() -> Option<str> needs { std.sys.Env } {
     .None
 }
 
+priv fn is_non_symlink_dir_or_missing(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)).ok() is .Some(st) {
+        return st.kind == std.sys.FileKind.Dir
+    }
+    true
+}
+
+priv fn ensure_private_parent_dir(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(pdir) = (try std.path.parent(path)).ok() else { return true }
+    if pdir.is_empty() || pdir == "." {
+        return true
+    }
+    if !is_non_symlink_dir_or_missing(pdir) {
+        return false
+    }
+    let _ = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+    match (try std.sys.Fs.lstat(pdir)).ok() {
+        .Some(pst) => pst.kind == std.sys.FileKind.Dir,
+        .None => false,
+    }
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn stage_and_rename_private_file(tmp_path: str, path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .CreateNew, 384u32)) else {
+        return false
+    }
+    let w_ok = try { std.sys.Fs.write_all(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !w_ok {
+        remove_file_quiet(tmp_path)
+        return false
+    }
+    let renamed = try { std.sys.Fs.rename(tmp_path, path)?; true } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        remove_file_quiet(tmp_path)
+    }
+    renamed
+}
+
+priv fn is_regular_file_or_missing(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)).ok() is .Some(st) {
+        return st.kind == std.sys.FileKind.File
+    }
+    true
+}
+
 priv fn write_private_file_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
-    if (try std.path.parent(path)).ok() is .Some(pdir) && !pdir.is_empty() && pdir != "." {
-        let _ = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+    if !is_regular_file_or_missing(path) || !ensure_private_parent_dir(path) {
+        return false
     }
     let (pid, nonce) = std.sys.Fs.temp_seed("debug-seed")
     let tmp_path = "${path}.tmp.${pid}.${nonce}"
-    let staged_ok = try {
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .CreateNew, 384u32)?
-        let w_ok = try { std.sys.Fs.write_all(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
-        std.sys.Fs.close_quiet(move fd)
-        if !w_ok {
-            let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
-            false
-        } else {
-            try {
-                std.sys.Fs.rename(tmp_path, path)?
-                true
-            } catch {
-                std.sys.IoError { .. } => {
-                    let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
-                    false
-                }
-            }
-        }
-    } catch {
-        std.sys.IoError { .. } => false
+    if stage_and_rename_private_file(tmp_path, path, bytes) {
+        return true
     }
-    if staged_ok { return true }
+    if !is_regular_file_or_missing(path) {
+        return false
+    }
     try {
         std.sys.Fs.write_atomic(path, bytes)?
         true
@@ -954,9 +988,44 @@ priv fn seed_regular_file_if_missing(src: str, dst: str) -> bool needs { std.sys
     write_private_file_atomic(dst, raw.view_of())
 }
 
-priv fn debug_dir_has_existing_entries(debug_dir: str) -> bool needs { std.sys.Fs } {
+priv fn is_ignored_debug_dir_entry(name: str) -> bool {
+    name == "bin"
+        || name == "rpce-debug.log"
+        || name == ".DS_Store"
+        || name.starts_with(".rpce-blood-debug")
+}
+
+priv fn debug_dir_has_app_state(debug_dir: str) -> bool needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(debug_dir)? } catch { std.sys.IoError { .. } => return false }
-    !entries.is_empty()
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !is_ignored_debug_dir_entry(name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dirs_share_resolved_identity(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if std.path.normalize(a) == std.path.normalize(b) {
+        return true
+    }
+    if (try std.sys.Fs.resolve(a)).ok() is .Some(ra) {
+        if (try std.sys.Fs.resolve(b)).ok() is .Some(rb) {
+            return ra == rb
+        }
+    }
+    false
+}
+
+priv fn debug_seed_destination_safe(debug_dir: str, release_dir: str) -> bool needs { std.sys.Fs } {
+    if !is_non_symlink_dir_or_missing(debug_dir) {
+        return false
+    }
+    if !is_non_symlink_dir_or_missing(std.path.join(debug_dir, "settings")) {
+        return false
+    }
+    !dirs_share_resolved_identity(debug_dir, release_dir)
 }
 
 priv fn write_debug_seed_marker(marker_path: str, source_dir: str, clean_slate: bool) needs { std.sys.Fs, std.sys.Clock } {
@@ -973,12 +1042,12 @@ priv fn write_debug_seed_marker(marker_path: str, source_dir: str, clean_slate: 
 /// Seed `<debug_dir>` once from `<release_dir>` (`providers.json`, `credentials.json`,
 /// `settings/direct-settings.json` — never workspaces or symlinks) under an advisory lock on
 /// `<parent>/.repoprompt-ce-debug-seed.lock`. Skips seeding when `debugSeed.json` or existing
-/// debug files are already present, or when `REPOPROMPT_DEBUG_CLEAN_SLATE=1` is set.
+/// debug app state is already present, or when `REPOPROMPT_DEBUG_CLEAN_SLATE=1` is set.
 pub fn bootstrap_debug_state_from_release(
     debug_dir: str,
     release_dir: str,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    if debug_dir.trim().is_empty() || debug_dir == release_dir {
+    if debug_dir.trim().is_empty() || !debug_seed_destination_safe(debug_dir, release_dir) {
         return
     }
     let marker_path = std.path.join(debug_dir, "debugSeed.json")
@@ -986,15 +1055,21 @@ pub fn bootstrap_debug_state_from_release(
         return
     }
     let parent_dir = (try std.path.parent(debug_dir)).ok() ?? "."
+    if !is_non_symlink_dir_or_missing(parent_dir) {
+        return
+    }
     let lock_path = std.path.join(parent_dir, ".repoprompt-ce-debug-seed.lock")
     let lock_res = try acquire_exclusive_lock(lock_path)
     let .Ok(lock) = lock_res else { return }
     defer { release_exclusive_lock(move lock) }
 
+    if !debug_seed_destination_safe(debug_dir, release_dir) {
+        return
+    }
     if ((try std.sys.Fs.exists(marker_path)).ok() ?? false) {
         return
     }
-    if debug_dir_has_existing_entries(debug_dir) {
+    if debug_dir_has_app_state(debug_dir) {
         write_debug_seed_marker(marker_path, "", false)
         return
     }

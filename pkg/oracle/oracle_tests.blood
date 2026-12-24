@@ -2252,8 +2252,139 @@ test "review diff excludes unselected untracked files while keeping full tracked
             big.push_str("+0123456789abcdef0123456789abcdef0123456789abcdef0123456789\n")
         }
         let capped = rp_vcs.cap_review_diff_bytes(big.into_str_lossy(), rp_vcs.MAX_REVIEW_DIFF_BYTES)
-        assert capped.len() < 525_000u64
+        assert capped.len() <= rp_vcs.MAX_REVIEW_DIFF_BYTES
         assert capped.contains("[git diff truncated at 512 KiB")
+
+        // Boundary cases: newline right at budget boundary and single long line without newlines.
+        let nl_boundary = std.bytes.Bytes.with_capacity(300)
+        for _k in 0..20 {
+            nl_boundary.push_str("+0123456789\n")
+        }
+        let capped_nl = rp_vcs.cap_review_diff_bytes(nl_boundary.into_str_lossy(), 160u64)
+        assert capped_nl.len() <= 160u64
+        assert capped_nl.contains("[git diff truncated at 512 KiB")
+
+        let no_nl = std.text.repeat("x", 300)
+        let capped_nonl = rp_vcs.cap_review_diff_bytes(no_nl, 150u64)
+        assert capped_nonl.len() <= 150u64
+        assert capped_nonl.contains("[git diff truncated at 512 KiB")
+
+        let tiny_cap = rp_vcs.cap_review_diff_bytes(no_nl, 32u64)
+        assert tiny_cap.len() <= 32u64
+    }
+}
+
+test "monorepo subroot confinement, overlapping roots deduplication, literal pathspecs, and new_tab review isolation" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-review-subroot-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let base_dir = tmp.path()
+        let repo_dir = std.path.join(base_dir, "monorepo")
+        let fe_dir = std.path.join(repo_dir, "frontend")
+        let be_dir = std.path.join(repo_dir, "backend")
+        let state_dir = std.path.join(base_dir, "state")
+        let store_path = std.path.join(state_dir, "workspaces/store.json")
+        let settings_path = std.path.join(state_dir, "settings.json")
+        let oracle_dir = std.path.join(state_dir, "oracle")
+        std.sys.Fs.make_dir_all(fe_dir)?
+        std.sys.Fs.make_dir_all(be_dir)?
+
+        let _ = rp_vcs.run_git_checked(repo_dir, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.name", "RP Test"], 10)?
+
+        let ui_file = std.path.join(fe_dir, "ui.blood")
+        let be_file = std.path.join(be_dir, "secret.blood")
+        write_text_atomic(ui_file, "namespace ui\npub fn render_widget() -> u64 { 1 }\n")?
+        write_text_atomic(be_file, "namespace be\npub fn db_password() -> str { \"v1\" }\n")?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "init"], 10)?
+
+        // Modify both frontend/ui.blood and backend/secret.blood!
+        write_text_atomic(ui_file, "namespace ui\npub fn render_widget() -> u64 { 2 }\n")?
+        write_text_atomic(be_file, "namespace be\npub fn db_password() -> str { \"SUPER_SECRET_BACKEND_DB\" }\n")?
+
+        // 1. Subroot confinement: binding ONLY `frontend` returns `["ui.blood"]` and never leaks `backend/secret.blood`!
+        let fe_changed = rp_vcs.list_git_changed_rel_paths(fe_dir, state_dir, .None)
+        assert fe_changed == ["ui.blood"]
+
+        let fe_roots = rp_context.build_workspace_roots([fe_dir.clone()])
+        let fe_diff = rp_context.collect_review_git_diff(fe_roots.view_of(), state_dir, [], .None)
+        assert fe_diff.contains("+pub fn render_widget() -> u64 { 2 }")
+        assert !fe_diff.contains("SUPER_SECRET_BACKEND_DB")
+        assert !fe_diff.contains("backend/secret.blood")
+
+        // 2. Overlapping roots (`monorepo` and `monorepo/frontend`, in either order) emit the frontend diff ONCE!
+        let overlap_a = rp_context.build_workspace_roots([repo_dir.clone(), fe_dir.clone()])
+        let diff_overlap_a = rp_context.collect_review_git_diff(overlap_a.view_of(), state_dir, [], .None)
+        assert std.text.count(diff_overlap_a, "+pub fn render_widget() -> u64 { 2 }") == 1u64
+
+        let overlap_b = rp_context.build_workspace_roots([fe_dir.clone(), repo_dir.clone()])
+        let diff_overlap_b = rp_context.collect_review_git_diff(overlap_b.view_of(), state_dir, [], .None)
+        assert std.text.count(diff_overlap_b, "+pub fn render_widget() -> u64 { 2 }") == 1u64
+
+        // 3. Literal pathspecs for selected untracked files (`report[12].txt` selected, `report1.txt` unselected).
+        let bracket_sel = std.path.join(fe_dir, "report[12].txt")
+        let bracket_unselected = std.path.join(fe_dir, "report1.txt")
+        write_text_atomic(bracket_sel, "BRACKET_SELECTED_CONTENT\n")?
+        write_text_atomic(bracket_unselected, "BRACKET_GLOB_BYSTANDER_SECRET\n")?
+        let bracket_diff = rp_context.collect_review_git_diff(fe_roots.view_of(), state_dir, [bracket_sel.clone()], .None)
+        assert bracket_diff.contains("+BRACKET_SELECTED_CONTENT")
+        assert !bracket_diff.contains("BRACKET_GLOB_BYSTANDER_SECRET")
+
+        // 4. `new_tab=true` + `response_type="review"` isolates untracked selection and records new tab's `context_id`.
+        let old_tab_secret = std.path.join(fe_dir, "old_tab_secret.txt")
+        let new_review_target = std.path.join(fe_dir, "new_review_target.blood")
+        write_text_atomic(old_tab_secret, "OLD_ACTIVE_TAB_UNTRACKED_SECRET\n")?
+        write_text_atomic(new_review_target, "namespace ui\npub fn compute_new_review_target_badge() -> u64 { 99 }\n")?
+
+        let ws = rp_context.create_workspace_record("FrontendWS", [fe_dir.clone()])
+        let ws_id = ws.id.clone()
+        let old_tab_id = ws.active_tab_id.clone()
+        ws.tabs[0].selection.selected_paths = [old_tab_secret]
+        let store = rp_context.WorkspaceStore {
+            version: rp_context.WORKSPACE_STORE_VERSION,
+            workspaces: [ws],
+            active_workspace_id: .Some(ws_id),
+            custom_presets: [],
+        }
+        rp_context.save_workspace_store_at(store_path, store)?
+
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Reviewed isolated new tab.\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        let cb_args = std.json.object()
+        cb_args.push("instructions", std.json.Value.Str { value: "Review compute_new_review_target_badge in new_review_target.blood" })
+        cb_args.push("response_type", std.json.Value.Str { value: "review" })
+        cb_args.push("new_tab", std.json.Value.Bool { value: true })
+        let cb_raw = handle_context_builder_at(cb_args.finish(), store_path, settings_path, oracle_dir)?
+        let cb_j = parse_json_t(cb_raw)?
+        assert cb_j.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        let new_tab_id = match cb_j.get_view("tab_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let chat_id = match cb_j.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert !new_tab_id.is_empty() && new_tab_id != old_tab_id
+        assert !chat_id.is_empty()
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        let sent_body = request_body_str(reqs[0])?
+        assert sent_body.contains("+pub fn compute_new_review_target_badge() -> u64 { 99 }")
+        assert !sent_body.contains("OLD_ACTIVE_TAB_UNTRACKED_SECRET")
+        assert !sent_body.contains("SUPER_SECRET_BACKEND_DB")
+
+        let saved_sess = load_oracle_session_at(oracle_dir, chat_id)?
+        assert saved_sess.context_id == new_tab_id
     }
 }
 

@@ -54,12 +54,14 @@ esac
 
 REPOPROMPT_STATE_DIR="$(mktemp -d)"
 trap 'rm -rf "$REPOPROMPT_STATE_DIR"' EXIT
-export REPOPROMPT_STATE_DIR
+REPOPROMPT_MCP_HEADLESS_PROFILE_DIR="$REPOPROMPT_STATE_DIR"
+export REPOPROMPT_STATE_DIR REPOPROMPT_MCP_HEADLESS_PROFILE_DIR
+unset REPOPROMPT_MCP_HEADLESS_PROFILE
 
 set_setting() {
-  "$bin" -c app_settings -j "$(jq -nc --arg k "$1" --argjson v "$2" '{op:"set", key:$k, value:$v}')" --raw-json >/dev/null
+  "$bin" --state-dir "$REPOPROMPT_STATE_DIR" -c app_settings -j "$(jq -nc --arg k "$1" --argjson v "$2" '{op:"set", key:$k, value:$v}')" --raw-json >/dev/null
 }
-"$bin" -c bind_context -j "$(jq -nc --arg d "$PWD" '{op:"bind", working_dirs:[$d]}')" --raw-json >/dev/null
+"$bin" --state-dir "$REPOPROMPT_STATE_DIR" -c bind_context -j "$(jq -nc --arg d "$PWD" '{op:"bind", working_dirs:[$d]}')" --raw-json >/dev/null
 set_setting context_builder.model "$(jq -n --arg m "$discovery_model" '$m')"
 set_setting models.planning_model "$(jq -n --arg m "$oracle_model" '$m')"
 set_setting models.additional_oracle_models "$(jq -n --arg m "$second_oracle" 'if $m == "" then [] else [$m] end')"
@@ -71,7 +73,7 @@ args="$(jq -nc --arg c "$compare" '{
   compare: $c
 }')"
 
-if ! json="$("$bin" -c context_builder -j "$args" --raw-json 2> >(tee "$debug_log" >&2))"; then
+if ! json="$("$bin" --state-dir "$REPOPROMPT_STATE_DIR" -c context_builder -j "$args" --raw-json 2> >(tee "$debug_log" >&2))"; then
   printf '%s\n' "$json" >&2
   exit 1
 fi

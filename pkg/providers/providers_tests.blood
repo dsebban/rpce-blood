@@ -1164,6 +1164,19 @@ test "run_acp_cli parses trailing line without newline on EOF and does not fail 
                 timeout_ns: 5_000_000_000u64,
             })?
 
+            // Agent exits non-zero (code 1) immediately on stdin EOF AFTER replying cleanly to id=3.
+            let exit1_acp = std.path.join(dir, "exit1-acp.sh")
+            std.sys.write_text(exit1_acp, "#!/bin/sh\nread l1\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\nread l2\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-exit1\"}}'\nread l3\necho '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"text\":\"exit1-after-prompt-ok\"}}'\nread l4 || exit 1\nexit 1\n")?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", exit1_acp.clone()],
+                cwd: dir.clone(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
+
             provide { std.sys.Env.Test } {
                 std.sys.Env.Test.set("REPOPROMPT_OPENCODE_COMMAND", no_nl_acp)
                 let r1 = run_acp_cli(CliRunRequest {
@@ -1198,6 +1211,23 @@ test "run_acp_cli parses trailing line without newline on EOF and does not fail 
                 assert r2.session_id == "sess-slow"
                 assert r2.text == "slow-exit-ok"
                 assert r2.exit_code == 0
+
+                std.sys.Env.Test.set("REPOPROMPT_OPENCODE_COMMAND", exit1_acp)
+                let r3 = run_acp_cli(CliRunRequest {
+                    agent: "openCode",
+                    model: "default",
+                    prompt: "hi",
+                    system_prompt: "",
+                    cwd: dir.clone(),
+                    sandbox: "read-only",
+                    reasoning_effort: "",
+                    mcp_config_path: "",
+                    resume_session_id: "",
+                    timeout_sec: 10,
+                })?
+                assert r3.session_id == "sess-exit1"
+                assert r3.text == "exit1-after-prompt-ok"
+                assert r3.exit_code == 0
             }
             .None
         } catch {
@@ -1793,24 +1823,58 @@ test "parse_claude_stream_usage, parse_codex_jsonl_usage, redact_secrets_in_text
     let claude_raw = "{\"type\":\"result\",\"usage\":{\"input_tokens\":9,\"output_tokens\":300,\"cache_read_input_tokens\":5000,\"cache_creation_input_tokens\":800}}\n"
     assert parse_claude_stream_usage(claude_raw) == (9u64, 300u64, 5000u64, 800u64)
 
-    let dirty = "Authorization: Bearer super_secret_token_999 and key sk-proj-abcdef1234567890 failed"
+    let fake_proj_tok = "${"sk-proj-"}${"testfake1234567890"}"
+    let dirty = "Authorization: Bearer super_secret_token_999 and key $fake_proj_tok failed"
     let clean = redact_secrets_in_text(dirty)
     assert clean.contains("Bearer [REDACTED]")
     assert clean.contains("sk-[REDACTED]")
     assert !clean.contains("super_secret_token_999")
-    assert !clean.contains("abcdef1234567890")
+    assert !clean.contains("testfake1234567890")
 
-    let http_err = summarize_http_error_body("openai", 401u16, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\",\"message\":\"Incorrect key sk-live-secret987654321\"}}")
+    let fake_live_tok = "${"sk-live-"}${"testfake987654321"}"
+    let http_err = summarize_http_error_body("openai", 401u16, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\",\"message\":\"Incorrect key $fake_live_tok\"}}")
     assert http_err.contains("provider 'openai' HTTP 401 (invalid_request_error/invalid_api_key)")
-    assert !http_err.contains("secret987654321")
+    assert !http_err.contains("testfake987654321")
 
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("REPOPROMPT_BLOOD_FLAVOR", "release")
         std.sys.Env.Test.set("REPOPROMPT_DEBUG_LOG", "/logs/debug.log")
         assert debug_log_enabled()
-        debug_log("unit.event", "k=v")
+        debug_log("unit.event", "k=v token=$fake_proj_tok\nsecond_line")
+        debug_log("unit.second", "a=b")
         let written = std.sys.Fs.read_text("/logs/debug.log")?
-        assert written.contains("[rpce-debug ")
-        assert written.contains("unit.event k=v")
+        let log_lines = written.lines()
+        assert log_lines.len() == 2
+        assert log_lines[0].contains("[rpce-debug ")
+        assert log_lines[0].contains("unit.event k=v token=sk-[REDACTED] second_line")
+        assert !written.contains("testfake1234567890")
+        assert log_lines[1].contains("unit.second a=b")
+
+        // Symlinked debug log path must be rejected without writing to target.
+        std.sys.Fs.write("/logs/victim.txt", std.bytes.of_str("keep"))?
+        std.sys.Fs.symlink("/logs/victim.txt", "/logs/sym-debug.log")?
+        std.sys.Env.Test.set("REPOPROMPT_DEBUG_LOG", "/logs/sym-debug.log")
+        debug_log("unit.sym", "should_not_write=1")
+        assert std.sys.Fs.read_text("/logs/victim.txt")? == "keep"
+    }
+
+    // Also verify flock-serialized append on real TempDir filesystem (`SystemFs`).
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Null } {
+            let td = std.r#test.TempDir.with_prefix("rp-dbg-flock-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let real_log = std.path.join(td.path(), "rpce-debug.log")
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("REPOPROMPT_DEBUG_LOG", real_log)
+                for idx in 0..8u64 {
+                    debug_log("host.append", "seq=$idx")
+                }
+            }
+            let host_txt = std.sys.Fs.read_text(real_log)?
+            let h_lines = host_txt.lines()
+            assert h_lines.len() == 8
+            assert h_lines[0].contains("seq=0")
+            assert h_lines[7].contains("seq=7")
+        }
     }
 }

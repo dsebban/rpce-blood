@@ -6,9 +6,34 @@ pub fn debug_log_enabled() -> bool needs { std.sys.Env } {
     rp_core.debug_log_enabled()
 }
 
-/// Append `line` (plus `\n`) to `log_path` with `0600` create mode, refusing symlinks at `log_path`.
-priv fn append_debug_log_file(log_path: str, line: str) needs { std.sys.Fs } {
+/// Acquire an exclusive advisory lock on `fd` with bounded non-blocking retries (`Exclusive` fallback
+/// when supported, or `ExclusiveNonBlocking` polling up to ~2s), returning `true` when locked.
+priv fn lock_debug_log_fd(fd: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _attempt in 0..400u64 {
+        let res = try {
+            std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+            1u8
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.WouldBlock { 0u8 } else { 2u8 }
+            }
+        }
+        if res == 1u8 { return true }
+        if res == 2u8 { return false }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    false
+}
+
+/// Append `line` (plus `\n`) to `log_path` with `0600` create mode under an advisory `flock`,
+/// refusing symlinks at `log_path` and parent directory.
+priv fn append_debug_log_file(log_path: str, line: str) needs { std.sys.Fs, std.sys.Clock } {
     if (try std.path.parent(log_path)).ok() is .Some(pdir) && !pdir.is_empty() && pdir != "." {
+        if (try std.sys.Fs.lstat(pdir)).ok() is .Some(pst) {
+            if pst.kind != std.sys.FileKind.Dir {
+                return
+            }
+        }
         let _ = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
     }
     // Reject symlink at `log_path` before opening/creating.
@@ -29,6 +54,12 @@ priv fn append_debug_log_file(log_path: str, line: str) needs { std.sys.Fs } {
     }
     let fd = move fd_res
     defer { std.sys.Fs.close_quiet(move fd) }
+    if !lock_debug_log_fd(fd) {
+        return
+    }
+    defer {
+        let _ = try { std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)?; true } catch { std.sys.IoError { .. } => false }
+    }
     if (try std.sys.Fs.stat_fd(fd)).ok() is .Some(st) {
         if st.kind != std.sys.FileKind.File {
             return
@@ -43,11 +74,14 @@ priv fn append_debug_log_file(log_path: str, line: str) needs { std.sys.Fs } {
 /// Print one `[rpce-debug <utc time>] <event> <fields>` line to stderr when stderr debug logging is
 /// active (`is_debug_flavor()`, `REPOPROMPT_BLOOD_DEBUG=1`, or `MCP_SOCKET_DEBUG=1`) and/or append to
 /// `REPOPROMPT_DEBUG_LOG` / `<state_root_dir()>/rpce-debug.log` when configured.
+/// Centrally redacts secrets and normalizes newlines so no call site can leak credentials or inject lines.
 pub fn debug_log(event: str, fields: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if !debug_log_enabled() {
         return
     }
-    let line = "[rpce-debug ${rp_core.now_rfc3339()}] $event $fields"
+    let safe_event = sanitize_debug_token(event, 48)
+    let safe_fields = redact_secrets_in_text(fields).replace("\n", " ").replace("\r", " ")
+    let line = "[rpce-debug ${rp_core.now_rfc3339()}] $safe_event $safe_fields"
     let emit_stderr = rp_core.is_debug_flavor()
         || rp_core.env_flag_truthy("REPOPROMPT_BLOOD_DEBUG")
         || rp_core.env_flag_truthy("MCP_SOCKET_DEBUG")
@@ -68,9 +102,11 @@ priv fn is_token_body_byte(c: u8) -> bool {
         || c == '.'
 }
 
-/// Sanitize an identifier/label for key=value debug telemetry (`[A-Za-z0-9_.-]`, others -> `_`).
+/// Sanitize an identifier/label for key=value debug telemetry (`[A-Za-z0-9_.-]`, others -> `_`),
+/// running `redact_secrets_in_text` first so API keys/PATs never pass through intact.
 pub fn sanitize_debug_token(raw: str, max_len: u64) -> str {
-    let b: [u8] = raw.trim()
+    let redacted = redact_secrets_in_text(raw.trim())
+    let b: [u8] = redacted
     let out = std.bytes.Bytes.with_capacity(if b.len() < max_len { b.len() } else { max_len })
     for i in 0..b.len() {
         if out.len() >= max_len { break }
