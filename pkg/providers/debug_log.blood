@@ -1,16 +1,166 @@
 namespace rp_providers
 
-/// Print one `[rpce-debug <utc time>] <event> <fields>` line to stderr in debug flavor
-/// (`rpce-blood-debug` or `REPOPROMPT_BLOOD_FLAVOR=debug`). Release builds print nothing.
-pub fn debug_log(event: str, fields: str) needs { std.sys.Env, std.sys.Clock, std.sys.Stdio } {
-    if rp_core.is_debug_flavor() {
-        std.sys.Stdio.eprintln("[rpce-debug ${rp_core.now_rfc3339()}] $event $fields")
+/// Return true if debug telemetry logging is active (`rpce-blood-debug` / `REPOPROMPT_BLOOD_FLAVOR=debug`,
+/// `--debug` / `REPOPROMPT_BLOOD_DEBUG=1`, `MCP_SOCKET_DEBUG=1`, or `REPOPROMPT_DEBUG_LOG=<path>`).
+pub fn debug_log_enabled() -> bool needs { std.sys.Env } {
+    rp_core.debug_log_enabled()
+}
+
+/// Append `line` (plus `\n`) to `log_path` with `0600` create mode, refusing symlinks at `log_path`.
+priv fn append_debug_log_file(log_path: str, line: str) needs { std.sys.Fs } {
+    if (try std.path.parent(log_path)).ok() is .Some(pdir) && !pdir.is_empty() && pdir != "." {
+        let _ = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    // Reject symlink at `log_path` before opening/creating.
+    if (try std.sys.Fs.lstat(log_path)).ok() is .Some(st) {
+        if st.kind != std.sys.FileKind.File {
+            return
+        }
+    }
+    let fd_res = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(log_path), std.sys.OpenHow.ReadWriteCreateNoFollow, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => {
+            match (try std.sys.Fs.open(log_path, std.sys.OpenHow.ReadWriteCreateNoFollow)) {
+                .Ok(fd) => fd,
+                .Err(_) => return,
+            }
+        }
+    }
+    let fd = move fd_res
+    defer { std.sys.Fs.close_quiet(move fd) }
+    if (try std.sys.Fs.stat_fd(fd)).ok() is .Some(st) {
+        if st.kind != std.sys.FileKind.File {
+            return
+        }
+        let buf = std.bytes.Bytes.with_capacity(line.len() + 1)
+        buf.push_str(line)
+        buf.push_byte('\n')
+        let _ = try { std.sys.Fs.write_at(fd, st.len, buf.view_of())?; true } catch { std.sys.IoError { .. } => false }
     }
 }
 
-/// Shorten `text` to at most `max` bytes on a char boundary, flattening newlines, for one-line logs.
+/// Print one `[rpce-debug <utc time>] <event> <fields>` line to stderr when stderr debug logging is
+/// active (`is_debug_flavor()`, `REPOPROMPT_BLOOD_DEBUG=1`, or `MCP_SOCKET_DEBUG=1`) and/or append to
+/// `REPOPROMPT_DEBUG_LOG` / `<state_root_dir()>/rpce-debug.log` when configured.
+pub fn debug_log(event: str, fields: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !debug_log_enabled() {
+        return
+    }
+    let line = "[rpce-debug ${rp_core.now_rfc3339()}] $event $fields"
+    let emit_stderr = rp_core.is_debug_flavor()
+        || rp_core.env_flag_truthy("REPOPROMPT_BLOOD_DEBUG")
+        || rp_core.env_flag_truthy("MCP_SOCKET_DEBUG")
+    if emit_stderr {
+        std.sys.Stdio.eprintln(line)
+    }
+    if rp_core.debug_log_file_path() is .Some(log_path) {
+        append_debug_log_file(log_path, line)
+    }
+}
+
+priv fn is_token_body_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '_'
+        || c == '-'
+        || c == '.'
+}
+
+/// Sanitize an identifier/label for key=value debug telemetry (`[A-Za-z0-9_.-]`, others -> `_`).
+pub fn sanitize_debug_token(raw: str, max_len: u64) -> str {
+    let b: [u8] = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(if b.len() < max_len { b.len() } else { max_len })
+    for i in 0..b.len() {
+        if out.len() >= max_len { break }
+        let c = b[i]
+        if is_token_body_byte(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn match_ascii_prefix_at(b: [u8], pos: u64, pfx: str) -> bool {
+    let pb: [u8] = pfx
+    if pos + pb.len() > b.len() { return false }
+    for i in 0..pb.len() {
+        if b[pos + i] != pb[i] { return false }
+    }
+    true
+}
+
+priv fn match_icase_prefix_at(b: [u8], pos: u64, pfx_low: str) -> bool {
+    let pb: [u8] = pfx_low
+    if pos + pb.len() > b.len() { return false }
+    for i in 0..pb.len() {
+        if std.text.ascii_lower(b[pos + i]) != pb[i] { return false }
+    }
+    true
+}
+
+/// Check if `b[pos..]` starts with a known API key / credential prefix (`sk-`, `rk-`, `AIza`, `xai-`,
+/// `ghp_`, `gho_`, `ghs_`, `github_pat_`) at a non-identifier boundary, returning `(prefix_label, end_pos)`.
+priv fn detect_prefixed_secret_at(b: [u8], pos: u64) -> Option<(str, u64)> {
+    if pos > 0 && is_token_body_byte(b[pos - 1]) {
+        return .None
+    }
+    let prefixes: [str; 8] = ["github_pat_", "sk-", "rk-", "AIza", "xai-", "ghp_", "gho_", "ghs_"]
+    for p in 0..prefixes.len() {
+        let pfx = prefixes[p]
+        if match_ascii_prefix_at(b, pos, pfx) {
+            let end = pos + pfx.len()
+            while end < b.len() && is_token_body_byte(b[end]) {
+                end += 1
+            }
+            if end >= pos + pfx.len() + 6 {
+                return .Some((pfx.clone(), end))
+            }
+        }
+    }
+    .None
+}
+
+/// Redact `Bearer <token>` and common API key / PAT prefixes (`sk-...`, `rk-...`, `AIza...`,
+/// `xai-...`, `ghp_...`, `github_pat_...`) from diagnostic strings before logging or surfacing errors.
+pub fn redact_secrets_in_text(text: str) -> str {
+    let b: [u8] = text
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if (i == 0 || !is_token_body_byte(b[i - 1])) && match_icase_prefix_at(b, i, "bearer ") {
+            let j = i + 7
+            while j < n && b[j] == ' ' { j += 1 }
+            let k = j
+            while k < n && b[k] > ' ' && b[k] != '"' && b[k] != '\'' && b[k] != ',' && b[k] != ';' && b[k] != ')' && b[k] != '}' {
+                k += 1
+            }
+            if k > j {
+                out.push_str("Bearer [REDACTED]")
+                i = k
+                continue
+            }
+        }
+        if detect_prefixed_secret_at(b, i) is .Some((pfx, end_pos)) {
+            out.push_str(pfx)
+            out.push_str("[REDACTED]")
+            i = end_pos
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Shorten `text` (after secret redaction) to at most `max` bytes on a char boundary, flattening newlines.
 pub fn debug_snippet(text: str, max: u64) -> str {
-    let flat = text.replace("\n", " ").trim()
+    let redacted = redact_secrets_in_text(text)
+    let flat = redacted.replace("\n", " ").replace("\r", " ").trim()
     if flat.len() <= max {
         return flat
     }

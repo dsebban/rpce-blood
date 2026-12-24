@@ -3,6 +3,7 @@ namespace rp_vcs
 pub const DEFAULT_PATCH_LINE_CAP: u64 = 300
 pub const DEFAULT_CONTEXT_LINES: u64 = 3
 pub const DEFAULT_LOG_COUNT: u64 = 20
+pub const MAX_REVIEW_DIFF_BYTES: u64 = 524_288
 
 /// Parsed diff file stat row from `--numstat` + `--name-status`.
 @derive(std.Eq, std.Show)
@@ -652,38 +653,67 @@ priv fn normalize_repo_filter_paths(root: str, filter_paths: [str]) -> Vec<str> 
     rel_paths
 }
 
-/// Render unified diff plus any untracked files (when compare mode includes working-tree untracked files).
-priv fn render_review_diff_for_spec(
+/// Cap a review diff string at `max_bytes` on a UTF-8 char/line boundary.
+pub fn cap_review_diff_bytes(diff: str, max_bytes: u64) -> str {
+    if max_bytes == 0 || diff.len() <= max_bytes {
+        return diff.clone()
+    }
+    let char_cut = diff.floor_char_boundary(max_bytes)
+    let raw: [u8] = diff
+    let nl_cut = char_cut
+    while nl_cut > 0 && raw[nl_cut - 1] != '\n' {
+        nl_cut -= 1
+    }
+    let cut = if nl_cut > 0 { nl_cut } else { char_cut }
+    let prefix: view str = diff[0..cut]
+    let out = std.bytes.Bytes.with_capacity(cut + 96)
+    out.push_str(prefix)
+    if cut > 0 && raw[cut - 1] != '\n' {
+        out.push_byte('\n')
+    }
+    out.push_str("\n... [git diff truncated at 512 KiB; narrow compare or selection to inspect remaining changes]\n")
+    out.into_str_lossy()
+}
+
+priv fn is_untracked_binary_file(root: str, rel_up: str) -> bool needs { std.sys.Fs } {
+    let full = std.path.join(root, rel_up)
+    let raw_opt = (try std.sys.Fs.read_regular_bounded_nofollow(full, 4096)).ok()
+    let .Some(raw) = raw_opt else { return false }
+    let slice = raw.view_of()
+    let limit = if slice.len() < 4096 { slice.len() } else { 4096 }
+    std.bytes.find_byte(slice, 0u64, limit, 0u8) < limit
+}
+
+/// Append untracked file diffs (`git diff --no-index`) for `untracked` onto `patch`, optionally
+/// skipping binary files (`skip_binary`) and stopping once `byte_cap` (`> 0`) is reached.
+priv fn append_untracked_diffs(
     root: str,
-    spec: CompareSpec,
-    rel_paths: [str],
-) -> str needs { std.sys.Process } fails { rp_core.RpError } {
-    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--unified=3", "-M"]
-    for i in 0..spec.args.len() { args.push(spec.args[i].clone()) }
-    if rel_paths.len() > 0 {
-        args.push("--")
-        for i in 0..rel_paths.len() { args.push(rel_paths[i].clone()) }
-    }
-    let out = run_git_checked(root, args.view_of(), 20)?
-    let patch = out.stdout
-
-    let include_untracked = spec.mode == "uncommitted" || spec.mode == "unstaged" || spec.mode == "uncommitted_ref"
-    if !include_untracked {
-        return patch
-    }
-
-    let untracked = collect_untracked_files(root, rel_paths)
+    patch: str,
+    untracked: [str],
+    skip_binary: bool,
+    byte_cap: u64,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
     if untracked.is_empty() {
-        return patch
+        return patch.clone()
     }
     let buf = std.bytes.Bytes.with_capacity(patch.len() + 256)
     buf.push_str(patch)
     let need_sep = !patch.is_empty() && !patch.ends_with("\n")
     for i in 0..untracked.len() {
+        if byte_cap > 0 && buf.len() > byte_cap {
+            break
+        }
         let up = untracked[i]
+        if skip_binary && is_untracked_binary_file(root, up) {
+            continue
+        }
         // Ask Git itself for each new-file patch so quoted paths, binary files, and
         // missing-final-newline markers match `git apply` byte-for-byte.
-        let uargs: Vec<str> = ["diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--", "/dev/null", up.clone()]
+        let uargs: Vec<str> = if skip_binary {
+            ["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--", "/dev/null", up.clone()]
+        } else {
+            ["diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--", "/dev/null", up.clone()]
+        }
         let uout = run_git(root, uargs.view_of(), 20)?
         if uout.timed_out {
             fail rp_core.RpError.io("git diff --no-index timed out for ${up}")
@@ -707,26 +737,65 @@ priv fn render_review_diff_for_spec(
     buf.into_str_lossy()
 }
 
-/// Generate a focused git diff for Oracle review and `<git_diff>` context injection,
-/// consulting `compare_override` when set, otherwise `"uncommitted"`, and falling back
-/// to `<state_dir>/_git_data/repos/<repo_key>/latest.json`'s saved `compare` spec when
-/// `"uncommitted"` is empty (so committed PR branches automatically populate `<git_diff>`).
-pub fn get_review_git_diff_with_state(
+/// Render unified diff plus any untracked files (when compare mode includes working-tree untracked files).
+priv fn render_review_diff_for_spec(
+    root: str,
+    spec: CompareSpec,
+    tracked_paths: [str],
+    untracked_paths: Option<[str]>,
+    byte_cap: u64,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--unified=3", "-M"]
+    if byte_cap == 0 {
+        args.push("--binary")
+    }
+    for i in 0..spec.args.len() { args.push(spec.args[i].clone()) }
+    if tracked_paths.len() > 0 {
+        args.push("--")
+        for i in 0..tracked_paths.len() { args.push(tracked_paths[i].clone()) }
+    }
+    let out = run_git_checked(root, args.view_of(), 20)?
+    let patch = out.stdout
+
+    let include_untracked = spec.mode == "uncommitted" || spec.mode == "unstaged" || spec.mode == "uncommitted_ref"
+    if !include_untracked {
+        return cap_review_diff_bytes(patch, byte_cap)
+    }
+
+    let untracked: Vec<str> = match untracked_paths {
+        .Some(upaths) => if upaths.is_empty() { [] } else { collect_untracked_files(root, upaths) },
+        .None => collect_untracked_files(root, tracked_paths),
+    }
+    let combined = append_untracked_diffs(root, patch, untracked.view_of(), byte_cap > 0, byte_cap)?
+    cap_review_diff_bytes(combined, byte_cap)
+}
+
+priv fn resolve_review_diff_with_fallback(
     repo_dir: str,
     state_dir: str,
-    filter_paths: [str],
+    tracked_filter: [str],
+    untracked_filter: Option<[str]>,
     compare_override: Option<str>,
+    byte_cap: u64,
 ) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
     let root = git_top_level(repo_dir)?
-    let rel_paths = normalize_repo_filter_paths(root, filter_paths)
+    let tracked_rel = normalize_repo_filter_paths(root, tracked_filter)
+    let untracked_rel_vec: Vec<str> = match untracked_filter {
+        .Some(uf) => normalize_repo_filter_paths(root, uf),
+        .None => [],
+    }
+    let eff_untracked: Option<[str]> = match untracked_filter {
+        .Some(_) => .Some(untracked_rel_vec.view_of()),
+        .None => .None,
+    }
 
     if compare_override is .Some(cmp_raw) && !cmp_raw.trim().is_empty() {
         let spec = resolve_compare_spec(root, cmp_raw)?
-        return render_review_diff_for_spec(root, spec, rel_paths.view_of())?
+        return render_review_diff_for_spec(root, spec, tracked_rel.view_of(), eff_untracked, byte_cap)?
     }
 
     let uncomm_spec = resolve_compare_spec(root, "uncommitted")?
-    let uncomm_diff = render_review_diff_for_spec(root, uncomm_spec, rel_paths.view_of())?
+    let uncomm_diff = render_review_diff_for_spec(root, uncomm_spec, tracked_rel.view_of(), eff_untracked, byte_cap)?
     if !uncomm_diff.trim().is_empty() {
         return uncomm_diff
     }
@@ -741,7 +810,7 @@ pub fn get_review_git_diff_with_state(
             }
             if saved_spec_opt is .Some(saved_spec) {
                 let saved_diff_opt: Option<str> = try {
-                    .Some(render_review_diff_for_spec(root, saved_spec, rel_paths.view_of())?)
+                    .Some(render_review_diff_for_spec(root, saved_spec, tracked_rel.view_of(), eff_untracked, byte_cap)?)
                 } catch {
                     rp_core.RpError { .. } => .None
                 }
@@ -753,6 +822,35 @@ pub fn get_review_git_diff_with_state(
     }
 
     uncomm_diff
+}
+
+/// Generate a focused git diff for `<git_diff>` context injection, consulting `compare_override`
+/// when set, otherwise `"uncommitted"`, and falling back to `latest.json` when `"uncommitted"` is empty.
+pub fn get_review_git_diff_with_state(
+    repo_dir: str,
+    state_dir: str,
+    filter_paths: [str],
+    compare_override: Option<str>,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    resolve_review_diff_with_fallback(repo_dir, state_dir, filter_paths, .None, compare_override, 0u64)?
+}
+
+/// Generate a whole-repo tracked git diff plus ONLY selected untracked files (`untracked_filter_paths`),
+/// skipping binary diffs and capping total output at `MAX_REVIEW_DIFF_BYTES` (`512 KiB`).
+pub fn get_full_tracked_review_diff_with_state(
+    repo_dir: str,
+    state_dir: str,
+    untracked_filter_paths: [str],
+    compare_override: Option<str>,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    resolve_review_diff_with_fallback(
+        repo_dir,
+        state_dir,
+        [],
+        .Some(untracked_filter_paths),
+        compare_override,
+        MAX_REVIEW_DIFF_BYTES,
+    )?
 }
 
 priv fn changed_rel_paths_for_spec(root: str, spec: CompareSpec) -> Vec<str> needs { std.sys.Process } {

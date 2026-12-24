@@ -3,7 +3,7 @@
 # usage: tools/ci/review.sh <rpce-blood binary> <compare ref> <output.md> [<debug.log>]
 #
 # Run it as `rpce-blood-debug` to get `[rpce-debug ...]` timing lines on stderr (also saved to <debug.log>).
-# Needs ANTHROPIC_API_KEY and the `claude` CLI. With OPENAI_API_KEY set, a second oracle runs in parallel.
+# Needs ANTHROPIC_API_KEY and the `claude` CLI. When a second oracle's provider key is set, it runs in parallel.
 # Override models with RPCE_REVIEW_DISCOVERY_MODEL, RPCE_REVIEW_ORACLE_MODEL and RPCE_REVIEW_SECOND_ORACLE.
 set -euo pipefail
 
@@ -14,11 +14,46 @@ debug_log="${4:-/dev/null}"
 discovery_model="${RPCE_REVIEW_DISCOVERY_MODEL:-claudeCode:claude-sonnet-5-6:low}"
 oracle_model="${RPCE_REVIEW_ORACLE_MODEL:-claudeCode:claude-sonnet-5-6:high}"
 second_oracle="${RPCE_REVIEW_SECOND_ORACLE:-openai/gpt-6.3-astra:medium}"
-if [ -z "${OPENAI_API_KEY:-}" ]; then
-  second_oracle=""
-fi
+
+# Clear `second_oracle` only when its specific required provider API key is missing.
+case "$second_oracle" in
+  openai/*|openai-responses/*|openai_responses/*|codexExec:*)
+    [ -n "${OPENAI_API_KEY:-}" ] || second_oracle=""
+    ;;
+  anthropic/*|claudeCode:*)
+    [ -n "${ANTHROPIC_API_KEY:-}" ] || second_oracle=""
+    ;;
+  gemini/*|google/*|google-gemini/*)
+    [ -n "${GEMINI_API_KEY:-}${GOOGLE_API_KEY:-}" ] || second_oracle=""
+    ;;
+  openrouter/*)
+    [ -n "${OPENROUTER_API_KEY:-}" ] || second_oracle=""
+    ;;
+  deepseek/*)
+    [ -n "${DEEPSEEK_API_KEY:-}" ] || second_oracle=""
+    ;;
+  grok/*|xai/*|x.ai/*)
+    [ -n "${GROK_API_KEY:-}${XAI_API_KEY:-}" ] || second_oracle=""
+    ;;
+  groq/*)
+    [ -n "${GROQ_API_KEY:-}" ] || second_oracle=""
+    ;;
+  fireworks/*)
+    [ -n "${FIREWORKS_API_KEY:-}" ] || second_oracle=""
+    ;;
+  zai/*|z.ai/*|z-ai/*|glm/*|claudeCodeGLM:*)
+    [ -n "${ZAI_API_KEY:-}" ] || second_oracle=""
+    ;;
+  kimi/*|moonshot/*|kimicode/*|kimiCode:*)
+    [ -n "${KIMI_API_KEY:-}" ] || second_oracle=""
+    ;;
+  azure/*|azure-openai/*|azure_openai/*)
+    [ -n "${AZURE_OPENAI_API_KEY:-}" ] || second_oracle=""
+    ;;
+esac
 
 REPOPROMPT_STATE_DIR="$(mktemp -d)"
+trap 'rm -rf "$REPOPROMPT_STATE_DIR"' EXIT
 export REPOPROMPT_STATE_DIR
 
 set_setting() {
@@ -46,18 +81,28 @@ if ! printf '%s\n' "$json" | jq -e '.ok and (.response // "" | length > 0)' >/de
   exit 1
 fi
 
-# Claude Code's tool calls come from this run's debug log.
-skill_uses="$(grep -c 'claude.tool name=Skill .*blood' "$debug_log" || true)"
-blood_cmds="$(grep -cE 'claude.tool name=Bash .*"command":"blood (guide|show|map)' "$debug_log" || true)"
+# Claude Code's allowlisted tool telemetry comes from this run's debug log.
+skill_uses="$(grep -c 'claude\.tool name=Skill .*skill=blood' "$debug_log" || true)"
+blood_cmds="$(grep -c 'claude\.tool name=Bash .*blood_doc=true' "$debug_log" || true)"
 
 {
   echo "## rpce-blood review"
   echo
   printf '%s\n' "$json" | jq -r '
     if (.lane_results // [] | length) > 1 then
-      .lane_results[] | "### `\(.model_id)`\n\n" + (if .status == "completed" then .response else "> \(.status): \(.error)" end) + "\n"
+      .lane_results[] | "### `\(.model_id)`\n\n" + (if .status == "completed" then .response else "> Lane failed (\(.status)) — see CI logs for details" end) + "\n"
     else .response end'
   echo
-  printf '%s\n' "$json" | jq -r --arg c "$compare" --arg d "$discovery_model" --arg s "$skill_uses" --arg b "$blood_cmds" \
-    '"<sub>files picked by `\($d)` (\(.discovery_mode)) · diff from `\($c)` · \(.selected_paths | length) files in context · \(.input_tokens // 0) in / \(.output_tokens // 0) out tokens · blood skill loaded \($s)×, blood guide/show/map run \($b)×</sub>"'
+  printf '%s\n' "$json" | jq -r --arg c "$compare" --arg d "$discovery_model" --arg s "$skill_uses" --arg b "$blood_cmds" '
+    def lane_total_in:
+      if (.provider_id == "anthropic" or .provider_id == "claudeCode" or .provider_id == "claudeCodeGLM" or .provider_id == "kimiCode" or .provider_id == "customClaudeCompatible" or ((.cache_read_tokens // 0) > (.input_tokens // 0))) then
+        ((.input_tokens // 0) + (.cache_read_tokens // 0) + (.cache_creation_tokens // 0))
+      else
+        (.input_tokens // 0)
+      end;
+    (if ((.lane_results // []) | length) > 0 then ([.lane_results[] | lane_total_in] | add) else ((.input_tokens // 0) + (.cache_read_tokens // 0) + (.cache_creation_tokens // 0)) end) as $tot_in |
+    (if ((.lane_results // []) | length) > 0 then ([.lane_results[] | (.output_tokens // 0)] | add) else (.output_tokens // 0) end) as $tot_out |
+    (if ((.lane_results // []) | length) > 0 then ([.lane_results[] | (.cache_read_tokens // 0)] | add) else (.cache_read_tokens // 0) end) as $tot_cached |
+    (if $tot_cached > 0 then " (\($tot_cached) cached)" else "" end) as $cache_note |
+    "<sub>files picked by `\($d)` (\(.discovery_mode)) · diff from `\($c)` · \((.selected_paths // []) | length) files in context · \($tot_in) in\($cache_note) / \($tot_out) out tokens · blood skill loaded \($s)×, blood guide/show/map run \($b)×</sub>"'
 } >"$out"

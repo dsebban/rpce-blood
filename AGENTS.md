@@ -112,7 +112,7 @@ rpce-blood-debug --version --raw-json
 make debug-cli-status
 ```
 
-When invoked via `rpce-blood-debug` (or `REPOPROMPT_BLOOD_FLAVOR=debug`), `rpce-blood` automatically isolates its default state directory under `~/.local/share/repoprompt-ce-debug` (or `$XDG_DATA_HOME/repoprompt-ce-debug`) so local dogfooding and testing never touch production `~/.local/share/repoprompt-ce` workspaces, settings, or sessions. Debug flavor also prints `[rpce-debug <time>] <event> key=value ...` lines on stderr: each tool call with its latency, `context_builder` phases, every model call, each Claude Code process with its own tool calls and their latencies, and each oracle lane.
+When invoked via `rpce-blood-debug` / `rpce-cli-debug` (or `REPOPROMPT_BLOOD_FLAVOR=debug`), `rpce-blood` automatically isolates its default state directory under `~/.local/share/repoprompt-ce-debug` (or `$XDG_DATA_HOME/repoprompt-ce-debug`), seeding `providers.json`, `credentials.json`, and `settings/direct-settings.json` once from release state (unless `REPOPROMPT_DEBUG_CLEAN_SLATE=1` is set) so local dogfooding and testing never touch production `~/.local/share/repoprompt-ce` workspaces, settings, or sessions. Debug flavor (or `--debug`, `REPOPROMPT_BLOOD_DEBUG=1`, `MCP_SOCKET_DEBUG=1`, `REPOPROMPT_DEBUG_LOG=<path>`) also emits allowlisted, secret-redacted `[rpce-debug <time>] <event> key=value ...` telemetry lines: each tool call with its latency, `context_builder` phases, every model call, each CLI/ACP agent process with its tool calls and latencies, and each oracle lane.
 
 ---
 
@@ -255,7 +255,7 @@ rpce-blood -c app_settings -j '{"op":"set","key":"models.temperature","value":0.
 rpce-blood -c app_settings -j '{"op":"get","group":"models"}'
 ```
 
-Append `:<effort>` (`low`, `medium`, `high`, `xhigh`, `max`) to any model to set its reasoning effort, as in `claudeCode:claude-sonnet-5-6:high` or `openai/gpt-6.3-astra:medium`. Claude Code gets it as `CLAUDE_CODE_EFFORT_LEVEL`, and HTTP providers as their reasoning effort.
+Append `:<effort>` (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) to a model to set reasoning effort, as in `claudeCode:claude-sonnet-5-6:high`, `codexExec:gpt-5.3-codex:high`, or `openai/gpt-6.3-astra:medium`. HTTP providers receive it as their reasoning effort, Claude Code gets `CLAUDE_CODE_EFFORT_LEVEL`, Codex CLI gets `-c model_reasoning_effort="<effort>"`, and ACP transports that do not configure effort strip the suffix cleanly to the base model ID.
 
 Useful related keys in `app_settings`:
 - `models.preferred_compose_model` — fallback model when `models.planning_model` is `null`

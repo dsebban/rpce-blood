@@ -23,6 +23,10 @@ pub struct CliRunResult {
     pub exit_code: i32
     pub stderr: str
     pub events_count: u64
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    pub cache_read_tokens: u64 = 0
+    pub cache_creation_tokens: u64 = 0
 }
 
 /// Return true if `agent` uses the ACP JSON-RPC 2.0 stdio transport.
@@ -529,10 +533,73 @@ priv fn run_with_stdin(
     }
 }
 
+priv fn extract_nested_usage_obj(ev: std.json.Value) -> Option<std.json.Value> {
+    if ev.get_view("usage") is .Some(u) && u.is_object() {
+        return .Some(u.to_owned())
+    }
+    if ev.get_view("response") is .Some(resp) && resp.is_object() {
+        if resp.get_view("usage") is .Some(u) && u.is_object() {
+            return .Some(u.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn parse_ndjson_usage_common(raw: str, stop_on_result: bool) -> (u64, u64, u64, u64) {
+    let lines = raw.lines()
+    let acc: (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for i in 0..lines.len() {
+        let .Some(ev) = parse_ndjson_object_line(lines[i]) else { continue }
+        if extract_nested_usage_obj(ev) is .Some(u) {
+            acc = apply_cli_usage_obj(u, acc.0, acc.1, acc.2, acc.3)
+            if stop_on_result && json_str_field(ev, "type") == "result" {
+                return acc
+            }
+        }
+    }
+    acc
+}
+
+/// Extract `(input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens)` from Codex NDJSON.
+pub fn parse_codex_jsonl_usage(raw: str) -> (u64, u64, u64, u64) {
+    parse_ndjson_usage_common(raw, false)
+}
+
+/// Extract `(input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens)` from Claude stream-json NDJSON.
+pub fn parse_claude_stream_usage(raw: str) -> (u64, u64, u64, u64) {
+    parse_ndjson_usage_common(raw, true)
+}
+
+priv fn apply_cli_usage_obj(
+    u: std.json.Value,
+    in_prev: u64,
+    out_prev: u64,
+    cr_prev: u64,
+    cc_prev: u64,
+) -> (u64, u64, u64, u64) {
+    let (in_t, out_t, cr_t, cc_t) = update_usage_counters(u, in_prev, out_prev, cr_prev, cc_prev)
+    let cr_final = if cr_t > 0 {
+        cr_t
+    } else if u.get_view("cached_input_tokens") is .Some(v) {
+        rp_core.json_value_as_u64(v.clone()) ?? 0
+    } else {
+        0
+    }
+    (in_t, out_t, cr_final, cc_t)
+}
+
 /// Execute `codex` CLI (`codex exec ... --json -`) with stdin prompt and parse NDJSON output.
+/// A `<model>:<effort>` specifier sets `--model <base> -c model_reasoning_effort="<effort>"`
+/// unless `reasoning_effort` is already explicitly provided.
 pub fn run_codex_cli(
-    req: CliRunRequest,
-) -> CliRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { rp_core.RpError } {
+    raw_req: CliRunRequest,
+) -> CliRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { rp_core.RpError } {
+    let req = raw_req.clone()
+    let (base_model, spec_effort) = split_model_effort(raw_req.model)
+    req.model = base_model
+    if req.reasoning_effort.trim().is_empty() {
+        req.reasoning_effort = spec_effort
+    }
     let .Some(bin) = detect_cli_binary("codex", "REPOPROMPT_CODEX_COMMAND") else {
         fail rp_core.RpError.not_found("codex CLI binary not found (install codex or set REPOPROMPT_CODEX_COMMAND)")
     }
@@ -552,23 +619,28 @@ pub fn run_codex_cli(
         stderr: .Capture,
         timeout_ns,
     }
+    debug_log("codex.spawn", "agent=${req.agent} model=${req.model} effort=${if req.reasoning_effort.is_empty() { "default" } else { req.reasoning_effort }} sandbox=${req.sandbox} prompt_chars=${req.prompt.len()} system_chars=${req.system_prompt.len()} timeout_s=${timeout_ns / 1_000_000_000u64}")
+    let timer = std.time.Timer.start()
     let out = run_with_stdin(cmd, prompt_buf.into_str_lossy())?
     let code = exit_to_i32(out.status)
     let (parsed_text, sid, ev_count) = parse_codex_jsonl_detailed(out.stdout)
+    let usage = parse_codex_jsonl_usage(out.stdout)
+    debug_log("codex.exit", "code=$code ms=${timer.elapsed_ms()} events=$ev_count stdout_bytes=${out.stdout.len()} stderr=${debug_snippet(out.stderr, 200)} session=$sid in=${usage.0} out=${usage.1} cache_read=${usage.2}")
     if code != 0 {
-        let detail = format_cli_failure_detail(out.stderr, parsed_text, out.stdout)
+        let detail = redact_secrets_in_text(format_cli_failure_detail(out.stderr, parsed_text, out.stdout))
         fail rp_core.RpError.internal("codex CLI exited with code $code: $detail")
     }
-    finalize_cli_run_result(parsed_text, out.stdout, out.stderr, sid, code, ev_count)
+    finalize_cli_run_result_with_usage(parsed_text, out.stdout, out.stderr, sid, code, ev_count, usage)
 }
 
-priv fn finalize_cli_run_result(
+priv fn finalize_cli_run_result_with_usage(
     parsed_text: str,
     stdout: str,
     stderr: str,
     session_id: str,
     exit_code: i32,
     events_count: u64,
+    usage: (u64, u64, u64, u64),
 ) -> CliRunResult {
     let final_text = if !parsed_text.is_empty() {
         parsed_text.clone()
@@ -583,12 +655,16 @@ priv fn finalize_cli_run_result(
         exit_code: exit_code,
         stderr: stderr.clone(),
         events_count: events_count,
+        input_tokens: usage.0,
+        output_tokens: usage.1,
+        cache_read_tokens: usage.2,
+        cache_creation_tokens: usage.3,
     }
 }
 
 /// Split a model specifier `<model>:<effort>` (e.g. `claude-sonnet-5-6:low`) into
 /// `(model, effort)` like RepoPrompt CE's `ClaudeModelSpecifier`. A suffix that is not an effort
-/// level (`low`, `medium`, `high`, `xhigh`, `max`) stays part of the model.
+/// level (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`) stays part of the model.
 pub fn split_model_effort(raw: str) -> (str, str) {
     let trimmed = raw.trim()
     let b: [u8] = trimmed
@@ -598,7 +674,7 @@ pub fn split_model_effort(raw: str) -> (str, str) {
     }
     if i > 1 {
         let effort = std.text.ascii_lower_str(trimmed[i..b.len()].trim())
-        if effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max" {
+        if is_valid_reasoning_effort(effort) {
             return (trimmed[0..(i - 1)].trim(), effort)
         }
     }
@@ -606,9 +682,9 @@ pub fn split_model_effort(raw: str) -> (str, str) {
 }
 
 /// Log each Claude Code tool call with its latency, read from the session log Claude Code
-/// writes at `~/.claude/projects/<dir>/<session_id>.jsonl` (debug flavor only).
+/// writes at `~/.claude/projects/<dir>/<session_id>.jsonl` (when debug logging is enabled).
 priv fn debug_log_claude_session_tools(session_id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if !rp_core.is_debug_flavor() || session_id.trim().is_empty() {
+    if !debug_log_enabled() || session_id.trim().is_empty() {
         return
     }
     let .Some(home) = std.sys.Env.var("HOME") else { return }
@@ -628,7 +704,50 @@ priv fn debug_log_claude_session_tools(session_id: str) needs { std.sys.Env, std
     debug_log("claude.tool", "session_log=missing session_id=${session_id.trim()}")
 }
 
-/// One `name=... ms=... ok=... input=...` line per tool call in a Claude Code session log (JSONL),
+priv fn classify_bash_blood_doc_cmd(cmd: str) -> (bool, str) {
+    let t = cmd.trim()
+    if t.starts_with("blood guide") || t.contains(" blood guide ") || t.contains(";blood guide ") || t.contains("&& blood guide ") {
+        return (true, "blood_guide")
+    }
+    if t.starts_with("blood show") || t.contains(" blood show ") || t.contains(";blood show ") || t.contains("&& blood show ") {
+        return (true, "blood_show")
+    }
+    if t.starts_with("blood map") || t.contains(" blood map ") || t.contains(";blood map ") || t.contains("&& blood map ") {
+        return (true, "blood_map")
+    }
+    (false, "other")
+}
+
+priv fn sanitize_log_token(raw: str, max_len: u64) -> str {
+    let clean = sanitize_debug_token(raw, max_len)
+    if clean.is_empty() { "none" } else { clean }
+}
+
+/// Allowlisted, secret-free summary of a Claude Code `tool_use` `input` object.
+pub fn summarize_claude_tool_input(name: str, input: std.json.Value) -> str {
+    if name == "Skill" {
+        let skill = sanitize_log_token(json_str_field(input, "skill"), 64)
+        return "skill=$skill"
+    }
+    if name == "Bash" {
+        let cmd = json_str_field(input, "command")
+        let (is_doc, subcmd) = classify_bash_blood_doc_cmd(cmd)
+        return "blood_doc=$is_doc subcmd=$subcmd cmd_chars=${cmd.len()}"
+    }
+    if name == "Read" || name == "Grep" || name == "Glob" {
+        let fp = json_str_field(input, "file_path")
+        let file_tag = if !fp.is_empty() {
+            let base = (try std.path.file_name(fp)).ok() ?? ""
+            if !base.is_empty() { " file=${sanitize_log_token(base, 64)}" } else { "" }
+        } else {
+            ""
+        }
+        return "chars=${input.encode().len()}${file_tag}"
+    }
+    "input_chars=${input.encode().len()}"
+}
+
+/// One `name=... ms=... ok=... <safe_summary>` line per tool call in a Claude Code session log (JSONL),
 /// pairing each `tool_use` with its `tool_result` by id and timing the gap between their timestamps,
 /// then `unpaired_tool_use_entries=N` when some `tool_use` entries had no result.
 pub fn claude_session_tool_lines(jsonl: str) -> Vec<str> {
@@ -672,17 +791,18 @@ priv fn record_claude_tool_item(
     if kind == "tool_use" {
         let id = json_str_field(item, "id")
         if id.is_empty() { return }
-        let input = match item.get_view("input") {
-            .Some(v) => debug_snippet(v.encode(), 160),
-            .None => "",
+        let tool_name = json_str_field(item, "name")
+        let summary = match item.get_view("input") {
+            .Some(v) => summarize_claude_tool_input(tool_name, v.clone()),
+            .None => "input_chars=0",
         }
-        starts.insert(id.clone(), (json_str_field(item, "name"), input, ts.clone()))
+        starts.insert(id.clone(), (tool_name, summary, ts.clone()))
         order.push(id)
         return
     }
     if kind != "tool_result" { return }
     let id = json_str_field(item, "tool_use_id")
-    let .Some((name, input, t0)) = starts.lookup(id) else { return }
+    let .Some((name, summary, t0)) = starts.lookup(id) else { return }
     let ms = match rfc3339_gap_ms(t0, ts) {
         .Some(v) => "$v",
         .None => "?",
@@ -691,7 +811,7 @@ priv fn record_claude_tool_item(
         .Some(v) => v.as_bool() ?? false,
         .None => false,
     }
-    out.push("name=$name ms=$ms ok=${!failed} input=$input")
+    out.push("name=$name ms=$ms ok=${!failed} $summary")
     let _ = starts.remove(id)
 }
 
@@ -769,25 +889,28 @@ pub fn run_claude_cli(
         stderr: .Capture,
         timeout_ns,
     }
-    debug_log("claude.spawn", "agent=${req.agent} model=${req.model} effort=${if req.reasoning_effort.is_empty() { "default" } else { req.reasoning_effort }} sandbox=${req.sandbox} cwd=${req.cwd} prompt_chars=${req.prompt.len()} system_chars=${req.system_prompt.len()} timeout_s=${timeout_ns / 1_000_000_000u64}")
+    debug_log("claude.spawn", "agent=${req.agent} model=${req.model} effort=${if req.reasoning_effort.is_empty() { "default" } else { req.reasoning_effort }} sandbox=${req.sandbox} prompt_chars=${req.prompt.len()} system_chars=${req.system_prompt.len()} timeout_s=${timeout_ns / 1_000_000_000u64}")
     let timer = std.time.Timer.start()
     let out = run_with_stdin(cmd, req.prompt)?
     let code = exit_to_i32(out.status)
     let (parsed_text, sid, ev_count) = parse_claude_stream_json_detailed(out.stdout)
+    let usage = parse_claude_stream_usage(out.stdout)
     let stream_err = claude_stream_error(out.stdout)
     debug_log("claude.exit", "code=$code ms=${timer.elapsed_ms()} events=$ev_count stdout_bytes=${out.stdout.len()} stderr=${debug_snippet(out.stderr, 200)} session=$sid ${claude_stream_result_fields(out.stdout)}")
     debug_log_claude_session_tools(sid)
     if code != 0 {
-        let detail = match stream_err {
+        let raw_detail = match stream_err {
             .Some(se) => se,
             .None => format_cli_failure_detail(out.stderr, parsed_text, out.stdout),
         }
+        let detail = redact_secrets_in_text(raw_detail)
         fail rp_core.RpError.internal("claude CLI exited with code $code: $detail")
     }
     if stream_err is .Some(err_msg) {
-        fail rp_core.RpError.internal("claude CLI returned error: $err_msg")
+        let safe_err = redact_secrets_in_text(err_msg)
+        fail rp_core.RpError.internal("claude CLI returned error: $safe_err")
     }
-    finalize_cli_run_result(parsed_text, out.stdout, out.stderr, sid, code, ev_count)
+    finalize_cli_run_result_with_usage(parsed_text, out.stdout, out.stderr, sid, code, ev_count, usage)
 }
 
 // ---------------------------------------------------------------------------
@@ -1217,11 +1340,82 @@ pub fn drain_acp_pending(
     matched
 }
 
-/// Run an ACP JSON-RPC 2.0 stdio agent (`initialize` -> `session/new` -> `session/prompt`)
-/// over `std.sys.IoChild`.
-pub fn run_acp_cli(
+priv fn run_acp_handshake_and_prompt(
+    mut child: std.sys.IoChild,
     req: CliRunRequest,
-) -> CliRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { rp_core.RpError } {
+    mut pending: std.bytes.Bytes,
+    mut transcript: std.bytes.Bytes,
+    mut stderr_buf: std.bytes.Bytes,
+    timeout_ns: u64,
+) fails { std.sys.IoError, rp_core.RpError } {
+    // 1. initialize (id = 1)
+    let init_line = encode_acp_initialize_request(1)
+    let init_bytes: [u8] = init_line
+    child.write_all(init_bytes)?
+    let .Some(r1) = acp_read_until_id(mut child, 1, mut pending, mut transcript, mut stderr_buf, timeout_ns)? else {
+        fail rp_core.RpError.io("ACP agent '${req.agent}' timed out or closed before initialize response")
+    }
+    if acp_jsonrpc_error_message(r1) is .Some(emsg) {
+        fail rp_core.RpError.internal("ACP initialize failed for '${req.agent}': $emsg")
+    }
+
+    // 2. session/new (id = 2)
+    let session_id = if !req.resume_session_id.trim().is_empty() {
+        req.resume_session_id.trim()
+    } else {
+        let new_line = encode_acp_session_new_request(2, req.cwd, req.model)
+        let new_bytes: [u8] = new_line
+        child.write_all(new_bytes)?
+        let .Some(r2) = acp_read_until_id(mut child, 2, mut pending, mut transcript, mut stderr_buf, timeout_ns)? else {
+            fail rp_core.RpError.io("ACP agent '${req.agent}' timed out or closed before session/new response")
+        }
+        if acp_jsonrpc_error_message(r2) is .Some(emsg) {
+            fail rp_core.RpError.internal("ACP session/new failed for '${req.agent}': $emsg")
+        }
+        let sid = extract_acp_session_id(r2)
+        if sid.is_empty() {
+            fail rp_core.RpError.internal("ACP session/new response for '${req.agent}' did not include a sessionId")
+        }
+        sid
+    }
+
+    // 3. session/prompt (id = 3)
+    let full_prompt = if !req.system_prompt.trim().is_empty() {
+        "${req.system_prompt}\n\n${req.prompt}"
+    } else {
+        req.prompt.clone()
+    }
+    let prompt_line = encode_acp_session_prompt_request(3, session_id, full_prompt)
+    let prompt_bytes: [u8] = prompt_line
+    child.write_all(prompt_bytes)?
+    let .Some(r3) = acp_read_until_id(mut child, 3, mut pending, mut transcript, mut stderr_buf, timeout_ns)? else {
+        fail rp_core.RpError.io("ACP agent '${req.agent}' timed out or closed before session/prompt response")
+    }
+    if acp_jsonrpc_error_message(r3) is .Some(emsg) {
+        fail rp_core.RpError.internal("ACP session/prompt failed for '${req.agent}': $emsg")
+    }
+}
+
+priv fn extract_acp_session_id(r2: std.json.Value) -> str {
+    let .Some(res) = r2.get_view("result") else { return "" }
+    if res.get_view("sessionId") is .Some(sv) {
+        return sv.as_str() ?? ""
+    }
+    if res.get_view("session_id") is .Some(sv) {
+        return sv.as_str() ?? ""
+    }
+    ""
+}
+
+/// Run an ACP JSON-RPC 2.0 stdio agent (`initialize` -> `session/new` -> `session/prompt`)
+/// over `std.sys.IoChild`. Strips any `<model>:<effort>` suffix so ACP transports receive the clean base model ID.
+pub fn run_acp_cli(
+    raw_req: CliRunRequest,
+) -> CliRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { rp_core.RpError } {
+    let req = raw_req.clone()
+    let (base_model, spec_effort) = split_model_effort(raw_req.model)
+    req.model = base_model
+    let eff_note = if !req.reasoning_effort.trim().is_empty() { req.reasoning_effort.trim() } else if !spec_effort.is_empty() { spec_effort } else { "default" }
     let (bin_name, env_var) = agent_cli_spec(req.agent)
     let .Some(bin) = detect_cli_binary(bin_name, env_var) else {
         fail rp_core.RpError.not_found("ACP CLI binary '$bin_name' not found for agent '${req.agent}'")
@@ -1237,6 +1431,8 @@ pub fn run_acp_cli(
         stderr: .Capture,
         timeout_ns,
     }
+    debug_log("acp.spawn", "agent=${req.agent} model=${req.model} effort=$eff_note sandbox=${req.sandbox} prompt_chars=${req.prompt.len()} system_chars=${req.system_prompt.len()} timeout_s=${timeout_ns / 1_000_000_000u64}")
+    let timer = std.time.Timer.start()
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     } catch {
@@ -1249,63 +1445,8 @@ pub fn run_acp_cli(
     let transcript = std.bytes.Bytes.new()
     let stderr_buf = std.bytes.Bytes.new()
 
-    // 1. initialize (id = 1)
-    let init_line = encode_acp_initialize_request(1)
-    let init_bytes: [u8] = init_line
     let step_err: Option<rp_core.RpError> = try {
-        child.write_all(init_bytes)?
-        let resp1 = acp_read_until_id(mut child, 1, mut pending, mut transcript, mut stderr_buf, timeout_ns)?
-        let .Some(r1) = resp1 else {
-            fail rp_core.RpError.io("ACP agent '${req.agent}' timed out or closed before initialize response")
-        }
-        if acp_jsonrpc_error_message(r1) is .Some(emsg) {
-            fail rp_core.RpError.internal("ACP initialize failed for '${req.agent}': $emsg")
-        }
-
-        // 2. session/new (id = 2)
-        let session_id = if !req.resume_session_id.trim().is_empty() {
-            req.resume_session_id.trim()
-        } else {
-            let new_line = encode_acp_session_new_request(2, req.cwd, req.model)
-            let new_bytes: [u8] = new_line
-            child.write_all(new_bytes)?
-            let resp2 = acp_read_until_id(mut child, 2, mut pending, mut transcript, mut stderr_buf, timeout_ns)?
-            let .Some(r2) = resp2 else {
-                fail rp_core.RpError.io("ACP agent '${req.agent}' timed out or closed before session/new response")
-            }
-            if acp_jsonrpc_error_message(r2) is .Some(emsg) {
-                fail rp_core.RpError.internal("ACP session/new failed for '${req.agent}': $emsg")
-            }
-            let sid = ""
-            if r2.get_view("result") is .Some(res) {
-                if res.get_view("sessionId") is .Some(sv) {
-                    sid = sv.as_str() ?? ""
-                } else if res.get_view("session_id") is .Some(sv) {
-                    sid = sv.as_str() ?? ""
-                }
-            }
-            if sid.is_empty() {
-                fail rp_core.RpError.internal("ACP session/new response for '${req.agent}' did not include a sessionId")
-            }
-            sid
-        }
-
-        // 3. session/prompt (id = 3)
-        let full_prompt = if !req.system_prompt.trim().is_empty() {
-            "${req.system_prompt}\n\n${req.prompt}"
-        } else {
-            req.prompt.clone()
-        }
-        let prompt_line = encode_acp_session_prompt_request(3, session_id, full_prompt)
-        let prompt_bytes: [u8] = prompt_line
-        child.write_all(prompt_bytes)?
-        let resp3 = acp_read_until_id(mut child, 3, mut pending, mut transcript, mut stderr_buf, timeout_ns)?
-        let .Some(r3) = resp3 else {
-            fail rp_core.RpError.io("ACP agent '${req.agent}' timed out or closed before session/prompt response")
-        }
-        if acp_jsonrpc_error_message(r3) is .Some(emsg) {
-            fail rp_core.RpError.internal("ACP session/prompt failed for '${req.agent}': $emsg")
-        }
+        run_acp_handshake_and_prompt(mut child, req, mut pending, mut transcript, mut stderr_buf, timeout_ns)?
         .None
     } catch {
         std.sys.IoError { .. } => .Some(rp_core.RpError.io("ACP stdio write failed for '${req.agent}'")),
@@ -1318,7 +1459,8 @@ pub fn run_acp_cli(
 
     if step_err is .Some(err) {
         child.abort()
-        fail err
+        debug_log("acp.exit", "agent=${req.agent} code=-1 ms=${timer.elapsed_ms()} error=${debug_snippet(err.message, 200)}")
+        fail rp_core.RpError.new(err.code, redact_secrets_in_text(err.message))
     }
 
     let exit_opt: Option<std.sys.Exit> = try {
@@ -1343,11 +1485,13 @@ pub fn run_acp_cli(
         transcript.push_bytes(pending.view_of())
     }
     let (text, sid, ev_count) = parse_acp_ndjson(transcript.into_str_lossy())
+    let stderr_str = stderr_buf.into_str_lossy()
+    debug_log("acp.exit", "agent=${req.agent} code=$exit_code ms=${timer.elapsed_ms()} events=$ev_count stderr=${debug_snippet(stderr_str, 200)} session=$sid")
     CliRunResult {
         text: move text,
         session_id: move sid,
         exit_code,
-        stderr: stderr_buf.into_str_lossy(),
+        stderr: move stderr_str,
         events_count: ev_count,
     }
 }
@@ -1482,16 +1626,31 @@ priv fn dispatch_completion_routed(
             timeout_sec,
         }
         let res = run_cli_agent(cli_req)?
-        if res.exit_code != 0 && res.text.is_empty() {
-            fail rp_core.RpError.internal("CLI agent '$eff_provider' exited with code ${res.exit_code}: ${res.stderr}")
+        if res.exit_code != 0 {
+            let safe_err = redact_secrets_in_text(res.stderr.trim())
+            fail rp_core.RpError.internal("CLI agent '$eff_provider' exited with code ${res.exit_code}: $safe_err")
         }
+        let has_reported_usage = res.input_tokens > 0 || res.output_tokens > 0 || res.cache_read_tokens > 0 || res.cache_creation_tokens > 0
+        let in_tok = if has_reported_usage {
+            res.input_tokens
+        } else {
+            rp_core.estimate_tokens_str(req.system_prompt) + rp_core.estimate_tokens_str(flatten_messages_for_cli(req.messages.view_of()))
+        }
+        let out_tok = if has_reported_usage {
+            res.output_tokens
+        } else {
+            rp_core.estimate_tokens_str(res.text)
+        }
+        let (clean_model, _) = split_model_effort(eff_model)
         return CompletionResponse {
             text: res.text,
-            model: move eff_model,
+            model: move clean_model,
             provider: move eff_provider,
-            input_tokens: rp_core.estimate_tokens_str(req.system_prompt) + rp_core.estimate_tokens_str(flatten_messages_for_cli(req.messages.view_of())),
-            output_tokens: rp_core.estimate_tokens_str(res.text),
-            finish_reason: if res.exit_code == 0 { "stop" } else { "error" },
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            cache_read_tokens: res.cache_read_tokens,
+            cache_creation_tokens: res.cache_creation_tokens,
+            finish_reason: "stop",
             reasoning_summary: "",
         }
     }

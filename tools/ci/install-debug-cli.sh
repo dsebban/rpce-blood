@@ -17,7 +17,7 @@ USER_LINK="${RPCE_BLOOD_DEBUG_USER_LINK:-$HOME/.local/share/repoprompt-ce-debug/
 MARKER_FILE="$(dirname "$USER_LINK")/.rpce-blood-debug.managed"
 LOCK_DIR="$(dirname "$(dirname "$USER_LINK")")/.rpce-blood-debug.install.lock"
 LOCK_HELD=0
-PATH_LINK="${RPCE_BLOOD_DEBUG_PATH_LINK:-$HOME/.local/bin/rpce-blood-debug}"
+PATH_LINK="${RPCE_BLOOD_DEBUG_PATH_LINK:-${REPOPROMPT_DEBUG_CLI_INSTALL_PATH:-$HOME/.local/bin/rpce-blood-debug}}"
 INSTALL_DIR="$(dirname "$PATH_LINK")"
 COMMAND_NAME="$(basename "$PATH_LINK")"
 
@@ -274,10 +274,21 @@ do_status() {
 
     printf '  Overall status:    %s\n' "$overall"
     if [[ "$overall" == "installed" && -x "$PATH_LINK" ]]; then
+        local ver_json="" flavor_val="" ver_val="" state_val=""
+        ver_json="$("$PATH_LINK" --version --raw-json 2>/dev/null || true)"
+        if command -v jq >/dev/null 2>&1 && [[ -n "$ver_json" ]]; then
+            ver_val="$(printf '%s' "$ver_json" | jq -r '.version // ""' 2>/dev/null || true)"
+            flavor_val="$(printf '%s' "$ver_json" | jq -r '.flavor // ""' 2>/dev/null || true)"
+            state_val="$(printf '%s' "$ver_json" | jq -r '.state_dir // ""' 2>/dev/null || true)"
+            [[ -n "$ver_val" ]] && printf '  Resolved version:  %s\n' "$ver_val"
+            [[ -n "$flavor_val" ]] && printf '  Resolved flavor:   %s\n' "$flavor_val"
+            [[ -n "$state_val" ]] && printf '  Resolved state:    %s\n' "$state_val"
+        fi
         printf '  Version output:\n'
         ("$PATH_LINK" --version 2>/dev/null || true) | sed 's/^/    /'
     fi
     printf '  Install/update:    make install-debug-cli\n'
+    [[ "$overall" == "installed" ]] || return 1
 }
 
 case "$ACTION" in

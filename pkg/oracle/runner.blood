@@ -359,13 +359,18 @@ priv fn package_active_workspace_context(
     }
     let state_dir = (try std.path.parent(oracle_dir)).ok() ?? oracle_dir.clone()
 
+    let selected_untracked_paths: Vec<str> = match tab_opt {
+        .Some(t) => t.selection.selected_paths.clone(),
+        .None => [],
+    }
+
     // If a pre-frozen context pack was supplied (e.g. from `context_builder`), use it directly.
     // Pack writers package with `include_git_diff = false`, so `.Review` always collects the diff
     // externally; a file that merely mentions `<git_diff>` must not suppress it.
     if context_pack_override is .Some(frozen) {
         let ext_diff = if mode == .Review && !roots.is_empty() {
             let ws_roots = rp_context.build_workspace_roots(roots.view_of())
-            rp_context.collect_workspace_git_diff(ws_roots.view_of(), state_dir, [], compare_override)
+            rp_context.collect_review_git_diff(ws_roots.view_of(), state_dir, selected_untracked_paths.view_of(), compare_override)
         } else {
             ""
         }
@@ -435,8 +440,8 @@ priv fn package_active_workspace_context(
 
     let diff_text = if mode == .Review && !roots.is_empty() {
         let ws_roots = rp_context.build_workspace_roots(roots.view_of())
-        // Review the whole change set, not only the files discovery selected.
-        rp_context.collect_workspace_git_diff(ws_roots.view_of(), state_dir, [], compare_override)
+        // Review the whole tracked change set plus ONLY selected untracked files (capped at 512 KiB).
+        rp_context.collect_review_git_diff(ws_roots.view_of(), state_dir, selected_untracked_paths.view_of(), compare_override)
     } else {
         ""
     }
@@ -739,15 +744,15 @@ priv fn execute_prepared_lane(lane: PreparedLane) -> OracleGroupLaneResult needs
             let resp = try {
                 http.Client.execute(hreq)?
             } catch {
-                err => fail rp_core.RpError.io("HTTP request to '${lane.provider_id}' failed: ${err.describe()}")
+                err => fail rp_core.RpError.io("HTTP request to '${lane.provider_id}' failed: ${rp_providers.redact_secrets_in_text(err.describe())}")
             }
             let body_text = try {
                 resp.text()?
             } catch {
-                err => fail rp_core.RpError.io("failed to decode UTF-8 response from '${lane.provider_id}': ${err.describe()}")
+                err => fail rp_core.RpError.io("failed to decode UTF-8 response from '${lane.provider_id}': ${rp_providers.redact_secrets_in_text(err.describe())}")
             }
             if !resp.is_ok() {
-                fail rp_core.RpError.new("provider_error", "provider '${lane.provider_id}' HTTP ${resp.status}: $body_text")
+                fail rp_core.RpError.new("provider_error", rp_providers.summarize_http_error_body(lane.provider_id, resp.status, body_text))
             }
             let parsed = if lane.wire_mode == "anthropic" {
                 rp_providers.parse_anthropic_messages_response(body_text, lane.fallback_model)?
@@ -769,7 +774,7 @@ priv fn execute_prepared_lane(lane: PreparedLane) -> OracleGroupLaneResult needs
                 value.cache_read_tokens,
                 value.cache_creation_tokens,
             ),
-            .Err { error } => lane_result_from_prepared(lane, "failed", "", error.message, 0, 0, 0, 0),
+            .Err { error } => lane_result_from_prepared(lane, "failed", "", rp_providers.redact_secrets_in_text(error.message), 0, 0, 0, 0),
         }
     }
 
@@ -911,12 +916,33 @@ priv fn run_cli_lanes(prepared_cli: [PreparedLane]) -> Vec<OracleGroupLaneResult
         let .Some(creq) = lane.cli_req else { continue }
         let res = try rp_providers.run_cli_agent(creq)
         cli_results.push(match res {
-            .Ok { value } => if value.exit_code != 0 && value.text.is_empty() {
-                lane_result_from_prepared(lane, "failed", "", "CLI exited ${value.exit_code}: ${value.stderr}", 0, 0, 0, 0)
+            .Ok { value } => if value.exit_code != 0 {
+                let safe_err = rp_providers.redact_secrets_in_text(value.stderr.trim())
+                lane_result_from_prepared(lane, "failed", "", "CLI exited ${value.exit_code}: $safe_err", 0, 0, 0, 0)
             } else {
-                lane_result_from_prepared(lane, "completed", value.text, "", 0, 0, 0, 0)
+                let has_usage = value.input_tokens > 0 || value.output_tokens > 0 || value.cache_read_tokens > 0 || value.cache_creation_tokens > 0
+                let in_t = if has_usage {
+                    value.input_tokens
+                } else {
+                    rp_core.estimate_tokens_str(creq.system_prompt) + rp_core.estimate_tokens_str(creq.prompt)
+                }
+                let out_t = if has_usage {
+                    value.output_tokens
+                } else {
+                    rp_core.estimate_tokens_str(value.text)
+                }
+                lane_result_from_prepared(
+                    lane,
+                    "completed",
+                    value.text,
+                    "",
+                    in_t,
+                    out_t,
+                    value.cache_read_tokens,
+                    value.cache_creation_tokens,
+                )
             },
-            .Err { error } => lane_result_from_prepared(lane, "failed", "", error.message, 0, 0, 0, 0),
+            .Err { error } => lane_result_from_prepared(lane, "failed", "", rp_providers.redact_secrets_in_text(error.message), 0, 0, 0, 0),
         })
     }
     cli_results

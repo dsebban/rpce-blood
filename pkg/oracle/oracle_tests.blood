@@ -2153,19 +2153,108 @@ test "agent discovery picks are parsed, confined to scanned files, in agent orde
     let answer = "Here you go:\n<selected_files>\n- `src/a.blood`\n./src/b.blood\nsrc/missing.blood\nsrc/a.blood\n\n</selected_files>\nthanks"
     assert parse_agent_selected_files(answer) == ["src/a.blood", "src/b.blood", "src/missing.blood"]
     assert parse_agent_selected_files("no block").is_empty()
+    // Truncated output without closing </selected_files> must be rejected so heuristic fallback triggers!
+    assert parse_agent_selected_files("<selected_files>\nsrc/a.blood\n").is_empty()
 
     let cands: Vec<ScoredCandidate> = [
         ScoredCandidate { full_path: "/r/src/a.blood", rel_path: "src/a.blood", score: 50, est_tokens: 400 },
         ScoredCandidate { full_path: "/r/src/b.blood", rel_path: "src/b.blood", score: 40, est_tokens: 700 },
         ScoredCandidate { full_path: "/r/src/c.blood", rel_path: "src/c.blood", score: 0, est_tokens: 100 },
+        ScoredCandidate { full_path: "/r/package.lock", rel_path: "package.lock", score: 0, est_tokens: 0, eligible: false },
     ]
-    let picks = ["src/c.blood", "src/a.blood", "src/b.blood", "src/missing.blood"]
+    let picks = ["package.lock", "src/c.blood", "src/a.blood", "src/b.blood", "src/missing.blood"]
     let (paths, rels, used, unknown) = select_agent_candidates(picks, cands.view_of(), 600)
-    // Agent order is kept: c (100) and a (400) fit; b would reach 1200 > 600 and is skipped.
+    // Ineligible files (package.lock / binary) are rejected; eligible 0-score text files (src/c.blood) are accepted!
     assert rels == ["src/c.blood", "src/a.blood"]
     assert paths == ["/r/src/c.blood", "/r/src/a.blood"]
     assert used == 500
-    assert unknown == ["src/missing.blood"]
+    assert unknown == ["package.lock", "src/missing.blood"]
+}
+
+test "discovery agent prompt preserves guidelines, multi-root aliases disambiguate, and followup model fallback works" {
+    let roots = provide { std.sys.MemFs } {
+        rp_context.build_workspace_roots(["/work/repo-a", "/work/repo-b"])
+    }
+    let cands: Vec<ScoredCandidate> = [
+        ScoredCandidate { full_path: "/work/repo-a/src/main.blood", rel_path: "repo-a/src/main.blood", score: 50, est_tokens: 120 },
+        ScoredCandidate { full_path: "/work/repo-b/src/main.blood", rel_path: "repo-b/src/main.blood", score: 40, est_tokens: 130 },
+        ScoredCandidate { full_path: "/work/repo-b/src/only_b.blood", rel_path: "repo-b/src/only_b.blood", score: 30, est_tokens: 80 },
+    ]
+    let raw_inst = "<task>Check entry</task>\n<discovery_agent-guidelines>Start with repo-b/src/only_b.blood</discovery_agent-guidelines>"
+    let prompt = build_agent_discovery_prompt(raw_inst, roots.view_of(), .Review, ["repo-a/src/main.blood"], cands.view_of(), 5000)
+    assert prompt.contains("<discovery_agent-guidelines>Start with repo-b/src/only_b.blood</discovery_agent-guidelines>")
+    assert prompt.contains("<workspace_roots")
+    assert prompt.contains("repo-a -> /work/repo-a")
+    assert prompt.contains("repo-b -> /work/repo-b")
+    assert prompt.contains("repo-a/path/to/file")
+
+    // Ambiguous unqualified pick ("src/main.blood" exists in both repo-a and repo-b) -> rejected as unknown;
+    // unique unqualified pick ("src/only_b.blood") and qualified pick ("repo-b/src/main.blood") -> resolved accurately!
+    let (m_paths, m_rels, _, m_unknown) = select_agent_candidates(
+        ["src/main.blood", "src/only_b.blood", "repo-b/src/main.blood"],
+        cands.view_of(),
+        5000,
+    )
+    assert m_rels == ["repo-b/src/only_b.blood", "repo-b/src/main.blood"]
+    assert m_paths == ["/work/repo-b/src/only_b.blood", "/work/repo-b/src/main.blood"]
+    assert m_unknown == ["src/main.blood"]
+
+    // Follow-up model resolution:
+    // 1. Only context_builder.model = claudeCode:claude-sonnet-5-6:low (no planning or compose model) -> strips :low and keeps Claude!
+    let s1 = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+    let _ = s1.set_value("context_builder.model", std.json.Value.Str { value: "claudeCode:claude-sonnet-5-6:low" })?
+    assert resolve_builder_followup_model(.None, s1) == .Some("claudeCode:claude-sonnet-5-6")
+    // 2. When preferred_compose_model or planning_model is set -> returns .None so primary oracle resolver uses it!
+    let _ = s1.set_value("models.preferred_compose_model", std.json.Value.Str { value: "anthropic/claude-sonnet-4-6" })?
+    assert resolve_builder_followup_model(.None, s1) == .None
+}
+
+test "review diff excludes unselected untracked files while keeping full tracked diff and honoring 512 KiB cap" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-review-untracked-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let state_dir = std.path.join(tmp.path(), "state")
+        std.sys.Fs.make_dir_all(repo_dir)?
+
+        let _ = rp_vcs.run_git_checked(repo_dir, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.name", "RP Test"], 10)?
+
+        let tracked = std.path.join(repo_dir, "tracked.txt")
+        write_text_atomic(tracked, "v1\n")?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["add", "tracked.txt"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "init"], 10)?
+
+        write_text_atomic(tracked, "v2_modified\n")?
+        let stray_secret = std.path.join(repo_dir, "unselected_secret.txt")
+        let chosen_new = std.path.join(repo_dir, "selected_new.txt")
+        write_text_atomic(stray_secret, "LEAKED_UNTRACKED_SECRET\n")?
+        write_text_atomic(chosen_new, "INTENTIONAL_NEW_FILE\n")?
+
+        let ws_roots = rp_context.build_workspace_roots([repo_dir])
+        let d_none = rp_context.collect_review_git_diff(ws_roots.view_of(), state_dir, [], .None)
+        assert d_none.contains("+v2_modified")
+        assert !d_none.contains("LEAKED_UNTRACKED_SECRET")
+        assert !d_none.contains("INTENTIONAL_NEW_FILE")
+
+        let d_sel = rp_context.collect_review_git_diff(ws_roots.view_of(), state_dir, [chosen_new], .None)
+        assert d_sel.contains("+v2_modified")
+        assert d_sel.contains("+INTENTIONAL_NEW_FILE")
+        assert !d_sel.contains("LEAKED_UNTRACKED_SECRET")
+
+        let big = std.bytes.Bytes.with_capacity(600_000)
+        for _k in 0..10_000 {
+            big.push_str("+0123456789abcdef0123456789abcdef0123456789abcdef0123456789\n")
+        }
+        let capped = rp_vcs.cap_review_diff_bytes(big.into_str_lossy(), rp_vcs.MAX_REVIEW_DIFF_BYTES)
+        assert capped.len() < 525_000u64
+        assert capped.contains("[git diff truncated at 512 KiB")
+    }
 }
 
 /// Execute autonomous file discovery across `roots`, returning top-scored files within
@@ -2185,20 +2274,4 @@ priv fn run_autonomous_discovery(
         ignore,
         [],
     )?
-}
-
-/// Execute autonomous file discovery across `roots`, boosting the given workspace-relative
-/// git-changed file paths (boosted by `+95` when `response_type == .Review`).
-priv fn run_autonomous_discovery_with_git(
-    roots_raw: [str],
-    raw_instructions: str,
-    sanitized_instructions: str,
-    response_type: ContextBuilderResponseType,
-    ignore: rp_fs.IgnoreSettings,
-    git_changed_rel_paths: [str],
-) -> ContextDiscoveryResult needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
-    let budget = context_builder_effective_budget(response_type)
-    let (cands, scanned) = scan_discovery_candidates(roots_raw, raw_instructions, response_type, ignore, git_changed_rel_paths)
-    let (paths, rels, used) = pick_heuristic_candidates(cands.view_of(), budget)
-    finish_discovery(roots_raw, move paths, rels, used, budget, scanned, sanitized_instructions, response_type, ignore)?
 }

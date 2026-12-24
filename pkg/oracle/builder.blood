@@ -603,6 +603,7 @@ priv struct ScoredCandidate {
     pub rel_path: str
     pub score: u64
     pub est_tokens: u64
+    pub eligible: bool = true
 }
 
 /// Read up to `max_bytes` from a regular file at `path`, returning `(prefix_bytes, full_file_len)`
@@ -648,9 +649,33 @@ priv fn score_candidate_file(
             full_path: entry.full_path.clone(),
             rel_path: entry.rel_path.clone(),
             score: 0,
-            est_tokens: rp_core.estimate_tokens(entry.size),
+            est_tokens: 0,
+            eligible: false,
         }
     }
+
+    // Read up to MAX_DISCOVERY_SCAN_BYTES and capture exact `st.len` (`walk_files` skips eager per-file `stat`).
+    // Reject unreadable, non-regular, or binary files (`eligible: false`) so neither heuristic nor agent picks them.
+    let .Some((raw, actual_size)) = read_regular_prefix_with_len(entry.full_path, MAX_DISCOVERY_SCAN_BYTES) else {
+        return ScoredCandidate {
+            full_path: entry.full_path.clone(),
+            rel_path: entry.rel_path.clone(),
+            score: 0,
+            est_tokens: rp_core.estimate_tokens(entry.size),
+            eligible: false,
+        }
+    }
+    let est_tokens = rp_core.estimate_tokens(actual_size)
+    if rp_fs.looks_binary(raw.view_of()) {
+        return ScoredCandidate {
+            full_path: entry.full_path.clone(),
+            rel_path: entry.rel_path.clone(),
+            score: 0,
+            est_tokens: est_tokens,
+            eligible: false,
+        }
+    }
+    let body = raw.into_str_lossy()
 
     // 0. Git-changed boost in review mode (+95 so modified PR files reliably enter review context).
     if is_review && git_changed_low.contains(rel_low) {
@@ -687,43 +712,26 @@ priv fn score_candidate_file(
         }
     }
 
-    // 4. Content scan for text files (reads up to MAX_DISCOVERY_SCAN_BYTES and captures exact `st.len`
-    //    since `walk.Walk` skips eager per-file `stat` syscalls during directory listing).
-    let actual_size = entry.size
-    let content_opt: Option<str> = match read_regular_prefix_with_len(entry.full_path, MAX_DISCOVERY_SCAN_BYTES) {
-        .Some((raw, st_len)) => {
-            actual_size = st_len
-            if rp_fs.looks_binary(raw.view_of()) {
-                .None
-            } else {
-                .Some(raw.into_str_lossy())
-            }
-        },
-        .None => .None,
+    // 4. Content scan for text files.
+    let body_low = std.text.ascii_lower_str(body)
+    // Exact-case symbol matches are very high signal.
+    for i in 0..hints.symbol_hints.len() {
+        if body.contains(hints.symbol_hints[i]) {
+            score += 35
+        }
     }
-    let est_tokens = rp_core.estimate_tokens(actual_size)
-
-    if content_opt is .Some(body) {
-        let body_low = std.text.ascii_lower_str(body)
-        // Exact-case symbol matches are very high signal.
-        for i in 0..hints.symbol_hints.len() {
-            if body.contains(hints.symbol_hints[i]) {
-                score += 35
+    let kw_hits: u64 = 0
+    for i in 0..hints.keywords.len() {
+        if body_low.contains(hints.keywords[i]) {
+            kw_hits += 1
+            if kw_hits <= 12 {
+                score += 8
             }
         }
-        let kw_hits: u64 = 0
-        for i in 0..hints.keywords.len() {
-            if body_low.contains(hints.keywords[i]) {
-                kw_hits += 1
-                if kw_hits <= 12 {
-                    score += 8
-                }
-            }
-        }
-        // Small baseline boost for non-empty source files when hints are very generic.
-        if score == 0 && !body.trim().is_empty() && actual_size <= 32_768 {
-            score = 1
-        }
+    }
+    // Small baseline boost for non-empty source files when hints are very generic.
+    if score == 0 && !body.trim().is_empty() && actual_size <= 32_768 {
+        score = 1
     }
 
     // 5. Penalize metadata files and down-weight unhinted test files (`1/3` when tests are not mentioned;
@@ -848,6 +856,8 @@ priv fn scan_discovery_candidates(
         }
     }
 
+    let ws_roots = rp_context.build_workspace_roots(roots_raw)
+    let multi_root = roots_raw.len() > 1
     let all_entries: Vec<rp_fs.FileEntry> = []
     let seen_paths: Set<str> = Set.new()
     for r in 0..roots_raw.len() {
@@ -859,12 +869,15 @@ priv fn scan_discovery_candidates(
         }
         if walked_opt is .Some(entries) {
             for j in 0..entries.len() {
-                let e = entries[j]
+                let e = entries[j].clone()
                 if seen_paths.contains(e.full_path) {
                     continue
                 }
                 seen_paths.insert(e.full_path.clone())
-                all_entries.push(e.clone())
+                if multi_root && r < ws_roots.len() {
+                    e.rel_path = "${ws_roots[r].alias}/${e.rel_path}"
+                }
+                all_entries.push(move e)
             }
         }
     }
@@ -895,13 +908,19 @@ priv fn pick_heuristic_candidates(all_candidates: [ScoredCandidate], budget: u64
     let selected_paths: Vec<str> = []
     let selected_rels: Vec<str> = []
     let used_tokens: u64 = 0
-    let top_score = if !all_candidates.is_empty() { all_candidates[0].score } else { 0u64 }
+    let top_score: u64 = for k in 0..all_candidates.len() {
+        if all_candidates[k].eligible {
+            break all_candidates[k].score
+        }
+    } else {
+        0u64
+    }
     let has_strong_hits = top_score > 1
     let min_rel_score: u64 = if top_score >= 40 { (top_score * 20) / 100 } else { 2u64 }
 
     for i in 0..all_candidates.len() {
         let cand = all_candidates[i]
-        if cand.score == 0 {
+        if !cand.eligible || cand.score == 0 {
             continue
         }
         if has_strong_hits && cand.score < min_rel_score {
@@ -971,6 +990,22 @@ priv fn finish_discovery(
     }
 }
 
+/// Execute autonomous file discovery across `roots` with optional pre-collected workspace-relative
+/// git-changed file paths (boosted by `+95` when `response_type == .Review`).
+pub fn run_autonomous_discovery_with_git(
+    roots_raw: [str],
+    raw_instructions: str,
+    sanitized_instructions: str,
+    response_type: ContextBuilderResponseType,
+    ignore: rp_fs.IgnoreSettings,
+    git_changed_rel_paths: [str],
+) -> ContextDiscoveryResult needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+    let budget = context_builder_effective_budget(response_type)
+    let (cands, scanned) = scan_discovery_candidates(roots_raw, raw_instructions, response_type, ignore, git_changed_rel_paths)
+    let (paths, rels, used) = pick_heuristic_candidates(cands.view_of(), budget)
+    finish_discovery(roots_raw, move paths, rels, used, budget, scanned, sanitized_instructions, response_type, ignore)?
+}
+
 /// CLI agent that runs Context Builder discovery, from `context_builder.model` when it names one
 /// (`<agent>:<model>[:<effort>]`, e.g. `claudeCode:claude-sonnet-5-6:low`). `.None` keeps the
 /// built-in heuristic: no model set, `context_builder.agent = "builtin"`, or a non-agent model.
@@ -986,10 +1021,12 @@ pub fn context_builder_agent_target(settings: rp_settings.SettingsDocument) -> O
     .Some(sel)
 }
 
-/// Prompt for the discovery agent: the task, changed files, the heuristic's ranked candidates,
-/// the token budget, and the `<selected_files>` answer format.
+/// Prompt for the discovery agent: raw instructions (including `<discovery_agent-guidelines>`),
+/// optional multi-root `<workspace_roots>` mapping, changed files, heuristic-ranked candidates,
+/// token budget, and the `<selected_files>` answer format.
 pub fn build_agent_discovery_prompt(
-    sanitized_instructions: str,
+    raw_instructions: str,
+    roots: [rp_fs.WorkspaceRoot],
     response_type: ContextBuilderResponseType,
     git_changed_rel_paths: [str],
     candidates: [ScoredCandidate],
@@ -997,8 +1034,15 @@ pub fn build_agent_discovery_prompt(
 ) -> str {
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_str("Pick the files another model must read in full to ${response_type.as_str()} the task below. It sees only the files you pick, plus signatures of the files they use.\n\n<task>\n")
-    out.push_str(sanitized_instructions.trim())
+    out.push_str(raw_instructions.trim())
     out.push_str("\n</task>\n\n")
+    if roots.len() > 1 {
+        out.push_str("<workspace_roots note=\"prefix every path with <alias>/\">\n")
+        for r in roots {
+            out.push_str("${r.alias} -> ${r.path}\n")
+        }
+        out.push_str("</workspace_roots>\n\n")
+    }
     if !git_changed_rel_paths.is_empty() {
         out.push_str("<changed_files>\n")
         for p in git_changed_rel_paths {
@@ -1010,21 +1054,23 @@ pub fn build_agent_discovery_prompt(
     out.push_str("<keyword_ranked_candidates note=\"path ~tokens, best first\">\n")
     let shown: u64 = 0
     for c in candidates {
-        if c.score == 0 || shown >= 60 { break }
+        if !c.eligible || c.score == 0 || shown >= 60 { break }
         out.push_str("${c.rel_path} ~${c.est_tokens}\n")
         shown += 1
     }
     out.push_str("</keyword_ranked_candidates>\n\n")
-    out.push_str("Read, grep and glob the repository as much as you need; the ranking above is only a hint. Keep the files you pick under $budget tokens in total and at most $MAX_DISCOVERY_FULL_FILES files. Include the changed files that matter, the code they call or are called by, and their tests.\n\nReply with only this block, one workspace-relative path per line:\n<selected_files>\npath/to/file\n</selected_files>\n")
+    let fmt_ex = if roots.len() > 1 { "${roots[0].alias}/path/to/file" } else { "path/to/file" }
+    out.push_str("Read, grep and glob the repository as much as you need; the ranking above is only a hint. Keep the files you pick under $budget tokens in total and at most $MAX_DISCOVERY_FULL_FILES files. Include the changed files that matter, the code they call or are called by, and their tests.\n\nReply with only this block, one workspace-relative path per line:\n<selected_files>\n${fmt_ex}\n</selected_files>\n")
     out.into_str_lossy()
 }
 
-/// Workspace-relative paths from the agent's `<selected_files>` block (bullets, backticks and `./` removed).
+/// Workspace-relative paths from the agent's `<selected_files>...</selected_files>` block.
+/// Requires a matching closing `</selected_files>` tag so truncated output falls back cleanly.
 pub fn parse_agent_selected_files(text: str) -> Vec<str> {
     let open_tag = "<selected_files>"
     let .Some(open_at) = (try text.find(open_tag)).ok() else { return [] }
     let body_start = open_at + open_tag.len()
-    let body_end = (try text.find_from("</selected_files>", body_start)).ok() ?? text.len()
+    let .Some(body_end) = (try text.find_from("</selected_files>", body_start)).ok() else { return [] }
     let out: Vec<str> = []
     for raw_line in text[body_start..body_end].lines() {
         let line = clean_selected_file_line(raw_line)
@@ -1045,10 +1091,30 @@ priv fn clean_selected_file_line(raw: str) -> str {
     rest.clone()
 }
 
-/// Map the agent's picks onto scanned candidates (so only walked, non-ignored files count), in
-/// the agent's order, at most `MAX_DISCOVERY_FULL_FILES` files within `budget`. Changed files are
-/// not forced in: the agent sees them, and review mode attaches the diff separately.
-/// Returns `(full_paths, rel_paths, tokens, unknown_picks)`.
+/// Find a unique `<alias>/${unqualified}` match among eligible candidates (`0` or `>= 2` -> `.None`).
+priv fn match_unique_unqualified_candidate(unqualified: str, candidates: [ScoredCandidate]) -> Option<u64> {
+    let suffix = "/${unqualified}"
+    let found: Option<u64> = .None
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        if !c.eligible || !c.rel_path.ends_with(suffix) {
+            continue
+        }
+        let prefix_len = c.rel_path.len() - suffix.len()
+        let alias_view: view str = c.rel_path[0..prefix_len]
+        if !alias_view.is_empty() && !alias_view.contains("/") {
+            if found.is_some() {
+                return .None
+            }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Map the agent's picks onto eligible scanned candidates, in the agent's order, at most
+/// `MAX_DISCOVERY_FULL_FILES` files within `budget`. Unqualified paths in multi-root workspaces
+/// match only when unambiguous across roots. Returns `(full_paths, rel_paths, tokens, unknown_picks)`.
 pub fn select_agent_candidates(
     picks: [str],
     candidates: [ScoredCandidate],
@@ -1056,25 +1122,31 @@ pub fn select_agent_candidates(
 ) -> (Vec<str>, Vec<str>, u64, Vec<str>) {
     let by_rel: Map<str, u64> = Map.new()
     for i in 0..candidates.len() {
-        if !by_rel.contains(candidates[i].rel_path) {
+        if candidates[i].eligible && !by_rel.contains(candidates[i].rel_path) {
             by_rel.insert(candidates[i].rel_path.clone(), i)
         }
     }
-    let wanted: Vec<str> = []
+    let wanted_idx: Vec<u64> = []
     let unknown: Vec<str> = []
     for p in picks {
-        if !by_rel.contains(p) {
-            unknown.push(p.clone())
-        } else if !wanted.contains(p) {
-            wanted.push(p.clone())
+        let resolved_idx: Option<u64> = match by_rel.lookup(p) {
+            .Some(idx) => .Some(idx),
+            .None => match_unique_unqualified_candidate(p, candidates),
+        }
+        match resolved_idx {
+            .Some(idx) => {
+                if !wanted_idx.contains(idx) {
+                    wanted_idx.push(idx)
+                }
+            },
+            .None => unknown.push(p.clone()),
         }
     }
     let paths: Vec<str> = []
     let rels: Vec<str> = []
     let used: u64 = 0
-    for rel in wanted {
+    for idx in wanted_idx {
         if paths.len() >= MAX_DISCOVERY_FULL_FILES { break }
-        let .Some(idx) = by_rel.lookup(rel) else { continue }
         let c = candidates[idx]
         if used + c.est_tokens > budget { continue }
         paths.push(c.full_path.clone())
@@ -1084,8 +1156,9 @@ pub fn select_agent_candidates(
     (paths, rels, used, unknown)
 }
 
-/// Follow-up model: explicit `model` arg, else `models.planning_model` (resolved in the runner,
-/// so `.None`), else `context_builder.model` unless that names the discovery agent.
+/// Follow-up model: explicit `model` arg, else `.None` when `models.planning_model` or
+/// `models.preferred_compose_model` is configured (so `resolve_primary_oracle_model` selects it),
+/// else `context_builder.model` (stripping `:low`/`:minimal` discovery effort on agent models).
 priv fn resolve_builder_followup_model(model_override: Option<str>, settings: rp_settings.SettingsDocument) -> Option<str> {
     if model_override is .Some(m) {
         return .Some(m.clone())
@@ -1093,14 +1166,21 @@ priv fn resolve_builder_followup_model(model_override: Option<str>, settings: rp
     if settings.get_opt_str("models.planning_model") is .Some(pm) && !pm.trim().is_empty() {
         return .None
     }
-    // A discovery agent model (often low effort) is not a review model.
-    if context_builder_agent_target(settings).is_some() {
+    if settings.get_opt_str("models.preferred_compose_model") is .Some(cm) && !cm.trim().is_empty() {
         return .None
     }
-    match settings.get_opt_str("context_builder.model") {
-        .Some(cbm) => if cbm.trim().is_empty() { .None } else { .Some(cbm) },
-        .None => .None,
+    let .Some(cbm_raw) = settings.get_opt_str("context_builder.model") else { return .None }
+    let cbm = cbm_raw.trim()
+    if cbm.is_empty() {
+        return .None
     }
+    if context_builder_agent_target(settings) is .Some(sel) {
+        let (base_m, eff) = rp_providers.split_model_effort(sel.model)
+        if eff == "low" || eff == "minimal" {
+            return .Some("${sel.agent}:${base_m}")
+        }
+    }
+    .Some(cbm)
 }
 
 /// Discovery for `context_builder`: the keyword heuristic, then the `context_builder.model` agent
@@ -1119,16 +1199,20 @@ priv fn discover_builder_context(
     let scan_timer = std.time.Timer.start()
     let (cands, scanned) = scan_discovery_candidates(roots_raw, raw_instructions, response_type, ignore, git_changed_rel_paths)
     let (h_paths, h_rels, h_used) = pick_heuristic_candidates(cands.view_of(), budget)
-    rp_providers.debug_log("builder.heuristic", "ms=${scan_timer.elapsed_ms()} scanned=$scanned candidates=${cands.len()} selected=${h_rels.len()} tokens=$h_used budget=$budget top=${rp_providers.debug_snippet(std.text.join(h_rels.clone(), ","), 300)}")
+    rp_providers.debug_log("builder.heuristic", "ms=${scan_timer.elapsed_ms()} scanned=$scanned candidates=${cands.len()} selected=${h_rels.len()} tokens=$h_used budget=$budget top=${rp_providers.debug_snippet(std.text.join(h_rels, ","), 300)}")
 
     let .Some(target) = context_builder_agent_target(settings) else {
+        if cands.is_empty() && roots_raw.is_empty() {
+            return (run_autonomous_discovery_with_git(roots_raw, raw_instructions, sanitized_instructions, response_type, ignore, git_changed_rel_paths)?, "heuristic")
+        }
         return (finish_discovery(roots_raw, move h_paths, h_rels, h_used, budget, scanned, sanitized_instructions, response_type, ignore)?, "heuristic")
     }
+    let ws_roots = rp_context.build_workspace_roots(roots_raw)
     let agent_timer = std.time.Timer.start()
     let req = rp_providers.CliRunRequest {
         agent: target.agent.clone(),
         model: target.model.clone(),
-        prompt: build_agent_discovery_prompt(sanitized_instructions, response_type, git_changed_rel_paths, cands.view_of(), budget),
+        prompt: build_agent_discovery_prompt(raw_instructions, ws_roots.view_of(), response_type, git_changed_rel_paths, cands.view_of(), budget),
         system_prompt: "You are RepoPrompt's context discovery agent. Explore the repository with read-only tools and answer only with the requested <selected_files> block.",
         cwd: if roots_raw.is_empty() { "." } else { roots_raw[0].clone() },
         sandbox: "read-only",
@@ -1139,14 +1223,19 @@ priv fn discover_builder_context(
     }
     let run = try rp_providers.run_cli_agent(req)
     let picks: Vec<str> = match run {
-        .Ok { value } => parse_agent_selected_files(value.text),
+        .Ok { value } => if value.exit_code != 0 {
+            rp_providers.debug_log("builder.agent.fallback", "ms=${agent_timer.elapsed_ms()} reason=exit_${value.exit_code}")
+            []
+        } else {
+            parse_agent_selected_files(value.text)
+        },
         .Err { error } => {
             rp_providers.debug_log("builder.agent.fallback", "ms=${agent_timer.elapsed_ms()} reason=${rp_providers.debug_snippet(error.message, 300)}")
             []
         },
     }
     let (a_paths, a_rels, a_used, unknown) = select_agent_candidates(picks.view_of(), cands.view_of(), budget)
-    rp_providers.debug_log("builder.agent", "ms=${agent_timer.elapsed_ms()} model=${target.agent}:${target.model} picked=${picks.len()} accepted=${a_rels.len()} unknown=${rp_providers.debug_snippet(std.text.join(unknown.clone(), ","), 200)} tokens=$a_used files=${rp_providers.debug_snippet(std.text.join(a_rels.clone(), ","), 300)}")
+    rp_providers.debug_log("builder.agent", "ms=${agent_timer.elapsed_ms()} model=${target.agent}:${target.model} picked=${picks.len()} accepted=${a_rels.len()} unknown=${rp_providers.debug_snippet(std.text.join(unknown, ","), 200)} tokens=$a_used files=${rp_providers.debug_snippet(std.text.join(a_rels, ","), 300)}")
     if picks.is_empty() || a_rels.is_empty() {
         return (finish_discovery(roots_raw, move h_paths, h_rels, h_used, budget, scanned, sanitized_instructions, response_type, ignore)?, "heuristic")
     }
@@ -1235,12 +1324,18 @@ pub fn handle_context_builder_at(
         let roots = store.workspaces[ws_idx].folders.clone()
         let git_timer = std.time.Timer.start()
         let git_changed: Vec<str> = if response_type == .Review || compare_override.is_some() {
+            let ws_roots_git = rp_context.build_workspace_roots(roots.view_of())
             let acc: Vec<str> = []
             for ri in 0..roots.len() {
                 let paths = rp_vcs.list_git_changed_rel_paths(roots[ri], state_dir, compare_override)
                 for pi in 0..paths.len() {
-                    if !acc.contains(paths[pi]) {
-                        acc.push(paths[pi].clone())
+                    let qual = if roots.len() > 1 && ri < ws_roots_git.len() {
+                        "${ws_roots_git[ri].alias}/${paths[pi]}"
+                    } else {
+                        paths[pi].clone()
+                    }
+                    if !acc.contains(qual) {
+                        acc.push(move qual)
                     }
                 }
             }
@@ -1248,7 +1343,7 @@ pub fn handle_context_builder_at(
         } else {
             []
         }
-        rp_providers.debug_log("builder.git_changed", "ms=${git_timer.elapsed_ms()} compare=${compare_override ?? "default"} files=${git_changed.len()} paths=${rp_providers.debug_snippet(std.text.join(git_changed.clone(), ","), 300)}")
+        rp_providers.debug_log("builder.git_changed", "ms=${git_timer.elapsed_ms()} compare=${compare_override ?? "default"} files=${git_changed.len()} paths=${rp_providers.debug_snippet(std.text.join(git_changed, ","), 300)}")
         let (disc, mode_used) = discover_builder_context(
             roots.view_of(),
             raw_instructions,
