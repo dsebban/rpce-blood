@@ -582,32 +582,61 @@ priv fn push_qualified_omitted_paths(
     }
 }
 
+priv fn is_symlink_on_disk(full_path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(full_path)).ok() {
+        .Some(st) => st.kind == std.sys.FileKind.Symlink
+        .None => false
+    }
+}
+
+priv fn resolve_scoped_untracked_entry(
+    roots: [rp_fs.WorkspaceRoot],
+    raw: str,
+    pin_canonical_selected: bool,
+) -> Option<(str, str)> needs { std.sys.Fs } fails { rp_core.RpError } {
+    if raw.is_empty() || raw == "_git_data" || raw.starts_with("_git_data/") {
+        return .None
+    }
+    let is_abs_raw = std.path.is_abs_in(std.path.host_flavor(), raw)
+    if pin_canonical_selected && is_abs_raw && is_symlink_on_disk(raw) {
+        return .None
+    }
+    let resolved = match (try rp_fs.resolve_in_roots(roots, raw)) {
+        .Ok(rp) => rp
+        .Err(err) => {
+            if err.code == "conflict" {
+                fail err
+            }
+            return .None
+        }
+    }
+    if pin_canonical_selected && is_abs_raw {
+        if resolved.full_path != std.path.normalize(raw) {
+            return .None
+        }
+    } else if is_symlink_on_disk(std.path.join(resolved.root_path, resolved.rel_path)) {
+        return .None
+    }
+    .Some((resolved.root_path, resolved.full_path))
+}
+
 priv fn scope_selected_untracked_by_root(
     roots: [rp_fs.WorkspaceRoot],
     selected_paths: [str],
+    pin_canonical_selected: bool,
 ) -> Vec<Vec<str>> needs { std.sys.Fs } fails { rp_core.RpError } {
     let by_root: Vec<Vec<str>> = Vec.with_capacity(roots.len())
     for _ in 0..roots.len() {
         by_root.push([])
     }
     for i in 0..selected_paths.len() {
-        let raw = selected_paths[i].trim()
-        if raw.is_empty() || raw == "_git_data" || raw.starts_with("_git_data/") {
+        let .Some((root_p, full_p)) = resolve_scoped_untracked_entry(roots, selected_paths[i].trim(), pin_canonical_selected)? else {
             continue
         }
-        let resolved = match (try rp_fs.resolve_in_roots(roots, raw)) {
-            .Ok(rp) => rp
-            .Err(err) => {
-                if err.code == "conflict" {
-                    fail err
-                }
-                continue
-            }
-        }
         for r in 0..roots.len() {
-            if roots[r].path == resolved.root_path {
-                if !by_root[r].contains(resolved.full_path) {
-                    by_root[r].push(resolved.full_path.clone())
+            if roots[r].path == root_p {
+                if !by_root[r].contains(full_p) {
+                    by_root[r].push(full_p.clone())
                 }
                 break
             }
@@ -693,12 +722,12 @@ priv fn render_review_phase_across_roots(
     }
 }
 
-priv fn collect_allowed_untracked_for_root(
+priv fn filter_untracked_against_walked(
     root_path: str,
+    candidates_abs: [str],
     ignore: rp_fs.IgnoreSettings,
-) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
-    let git_untracked = rp_vcs.list_untracked_abs_confined(root_path)?
-    if git_untracked.is_empty() {
+) -> Vec<str> needs { std.sys.Fs } fails { rp_core.RpError } {
+    if candidates_abs.len() == 0 {
         return []
     }
     let walked_rels = rp_fs.walk_rel_paths(root_path, ignore)?
@@ -710,26 +739,36 @@ priv fn collect_allowed_untracked_for_root(
         allowed_abs.insert(std.path.join(root_path, walked_rels[i]))
     }
     let out: Vec<str> = []
-    for i in 0..git_untracked.len() {
-        if allowed_abs.contains(git_untracked[i]) {
-            out.push(git_untracked[i].clone())
+    for i in 0..candidates_abs.len() {
+        if allowed_abs.contains(candidates_abs[i]) {
+            out.push(candidates_abs[i].clone())
         }
     }
     out
+}
+
+priv fn collect_allowed_untracked_for_root(
+    root_path: str,
+    ignore: rp_fs.IgnoreSettings,
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let git_untracked = rp_vcs.list_untracked_abs_confined(root_path)?
+    filter_untracked_against_walked(root_path, git_untracked.view_of(), ignore)?
 }
 
 /// Collect a whole-workspace, subroot-confined, production-first bounded review diff across `roots`.
 /// - Deduplicates roots sharing the same `(git_top_level, sub_prefix)`.
 /// - Pre-validates `compare_override` across all roots (failing closed on invalid `compare` or ambiguous
 ///   unqualified relative paths across multiple roots).
-/// - When `include_unselected_untracked` is `true` and `selected_paths` is empty, intersects Git untracked
-///   files with `rp_fs.walk_rel_paths(root.path, ignore)` so `.repoignore` / `.cursorignore` exclusions hold!
+/// - Intersects untracked candidates with `rp_fs.walk_rel_paths(root.path, ignore)` so `.repoignore` / `.cursorignore`
+///   exclusions hold for both auto-discovered and selected untracked files, and drops symlinked replacements when
+///   `pin_canonical_selected` is `true`!
 /// - Pass 1 renders production changes across ALL roots within `rp_vcs.MAX_REVIEW_DIFF_BYTES`.
 /// - Pass 2 renders test changes across ALL roots using the remaining byte budget.
-pub fn collect_review_git_diff_checked(
+pub fn collect_review_git_diff_checked_pinned(
     roots: [rp_fs.WorkspaceRoot],
     state_dir: str,
     selected_paths: [str],
+    pin_canonical_selected: bool,
     include_unselected_untracked: bool,
     ignore: rp_fs.IgnoreSettings,
     compare_override: Option<str>,
@@ -743,8 +782,8 @@ pub fn collect_review_git_diff_checked(
         let eff_untracked = if auto_untracked {
             collect_allowed_untracked_for_root(roots[0].path, ignore)?
         } else {
-            let scoped_one = scope_selected_untracked_by_root(roots, selected_paths)?
-            scoped_one[0].clone()
+            let scoped_one = scope_selected_untracked_by_root(roots, selected_paths, pin_canonical_selected)?
+            filter_untracked_against_walked(roots[0].path, scoped_one[0].view_of(), ignore)?
         }
         return rp_vcs.collect_single_repo_review_diff(
             roots[0].path,
@@ -755,7 +794,7 @@ pub fn collect_review_git_diff_checked(
         )?
     }
 
-    let scoped_by_root = scope_selected_untracked_by_root(roots, selected_paths)?
+    let scoped_by_root = scope_selected_untracked_by_root(roots, selected_paths, pin_canonical_selected)?
     let seen_keys: Set<str> = Set.new()
     let prepared: Vec<PreparedRootReview> = []
     for i in 0..roots.len() {
@@ -763,7 +802,7 @@ pub fn collect_review_git_diff_checked(
         let eff_untracked = if auto_untracked {
             collect_allowed_untracked_for_root(r.path, ignore)?
         } else {
-            scoped_by_root[i].clone()
+            filter_untracked_against_walked(r.path, scoped_by_root[i].view_of(), ignore)?
         }
         let plan_opt = rp_vcs.prepare_repo_review_plan(
             r.path,
