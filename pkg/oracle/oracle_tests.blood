@@ -2257,8 +2257,9 @@ test "context_builder frozen pack pins provenance across workspace switches and 
         let tmp = std.r#test.TempDir.with_prefix("rp-oracle-prov-")?
         defer { std.r#test.TempDir.close_quiet(move tmp) }
         let base_dir = tmp.path()
-        let repo_a = std.path.join(base_dir, "repo-a")
-        let repo_b = std.path.join(base_dir, "repo-b")
+        // Identical folder basename ("app") AND identical committed files so packaged body is byte-identical!
+        let repo_a = std.path.join(base_dir, "wt-a/app")
+        let repo_b = std.path.join(base_dir, "wt-b/app")
         let state_dir = std.path.join(base_dir, "state")
         let store_path = std.path.join(state_dir, "workspaces/store.json")
         let settings_path = std.path.join(state_dir, "settings.json")
@@ -2270,63 +2271,110 @@ test "context_builder frozen pack pins provenance across workspace switches and 
             let _ = rp_vcs.run_git_checked(rdir, ["init", "-b", "main"], 10)?
             let _ = rp_vcs.run_git_checked(rdir, ["config", "user.email", "test@repoprompt.dev"], 10)?
             let _ = rp_vcs.run_git_checked(rdir, ["config", "user.name", "RP Test"], 10)?
+            // Include a standalone `## Git Diff` Markdown heading inside selected source!
+            write_text_atomic(std.path.join(rdir, "alpha.md"), "# Notes\n\n## Git Diff\n\nalpha v1\n")?
+            let _ = rp_vcs.run_git_checked(rdir, ["add", "."], 10)?
+            let _ = rp_vcs.run_git_checked(rdir, ["commit", "--no-gpg-sign", "-m", "init identical"], 10)?
         }
-        write_text_atomic(std.path.join(repo_a, "alpha.blood"), "namespace alpha\npub fn alpha() -> u64 { 1 }\n")?
-        let _ = rp_vcs.run_git_checked(repo_a, ["add", "."], 10)?
-        let _ = rp_vcs.run_git_checked(repo_a, ["commit", "--no-gpg-sign", "-m", "init a"], 10)?
-        write_text_atomic(std.path.join(repo_a, "alpha.blood"), "namespace alpha\npub fn alpha() -> u64 { 2 }\n")?
 
-        write_text_atomic(std.path.join(repo_b, "beta.blood"), "namespace beta\npub fn beta() -> u64 { 1 }\n")?
-        let _ = rp_vcs.run_git_checked(repo_b, ["add", "."], 10)?
-        let _ = rp_vcs.run_git_checked(repo_b, ["commit", "--no-gpg-sign", "-m", "init b"], 10)?
-        write_text_atomic(std.path.join(repo_b, "beta.blood"), "namespace beta\npub fn beta() -> u64 { 999 } // UNRELATED_REPO_B_DIFF\n")?
-
-        let ws_a = rp_context.create_workspace_record("RepoA", [repo_a])
-        let ws_b = rp_context.create_workspace_record("RepoB", [repo_b])
+        let ws_a = rp_context.create_workspace_record("RepoA", [repo_a.clone()])
+        let ws_b = rp_context.create_workspace_record("RepoB", [repo_b.clone()])
+        ws_a.tabs[0].preset_id = "md_custom"
+        ws_b.tabs[0].preset_id = "md_custom"
         let ws_a_id = ws_a.id.clone()
         let ws_b_id = ws_b.id.clone()
+        let md_preset = rp_context.CopyPreset {
+            id: "md_custom",
+            name: "Markdown Custom",
+            description: "Markdown export",
+            format: "markdown",
+            include_file_tree: true,
+            tree_mode: "auto",
+            include_codemaps: true,
+            include_file_contents: true,
+            include_git_diff: false,
+            include_user_instructions: true,
+            is_builtin: false,
+        }
         let store = rp_context.WorkspaceStore {
             version: rp_context.WORKSPACE_STORE_VERSION,
             workspaces: [ws_a, ws_b],
-            active_workspace_id: .Some(ws_a_id),
-            custom_presets: [],
+            active_workspace_id: .Some(ws_a_id.clone()),
+            custom_presets: [md_preset],
         }
         rp_context.save_workspace_store_at(store_path, store)?
         let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
         let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+        let _ = settings.set_value("models.additional_oracle_models", parse_json_t("[\"openai/gpt-5.4-mini\"]")?)?
         let _ = rp_settings.save_settings_at(settings_path, mut settings)?
         http.ClientStubCtrl.on_post(
             "/v1/chat/completions",
             200u16,
             "{\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Reviewed A\"},\"finish_reason\":\"stop\"}]}",
         )
+        // Secondary HTTP lane returns 500 containing a raw credential that MUST be redacted in lane_results!
+        http.ClientStubCtrl.on_post(
+            "/v1/responses",
+            500u16,
+            "{\"error\":{\"message\":\"upstream failed Authorization: Bearer sk-live-supersecret99999999\"}}",
+        )
 
-        // 1. Build frozen pack on RepoA, then switch active workspace to RepoB before running review:
-        //    review MUST attach RepoA's diff (`+pub fn alpha() -> u64 { 2 }`) and NEVER RepoB's diff!
-        let clarify_j = parse_json_t(handle_context_builder_at(
-            parse_json_t("{\"instructions\":\"Inspect alpha\",\"response_type\":\"clarify\"}")?,
+        // 1. Build frozen pack on RepoA, switch to identical RepoB and build there too:
+        //    RepoB MUST get a distinct `context_pack_ref` and NEVER overwrite RepoA's provenance!
+        let clarify_a = parse_json_t(handle_context_builder_at(
+            parse_json_t("{\"instructions\":\"Inspect alpha.md\",\"response_type\":\"clarify\"}")?,
             store_path,
             settings_path,
             oracle_dir,
         )?)?
-        let pack_ref = match clarify_j.get_view("context_pack_ref") { .Some(v) => v.as_str() ?? "", .None => "" }
-        assert pack_ref.starts_with("oracle-pack:sha256:")
+        let pack_ref_a = match clarify_a.get_view("context_pack_ref") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert pack_ref_a.starts_with("oracle-pack:sha256:")
 
         let switched = rp_context.load_workspace_store_at(store_path, true)?
         switched.active_workspace_id = .Some(ws_b_id)
         rp_context.save_workspace_store_at(store_path, switched)?
 
-        let rev_args = "{\"context_pack_ref\":\"${pack_ref}\",\"instructions\":\"Review frozen RepoA\",\"response_type\":\"review\"}"
-        let _ = handle_context_builder_at(parse_json_t(rev_args)?, store_path, settings_path, oracle_dir)?
+        let clarify_b = parse_json_t(handle_context_builder_at(
+            parse_json_t("{\"instructions\":\"Inspect alpha.md\",\"response_type\":\"clarify\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?)?
+        let pack_ref_b = match clarify_b.get_view("context_pack_ref") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert pack_ref_b.starts_with("oracle-pack:sha256:")
+        assert pack_ref_a != pack_ref_b
+
+        // Mutate both worktrees differently; reviewing `pack_ref_a` while RepoB is active MUST send
+        // RepoA's diff (`+alpha v2_from_repo_a`) despite Markdown `## Git Diff` in source, and redact secondary HTTP errors!
+        write_text_atomic(std.path.join(repo_a, "alpha.md"), "# Notes\n\n## Git Diff\n\nalpha v2_from_repo_a\n")?
+        write_text_atomic(std.path.join(repo_b, "alpha.md"), "# Notes\n\n## Git Diff\n\nUNRELATED_REPO_B_DIFF\n")?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-stub")
+            let rev_args = "{\"context_pack_ref\":\"${pack_ref_a}\",\"instructions\":\"Review frozen RepoA\",\"response_type\":\"review\"}"
+            let rev_raw = handle_context_builder_at(parse_json_t(rev_args)?, store_path, settings_path, oracle_dir)?
+            assert !rev_raw.contains("sk-live-supersecret99999999")
+            assert rev_raw.contains("[REDACTED]")
+        }
         let reqs = http.ClientStubCtrl.requests()
-        assert reqs.len() == 1
+        assert reqs.len() >= 1
         let sent_body = request_body_str(reqs[0])?
-        assert sent_body.contains("+pub fn alpha() -> u64 { 2 }")
+        assert sent_body.contains("+alpha v2_from_repo_a")
         assert !sent_body.contains("UNRELATED_REPO_B_DIFF")
 
-        // 2. `persist_builder_selection` fails closed with `conflict` if target_ws_id was deleted!
+        // 2. `persist_builder_selection` pins exact `target_tab_id` (even if active tab switches)
+        //    and fails closed with `conflict` if target workspace or target tab was deleted!
+        let st_tabs = rp_context.load_workspace_store_at(store_path, true)?
+        let .Some(wa_idx) = st_tabs.find_workspace_index(ws_a_id) else { assert false; return }
+        let orig_tab_id = st_tabs.workspaces[wa_idx].tabs[0].id.clone()
+        let other_tab = rp_context.ComposeTab.new("tab-other", "Other", "2026-01-01T00:00:00Z")
+        other_tab.prompt_text = "KEEP_OTHER_TAB_PROMPT"
+        st_tabs.workspaces[wa_idx].tabs.push(other_tab)
+        st_tabs.workspaces[wa_idx].active_tab_id = "tab-other"
+        rp_context.save_workspace_store_at(store_path, st_tabs)?
+
         let dummy_disc = ContextDiscoveryResult {
-            clarified_prompt: "test",
+            clarified_prompt: "UPDATED_ORIG_TAB",
             selected_paths: [],
             auto_codemap_paths: [],
             file_tree_preview: "",
@@ -2334,7 +2382,17 @@ test "context_builder frozen pack pins provenance across workspace switches and 
             budget_tokens: 1000,
             scanned_files: 0,
         }
-        match (try persist_builder_selection(store_path, "deleted-ws-id", [], dummy_disc, .Clarify, "test", false)) {
+        let _ = persist_builder_selection(store_path, ws_a_id, orig_tab_id, [repo_a.clone()], dummy_disc, .Clarify, "test", false)?
+        let after_tabs = rp_context.load_workspace_store_at(store_path, true)?
+        let .Some(wa_idx2) = after_tabs.find_workspace_index(ws_a_id) else { assert false; return }
+        assert after_tabs.workspaces[wa_idx2].tabs[0].prompt_text == "UPDATED_ORIG_TAB"
+        assert after_tabs.workspaces[wa_idx2].tabs[1].prompt_text == "KEEP_OTHER_TAB_PROMPT"
+
+        match (try persist_builder_selection(store_path, ws_a_id, "deleted-tab-id", [repo_a], dummy_disc, .Clarify, "test", false)) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "conflict",
+        }
+        match (try persist_builder_selection(store_path, "deleted-ws-id", "t", [], dummy_disc, .Clarify, "test", false)) {
             .Ok(_) => assert false,
             .Err(err) => assert err.code == "conflict",
         }

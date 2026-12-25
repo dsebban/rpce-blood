@@ -1586,11 +1586,22 @@ priv fn builder_selection(disc: ContextDiscoveryResult) -> rp_context.StoredSele
     }
 }
 
-/// Write the discovered selection to the active tab (or a new isolated tab). The caller holds the store lock.
-/// Fails closed with `conflict` if `target_ws_id` was deleted or its roots changed while discovery ran.
+priv fn find_tab_index_by_exact_id(ws: rp_context.WorkspaceRecord, tab_id: str) -> Option<u64> {
+    if tab_id.is_empty() { return .None }
+    for i in 0..ws.tabs.len() {
+        if ws.tabs[i].id == tab_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Write the discovered selection to the pinned target tab (or a new isolated tab). The caller holds the store lock.
+/// Fails closed with `conflict` if `target_ws_id` or `target_tab_id` was deleted or `roots` changed during discovery.
 priv fn write_builder_selection(
     store_path: str,
     target_ws_id: str,
+    target_tab_id: str,
     expected_roots: [str],
     disc: ContextDiscoveryResult,
     response_type: ContextBuilderResponseType,
@@ -1630,7 +1641,12 @@ priv fn write_builder_selection(
         out.tab = .Some(saved_tab)
         return
     }
-    let .Some(tab_idx) = fresh_store.workspaces[ws_idx].active_tab_index() else { return }
+    if target_tab_id.is_empty() {
+        return
+    }
+    let .Some(tab_idx) = find_tab_index_by_exact_id(fresh_store.workspaces[ws_idx], target_tab_id) else {
+        fail rp_core.RpError.conflict("target tab '${target_tab_id}' was deleted during context discovery")
+    }
     fresh_store.workspaces[ws_idx].tabs[tab_idx].selection = builder_selection(disc)
     fresh_store.workspaces[ws_idx].tabs[tab_idx].prompt_text = disc.clarified_prompt.clone()
     fresh_store.workspaces[ws_idx].tabs[tab_idx].updated_at = now.clone()
@@ -1645,6 +1661,7 @@ priv fn write_builder_selection(
 priv fn persist_builder_selection(
     store_path: str,
     target_ws_id: str,
+    target_tab_id: str,
     roots: [str],
     disc: ContextDiscoveryResult,
     response_type: ContextBuilderResponseType,
@@ -1654,7 +1671,7 @@ priv fn persist_builder_selection(
     let out = PersistedBuilderSelection { pack_roots: roots.to_vec(), tab: .None, custom_presets: [], created_tab_id: .None }
     let store_lock = rp_context.acquire_store_lock(store_path)?
     let written = try {
-        write_builder_selection(store_path, target_ws_id, roots, disc, response_type, sanitized_instructions, new_tab, mut out)?
+        write_builder_selection(store_path, target_ws_id, target_tab_id, roots, disc, response_type, sanitized_instructions, new_tab, mut out)?
     }
     rp_context.release_store_lock(move store_lock)
     written?
@@ -1930,11 +1947,13 @@ pub fn handle_context_builder_at(
     let turn_context_id = ""
     let turn_roots: Vec<str> = []
     let turn_selected_paths: Vec<str> = []
+    let turn_contains_git_diff: Option<bool> = .None
     if frozen_prov_opt is .Some(prov) {
         turn_workspace_id = prov.workspace_id
         turn_context_id = prov.context_id
         turn_roots = prov.roots
         turn_selected_paths = prov.selected_paths
+        turn_contains_git_diff = .Some(prov.contains_git_diff)
     }
 
     let packaged_pack_body_opt: Option<str> = .None
@@ -1944,6 +1963,10 @@ pub fn handle_context_builder_at(
             fail rp_core.RpError.not_found("no active workspace found in workspace store")
         }
         let target_ws_id = store.workspaces[ws_idx].id.clone()
+        let target_tab_id = match store.workspaces[ws_idx].active_tab_index() {
+            .Some(ti) => store.workspaces[ws_idx].tabs[ti].id.clone(),
+            .None => "",
+        }
         let roots = store.workspaces[ws_idx].folders.clone()
         let found = discover_builder_context(
             roots.view_of(),
@@ -1957,6 +1980,7 @@ pub fn handle_context_builder_at(
         let persisted = persist_builder_selection(
             store_path,
             target_ws_id,
+            target_tab_id,
             roots.view_of(),
             found.disc,
             response_type,
@@ -1986,12 +2010,13 @@ pub fn handle_context_builder_at(
         turn_context_id = pack_tab.id.clone()
         turn_roots = persisted.pack_roots.clone()
         turn_selected_paths = found.disc.selected_paths.clone()
+        turn_contains_git_diff = .Some(false)
         .Some(found.disc.clone())
     } else {
         .None
     }
 
-    // Persist a frozen content-addressed context pack (+ provenance sidecar) for newly built context.
+    // Persist a frozen content-addressed context pack with immutably bound provenance.
     let saved_pack_ref = match pack_ref_arg {
         .Some(existing_ref) => existing_ref,
         .None => {
@@ -2002,14 +2027,13 @@ pub fn handle_context_builder_at(
             } else {
                 sanitized_instructions.clone()
             }
-            let pref = save_context_pack_at(oracle_dir, pack_body)?
-            save_context_pack_provenance_at(oracle_dir, pref, ContextPackProvenance {
+            save_context_pack_with_provenance_at(oracle_dir, pack_body, ContextPackProvenance {
                 workspace_id: turn_workspace_id.clone(),
                 context_id: turn_context_id.clone(),
                 roots: turn_roots.clone(),
                 selected_paths: turn_selected_paths.clone(),
+                contains_git_diff: false,
             })?
-            pref
         },
     }
 
@@ -2063,6 +2087,7 @@ pub fn handle_context_builder_at(
             roots: move turn_roots,
             selected_paths: move turn_selected_paths,
             packaged_context: move turn_context,
+            contains_git_diff: turn_contains_git_diff,
         },
     )?
 

@@ -538,26 +538,36 @@ pub fn format_context_pack_ref(sha256_hex: str) -> str {
     "${ORACLE_PACK_PREFIX}${sha256_hex}"
 }
 
-/// Provenance metadata persisted alongside a frozen `context_pack_ref` (`<sha256>.meta.json`)
+/// Provenance metadata bound immutably to a `context_pack_ref` (`<sha256>.meta.json`)
 /// so reusing a frozen pack in `review` mode collects diffs from the pack's own workspace/roots
-/// rather than an unrelated active workspace.
+/// rather than an unrelated workspace, and identical packaged content across distinct checkouts
+/// produces distinct `context_pack_ref` digests that can never overwrite one another.
 @derive(std.Eq, std.Show, std.Json)
 pub struct ContextPackProvenance {
     pub workspace_id: str = ""
     pub context_id: str = ""
     pub roots: Vec<str> = []
     pub selected_paths: Vec<str> = []
+    pub contains_git_diff: bool = false
 }
 
-/// Persist provenance sidecar `<oracle_dir>/artifacts/<sha256>.meta.json` for `pack_ref`.
-pub fn save_context_pack_provenance_at(
+/// Store a content-addressed context pack with immutable provenance binding:
+/// `sha256(encode(prov) || 0x00 || content)` addresses `<sha256>.blob` + `<sha256>.meta.json`.
+pub fn save_context_pack_with_provenance_at(
     oracle_dir: str,
-    pack_ref: str,
+    content: str,
     prov: ContextPackProvenance,
-) needs { std.sys.Fs } fails { rp_core.RpError } {
-    let digest = parse_context_pack_ref(pack_ref)?
-    let meta_path = std.path.join(oracle_artifacts_dir_at(oracle_dir), "${digest}.meta.json")
-    write_text_atomic(meta_path, std.json.encode_pretty<ContextPackProvenance>(prov))?
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    let prov_json = std.json.encode(prov)
+    let hash_input = std.bytes.Bytes.with_capacity(prov_json.len() + 1u64 + content.len())
+    hash_input.push_str(prov_json)
+    hash_input.push_byte(0u8)
+    hash_input.push_str(content)
+    let digest = rp_core.sha256_hex(hash_input.view_of())
+    let art_dir = oracle_artifacts_dir_at(oracle_dir)
+    write_text_atomic(std.path.join(art_dir, "${digest}.meta.json"), prov_json)?
+    write_text_atomic(std.path.join(art_dir, "${digest}.blob"), content)?
+    format_context_pack_ref(digest)
 }
 
 /// Load provenance sidecar `<oracle_dir>/artifacts/<sha256>.meta.json` if present (`None` if legacy/unbound).
@@ -583,7 +593,7 @@ pub fn load_context_pack_provenance_at(
     }
 }
 
-/// Store a content-addressed context pack blob at `<oracle_dir>/artifacts/<sha256>.blob`,
+/// Store a raw content-addressed context pack blob at `<oracle_dir>/artifacts/<sha256>.blob`,
 /// returning its canonical `oracle-pack:sha256:<64 hex>` reference.
 pub fn save_context_pack_at(
     oracle_dir: str,
@@ -596,13 +606,15 @@ pub fn save_context_pack_at(
     format_context_pack_ref(digest)
 }
 
-/// Load and verify a content-addressed context pack blob from `<oracle_dir>/artifacts/<sha256>.blob`.
+/// Load and verify a content-addressed context pack blob (verifying either the raw `sha256(content)`
+/// or the provenance-bound `sha256(meta_raw || 0x00 || content)` digest).
 pub fn load_context_pack_at(
     oracle_dir: str,
     pack_ref: str,
 ) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
     let digest = parse_context_pack_ref(pack_ref)?
-    let blob_path = std.path.join(oracle_artifacts_dir_at(oracle_dir), "${digest}.blob")
+    let art_dir = oracle_artifacts_dir_at(oracle_dir)
+    let blob_path = std.path.join(art_dir, "${digest}.blob")
     let exists = try {
         std.sys.Fs.exists(blob_path)?
     } catch {
@@ -622,11 +634,33 @@ pub fn load_context_pack_at(
         },
     }
     let raw: [u8] = content
-    let actual = rp_core.sha256_hex(raw)
-    if actual != digest {
-        fail rp_core.RpError.internal("context pack integrity mismatch for '$pack_ref': expected $digest, got $actual")
+    let actual_raw = rp_core.sha256_hex(raw)
+    if actual_raw == digest {
+        return content
     }
-    content
+    let meta_path = std.path.join(art_dir, "${digest}.meta.json")
+    if (try std.sys.Fs.exists(meta_path)).ok() == .Some(true) {
+        let meta_raw = try {
+            std.sys.Fs.read_text(meta_path)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail rp_core.RpError.io("failed reading pack provenance '$pack_ref': $kind"),
+            std.Malformed { .. } => fail rp_core.RpError.io("pack provenance '$pack_ref' is not valid UTF-8"),
+        }
+        // Validate JSON syntax before trusting the provenance envelope.
+        let _ = try {
+            std.json.decode<ContextPackProvenance>(meta_raw)?
+        } catch {
+            std.json.Bad { .. } => fail rp_core.RpError.internal("corrupt pack provenance for '$pack_ref'")
+        }
+        let env_buf = std.bytes.Bytes.with_capacity(meta_raw.len() + 1u64 + content.len())
+        env_buf.push_str(meta_raw)
+        env_buf.push_byte(0u8)
+        env_buf.push_str(content)
+        if rp_core.sha256_hex(env_buf.view_of()) == digest {
+            return content
+        }
+    }
+    fail rp_core.RpError.internal("context pack integrity mismatch for '$pack_ref': expected $digest, got $actual_raw")
 }
 
 // ---------------------------------------------------------------------------
