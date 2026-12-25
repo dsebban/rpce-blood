@@ -1414,6 +1414,93 @@ priv fn append_seed_for_root(mut seeds_by_root: Map<str, Vec<str>>, root_path: s
     seeds_by_root.insert(root_path.clone(), move list)
 }
 
+priv struct ParsedStructureArgs {
+    pub raw_paths: Vec<str>
+    pub scope: str
+    pub expand: str
+    pub depth: u64
+    pub signatures: bool
+    pub size: str
+}
+
+priv fn parse_structure_expand_arg(args: std.json.Value) -> str fails { rp_core.RpError } {
+    let .Some(s) = rp_core.arg_opt_str(args, "expand") else { return "" }
+    let lower = std.text.ascii_lower_str(s.trim())
+    if !lower.is_empty() && lower != "none" && lower != "uses" && lower != "used_by" && lower != "both" {
+        fail rp_core.RpError.invalid_params("invalid expand value '$s' (expected 'uses', 'used_by', or 'both')")
+    }
+    if lower == "none" { "" } else { lower }
+}
+
+priv fn parse_structure_size_arg(args: std.json.Value) -> str fails { rp_core.RpError } {
+    let .Some(s) = rp_core.arg_opt_str(args, "size") else { return "medium" }
+    let lower = std.text.ascii_lower_str(s.trim())
+    if lower != "small" && lower != "medium" && lower != "large" {
+        fail rp_core.RpError.invalid_params("invalid size '$s' (expected 'small', 'medium', or 'large')")
+    }
+    lower
+}
+
+priv fn parse_structure_args(args: std.json.Value) -> ParsedStructureArgs fails { rp_core.RpError } {
+    let raw_paths: Vec<str> = match args.get_view("paths") {
+        .Some(pv) => rp_core.json_value_as_str_vec(pv.clone()),
+        .None => match args.get_view("path") {
+            .Some(pv) => rp_core.json_value_as_str_vec(pv.clone()),
+            .None => [],
+        },
+    }
+    let scope = match rp_core.arg_opt_str(args, "scope") {
+        .Some(s) => std.text.ascii_lower_str(s.trim()),
+        .None => "",
+    }
+    let depth = match rp_core.arg_opt_u64(args, "depth") {
+        .Some(d) => {
+            if d < 1 || d > 4 {
+                fail rp_core.RpError.invalid_params("depth must be between 1 and 4")
+            }
+            d
+        },
+        .None => 1u64,
+    }
+    let signatures = rp_core.arg_opt_bool(args, "signatures") ?? true
+    ParsedStructureArgs {
+        raw_paths: move raw_paths,
+        scope: move scope,
+        expand: parse_structure_expand_arg(args)?,
+        depth: depth,
+        signatures: signatures,
+        size: parse_structure_size_arg(args)?,
+    }
+}
+
+priv fn map_structure_seeds_by_root(
+    ws_roots: [rp_fs.WorkspaceRoot],
+    input_seeds: [str],
+    seeds_from_selection: bool,
+) -> (Map<str, Vec<str>>, Vec<str>) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let seeds_by_root: Map<str, Vec<str>> = Map.new()
+    let warnings: Vec<str> = []
+    for i in 0..input_seeds.len() {
+        let seed = input_seeds[i]
+        if seeds_from_selection {
+            let res_opt: Option<rp_fs.ResolvedPath> = try {
+                let r = rp_fs.resolve_in_roots(ws_roots, seed)?
+                if (try std.sys.Fs.exists(r.full_path)).ok() == .Some(true) { .Some(r) } else { .None }
+            } catch {
+                rp_core.RpError { .. } => .None
+            }
+            match res_opt {
+                .Some(resolved) => append_seed_for_root(mut seeds_by_root, resolved.root_path, resolved.rel_path),
+                .None => warnings.push("Warning: skipped unresolvable or stale selected path: ${seed}"),
+            }
+        } else {
+            let resolved = rp_fs.resolve_in_roots(ws_roots, seed)?
+            append_seed_for_root(mut seeds_by_root, resolved.root_path, resolved.rel_path)
+        }
+    }
+    (seeds_by_root, warnings)
+}
+
 /// - `signatures`: `bool` (default `true`)
 /// - `size`: `"small" | "medium" | "large"` (default `"medium"`)
 /// - `max_results`: optional node cap override (clamped by size tier)
@@ -1431,129 +1518,28 @@ pub fn handle_get_code_structure(
         fail rp_core.RpError.invalid_params("no workspace roots configured")
     }
 
-    // Parse args
-    let raw_paths: Vec<str> = []
-    if args.get_view("paths") is .Some(pv) {
-        let parsed = rp_core.json_value_as_str_vec(pv.clone())
-        for i in 0..parsed.len() { raw_paths.push(parsed[i].clone()) }
-    }
-    if raw_paths.is_empty() {
-        if args.get_view("path") is .Some(pv) {
-            let parsed = rp_core.json_value_as_str_vec(pv.clone())
-            for i in 0..parsed.len() { raw_paths.push(parsed[i].clone()) }
-        }
-    }
+    let parsed = parse_structure_args(args)?
+    let ws_roots = rp_fs.build_workspace_roots_strict(roots)?
 
-    let scope = ""
-    if args.get_view("scope") is .Some(sv) {
-        if sv.as_str() is .Some(s) {
-            scope = std.text.ascii_lower_str(s.trim())
-        }
-    }
-
-    let expand = ""
-    if args.get_view("expand") is .Some(ev) {
-        if ev.as_str() is .Some(s) {
-            let lower = std.text.ascii_lower_str(s.trim())
-            if !lower.is_empty() && lower != "none" && lower != "uses" && lower != "used_by" && lower != "both" {
-                fail rp_core.RpError.invalid_params("invalid expand value '$s' (expected 'uses', 'used_by', or 'both')")
-            }
-            expand = if lower == "none" { "" } else { lower }
-        }
-    }
-
-    let depth: u64 = 1
-    if args.get_view("depth") is .Some(dv) {
-        if rp_core.json_value_as_u64(dv.clone()) is .Some(d) {
-            if d < 1 || d > 4 {
-                fail rp_core.RpError.invalid_params("depth must be between 1 and 4")
-            }
-            depth = d
-        }
-    }
-
-    let signatures = true
-    if args.get_view("signatures") is .Some(sv) {
-        if rp_core.json_value_as_bool(sv.clone()) is .Some(b) {
-            signatures = b
-        }
-    }
-
-    let size = "medium"
-    if args.get_view("size") is .Some(szv) {
-        if szv.as_str() is .Some(s) {
-            let lower = std.text.ascii_lower_str(s.trim())
-            if lower != "small" && lower != "medium" && lower != "large" {
-                fail rp_core.RpError.invalid_params("invalid size '$s' (expected 'small', 'medium', or 'large')")
-            }
-            size = lower
-        }
-    }
-
-    // Build WorkspaceRoot wrappers for multi-root resolution
-    let ws_roots: Vec<rp_fs.WorkspaceRoot> = Vec.with_capacity(roots.len())
-    for i in 0..roots.len() {
-        let canon = try {
-            std.sys.Fs.resolve(roots[i])?
-        } catch {
-            std.sys.IoError { .. } => fail rp_core.RpError.not_found("workspace root not found: ${roots[i]}")
-        }
-        let alias = (try std.path.file_name(canon)).ok() ?? canon.clone()
-        ws_roots.push(rp_fs.WorkspaceRoot { alias: alias, path: canon })
-    }
-
-    // Determine effective requested seed strings
-    let input_seeds: Vec<str> = []
-    let seeds_from_selection = false
-    if !raw_paths.is_empty() {
-        for i in 0..raw_paths.len() { input_seeds.push(raw_paths[i].clone()) }
-    } else if scope == "workspace" {
-        // Explicit whole-workspace query
+    let (input_seeds, seeds_from_selection): (Vec<str>, bool) = if !parsed.raw_paths.is_empty() {
+        (parsed.raw_paths, false)
+    } else if parsed.scope == "workspace" {
+        ([], false)
+    } else if selected_paths.len() == 0 {
+        return "No files are currently selected. Select files or pass explicit 'paths' (or scope='workspace') to inspect code structure."
     } else {
-        // Default / `scope == "selected"`: use active selection; return empty-selection message if none selected
-        if selected_paths.len() == 0 {
-            return "No files are currently selected. Select files or pass explicit 'paths' (or scope='workspace') to inspect code structure."
-        }
-        seeds_from_selection = true
-        for i in 0..selected_paths.len() { input_seeds.push(selected_paths[i].clone()) }
+        let sel_copy: Vec<str> = Vec.with_capacity(selected_paths.len())
+        for i in 0..selected_paths.len() { sel_copy.push(selected_paths[i].clone()) }
+        (sel_copy, true)
     }
 
-    // Map resolved seeds per root (`root_path -> Vec<rel_path>`)
-    let seeds_by_root: Map<str, Vec<str>> = Map.new()
     let has_explicit_seeds = !input_seeds.is_empty()
-    let warnings: Vec<str> = []
-
-    if has_explicit_seeds {
-        for i in 0..input_seeds.len() {
-            let seed = input_seeds[i]
-            if seeds_from_selection {
-                let res_opt: Option<rp_fs.ResolvedPath> = try {
-                    let r = rp_fs.resolve_in_roots(ws_roots.view_of(), seed)?
-                    let exists = try {
-                        std.sys.Fs.exists(r.full_path)?
-                    } catch {
-                        std.sys.IoError { .. } => false
-                    }
-                    if exists { .Some(r) } else { .None }
-                } catch {
-                    rp_core.RpError { .. } => .None
-                }
-                match res_opt {
-                    .Some(resolved) => {
-                        append_seed_for_root(mut seeds_by_root, resolved.root_path, resolved.rel_path)
-                    },
-                    .None => {
-                        warnings.push("Warning: skipped unresolvable or stale selected path: ${seed}")
-                    },
-                }
-            } else {
-                let resolved = rp_fs.resolve_in_roots(ws_roots.view_of(), seed)?
-                append_seed_for_root(mut seeds_by_root, resolved.root_path, resolved.rel_path)
-            }
-        }
+    let (seeds_by_root, warnings): (Map<str, Vec<str>>, Vec<str>) = if has_explicit_seeds {
+        map_structure_seeds_by_root(ws_roots.view_of(), input_seeds.view_of(), seeds_from_selection)?
+    } else {
+        (Map.new(), [])
     }
 
-    // Build graphs and run queries for each relevant root
     let out = std.bytes.Bytes.with_capacity(1024)
     if !warnings.is_empty() {
         for w in 0..warnings.len() {
@@ -1567,26 +1553,27 @@ pub fn handle_get_code_structure(
 
     for i in 0..ws_roots.len() {
         let wr = ws_roots[i]
-        let root_seeds: Vec<str> = []
-        if has_explicit_seeds {
+        let root_seeds: Vec<str> = if has_explicit_seeds {
             match seeds_by_root.lookup(wr.path) {
-                .Some(list) => { root_seeds = list }
-                .None => continue
+                .Some(list) => list,
+                .None => continue,
             }
+        } else {
+            []
         }
 
         let g = if has_explicit_seeds {
-            build_graph_targeted(wr.path, root_seeds.view_of(), expand, depth, ignore)?
+            build_graph_targeted(wr.path, root_seeds.view_of(), parsed.expand, parsed.depth, ignore)?
         } else {
             let files = rp_fs.walk_files(wr.path, ignore)?
             build_graph(wr.path, files.view_of())
         }
         let q = CodeStructureQuery {
             seeds: root_seeds,
-            expand: expand.clone(),
-            depth: depth,
-            signatures: signatures,
-            size: size.clone(),
+            expand: parsed.expand.clone(),
+            depth: parsed.depth,
+            signatures: parsed.signatures,
+            size: parsed.size.clone(),
         }
         let section = query_code_structure(g, q)
         if emitted_roots > 0 {

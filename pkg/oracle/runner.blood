@@ -321,6 +321,8 @@ pub struct BuilderTurnContext {
     pub tab_id: str = ""
     pub selected_paths: Vec<str> = []
     pub has_explicit_selected: bool = false
+    pub expected_roots: Vec<str> = []
+    pub has_expected_roots: bool = false
 }
 
 /// Active workspace/tab snapshot loaded before running an Oracle turn.
@@ -1415,12 +1417,13 @@ priv fn validate_oracle_turn_args(args: std.json.Value) -> ValidatedOracleTurnAr
     }
 }
 
-priv fn rebind_target_to_session_if_untargeted(
+priv fn reconcile_target_with_continued_session(
     store: rp_context.WorkspaceStore,
     existing: OracleSession,
     move target: ResolvedTargetSelection,
 ) -> ResolvedTargetSelection fails { rp_core.RpError } {
-    if target.has_explicit_ws_target || target.has_explicit_tab_target {
+    validate_session_matches_explicit_target(existing, target)?
+    if target.has_explicit_tab_target {
         return target
     }
     if existing.workspace_id.is_empty() && existing.context_id.is_empty() {
@@ -1445,6 +1448,59 @@ priv fn rebind_target_to_session_if_untargeted(
     fail rp_core.RpError.not_found("chat_id '${existing.id}' tab '${existing.context_id}' no longer exists")
 }
 
+priv fn session_recorded_target_exists(
+    store: rp_context.WorkspaceStore,
+    s: OracleSession,
+) -> bool {
+    if !s.workspace_id.is_empty() {
+        let .Some(widx) = store.find_workspace_index(s.workspace_id) else {
+            return false
+        }
+        if !s.context_id.is_empty() {
+            return store.workspaces[widx].find_tab_index(s.context_id).is_some()
+        }
+        return true
+    }
+    if !s.context_id.is_empty() {
+        return find_tab_in_any_workspace(store, s.context_id).is_some()
+    }
+    true
+}
+
+priv fn latest_live_workspace_session_at(
+    oracle_dir: str,
+    store: rp_context.WorkspaceStore,
+    ws_filter: Option<str>,
+) -> Option<OracleSession> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let entries = list_oracle_sessions_at(oracle_dir, ws_filter, .None, .None)?
+    if entries.is_empty() {
+        return .None
+    }
+    for i in 0..entries.len() {
+        if entries[i].lane_index == 0 && entries[i].status == "completed" {
+            let s = load_oracle_session_at(oracle_dir, entries[i].id)?
+            if session_recorded_target_exists(store, s) {
+                return .Some(s)
+            }
+        }
+    }
+    for i in 0..entries.len() {
+        if entries[i].lane_index == 0 {
+            let s = load_oracle_session_at(oracle_dir, entries[i].id)?
+            if session_recorded_target_exists(store, s) {
+                return .Some(s)
+            }
+        }
+    }
+    for i in 0..entries.len() {
+        let s = load_oracle_session_at(oracle_dir, entries[i].id)?
+        if session_recorded_target_exists(store, s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
 priv fn validate_session_matches_explicit_target(
     existing: OracleSession,
     target: ResolvedTargetSelection,
@@ -1465,6 +1521,7 @@ priv fn validate_session_matches_explicit_target(
 
 priv fn resolve_continue_session(
     oracle_dir: str,
+    store: rp_context.WorkspaceStore,
     explicit_new: bool,
     chat_id_arg: Option<str>,
     when_missing_chat_id: MissingChatIdPolicy,
@@ -1484,11 +1541,17 @@ priv fn resolve_continue_session(
     let ws_filter: Option<str> = if target.workspace_id.is_empty() { .None } else { .Some(target.workspace_id.clone()) }
     let ctx_filter: Option<str> = if target.context_id.is_empty() { .None } else { .Some(target.context_id.clone()) }
     match latest_oracle_session_at(oracle_dir, ws_filter, ctx_filter)? {
-        .Some(s) => .Some(s),
+        .Some(s) => if session_recorded_target_exists(store, s) {
+            .Some(s)
+        } else if target.has_explicit_tab_target {
+            .None
+        } else {
+            latest_live_workspace_session_at(oracle_dir, store, ws_filter)?
+        },
         .None => if target.has_explicit_tab_target {
             .None
         } else {
-            latest_oracle_session_at(oracle_dir, ws_filter, .None)?
+            latest_live_workspace_session_at(oracle_dir, store, ws_filter)?
         },
     }
 }
@@ -1935,16 +1998,22 @@ priv fn execute_oracle_turn_core(
         explicit_tab_id,
         explicit_context_id,
     )?
+    if builder_ctx is .Some(bctx) && bctx.has_expected_roots {
+        if !str_slices_equal(target.roots.view_of(), bctx.expected_roots.view_of()) {
+            fail rp_core.RpError.conflict("workspace '${target.workspace_id}' folders changed before oracle dispatch; retry context_builder")
+        }
+    }
 
     let continue_session_opt = resolve_continue_session(
         oracle_dir,
+        store_snap,
         vargs.explicit_new,
         vargs.chat_id_arg,
         when_missing_chat_id,
         target,
     )?
-    if continue_session_opt is .Some(existing) && vargs.chat_id_arg.is_some() {
-        target = rebind_target_to_session_if_untargeted(store_snap, existing, move target)?
+    if continue_session_opt is .Some(existing) {
+        target = reconcile_target_with_continued_session(store_snap, existing, move target)?
     }
 
     // On continuation, preserve `existing.mode` when caller omitted `"mode"` (do not reset `plan`/`review` to `chat`).

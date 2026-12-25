@@ -1224,8 +1224,8 @@ pub fn select_agent_candidates_for_roots(
 
 /// Follow-up model: explicit `model` arg, else `.None` when `models.planning_model` or
 /// `models.preferred_compose_model` is configured (so `resolve_primary_oracle_model` selects it),
-/// else `context_builder.model` (stripping `:low`/`:minimal` discovery effort on agent models).
-priv fn resolve_builder_followup_model(model_override: Option<str>, settings: rp_settings.SettingsDocument) -> Option<str> {
+/// else `context_builder.model` (stripping `:low`/`:minimal` discovery effort regardless of `context_builder.agent`).
+pub fn resolve_builder_followup_model(model_override: Option<str>, settings: rp_settings.SettingsDocument) -> Option<str> {
     if model_override is .Some(m) {
         return .Some(m.clone())
     }
@@ -1240,10 +1240,24 @@ priv fn resolve_builder_followup_model(model_override: Option<str>, settings: rp
     if cbm.is_empty() {
         return .None
     }
-    if context_builder_agent_target(settings) is .Some(sel) {
+    if (try rp_providers.parse_model_selection_id(cbm)).ok() is .Some(sel) && rp_providers.is_canonical_agent_kind(sel.agent) {
         let (base_m, eff) = rp_providers.split_model_effort(sel.model)
         if eff == "low" || eff == "minimal" {
             return .Some("${sel.agent}:${base_m}")
+        }
+    } else if cbm.contains("/") {
+        if (try cbm.find("/")).ok() is .Some(sidx) && sidx > 0 {
+            let p_view: view str = cbm[0..sidx]
+            let p_raw = p_view.trim()
+            let m_view: view str = cbm[(sidx + 1)..]
+            let m_raw = m_view.trim()
+            if !p_raw.is_empty() && !m_raw.is_empty() && rp_providers.is_canonical_http_provider(p_raw) {
+                let (base_m, eff) = rp_providers.split_model_effort(m_raw)
+                if eff == "low" || eff == "minimal" {
+                    let norm_p = rp_providers.normalize_provider_id(p_raw)
+                    return .Some("${norm_p}/${base_m}")
+                }
+            }
         }
     }
     .Some(cbm)
@@ -1555,6 +1569,171 @@ priv fn collect_builder_git_changed_paths(
     }
     git_changed
 }
+priv struct BuiltDiscoverySnapshot {
+    pub discovery_mode: str
+    pub pinned_ws_id: str
+    pub effective_tab_id: str
+    pub created_tab_id_opt: Option<str>
+    pub committed_pack_roots: Vec<str>
+    pub packaged_pack_body: str
+    pub discovery: ContextDiscoveryResult
+}
+
+priv struct RunBuilderDiscoveryInput {
+    pub store_path: str
+    pub state_dir: str
+    pub raw_instructions: str
+    pub sanitized_instructions: str
+    pub response_type: ContextBuilderResponseType
+    pub compare_override: Option<str>
+    pub new_tab: bool
+}
+
+priv fn run_and_commit_builder_discovery(
+    store: rp_context.WorkspaceStore,
+    settings: rp_settings.SettingsDocument,
+    ignore: rp_fs.IgnoreSettings,
+    inp: RunBuilderDiscoveryInput,
+) -> BuiltDiscoverySnapshot needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+    let .Some(ws_idx) = store.active_workspace_index() else {
+        fail rp_core.RpError.not_found("no active workspace found in workspace store")
+    }
+    let target_ws_id = store.workspaces[ws_idx].id.clone()
+    let initial_folders = store.workspaces[ws_idx].folders.clone()
+    let initial_tab_id_opt: Option<str> = if !inp.new_tab {
+        match store.workspaces[ws_idx].active_tab() {
+            .Some(t) => .Some(t.id.clone()),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let git_changed = collect_builder_git_changed_paths(
+        initial_folders.view_of(),
+        inp.state_dir,
+        inp.response_type,
+        inp.compare_override,
+    )
+    let (disc, mode_used) = discover_builder_context(
+        initial_folders.view_of(),
+        inp.raw_instructions,
+        inp.sanitized_instructions,
+        inp.response_type,
+        ignore,
+        git_changed.view_of(),
+        settings,
+    )?
+    let committed = commit_builder_selection_locked(BuilderStoreCommitInput {
+        store_path: inp.store_path.clone(),
+        target_ws_id: target_ws_id,
+        initial_folders: initial_folders,
+        initial_tab_id_opt: initial_tab_id_opt,
+        new_tab: inp.new_tab,
+        response_type: inp.response_type,
+        sanitized_instructions: inp.sanitized_instructions.clone(),
+        selected_paths: disc.selected_paths.clone(),
+        clarified_prompt: disc.clarified_prompt.clone(),
+    })?
+
+    let preset = rp_context.find_copy_preset(committed.pack_tab.preset_id, committed.pack_custom_presets.view_of())
+        ?? rp_context.default_copy_preset()
+    let cfg = rp_context.packaging_config_from_settings(settings, preset)
+    cfg.sections_order = ["file_tree", "codemaps", "file_contents", "user_instructions"]
+    cfg.duplicate_user_instructions_at_top = false
+    cfg.include_datetime_in_user_instructions = false
+    cfg.include_git_diff = false
+    if cfg.selected_files_sort_method == "manual" {
+        cfg.selected_files_sort_method = "path"
+    }
+    let cm_disabled = settings.get_bool("code_maps.globally_disabled", false)
+    let prefix_tab = committed.pack_tab.clone()
+    prefix_tab.selection.selected_paths.sort()
+    prefix_tab.selection.manual_codemap_paths.sort()
+    prefix_tab.prompt_text = ""
+    let pack_timer = std.time.Timer.start()
+    let packaged = rp_context.package_context(
+        committed.pack_roots.view_of(),
+        inp.state_dir,
+        prefix_tab,
+        cfg,
+        ignore,
+        cm_disabled,
+    )?
+    rp_providers.debug_log("builder.package", "ms=${pack_timer.elapsed_ms()} chars=${packaged.content.len()} est_tokens=${rp_core.estimate_tokens_str(packaged.content)} files=${prefix_tab.selection.selected_paths.len()}")
+
+    BuiltDiscoverySnapshot {
+        discovery_mode: mode_used,
+        pinned_ws_id: committed.pinned_ws_id,
+        effective_tab_id: committed.effective_tab_id,
+        created_tab_id_opt: committed.created_tab_id_opt,
+        committed_pack_roots: committed.pack_roots,
+        packaged_pack_body: packaged.content,
+        discovery: disc,
+    }
+}
+
+priv fn encode_clarify_builder_response(
+    discovery_mode: str,
+    saved_pack_ref: str,
+    created_tab_id_opt: Option<str>,
+    discovery_opt: Option<ContextDiscoveryResult>,
+    frozen_pack_opt: Option<str>,
+    sanitized_instructions: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "response_type", "clarify", false)
+    rp_core.json_push_str_field(mut out, "discovery_mode", discovery_mode, false)
+    rp_core.json_push_str_field(mut out, "context_pack_ref", saved_pack_ref, false)
+    if created_tab_id_opt is .Some(tid) {
+        rp_core.json_push_str_field(mut out, "tab_id", tid, false)
+    }
+    if discovery_opt is .Some(disc) {
+        rp_core.json_push_str_field(mut out, "prompt", disc.clarified_prompt, false)
+        rp_core.json_push_u64_field(mut out, "selected_tokens", disc.selected_tokens, false)
+        rp_core.json_push_u64_field(mut out, "budget_tokens", disc.budget_tokens, false)
+        rp_core.json_push_u64_field(mut out, "scanned_files", disc.scanned_files, false)
+        rp_core.json_push_key(mut out, "selected_paths", false)
+        rp_core.json_push_str_list(mut out, disc.selected_paths.view_of())
+        rp_core.json_push_key(mut out, "auto_codemap_paths", false)
+        rp_core.json_push_str_list(mut out, disc.auto_codemap_paths.view_of())
+        rp_core.json_push_str_field(mut out, "file_tree", disc.file_tree_preview, false)
+    } else if frozen_pack_opt is .Some(fpack) {
+        rp_core.json_push_str_field(mut out, "prompt", sanitized_instructions, false)
+        rp_core.json_push_str_field(mut out, "frozen_context", fpack, false)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn persist_builder_pack_ref(
+    oracle_dir: str,
+    pack_ref_arg: Option<str>,
+    packaged_pack_body_opt: Option<str>,
+    discovery_opt: Option<ContextDiscoveryResult>,
+    sanitized_instructions: str,
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    if pack_ref_arg is .Some(existing_ref) {
+        return existing_ref.clone()
+    }
+    let pack_body = if packaged_pack_body_opt is .Some(full_ctx) {
+        full_ctx
+    } else if discovery_opt is .Some(disc) {
+        let p = std.bytes.Bytes.with_capacity(disc.clarified_prompt.len() + disc.file_tree_preview.len() + 256)
+        p.push_str("<file_map>\n")
+        p.push_str(disc.file_tree_preview)
+        if !disc.file_tree_preview.ends_with("\n") { p.push_byte('\n') }
+        p.push_str("</file_map>\n\n<user_instructions>\n")
+        p.push_str(disc.clarified_prompt)
+        p.push_str("\n</user_instructions>\n")
+        p.into_str_lossy()
+    } else {
+        sanitized_instructions
+    }
+    save_context_pack_at(oracle_dir, pack_body)?
+}
+
 ///
 /// Parameters:
 /// - `instructions` (aliases: `task`, `prompt`, `query`): task description (may include `<task>`, `<context>`, `<discovery_agent-guidelines>`)
@@ -1571,17 +1750,13 @@ pub fn handle_context_builder_at(
     settings_path: str,
     oracle_dir: str,
 ) -> str needs { std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
-    // Reject app-only `oracle_preset` in direct headless mode.
     if rp_core.arg_opt_str(args, "oracle_preset").is_some() {
         fail rp_core.RpError.unsupported("oracle_preset is only supported in the app-backed backend; use 'model' in direct headless mode")
     }
 
-    let response_type_raw = rp_core.arg_opt_str(args, "response_type") ?? "clarify"
-    let response_type = parse_context_builder_response_type(response_type_raw)?
-    let export_response = match rp_core.arg_opt_bool(args, "export_response") {
-        .Some(b) => b,
-        .None => rp_core.arg_opt_bool(args, "export") ?? false,
-    }
+    let response_type = parse_context_builder_response_type(rp_core.arg_opt_str(args, "response_type") ?? "clarify")?
+    let export_response = rp_core.arg_opt_bool(args, "export_response")
+        ?? (rp_core.arg_opt_bool(args, "export") ?? false)
     if export_response && !response_type.generates_response() {
         fail rp_core.RpError.invalid_params("export_response=true requires a response_type that generates a response ('question', 'plan', or 'review')")
     }
@@ -1595,178 +1770,70 @@ pub fn handle_context_builder_at(
     if raw_instructions.is_empty() && pack_ref_arg.is_none() {
         fail rp_core.RpError.invalid_params("context_builder requires 'instructions' (or a 'context_pack_ref')")
     }
-
-    // Always validate and strip `<discovery_agent-guidelines>` before any follow-up Oracle use.
-    let sanitized_instructions = if raw_instructions.is_empty() {
-        ""
-    } else {
-        strip_discovery_guidelines(raw_instructions)?
-    }
+    let sanitized_instructions = if raw_instructions.is_empty() { "" } else { strip_discovery_guidelines(raw_instructions)? }
 
     let settings = rp_settings.load_settings_at(settings_path)?
     let ignore = rp_context.ignore_settings_from_doc(settings)
     let store = rp_context.load_workspace_store_at(store_path, true)?
     let state_dir = (try std.path.parent(oracle_dir)).ok() ?? oracle_dir.clone()
 
-    // Branch 1: Explicit `context_pack_ref` resolves a frozen persisted blob directly.
     let frozen_pack_opt: Option<str> = match pack_ref_arg {
         .Some(pref) => .Some(load_context_pack_at(oracle_dir, pref)?),
         .None => .None,
     }
-    let discovery_mode = if frozen_pack_opt.is_some() { "frozen_pack" } else { "heuristic" }
     if rp_providers.debug_log_enabled() {
         let safe_agent_cfg = rp_providers.sanitize_model_id_for_debug(settings.get_opt_str("context_builder.model") ?? "none")
         rp_providers.debug_log("builder.start", "response_type=${response_type.as_str()} discovery_agent=$safe_agent_cfg instructions_chars=${raw_instructions.len()} compare_set=${compare_override.is_some()}")
     }
 
-    let packaged_pack_body_opt: Option<str> = .None
-    let created_tab_id_opt: Option<str> = .None
-    let pinned_ws_id = ""
-    let effective_tab_id = ""
-    let discovery_opt: Option<ContextDiscoveryResult> = if frozen_pack_opt.is_none() {
-        let ws_idx_opt = store.active_workspace_index()
-        let .Some(ws_idx) = ws_idx_opt else {
-            fail rp_core.RpError.not_found("no active workspace found in workspace store")
-        }
-        let target_ws_id = store.workspaces[ws_idx].id.clone()
-        pinned_ws_id = target_ws_id.clone()
-        let initial_folders = store.workspaces[ws_idx].folders.clone()
-        let initial_tab_id_opt: Option<str> = if !new_tab {
-            match store.workspaces[ws_idx].active_tab() {
-                .Some(t) => .Some(t.id.clone()),
-                .None => .None,
-            }
-        } else {
-            .None
-        }
-        let git_changed = collect_builder_git_changed_paths(
-            initial_folders.view_of(),
-            state_dir,
-            response_type,
-            compare_override,
-        )
-        let (disc, mode_used) = discover_builder_context(
-            initial_folders.view_of(),
-            raw_instructions,
-            sanitized_instructions,
-            response_type,
-            ignore,
-            git_changed.view_of(),
+    let built_snap_opt: Option<BuiltDiscoverySnapshot> = if frozen_pack_opt.is_none() {
+        .Some(run_and_commit_builder_discovery(
+            store,
             settings,
-        )?
-        discovery_mode = mode_used
-
-        let committed = commit_builder_selection_locked(BuilderStoreCommitInput {
-            store_path: store_path.clone(),
-            target_ws_id: target_ws_id,
-            initial_folders: initial_folders,
-            initial_tab_id_opt: initial_tab_id_opt,
-            new_tab: new_tab,
-            response_type: response_type,
-            sanitized_instructions: sanitized_instructions.clone(),
-            selected_paths: disc.selected_paths.clone(),
-            clarified_prompt: disc.clarified_prompt.clone(),
-        })?
-        pinned_ws_id = committed.pinned_ws_id
-        effective_tab_id = committed.effective_tab_id
-        created_tab_id_opt = committed.created_tab_id_opt
-        let pack_roots = committed.pack_roots
-        let pack_tab = committed.pack_tab
-        let pack_custom_presets = committed.pack_custom_presets
-
-        let preset = rp_context.find_copy_preset(pack_tab.preset_id, pack_custom_presets.view_of())
-            ?? rp_context.default_copy_preset()
-        let cfg = rp_context.packaging_config_from_settings(settings, preset)
-        // Keep `<workspace_context>` free of `<git_diff>` (`cfg.include_git_diff = false`) so the frozen pack
-        // and follow-up `chat`/`plan`/`review` calls share an identical KV-cached repository prefix!
-        cfg.sections_order = ["file_tree", "codemaps", "file_contents", "user_instructions"]
-        cfg.duplicate_user_instructions_at_top = false
-        cfg.include_datetime_in_user_instructions = false
-        cfg.include_git_diff = false
-        if cfg.selected_files_sort_method == "manual" {
-            cfg.selected_files_sort_method = "path"
-        }
-        let cm_disabled = settings.get_bool("code_maps.globally_disabled", false)
-        // Package shared repo prefix without per-task `prompt_text` so concurrent/sequential tasks share an identical prefix.
-        let prefix_tab = pack_tab.clone()
-        prefix_tab.selection.selected_paths.sort()
-        prefix_tab.selection.manual_codemap_paths.sort()
-        prefix_tab.prompt_text = ""
-        let pack_timer = std.time.Timer.start()
-        let packaged = rp_context.package_context(
-            pack_roots.view_of(),
-            state_dir,
-            prefix_tab,
-            cfg,
             ignore,
-            cm_disabled,
-        )?
-        rp_providers.debug_log("builder.package", "ms=${pack_timer.elapsed_ms()} chars=${packaged.content.len()} est_tokens=${rp_core.estimate_tokens_str(packaged.content)} files=${prefix_tab.selection.selected_paths.len()}")
-        packaged_pack_body_opt = .Some(packaged.content)
-        .Some(disc)
+            RunBuilderDiscoveryInput {
+                store_path: store_path.clone(),
+                state_dir: state_dir,
+                raw_instructions: raw_instructions,
+                sanitized_instructions: sanitized_instructions.clone(),
+                response_type: response_type,
+                compare_override: compare_override.clone(),
+                new_tab: new_tab,
+            },
+        )?)
     } else {
         .None
     }
 
-    // Persist a frozen content-addressed context pack for newly built context so callers can reuse it.
-    let saved_pack_ref = match pack_ref_arg {
-        .Some(existing_ref) => existing_ref,
-        .None => {
-            let pack_body = if packaged_pack_body_opt is .Some(full_ctx) {
-                full_ctx
-            } else if discovery_opt is .Some(disc) {
-                let p = std.bytes.Bytes.with_capacity(disc.clarified_prompt.len() + disc.file_tree_preview.len() + 256)
-                p.push_str("<file_map>\n")
-                p.push_str(disc.file_tree_preview)
-                if !disc.file_tree_preview.ends_with("\n") { p.push_byte('\n') }
-                p.push_str("</file_map>\n\n<user_instructions>\n")
-                p.push_str(disc.clarified_prompt)
-                p.push_str("\n</user_instructions>\n")
-                p.into_str_lossy()
-            } else {
-                sanitized_instructions.clone()
-            }
-            save_context_pack_at(oracle_dir, pack_body)?
-        },
-    }
+    let discovery_mode = match built_snap_opt { .Some(bs) => bs.discovery_mode.clone(), .None => "frozen_pack" }
+    let created_tab_id_opt: Option<str> = match built_snap_opt { .Some(bs) => bs.created_tab_id_opt.clone(), .None => .None }
+    let packaged_pack_body_opt: Option<str> = match built_snap_opt { .Some(bs) => .Some(bs.packaged_pack_body.clone()), .None => .None }
+    let discovery_opt: Option<ContextDiscoveryResult> = match built_snap_opt { .Some(bs) => .Some(bs.discovery.clone()), .None => .None }
 
-    // If `response_type == clarify`, return the built selection, codemaps, clarified prompt, and pack ref.
+    let saved_pack_ref = persist_builder_pack_ref(
+        oracle_dir,
+        pack_ref_arg,
+        packaged_pack_body_opt,
+        discovery_opt,
+        sanitized_instructions,
+    )?
+
     if !response_type.generates_response() {
-        let out = std.bytes.Bytes.with_capacity(2048)
-        out.push_byte('{')
-        rp_core.json_push_bool_field(mut out, "ok", true, true)
-        rp_core.json_push_str_field(mut out, "response_type", "clarify", false)
-        rp_core.json_push_str_field(mut out, "discovery_mode", discovery_mode, false)
-        rp_core.json_push_str_field(mut out, "context_pack_ref", saved_pack_ref, false)
-        if created_tab_id_opt is .Some(tid) {
-            rp_core.json_push_str_field(mut out, "tab_id", tid, false)
-        }
-        if discovery_opt is .Some(disc) {
-            rp_core.json_push_str_field(mut out, "prompt", disc.clarified_prompt, false)
-            rp_core.json_push_u64_field(mut out, "selected_tokens", disc.selected_tokens, false)
-            rp_core.json_push_u64_field(mut out, "budget_tokens", disc.budget_tokens, false)
-            rp_core.json_push_u64_field(mut out, "scanned_files", disc.scanned_files, false)
-            rp_core.json_push_key(mut out, "selected_paths", false)
-            rp_core.json_push_str_list(mut out, disc.selected_paths.view_of())
-            rp_core.json_push_key(mut out, "auto_codemap_paths", false)
-            rp_core.json_push_str_list(mut out, disc.auto_codemap_paths.view_of())
-            rp_core.json_push_str_field(mut out, "file_tree", disc.file_tree_preview, false)
-        } else if frozen_pack_opt is .Some(fpack) {
-            rp_core.json_push_str_field(mut out, "prompt", sanitized_instructions, false)
-            rp_core.json_push_str_field(mut out, "frozen_context", fpack, false)
-        }
-        out.push_byte('}')
-        return out.into_str_lossy()
+        return encode_clarify_builder_response(
+            discovery_mode,
+            saved_pack_ref,
+            created_tab_id_opt,
+            discovery_opt,
+            frozen_pack_opt,
+            sanitized_instructions,
+        )
     }
 
-    // Response-generating `question` | `plan` | `review`: dispatch follow-up Oracle turn via `runner.blood`.
     let oracle_mode_str = match response_type {
-        .Question => "chat"
+        .Question | .Clarify => "chat"
         .Plan => "plan"
         .Review => "review"
-        .Clarify => "chat"
     }
-
     let follow_up_msg = if discovery_opt is .Some(disc) {
         disc.clarified_prompt.clone()
     } else if !sanitized_instructions.is_empty() {
@@ -1775,36 +1842,33 @@ pub fn handle_context_builder_at(
         "Respond based on the provided context pack."
     }
 
-    let effective_model_override = resolve_builder_followup_model(model_override, settings)
     let turn_args = build_followup_oracle_turn_args(
         args,
         oracle_mode_str,
         follow_up_msg,
         export_response,
-        effective_model_override,
+        resolve_builder_followup_model(model_override, settings),
         compare_override,
     )
 
-    // Pass the typed `BuilderTurnContext` directly to `execute_oracle_turn_with_builder_context` so:
-    // (a) `new_tab=true` pins its own workspace + isolated tab + discovered untracked paths without JSON spoofing, and
-    // (b) the shared repo prefix is guaranteed to appear before the per-task user query.
     let turn_context_override: Option<str> = match frozen_pack_opt {
         .Some(fpack) => .Some(fpack),
         .None => packaged_pack_body_opt,
     }
     let builder_turn_ctx: Option<BuilderTurnContext> = match turn_context_override {
-        .Some(pack_txt) => {
-            let (sel_paths, has_sel): (Vec<str>, bool) = match discovery_opt {
-                .Some(disc) => (disc.selected_paths.clone(), true),
-                .None => ([], false),
-            }
-            .Some(BuilderTurnContext {
+        .Some(pack_txt) => match built_snap_opt {
+            .Some(bs) => .Some(BuilderTurnContext {
                 packaged_context: pack_txt,
-                workspace_id: pinned_ws_id,
-                tab_id: effective_tab_id,
-                selected_paths: move sel_paths,
-                has_explicit_selected: has_sel,
-            })
+                workspace_id: bs.pinned_ws_id.clone(),
+                tab_id: bs.effective_tab_id.clone(),
+                selected_paths: bs.discovery.selected_paths.clone(),
+                has_explicit_selected: true,
+                expected_roots: bs.committed_pack_roots.clone(),
+                has_expected_roots: true,
+            }),
+            .None => .Some(BuilderTurnContext {
+                packaged_context: pack_txt,
+            }),
         },
         .None => .None,
     }

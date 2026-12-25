@@ -11,6 +11,13 @@ if [ ! -x "$BIN" ]; then
     exit 1
 fi
 
+REPO_ROOT="$(pwd)"
+case "$BIN" in
+    /*) ABS_BIN="$BIN" ;;
+    *)  ABS_BIN="$REPO_ROOT/$BIN" ;;
+esac
+REVIEW_SH="$REPO_ROOT/tools/ci/review.sh"
+
 command -v jq >/dev/null 2>&1 || {
     printf 'smoke: jq is required on PATH\n' >&2
     exit 1
@@ -169,6 +176,15 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens
 EOF
 chmod +x "$MOCK_CODEX"
 REVIEW_REPO="$TMPSTATE/review-repo"
+REVIEW_ERR="$TMPSTATE/review-step.err"
+run_review_checked() {
+    local step_label="$1"
+    shift
+    if ! "$@" >"$REVIEW_ERR" 2>&1; then
+        printf '  [FAIL] %s (diagnostics: %s)\n' "$step_label" "$(cat "$REVIEW_ERR")" >&2
+        exit 1
+    fi
+}
 mkdir -p "$REVIEW_REPO"
 (
     cd "$REVIEW_REPO"
@@ -181,38 +197,42 @@ mkdir -p "$REVIEW_REPO"
     git commit -q --no-gpg-sign -m "init"
     printf 'v2\n' > a.txt
     git commit -q -a --no-gpg-sign -m "second"
-    REPOPROMPT_MCP_HEADLESS_PROFILE_DIR="$CALLER_PROF" \
-    REPOPROMPT_MCP_HEADLESS_PROFILE="caller-prof" \
-    REPOPROMPT_CLAUDE_COMMAND="$MOCK_CLAUDE" \
-    ANTHROPIC_API_KEY="sk-ant-smoke-dummy" \
-    OPENAI_API_KEY="" \
-    "$OLDPWD/tools/ci/review.sh" "$OLDPWD/$BIN" "HEAD~1" "$TMPSTATE/review-out.md" "$TMPSTATE/review-debug.log" >/dev/null 2>&1
+    run_review_checked "review.sh state isolation" env \
+        REPOPROMPT_MCP_HEADLESS_PROFILE_DIR="$CALLER_PROF" \
+        REPOPROMPT_MCP_HEADLESS_PROFILE="caller-prof" \
+        REPOPROMPT_CLAUDE_COMMAND="$MOCK_CLAUDE" \
+        ANTHROPIC_API_KEY="sk-ant-smoke-dummy" \
+        OPENAI_API_KEY="" \
+        "$REVIEW_SH" "$ABS_BIN" "HEAD~1" "$TMPSTATE/review-out.md" "$TMPSTATE/review-debug.log"
 
     # Single-lane OpenAI/codexExec (`provider: "codexExec"`, `input_tokens: 1000`, `cache_read_tokens: 800`):
     # `input_tokens` already includes cached tokens, so footer MUST format `1000 in (800 cached)` (NOT `1800`)!
-    RPCE_REVIEW_DISCOVERY_MODEL="builtin" \
-    RPCE_REVIEW_ORACLE_MODEL="codexExec:gpt-5.3-codex" \
-    RPCE_REVIEW_SECOND_ORACLE="none" \
-    REPOPROMPT_CODEX_COMMAND="$MOCK_CODEX" \
-    OPENAI_API_KEY="sk-openai-smoke-dummy" \
-    "$OLDPWD/tools/ci/review.sh" "$OLDPWD/$BIN" "HEAD~1" "$TMPSTATE/review-codex.md" "$TMPSTATE/review-codex-debug.log" >/dev/null 2>&1
+    run_review_checked "review.sh single-lane codex token accounting" env \
+        RPCE_REVIEW_DISCOVERY_MODEL="builtin" \
+        RPCE_REVIEW_ORACLE_MODEL="codexExec:gpt-5.3-codex" \
+        RPCE_REVIEW_SECOND_ORACLE="none" \
+        REPOPROMPT_CODEX_COMMAND="$MOCK_CODEX" \
+        OPENAI_API_KEY="sk-openai-smoke-dummy" \
+        "$REVIEW_SH" "$ABS_BIN" "HEAD~1" "$TMPSTATE/review-codex.md" "$TMPSTATE/review-codex-debug.log"
 
     # 3-arg invocation (omitting 4th `<debug.log>`) under Bash 3.2 `set -u` + legacy `RPCE_REVIEW_MODEL` fallback!
-    RPCE_REVIEW_DISCOVERY_MODEL="builtin" \
-    RPCE_REVIEW_MODEL="codexExec:gpt-5.3-codex" \
-    RPCE_REVIEW_SECOND_ORACLE="none" \
-    REPOPROMPT_CODEX_COMMAND="$MOCK_CODEX" \
-    OPENAI_API_KEY="sk-openai-smoke-dummy" \
-    "$OLDPWD/tools/ci/review.sh" "$OLDPWD/$BIN" "HEAD~1" "$TMPSTATE/review-legacy-3arg.md" >/dev/null 2>&1
+    run_review_checked "review.sh 3-arg RPCE_REVIEW_MODEL fallback" env \
+        RPCE_REVIEW_DISCOVERY_MODEL="builtin" \
+        RPCE_REVIEW_MODEL="codexExec:gpt-5.3-codex" \
+        RPCE_REVIEW_SECOND_ORACLE="none" \
+        REPOPROMPT_CODEX_COMMAND="$MOCK_CODEX" \
+        OPENAI_API_KEY="sk-openai-smoke-dummy" \
+        "$REVIEW_SH" "$ABS_BIN" "HEAD~1" "$TMPSTATE/review-legacy-3arg.md"
 
     # `RPCE_REVIEW_ORACLE_MODEL` takes precedence over `RPCE_REVIEW_MODEL` when both are set!
-    RPCE_REVIEW_DISCOVERY_MODEL="builtin" \
-    RPCE_REVIEW_ORACLE_MODEL="claudeCode:claude-sonnet-5-6:high" \
-    RPCE_REVIEW_MODEL="codexExec:gpt-5.3-codex" \
-    RPCE_REVIEW_SECOND_ORACLE="none" \
-    REPOPROMPT_CLAUDE_COMMAND="$MOCK_CLAUDE" \
-    ANTHROPIC_API_KEY="sk-ant-smoke-dummy" \
-    "$OLDPWD/tools/ci/review.sh" "$OLDPWD/$BIN" "HEAD~1" "$TMPSTATE/review-precedence.md" >/dev/null 2>&1
+    run_review_checked "review.sh RPCE_REVIEW_ORACLE_MODEL precedence" env \
+        RPCE_REVIEW_DISCOVERY_MODEL="builtin" \
+        RPCE_REVIEW_ORACLE_MODEL="claudeCode:claude-sonnet-5-6:high" \
+        RPCE_REVIEW_MODEL="codexExec:gpt-5.3-codex" \
+        RPCE_REVIEW_SECOND_ORACLE="none" \
+        REPOPROMPT_CLAUDE_COMMAND="$MOCK_CLAUDE" \
+        ANTHROPIC_API_KEY="sk-ant-smoke-dummy" \
+        "$REVIEW_SH" "$ABS_BIN" "HEAD~1" "$TMPSTATE/review-precedence.md"
 
     # Invalid compare ref MUST fail closed with non-zero exit code!
     set +e
@@ -221,10 +241,23 @@ mkdir -p "$REVIEW_REPO"
     RPCE_REVIEW_SECOND_ORACLE="none" \
     REPOPROMPT_CLAUDE_COMMAND="$MOCK_CLAUDE" \
     ANTHROPIC_API_KEY="sk-ant-smoke-dummy" \
-    "$OLDPWD/tools/ci/review.sh" "$OLDPWD/$BIN" "nonexistent-ref-deadbeef" "$TMPSTATE/review-badref.md" >/dev/null 2>&1
+    "$REVIEW_SH" "$ABS_BIN" "nonexistent-ref-deadbeef" "$TMPSTATE/review-badref.md" >"$REVIEW_ERR" 2>&1
     bad_ref_rc=$?
     set -e
-    [ "$bad_ref_rc" -ne 0 ] || exit 42
+    [ "$bad_ref_rc" -ne 0 ] || { printf '  [FAIL] expected nonexistent compare ref to fail!\n' >&2; exit 42; }
+
+    # Existing tracked filename (`a.txt`) passed as `compare` MUST NOT be interpreted as a pathspec!
+    printf 'v3-dirty\n' > a.txt
+    set +e
+    RPCE_REVIEW_DISCOVERY_MODEL="builtin" \
+    RPCE_REVIEW_ORACLE_MODEL="claudeCode:claude-sonnet-5-6:high" \
+    RPCE_REVIEW_SECOND_ORACLE="none" \
+    REPOPROMPT_CLAUDE_COMMAND="$MOCK_CLAUDE" \
+    ANTHROPIC_API_KEY="sk-ant-smoke-dummy" \
+    "$REVIEW_SH" "$ABS_BIN" "a.txt" "$TMPSTATE/review-filename-cmp.md" >"$REVIEW_ERR" 2>&1
+    fname_cmp_rc=$?
+    set -e
+    [ "$fname_cmp_rc" -ne 0 ] || { printf '  [FAIL] expected filename compare ref a.txt to fail closed!\n' >&2; exit 43; }
 )
 [ -z "$(ls -A "$CALLER_PROF")" ] || { rm -rf "$CALLER_PROF"; fail "review.sh mutated caller REPOPROMPT_MCP_HEADLESS_PROFILE_DIR!"; }
 rm -rf "$CALLER_PROF"

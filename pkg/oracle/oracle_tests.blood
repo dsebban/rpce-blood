@@ -3057,6 +3057,297 @@ test "round4: trailing-space filenames preserved in review diff filtering, clean
     }
 }
 
+test "round5: implicit oracle_send workspace fallback rebinds to recorded tab instead of mixing tabs" {
+    provide {
+        std.sys.Stdio.Null,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let store_path = "/state/workspaces/store.json"
+        let settings_path = "/state/settings.json"
+        let oracle_dir = "/state/oracle"
+
+        write_text_atomic("/repo1/a.blood", "namespace r1\npub fn tab_a_only() -> u64 { 11 }\n")?
+        write_text_atomic("/repo1/b.blood", "namespace r1\npub fn tab_b_only() -> u64 { 22 }\n")?
+
+        let ws1 = rp_context.create_workspace_record("WS1", ["/repo1"])
+        let ws1_id = ws1.id.clone()
+        let tab_a_id = ws1.tabs[0].id.clone()
+        ws1.tabs[0].selection.selected_paths = ["/repo1/a.blood"]
+
+        let tab_b = rp_context.ComposeTab.new(rp_core.new_uuid(), "Tab B", "2026-01-01T00:00:00Z")
+        tab_b.selection.selected_paths = ["/repo1/b.blood"]
+        let tab_b_id = tab_b.id.clone()
+        ws1.tabs.push(move tab_b)
+
+        let store = rp_context.WorkspaceStore {
+            version: rp_context.WORKSPACE_STORE_VERSION,
+            workspaces: [ws1],
+            active_workspace_id: .Some(ws1_id.clone()),
+            custom_presets: [],
+        }
+        rp_context.save_workspace_store_at(store_path, store)?
+
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"reply-ok\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        // 1. Start an initial conversation on Tab A.
+        let a_raw = handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"chat\",\"message\":\"TAB_A_TURN_1\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let a_j = parse_json_t(a_raw)?
+        let chat_a = match a_j.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert !chat_a.is_empty()
+
+        // 2. Switch active tab to fresh Tab B (which has `b.blood` selected and zero sessions),
+        //    and update `a.blood` so continuation emits `<updated_workspace_context>` from the rebound tab.
+        let store_b_active = rp_context.load_workspace_store_at(store_path, false)?
+        store_b_active.workspaces[0].active_tab_id = tab_b_id.clone()
+        rp_context.save_workspace_store_at(store_path, store_b_active)?
+        write_text_atomic("/repo1/a.blood", "namespace r1\npub fn tab_a_only() -> u64 { 111 }\n")?
+
+        // 3. Untargeted `oracle_send` (no `chat_id`, no `tab_id`) falls back to Tab A's session AND rebinds packaging to Tab A!
+        let cont1_raw = handle_oracle_send_at(
+            parse_json_t("{\"message\":\"Implicit follow-up untargeted\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let cont1_j = parse_json_t(cont1_raw)?
+        assert cont1_j.get_view("continued") is .Some(cv1) && cv1.as_bool() == .Some(true)
+        assert cont1_j.get_view("chat_id") is .Some(id1) && id1.as_str() == .Some(chat_a.clone())
+        let reqs1 = http.ClientStubCtrl.requests()
+        assert reqs1.len() == 2
+        let body1 = request_body_str(reqs1[1])?
+        assert body1.contains("tab_a_only")
+        assert body1.contains("111")
+        assert !body1.contains("tab_b_only")
+        let sess_after_1 = load_oracle_session_at(oracle_dir, chat_a)?
+        assert sess_after_1.context_id == tab_a_id
+
+        // 4. Workspace-targeted `oracle_send` (`context_id = ws1_id`, no `tab_id`, no `chat_id`) ALSO rebinds packaging to Tab A!
+        write_text_atomic("/repo1/a.blood", "namespace r1\npub fn tab_a_only() -> u64 { 222 }\n")?
+        let cont2_raw = handle_oracle_send_at(
+            parse_json_t("{\"context_id\":\"${ws1_id}\",\"message\":\"Implicit follow-up workspace-targeted\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let cont2_j = parse_json_t(cont2_raw)?
+        assert cont2_j.get_view("continued") is .Some(cv2) && cv2.as_bool() == .Some(true)
+        assert cont2_j.get_view("chat_id") is .Some(id2) && id2.as_str() == .Some(chat_a.clone())
+        let reqs2 = http.ClientStubCtrl.requests()
+        assert reqs2.len() == 3
+        let body2 = request_body_str(reqs2[2])?
+        assert body2.contains("222")
+        assert !body2.contains("tab_b_only")
+        let sess_after_2 = load_oracle_session_at(oracle_dir, chat_a)?
+        assert sess_after_2.context_id == tab_a_id
+
+        // 5. If Tab A is deleted, implicit `oracle_send` skips the stale session and starts a fresh session on active Tab B!
+        let store_del_a = rp_context.load_workspace_store_at(store_path, false)?
+        let only_b: Vec<rp_context.ComposeTab> = [store_del_a.workspaces[0].tabs[1].clone()]
+        store_del_a.workspaces[0].tabs = move only_b
+        store_del_a.workspaces[0].active_tab_id = tab_b_id.clone()
+        rp_context.save_workspace_store_at(store_path, store_del_a)?
+
+        let fresh_b_raw = handle_oracle_send_at(
+            parse_json_t("{\"message\":\"Fresh turn after Tab A deleted\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let fresh_b_j = parse_json_t(fresh_b_raw)?
+        assert fresh_b_j.get_view("continued") is .Some(cv3) && cv3.as_bool() == .Some(false)
+        let chat_b_new = match fresh_b_j.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert !chat_b_new.is_empty() && chat_b_new != chat_a
+        let reqs3 = http.ClientStubCtrl.requests()
+        assert reqs3.len() == 4
+        let body3 = request_body_str(reqs3[3])?
+        assert body3.contains("tab_b_only")
+        assert !body3.contains("TAB_A_TURN_1")
+    }
+}
+
+test "round5: builder expected_roots pinning fails closed before oracle dispatch and builtin effort stripping" {
+    provide {
+        std.sys.Stdio.Null,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let store_path = "/state/workspaces/store.json"
+        let settings_path = "/state/settings.json"
+        let oracle_dir = "/state/oracle"
+
+        write_text_atomic("/repo1/a.blood", "namespace r1\npub fn f1() -> u64 { 1 }\n")?
+        write_text_atomic("/repo2/b.blood", "namespace r2\npub fn f2() -> u64 { 2 }\n")?
+
+        // Mutate workspace folders in `store.json` to `["/repo2"]` while `BuilderTurnContext` expects `["/repo1"]`.
+        let ws = rp_context.create_workspace_record("PinnedWS", ["/repo2"])
+        let ws_id = ws.id.clone()
+        let tab_id = ws.tabs[0].id.clone()
+        let store = rp_context.WorkspaceStore {
+            version: rp_context.WORKSPACE_STORE_VERSION,
+            workspaces: [ws],
+            active_workspace_id: .Some(ws_id.clone()),
+            custom_presets: [],
+        }
+        rp_context.save_workspace_store_at(store_path, store)?
+
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+        let bctx = BuilderTurnContext {
+            packaged_context: "<file_contents>f1</file_contents>",
+            workspace_id: ws_id,
+            tab_id: tab_id,
+            selected_paths: ["/repo1/a.blood"],
+            has_explicit_selected: true,
+            expected_roots: ["/repo1"],
+            has_expected_roots: true,
+        }
+        let drift_res = try execute_oracle_turn_with_builder_context(
+            parse_json_t("{\"op\":\"send\",\"mode\":\"review\",\"message\":\"Review pinned\",\"new_chat\":true}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+            .StartNew,
+            .Some(bctx),
+        )
+        match drift_res {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.code == "conflict",
+        }
+        assert http.ClientStubCtrl.requests().is_empty()
+
+        // Verify `resolve_builder_followup_model` strips `:low`/`:minimal` even when `context_builder.agent = "builtin"`.
+        let builtin_doc = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = builtin_doc.set_value("models.planning_model", std.json.Value.Null)?
+        let _ = builtin_doc.set_value("models.preferred_compose_model", std.json.Value.Null)?
+        let _ = builtin_doc.set_value("context_builder.agent", std.json.Value.Str { value: "builtin" })?
+        let _ = builtin_doc.set_value("context_builder.model", std.json.Value.Str { value: "claudeCode:claude-sonnet-5-6:low" })?
+        assert resolve_builder_followup_model(.None, builtin_doc) == .Some("claudeCode:claude-sonnet-5-6")
+
+        let _ = builtin_doc.set_value("context_builder.model", std.json.Value.Str { value: "codexExec:gpt-5.3-codex:minimal" })?
+        assert resolve_builder_followup_model(.None, builtin_doc) == .Some("codexExec:gpt-5.3-codex")
+    }
+}
+
+test "round5: checked review git errors propagate, filename compare fails closed, and untracked files never hide branch diffs" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        provide { std.sys.Stdio.Null } {
+            let tmp = std.r#test.TempDir.with_prefix("rp-r5-git-review-")?
+            defer { std.r#test.TempDir.close_quiet(move tmp) }
+            let base = tmp.path()
+            let repo_dir = std.path.join(base, "repo")
+            let broken_repo = std.path.join(base, "broken_repo")
+            let state_dir = std.path.join(base, "state")
+            let store_path = std.path.join(state_dir, "workspaces/store.json")
+            let settings_path = std.path.join(state_dir, "settings.json")
+            let oracle_dir = std.path.join(state_dir, "oracle")
+
+            init_test_git_repo(repo_dir, "base.txt", "main_v1\n")?
+
+            // 1. Feature branch `feat/mixed` with committed `feat.blood` (clean tracked working tree)
+            //    PLUS a new untracked `scratch_new.blood` and `compare_override = .None`:
+            //    BOTH `feat.blood` and `scratch_new.blood` must appear in `list_git_changed_rel_paths` AND review diff!
+            let _ = rp_vcs.run_git_checked(repo_dir, ["checkout", "-b", "feat/mixed"], 10)?
+            write_text_atomic(std.path.join(repo_dir, "feat.blood"), "namespace feat\npub fn mixed_branch_feature() -> u64 { 77 }\n")?
+            let _ = rp_vcs.run_git_checked(repo_dir, ["add", "feat.blood"], 10)?
+            let _ = rp_vcs.run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "add feat.blood"], 10)?
+
+            let scratch_path = std.path.join(repo_dir, "scratch_new.blood")
+            write_text_atomic(scratch_path, "namespace scratch\npub fn untracked_helper() -> u64 { 88 }\n")?
+
+            let mixed_changed = rp_vcs.list_git_changed_rel_paths(repo_dir, state_dir, .None)
+            assert mixed_changed.contains("feat.blood")
+            assert mixed_changed.contains("scratch_new.blood")
+
+            let single_roots = rp_context.build_workspace_roots([repo_dir.clone()])
+            let mixed_diff = rp_context.collect_review_git_diff_checked(single_roots.view_of(), state_dir, [scratch_path.clone()], .None)?
+            assert mixed_diff.contains("+pub fn mixed_branch_feature() -> u64 { 77 }")
+            assert mixed_diff.contains("+pub fn untracked_helper() -> u64 { 88 }")
+
+            // 2. Multi-root workspace where one root is healthy and the second root has a broken `.git` file
+            //    (`gitdir: /nonexistent_gitdir`): `collect_review_git_diff_checked` MUST fail closed!
+            std.sys.Fs.make_dir_all(broken_repo)?
+            write_text_atomic(std.path.join(broken_repo, ".git"), "gitdir: /nonexistent_gitdir_rpce_test\n")?
+            let two_roots = rp_context.build_workspace_roots([repo_dir.clone(), broken_repo])
+            let broken_res = try rp_context.collect_review_git_diff_checked(two_roots.view_of(), state_dir, [], .None)
+            assert broken_res.is_err()
+
+            // 3. Untracked enumeration failure (`git ls-files` failing on a corrupt index / broken exclude) propagates error!
+            let ls_fail_repo = std.path.join(base, "ls_fail_repo")
+            init_test_git_repo(ls_fail_repo, "a.txt", "v1\n")?
+            let bad_excl_dir = std.path.join(ls_fail_repo, ".git/info/bad_excl_dir")
+            std.sys.Fs.make_dir_all(bad_excl_dir)?
+            let _ = rp_vcs.run_git_checked(ls_fail_repo, ["config", "core.excludesFile", bad_excl_dir], 10)?
+            let ls_fail_roots = rp_context.build_workspace_roots([ls_fail_repo.clone()])
+            let ls_fail_res = try rp_context.collect_review_git_diff_checked(
+                ls_fail_roots.view_of(),
+                state_dir,
+                [std.path.join(ls_fail_repo, "new.txt")],
+                .None,
+            )
+            assert ls_fail_res.is_err()
+
+            // 4. Invalid `compare` matching an existing modified tracked filename (`"base.txt"`) MUST fail closed
+            //    with `not_found` and issue ZERO Oracle HTTP/CLI requests!
+            write_text_atomic(std.path.join(repo_dir, "base.txt"), "main_v2_dirty\n")?
+            let ws = rp_context.create_workspace_record("FilenameCmpWS", [repo_dir])
+            let ws_id = ws.id.clone()
+            let store = rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [ws],
+                active_workspace_id: .Some(ws_id),
+                custom_presets: [],
+            }
+            rp_context.save_workspace_store_at(store_path, store)?
+
+            let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+            let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+            let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+            let fname_cmp_res = try handle_ask_oracle_at(
+                parse_json_t("{\"mode\":\"review\",\"message\":\"Review compare filename\",\"compare\":\"base.txt\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match fname_cmp_res {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.code == "not_found",
+            }
+            assert http.ClientStubCtrl.requests().is_empty()
+        }
+    }
+}
+
 /// Execute autonomous file discovery across `roots`, returning top-scored files within
 /// `budget_tokens` plus 1-hop auto-codemap dependencies (parallelized via `std.tasks.par_map`).
 priv fn run_autonomous_discovery(

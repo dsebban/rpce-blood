@@ -229,6 +229,19 @@ priv fn resolve_mergebase_prefixed(
     }
 }
 
+priv fn validate_revspec_checked(repo_dir: str, spec: str) needs { std.sys.Process } fails { rp_core.RpError } {
+    if spec.starts_with("-") {
+        fail rp_core.RpError.invalid_params("invalid compare spec '${spec}'")
+    }
+    let out = run_git(repo_dir, ["rev-parse", "--revs-only", spec.clone(), "--"], 5)?
+    if out.timed_out {
+        fail rp_core.RpError.io("git rev-parse timed out validating compare spec '${spec}'")
+    }
+    if out.exit_code != 0 || out.stdout.trim().is_empty() {
+        fail rp_core.RpError.not_found("invalid or unknown git compare revision '${spec}'")
+    }
+}
+
 pub fn resolve_compare_spec(
     repo_dir: str,
     compare_raw: str,
@@ -284,9 +297,7 @@ pub fn resolve_compare_spec(
         }
         return resolve_mergebase_prefixed(repo_dir, target_in, PrefixedMergeBaseKind { label_prefix: "staged", mode_name: "staged_ref", cached: true })?
     }
-    if spec.starts_with("-") {
-        fail rp_core.RpError.invalid_params("invalid compare spec '${spec}'")
-    }
+    validate_revspec_checked(repo_dir, spec)?
     let args: Vec<str> = [spec.clone()]
     CompareSpec {
         label: spec.clone(),
@@ -407,33 +418,23 @@ pub fn collect_diff_file_stats(
     let ns_args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "-z", "--name-status"]
     if detect_renames { ns_args.push("-M") } else { ns_args.push("--no-renames") }
     for i in 0..spec.args.len() { ns_args.push(spec.args[i].clone()) }
-    if paths.len() > 0 {
-        ns_args.push("--")
-        for i in 0..paths.len() { ns_args.push(paths[i].clone()) }
-    }
+    ns_args.push("--")
+    for i in 0..paths.len() { ns_args.push(paths[i].clone()) }
     let ns_out = run_git_checked(repo_dir, ns_args.view_of(), 15)?
 
     let num_args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "-z", "--numstat"]
     if detect_renames { num_args.push("-M") } else { num_args.push("--no-renames") }
     for i in 0..spec.args.len() { num_args.push(spec.args[i].clone()) }
-    if paths.len() > 0 {
-        num_args.push("--")
-        for i in 0..paths.len() { num_args.push(paths[i].clone()) }
-    }
+    num_args.push("--")
+    for i in 0..paths.len() { num_args.push(paths[i].clone()) }
     let num_out = run_git_checked(repo_dir, num_args.view_of(), 15)?
 
     let (add_map, del_map, bin_map) = parse_numstat_z(num_out.stdout)
     parse_name_status_z(ns_out.stdout, add_map, del_map, bin_map)
 }
 
-priv fn run_ls_files_untracked_raw(repo_dir: str, args: [str]) -> Vec<str> needs { std.sys.Process } {
-    let out = try {
-        run_git(repo_dir, args, 10)?
-    } catch {
-        rp_core.RpError { .. } => return []
-    }
-    if !out.ok() { return [] }
-    let records = out.stdout.split("\x00")
+priv fn split_nul_nonempty(raw: str) -> Vec<str> {
+    let records = raw.split("\x00")
     let res: Vec<str> = Vec.with_capacity(records.len())
     for i in 0..records.len() {
         let rec = records[i]
@@ -444,20 +445,45 @@ priv fn run_ls_files_untracked_raw(repo_dir: str, args: [str]) -> Vec<str> needs
     res
 }
 
+priv fn run_ls_files_untracked_raw(repo_dir: str, args: [str]) -> Vec<str> needs { std.sys.Process } {
+    let out = try {
+        run_git(repo_dir, args, 10)?
+    } catch {
+        rp_core.RpError { .. } => return []
+    }
+    if !out.ok() { return [] }
+    split_nul_nonempty(out.stdout)
+}
+
+priv fn run_ls_files_untracked_checked(repo_dir: str, args: [str]) -> Vec<str> needs { std.sys.Process } fails { rp_core.RpError } {
+    let out = run_git_checked(repo_dir, args, 10)?
+    split_nul_nonempty(out.stdout)
+}
+
+priv fn build_untracked_ls_args(paths: [str]) -> Vec<str> {
+    let args: Vec<str> = ["ls-files", "--others", "--exclude-standard", "-z", "--"]
+    for i in 0..paths.len() {
+        args.push(paths[i].clone())
+    }
+    args
+}
+
 /// Collect untracked files when diffing uncommitted/unstaged changes via standard Git pathspecs.
 /// Used by public `git` tool (`handle_git_diff` / `changed_rel_paths_for_spec`) so `paths: ["."]` and globs like `*.txt` work identically across tracked and untracked files.
 priv fn collect_untracked_files(
     repo_dir: str,
     paths: [str],
 ) -> Vec<str> needs { std.sys.Process } {
-    let args: Vec<str> = ["ls-files", "--others", "--exclude-standard", "-z"]
-    if paths.len() > 0 {
-        args.push("--")
-        for i in 0..paths.len() {
-            args.push(paths[i].clone())
-        }
-    }
+    let args = build_untracked_ls_args(paths)
     run_ls_files_untracked_raw(repo_dir, args.view_of())
+}
+
+priv fn collect_untracked_files_checked(
+    repo_dir: str,
+    paths: [str],
+) -> Vec<str> needs { std.sys.Process } fails { rp_core.RpError } {
+    let args = build_untracked_ls_args(paths)
+    run_ls_files_untracked_checked(repo_dir, args.view_of())?
 }
 
 priv fn normalize_literal_rel_path(p: str) -> str {
@@ -489,14 +515,19 @@ priv fn matches_literal_file_or_dir(rec: str, match_all: bool, exact_filter: Set
     false
 }
 
-/// Collect untracked files matching literal `repo_dir`-relative paths (`--literal-pathspecs`).
-/// Brackets/globs/quotes stay literal, and prefix matching is allowed ONLY when the entry on disk is a directory.
-priv fn collect_untracked_files_literal(
+priv struct LiteralUntrackedPlan {
+    pub args: Vec<str>
+    pub exact_filter: Set<str>
+    pub dir_prefixes: Vec<str>
+    pub match_all: bool
+}
+
+priv fn prepare_literal_untracked_plan(
     repo_dir: str,
     literal_rel_paths: [str],
-) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
+) -> Option<LiteralUntrackedPlan> needs { std.sys.Fs } {
     if literal_rel_paths.len() == 0 {
-        return []
+        return .None
     }
     let args: Vec<str> = ["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z"]
     let exact_filter: Set<str> = Set.new()
@@ -522,23 +553,43 @@ priv fn collect_untracked_files_literal(
 
     if !match_all {
         if path_args.is_empty() {
-            return []
+            return .None
         }
         args.push("--")
         for i in 0..path_args.len() {
             args.push(path_args[i].clone())
         }
     }
+    .Some(LiteralUntrackedPlan {
+        args: move args,
+        exact_filter: move exact_filter,
+        dir_prefixes: move dir_prefixes,
+        match_all: match_all,
+    })
+}
 
-    let raw_records = run_ls_files_untracked_raw(repo_dir, args.view_of())
+priv fn filter_literal_untracked_records(raw_records: [str], plan: LiteralUntrackedPlan) -> Vec<str> {
     let res: Vec<str> = Vec.with_capacity(raw_records.len())
     for i in 0..raw_records.len() {
         let rec = raw_records[i]
-        if matches_literal_file_or_dir(rec, match_all, exact_filter, dir_prefixes.view_of()) {
+        if matches_literal_file_or_dir(rec, plan.match_all, plan.exact_filter, plan.dir_prefixes.view_of()) {
             res.push(rec.clone())
         }
     }
     res
+}
+
+/// Collect untracked files matching literal `repo_dir`-relative paths (`--literal-pathspecs`) with checked Git execution.
+/// Brackets/globs/quotes stay literal, and prefix matching is allowed ONLY when the entry on disk is a directory.
+priv fn collect_untracked_files_literal_checked(
+    repo_dir: str,
+    literal_rel_paths: [str],
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let .Some(plan) = prepare_literal_untracked_plan(repo_dir, literal_rel_paths) else {
+        return []
+    }
+    let raw_records = run_ls_files_untracked_checked(repo_dir, plan.args.view_of())?
+    filter_literal_untracked_records(raw_records.view_of(), plan)
 }
 
 priv fn strip_trailing_path_slashes(p: str) -> str {
@@ -897,14 +948,12 @@ priv fn append_untracked_diffs(
     buf.into_str_lossy()
 }
 
-/// Render unified diff plus any untracked files (when compare mode includes working-tree untracked files).
-priv fn render_review_diff_for_spec(
+priv fn render_tracked_diff_for_spec(
     root: str,
     spec: CompareSpec,
     tracked_paths: [str],
-    untracked_paths: Option<[str]>,
     byte_cap: u64,
-) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+) -> str needs { std.sys.Process } fails { rp_core.RpError } {
     let args: Vec<str> = []
     if tracked_paths.len() > 0 {
         args.push("--literal-pathspecs")
@@ -918,47 +967,66 @@ priv fn render_review_diff_for_spec(
         args.push("--binary")
     }
     for i in 0..spec.args.len() { args.push(spec.args[i].clone()) }
-    if tracked_paths.len() > 0 {
-        args.push("--")
-        for i in 0..tracked_paths.len() { args.push(tracked_paths[i].clone()) }
-    }
+    args.push("--")
+    for i in 0..tracked_paths.len() { args.push(tracked_paths[i].clone()) }
     let out = run_git_checked(root, args.view_of(), 20)?
-    let patch = out.stdout
+    out.stdout
+}
 
+priv fn collect_review_untracked_checked(
+    root: str,
+    tracked_paths: [str],
+    untracked_paths: Option<[str]>,
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    match untracked_paths {
+        .Some(upaths) => collect_untracked_files_literal_checked(root, upaths)?,
+        .None => if tracked_paths.is_empty() {
+            collect_untracked_files_checked(root, [])?
+        } else {
+            collect_untracked_files_literal_checked(root, tracked_paths)?
+        },
+    }
+}
+
+/// Render unified diff plus any untracked files (when compare mode includes working-tree untracked files).
+priv fn render_review_diff_for_spec(
+    root: str,
+    spec: CompareSpec,
+    tracked_paths: [str],
+    untracked_paths: Option<[str]>,
+    byte_cap: u64,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let patch = render_tracked_diff_for_spec(root, spec, tracked_paths, byte_cap)?
     let include_untracked = spec.mode == "uncommitted" || spec.mode == "unstaged" || spec.mode == "uncommitted_ref"
     if !include_untracked {
         return cap_review_diff_bytes(patch, byte_cap)
     }
 
-    let untracked: Vec<str> = match untracked_paths {
-        .Some(upaths) => collect_untracked_files_literal(root, upaths),
-        .None => if tracked_paths.is_empty() {
-            collect_untracked_files(root, [])
-        } else {
-            collect_untracked_files_literal(root, tracked_paths)
-        },
-    }
+    let untracked = collect_review_untracked_checked(root, tracked_paths, untracked_paths)?
     let combined = append_untracked_diffs(root, patch, untracked.view_of(), byte_cap > 0, byte_cap)?
     cap_review_diff_bytes(combined, byte_cap)
 }
 
-priv fn render_saved_snapshot_review_diff(
+priv fn render_saved_snapshot_tracked_diff(
     root: str,
     state_dir: str,
     tracked_rel: [str],
-    eff_untracked: Option<[str]>,
     byte_cap: u64,
-) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+) -> Option<(str, bool)> needs { std.sys.Process, std.sys.Fs } {
     let .Some(latest) = load_latest_diff_snapshot(state_dir, root) else { return .None }
     let saved_cmp = latest.compare.trim()
     if saved_cmp.is_empty() || std.text.ascii_lower_str(saved_cmp) == "uncommitted" {
         return .None
     }
     let .Ok(saved_spec) = (try resolve_compare_spec(root, saved_cmp)) else { return .None }
-    let .Ok(sdiff) = (try render_review_diff_for_spec(root, saved_spec, tracked_rel, eff_untracked, byte_cap)) else {
+    let .Ok(spatch) = (try render_tracked_diff_for_spec(root, saved_spec, tracked_rel, byte_cap)) else {
         return .None
     }
-    if sdiff.trim().is_empty() { .None } else { .Some(sdiff) }
+    if spatch.trim().is_empty() {
+        return .None
+    }
+    let already_untracked = saved_spec.mode == "uncommitted" || saved_spec.mode == "unstaged" || saved_spec.mode == "uncommitted_ref"
+    .Some((spatch, already_untracked))
 }
 
 priv fn resolve_review_diff_with_fallback(
@@ -999,22 +1067,25 @@ priv fn resolve_review_diff_with_fallback(
     }
 
     let uncomm_spec = resolve_compare_spec(root, "uncommitted")?
-    let uncomm_diff = render_review_diff_for_spec(root, uncomm_spec, tracked_rel.view_of(), eff_untracked, byte_cap)?
-    if !uncomm_diff.trim().is_empty() {
-        return uncomm_diff
-    }
-    if render_saved_snapshot_review_diff(root, state_dir, tracked_rel.view_of(), eff_untracked, byte_cap) is .Some(saved_diff) {
-        return saved_diff
-    }
-    if fallback_to_main {
+    let uncomm_tracked = render_tracked_diff_for_spec(root, uncomm_spec, tracked_rel.view_of(), byte_cap)?
+    let untracked = collect_review_untracked_checked(root, tracked_rel.view_of(), eff_untracked)?
+
+    let base_tracked = if !uncomm_tracked.trim().is_empty() {
+        uncomm_tracked
+    } else if render_saved_snapshot_tracked_diff(root, state_dir, tracked_rel.view_of(), byte_cap) is .Some((saved_patch, _)) {
+        saved_patch
+    } else if fallback_to_main {
         if (try resolve_compare_spec(root, "main")).ok() is .Some(main_spec) {
-            let main_diff = render_review_diff_for_spec(root, main_spec, tracked_rel.view_of(), eff_untracked, byte_cap)?
-            if !main_diff.trim().is_empty() {
-                return main_diff
-            }
+            render_tracked_diff_for_spec(root, main_spec, tracked_rel.view_of(), byte_cap)?
+        } else {
+            ""
         }
+    } else {
+        ""
     }
-    uncomm_diff
+
+    let combined = append_untracked_diffs(root, base_tracked, untracked.view_of(), byte_cap > 0, byte_cap)?
+    cap_review_diff_bytes(combined, byte_cap)
 }
 
 /// Generate a focused git diff for `<git_diff>` context injection, consulting `compare_override`
@@ -1047,7 +1118,7 @@ pub fn get_full_tracked_review_diff_with_state(
     )?
 }
 
-priv fn changed_rel_paths_for_spec(root: str, spec: CompareSpec) -> Vec<str> needs { std.sys.Process } {
+priv fn changed_tracked_rel_paths_for_spec(root: str, spec: CompareSpec) -> Vec<str> needs { std.sys.Process } {
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
     let stats_opt: Option<Vec<DiffFileStat>> = try {
@@ -1064,22 +1135,46 @@ priv fn changed_rel_paths_for_spec(root: str, spec: CompareSpec) -> Vec<str> nee
             }
         }
     }
+    out
+}
+
+priv fn append_unique_rel_paths(move base: Vec<str>, extra: [str]) -> Vec<str> {
+    for i in 0..extra.len() {
+        let p = extra[i]
+        if !p.is_empty() && !base.contains(p) {
+            base.push(p.clone())
+        }
+    }
+    base
+}
+
+priv fn changed_rel_paths_for_spec(root: str, spec: CompareSpec) -> Vec<str> needs { std.sys.Process } {
+    let out = changed_tracked_rel_paths_for_spec(root, spec)
     let include_untracked = spec.mode == "uncommitted" || spec.mode == "unstaged" || spec.mode == "uncommitted_ref"
     if include_untracked {
         let untracked = collect_untracked_files(root, [])
-        for i in 0..untracked.len() {
-            let u = untracked[i].clone()
-            if !u.is_empty() && !seen.contains(u) {
-                seen.insert(u.clone())
-                out.push(move u)
-            }
-        }
+        return append_unique_rel_paths(move out, untracked.view_of())
     }
     out
 }
 
+priv fn saved_snapshot_tracked_rel_paths(
+    root: str,
+    state_dir: str,
+    sub_prefix: str,
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
+    let .Some(latest) = load_latest_diff_snapshot(state_dir, root) else { return [] }
+    let saved_cmp = latest.compare.trim()
+    if saved_cmp.is_empty() || std.text.ascii_lower_str(saved_cmp) == "uncommitted" {
+        return []
+    }
+    let .Some(saved_spec) = (try resolve_compare_spec(root, saved_cmp)).ok() else { return [] }
+    filter_rel_paths_for_subroot(changed_tracked_rel_paths_for_spec(root, saved_spec), sub_prefix)
+}
+
 /// List workspace-root-relative changed file paths for `repo_dir` using the same compare resolution
-/// as `get_review_git_diff_with_state` (`compare_override` -> `"uncommitted"` -> `latest.json` `compare` -> `"main"` fallback).
+/// as `get_review_git_diff_with_state` (`compare_override` -> `"uncommitted"` -> `latest.json` `compare` -> `"main"` fallback),
+/// merging working-tree untracked files without letting an untracked file hide committed branch changes.
 pub fn list_git_changed_rel_paths(
     repo_dir: str,
     state_dir: str,
@@ -1103,34 +1198,27 @@ pub fn list_git_changed_rel_paths(
         return []
     }
 
-    if (try resolve_compare_spec(root, "uncommitted")).ok() is .Some(uncomm_spec) {
-        let uncomm_paths = filter_rel_paths_for_subroot(changed_rel_paths_for_spec(root, uncomm_spec), sub_prefix)
-        if !uncomm_paths.is_empty() {
-            return uncomm_paths
+    let tracked_uncomm: Vec<str> = if (try resolve_compare_spec(root, "uncommitted")).ok() is .Some(uncomm_spec) {
+        filter_rel_paths_for_subroot(changed_tracked_rel_paths_for_spec(root, uncomm_spec), sub_prefix)
+    } else {
+        []
+    }
+
+    let tracked_base: Vec<str> = if !tracked_uncomm.is_empty() {
+        tracked_uncomm
+    } else {
+        let saved = saved_snapshot_tracked_rel_paths(root, state_dir, sub_prefix)
+        if !saved.is_empty() {
+            saved
+        } else if (try resolve_compare_spec(root, "main")).ok() is .Some(main_spec) {
+            filter_rel_paths_for_subroot(changed_tracked_rel_paths_for_spec(root, main_spec), sub_prefix)
+        } else {
+            []
         }
     }
 
-    if load_latest_diff_snapshot(state_dir, root) is .Some(latest) {
-        let saved_cmp = latest.compare.trim()
-        if !saved_cmp.is_empty() && std.text.ascii_lower_str(saved_cmp) != "uncommitted" {
-            if (try resolve_compare_spec(root, saved_cmp)).ok() is .Some(saved_spec) {
-                let saved_paths = filter_rel_paths_for_subroot(changed_rel_paths_for_spec(root, saved_spec), sub_prefix)
-                if !saved_paths.is_empty() {
-                    return saved_paths
-                }
-            }
-        }
-    }
-
-    // Fallback when working tree is clean and no snapshot exists: check branch diff vs `main`.
-    if (try resolve_compare_spec(root, "main")).ok() is .Some(main_spec) {
-        let main_paths = filter_rel_paths_for_subroot(changed_rel_paths_for_spec(root, main_spec), sub_prefix)
-        if !main_paths.is_empty() {
-            return main_paths
-        }
-    }
-
-    []
+    let untracked_sub = filter_rel_paths_for_subroot(collect_untracked_files(root, []), sub_prefix)
+    append_unique_rel_paths(move tracked_base, untracked_sub.view_of())
 }
 
 /// Generate a focused git diff for Oracle review and `<git_diff>` context injection.
@@ -1334,10 +1422,8 @@ priv fn handle_git_diff(
         let pargs: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--unified=${context_lines}"]
         if detect_renames { pargs.push("-M") } else { pargs.push("--no-renames") }
         for i in 0..spec.args.len() { pargs.push(spec.args[i].clone()) }
-        if paths.len() > 0 {
-            pargs.push("--")
-            for i in 0..paths.len() { pargs.push(paths[i].clone()) }
-        }
+        pargs.push("--")
+        for i in 0..paths.len() { pargs.push(paths[i].clone()) }
         let pout = run_git_checked(repo_root, pargs.view_of(), 20)?
         full_patch = pout.stdout
     }
