@@ -1373,16 +1373,10 @@ priv fn build_discovery_agent_prompt(
     out.into_str_lossy()
 }
 
-/// Confine agent `<selected_files>` picks to scanned, text, non-noise workspace files within `budget`.
-/// Anything else (unknown, ambiguous, escaping, binary, over budget) is dropped.
-priv fn confine_agent_picks(
+priv fn build_candidate_lookup_map(
     roots: [rp_fs.WorkspaceRoot],
     candidates: [ScoredCandidate],
-    agent_reply: str,
-    budget: u64,
-) -> DiscoveryPicks needs { std.sys.Fs } {
-    let picks = DiscoveryPicks { selected_paths: [], selected_rels: [], selected_tokens: 0 }
-    let .Some(block) = extract_xml_tag_content(agent_reply, "selected_files") else { return picks }
+) -> Map<str, Option<u64>> {
     // `.None` marks an unqualified path that names files in more than one root.
     let by_path: Map<str, Option<u64>> = Map.new()
     for i in 0..candidates.len() {
@@ -1402,6 +1396,20 @@ priv fn confine_agent_picks(
             }
         }
     }
+    by_path
+}
+
+/// Confine agent `<selected_files>` picks to scanned, text, non-noise workspace files within `budget`.
+/// Anything else (unknown, ambiguous, escaping, symlink-swapped, binary, over budget) is dropped.
+priv fn confine_agent_picks(
+    roots: [rp_fs.WorkspaceRoot],
+    candidates: [ScoredCandidate],
+    agent_reply: str,
+    budget: u64,
+) -> DiscoveryPicks needs { std.sys.Fs } {
+    let picks = DiscoveryPicks { selected_paths: [], selected_rels: [], selected_tokens: 0 }
+    let .Some(block) = extract_xml_tag_content(agent_reply, "selected_files") else { return picks }
+    let by_path = build_candidate_lookup_map(roots, candidates)
 
     let taken: Set<str> = Set.new()
     let scratch = std.bytes.Bytes.with_capacity(4096)
@@ -1418,6 +1426,9 @@ priv fn confine_agent_picks(
             continue
         }
         let .Ok(confined) = (try rp_fs.resolve_in_roots(roots, cand.full_path)) else { continue }
+        if confined.full_path != cand.full_path || taken.contains(confined.full_path) {
+            continue
+        }
         let .Some(len) = read_regular_prefix_into(confined.full_path, 4096, mut scratch) else { continue }
         if rp_fs.looks_binary(scratch.view_of()) {
             continue
@@ -1512,27 +1523,75 @@ priv fn resolve_builder_instructions_arg(args: std.json.Value) -> str {
     ""
 }
 
-/// Workspace roots' changed paths for review boosting. An explicit `compare_override` is validated
-/// with the checked listing so invalid specs and non-git roots fail closed.
-priv fn collect_builder_git_changes(
+/// Workspace roots' changed paths per root for review boosting.
+/// Multi-root workspaces skip plain non-Git folders when `compare_override` is set, while still
+/// failing closed if NO root is a Git repository or if any Git root rejects the `compare` spec!
+priv fn collect_builder_git_changes_by_root(
     folders: [str],
     state_dir: str,
     compare_override: Option<str>,
-) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
-    let changed: Vec<str> = []
+) -> Vec<Vec<str>> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let has_override = compare_override is .Some(cr) && !cr.trim().is_empty()
+    let saw_git_root = false
+    let by_root: Vec<Vec<str>> = Vec.with_capacity(folders.len())
     for ri in 0..folders.len() {
-        let paths = if compare_override.is_some() {
-            rp_vcs.list_git_changed_rel_paths_checked(folders[ri], state_dir, compare_override)?
-        } else {
-            rp_vcs.list_git_changed_rel_paths(folders[ri], state_dir, .None)
+        let dir = folders[ri]
+        if rp_vcs.git_top_level_opt_checked(dir)?.is_none() {
+            by_root.push([])
+            continue
         }
-        for pi in 0..paths.len() {
-            if !changed.contains(paths[pi]) {
-                changed.push(paths[pi].clone())
+        saw_git_root = true
+        let paths = if has_override {
+            rp_vcs.list_git_changed_rel_paths_checked(dir, state_dir, compare_override)?
+        } else {
+            rp_vcs.list_git_changed_rel_paths(dir, state_dir, .None)
+        }
+        by_root.push(move paths)
+    }
+    if has_override && !saw_git_root {
+        fail rp_core.RpError.invalid_params("cannot apply compare spec outside a git repository")
+    }
+    by_root
+}
+
+/// Filter per-root Git changed paths against that root's walked `FileEntry` set so `.repoignore` /
+/// `.cursorignore` exclusions never leak into `<git_changed_files>` in the discovery agent prompt,
+/// and qualify multi-root paths with `<alias>/` so distinct roots never authorize one another.
+priv fn build_filtered_git_changed_lists(
+    ws_roots: [rp_fs.WorkspaceRoot],
+    walked_by_root: [Vec<rp_fs.FileEntry>],
+    raw_by_root: [Vec<str>],
+) -> (Vec<str>, Vec<str>) {
+    let rank_rels: Vec<str> = []
+    let prompt_display: Vec<str> = []
+    let multi = ws_roots.len() > 1
+    for r in 0..ws_roots.len() {
+        if r >= walked_by_root.len() || r >= raw_by_root.len() {
+            break
+        }
+        let walked_set: Set<str> = Set.new()
+        let entries = walked_by_root[r].view_of()
+        for e in 0..entries.len() {
+            if !entries[e].is_dir {
+                walked_set.insert(entries[e].rel_path.clone())
+            }
+        }
+        let raw_list = raw_by_root[r].view_of()
+        for p in 0..raw_list.len() {
+            let rel = raw_list[p]
+            if !walked_set.contains(rel) {
+                continue
+            }
+            if !rank_rels.contains(rel) {
+                rank_rels.push(rel.clone())
+            }
+            let disp = if multi { "${ws_roots[r].alias}/${rel}" } else { rel.clone() }
+            if !prompt_display.contains(disp) {
+                prompt_display.push(move disp)
             }
         }
     }
-    changed
+    (rank_rels, prompt_display)
 }
 
 priv struct BuilderDiscovery {
@@ -1543,20 +1602,21 @@ priv struct BuilderDiscovery {
 
 /// One walk -> ranking -> agent or heuristic picks -> codemaps, tree preview, and clarified prompt.
 priv fn discover_builder_context(
+    ws_roots: [rp_fs.WorkspaceRoot],
     roots: [str],
     settings: rp_settings.SettingsDocument,
     raw_instructions: str,
     sanitized_instructions: str,
     response_type: ContextBuilderResponseType,
-    git_changed: [str],
+    git_changed_by_root: [Vec<str>],
 ) -> BuilderDiscovery needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     let ignore = rp_context.ignore_settings_from_doc(settings)
-    let ws_roots = rp_context.build_workspace_roots(roots)
-    let walked_by_root = walk_builder_roots(ws_roots.view_of(), ignore)?
-    let candidates = rank_builder_candidates(walked_by_root.view_of(), raw_instructions, response_type, git_changed)
+    let walked_by_root = walk_builder_roots(ws_roots, ignore)?
+    let (rank_git_rels, agent_git_paths) = build_filtered_git_changed_lists(ws_roots, walked_by_root.view_of(), git_changed_by_root)
+    let candidates = rank_builder_candidates(walked_by_root.view_of(), raw_instructions, response_type, rank_git_rels.view_of())
     let budget = context_builder_effective_budget(response_type)
     let agent_picks: Option<DiscoveryPicks> = match resolve_discovery_agent_target(settings) {
-        .Some(target) => run_discovery_agent(target, ws_roots.view_of(), candidates.view_of(), raw_instructions, git_changed, budget)
+        .Some(target) => run_discovery_agent(target, ws_roots, candidates.view_of(), raw_instructions, agent_git_paths.view_of(), budget)
         .None => .None
     }
     let mode = if agent_picks.is_some() { "agent" } else { "heuristic" }
@@ -1931,6 +1991,16 @@ pub fn handle_context_builder_at(
     }
     let discovery_mode = "frozen_pack"
 
+    // Snapshot canonical roots + `(dev, inode)` + repository identity BEFORE discovery, persistence,
+    // or packaging on fresh turns so a concurrent same-path replacement during discovery/packaging is caught!
+    let pre_fresh_snapshot: Option<(Vec<str>, Vec<PinnedRootIdentity>, Vec<rp_fs.WorkspaceRoot>)> = if frozen_pack_opt.is_none() {
+        let (c_roots, r_ids) = snapshot_canonical_roots_and_identities(active_folders.view_of())?
+        let ws_r = rp_context.build_workspace_roots(c_roots.view_of())
+        .Some((move c_roots, move r_ids, move ws_r))
+    } else {
+        .None
+    }
+
     let effective_git_folders: Vec<str> = if pack_ref_arg.is_some() {
         match frozen_prov_opt {
             .Some(prov) => {
@@ -1942,15 +2012,18 @@ pub fn handle_context_builder_at(
             .None => [],
         }
     } else {
-        active_folders
+        match pre_fresh_snapshot {
+            .Some((c_roots, _, _)) => c_roots.clone(),
+            .None => active_folders,
+        }
     }
     if compare_override.is_some() && pack_ref_arg.is_some() && effective_git_folders.is_empty() {
         fail rp_core.RpError.conflict("frozen context_pack_ref has no recorded repository provenance for compare")
     }
     // Collect changed paths upfront so an invalid `compare` (or an explicit compare outside git)
     // fails closed before any selection, tab, or context pack is persisted.
-    let git_changed: Vec<str> = if compare_override.is_some() || (response_type == .Review && pack_ref_arg.is_none()) {
-        collect_builder_git_changes(effective_git_folders.view_of(), state_dir, compare_override)?
+    let git_changed_by_root: Vec<Vec<str>> = if compare_override.is_some() || (response_type == .Review && pack_ref_arg.is_none()) {
+        collect_builder_git_changes_by_root(effective_git_folders.view_of(), state_dir, compare_override)?
     } else {
         []
     }
@@ -1987,15 +2060,21 @@ pub fn handle_context_builder_at(
             .None => "",
         }
         let roots = store.workspaces[ws_idx].folders.clone()
+        let .Some((canon_roots, root_ids, ws_roots)) = pre_fresh_snapshot else {
+            fail rp_core.RpError.internal("missing pre-discovery root snapshot")
+        }
         let found = discover_builder_context(
-            roots.view_of(),
+            ws_roots.view_of(),
+            canon_roots.view_of(),
             settings,
             raw_instructions,
             sanitized_instructions,
             response_type,
-            git_changed.view_of(),
+            git_changed_by_root.view_of(),
         )?
         discovery_mode = found.mode.clone()
+        // Re-verify `(dev, inode)` + repository identity BEFORE persisting selection!
+        verify_frozen_pack_roots(canon_roots.view_of(), root_ids.view_of())?
         let persisted = persist_builder_selection(
             store_path,
             target_ws_id,
@@ -2021,18 +2100,19 @@ pub fn handle_context_builder_at(
             state_dir,
             pack_tab,
             persisted.custom_presets.view_of(),
-            persisted.pack_roots.view_of(),
-            roots.view_of(),
+            canon_roots.view_of(),
+            canon_roots.view_of(),
             found,
         )?)
-        let (canon_roots, root_ids) = snapshot_canonical_roots_and_identities(persisted.pack_roots.view_of())?
+        // Re-verify `(dev, inode)` + repository identity AFTER packaging before binding the pack digest!
+        verify_frozen_pack_roots(canon_roots.view_of(), root_ids.view_of())?
         turn_workspace_id = target_ws_id.clone()
         turn_context_id = pack_tab.id.clone()
         turn_roots = move canon_roots
         turn_root_identities = move root_ids
         turn_selected_paths = found.disc.selected_paths.clone()
         turn_contains_git_diff = .Some(false)
-        turn_verify_frozen_roots = false
+        turn_verify_frozen_roots = true
         turn_include_unselected_untracked = false
         .Some(found.disc.clone())
     } else {
