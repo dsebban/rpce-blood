@@ -539,3 +539,200 @@ test "git_tool: artifacts=true writes latest.json and get_review_git_diff_with_s
         assert changed.contains("src/new_module.go")
     }
 }
+
+test "round8: run_command_bounded aborts early before child exits and drains >200 KiB stderr without stalling" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-r8-bounded-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+
+        // (a) Child writes ~600 KiB to stdout and then `sleep 30`:
+        //     `run_command_bounded` with `eff_timeout = 5` and `max_stdout_bytes = 65_536` MUST abort early
+        //     in `< 2500ms` with `timed_out == false` instead of blocking on stderr/child exit!
+        let slow_tail_sh = std.path.join(base, "slow_tail.sh")
+        write_text_atomic(slow_tail_sh, "#!/bin/sh\nawks_or_yes() {\n  i=0\n  while [ \"$$i\" -lt 10000 ]; do\n    printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n'\n    i=$$((i + 1))\n  done\n}\nawks_or_yes\nsleep 30\n")?
+        let _ = std.sys.Process.run_status(std.sys.Command {
+            program: "/bin/chmod",
+            args: ["+x", slow_tail_sh.clone()],
+            cwd: base.clone(),
+            env: .None,
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 5_000_000_000u64,
+        })?
+
+        let cmd_a = std.sys.Command {
+            program: slow_tail_sh,
+            args: [],
+            cwd: base.clone(),
+            env: .None,
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        }
+        let t_a = std.time.Timer.start()
+        let out_a = run_command_bounded(cmd_a, 5u64, 65_536u64)?
+        let elapsed_a = t_a.elapsed_ms()
+        assert !out_a.timed_out
+        assert out_a.exit_code == 0
+        assert out_a.stdout.len() <= 65_536u64 + 4096u64
+        assert out_a.stdout.len() >= 65_536u64
+        assert elapsed_a < 3500u64
+
+        // (b) Child writes > 200 KiB to `stderr` BEFORE writing `"ok-stdout\n"` to `stdout` and exiting `0`:
+        //     `run_command_bounded` drains `stderr` internally without deadlocking and caps returned `stderr` at 64 KiB!
+        let big_stderr_sh = std.path.join(base, "big_stderr.sh")
+        write_text_atomic(big_stderr_sh, "#!/bin/sh\ni=0\nwhile [ \"$$i\" -lt 3500 ]; do\n  printf 'stderr_diagnostic_0123456789abcdef0123456789abcdef0123456789abcdef\\n' >&2\n  i=$$((i + 1))\ndone\nprintf 'ok-stdout\\n'\nexit 0\n")?
+        let _ = std.sys.Process.run_status(std.sys.Command {
+            program: "/bin/chmod",
+            args: ["+x", big_stderr_sh.clone()],
+            cwd: base.clone(),
+            env: .None,
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 5_000_000_000u64,
+        })?
+
+        let cmd_b = std.sys.Command {
+            program: big_stderr_sh,
+            args: [],
+            cwd: base,
+            env: .None,
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 10_000_000_000u64,
+        }
+        let out_b = run_command_bounded(cmd_b, 10u64, 65_536u64)?
+        assert !out_b.timed_out
+        assert out_b.exit_code == 0
+        assert out_b.stdout == "ok-stdout\n"
+        assert out_b.stderr.len() == 65_536u64
+        assert out_b.stderr.starts_with("stderr_diagnostic_")
+    }
+}
+
+priv fn unescape_tsv_field(escaped: str) -> str {
+    if !escaped.contains("\\") {
+        return escaped.clone()
+    }
+    let b: [u8] = escaped
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1u64 < b.len() {
+            let nxt = b[i + 1u64]
+            if nxt == '\\' {
+                out.push_byte('\\')
+                i += 2u64
+                continue
+            }
+            if nxt == 't' {
+                out.push_byte('\t')
+                i += 2u64
+                continue
+            }
+            if nxt == 'n' {
+                out.push_byte('\n')
+                i += 2u64
+                continue
+            }
+            if nxt == 'r' {
+                out.push_byte('\r')
+                i += 2u64
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+test "round8: escape_tsv_field and write_diff_artifacts preserve 6-column TSV structure on tabs, newlines, CR, and backslashes" {
+    let weird = "dir\\sub\tfile\nline2\rend.txt"
+    let esc = escape_tsv_field(weird)
+    assert !esc.contains("\t")
+    assert !esc.contains("\n")
+    assert !esc.contains("\r")
+    assert unescape_tsv_field(esc) == weird
+    assert escape_tsv_field("src/normal_file.blood") == "src/normal_file.blood"
+    assert unescape_tsv_field("src/normal_file.blood") == "src/normal_file.blood"
+
+    // Unit check directly on `write_diff_artifacts` with newline + tab + CR + backslash in rename & untracked paths
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-r8-tsv-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let state_dir = std.path.join(base, "state")
+        let repo_dir = std.path.join(base, "tabrepo")
+        init_test_repo(repo_dir)?
+
+        let unit_stats: [DiffFileStat; 1] = [
+            DiffFileStat {
+                status: "R100",
+                path: "new\tcol\\name\nnext.txt",
+                old_path: "old\tcol\\name\rprev.txt",
+                additions: 3,
+                deletions: 1,
+                binary: false,
+            },
+        ]
+        let unit_untracked: [str; 1] = ["untracked\twith\\tab\nand_nl.txt"]
+        let unit_art = write_diff_artifacts(
+            state_dir,
+            repo_dir,
+            "uncommitted",
+            "1111111111111111111111111111111111111111",
+            unit_stats,
+            unit_untracked,
+            "",
+        )?
+        let unit_tsv = std.sys.Fs.read_text(unit_art.files_tsv_path)?
+        let unit_lines = unit_tsv.lines()
+        assert unit_lines.len() == 3
+        let row1_cols = unit_lines[1].split("\t")
+        assert row1_cols.len() == 6
+        assert unescape_tsv_field(row1_cols[4]) == "new\tcol\\name\nnext.txt"
+        assert unescape_tsv_field(row1_cols[5]) == "old\tcol\\name\rprev.txt"
+        let row2_cols = unit_lines[2].split("\t")
+        assert row2_cols.len() == 6
+        assert unescape_tsv_field(row2_cols[4]) == "untracked\twith\\tab\nand_nl.txt"
+        assert row2_cols[5] == ""
+
+        let unit_map = std.sys.Fs.read_text(unit_art.map_path)?
+        assert !unit_map.contains("\tcol")
+
+        // Real-Git end-to-end artifact round-trip with a filename containing a TAB and a backslash!
+        let special_tracked = "src/tab\there\\slash.txt"
+        let special_untracked = "untracked\ttab\\file.txt"
+        write_text_atomic(std.path.join(repo_dir, special_tracked), "v1\n")?
+        let _ = run_git_checked(repo_dir, ["add", special_tracked.clone()], 10)?
+        let _ = run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "add special tracked"], 10)?
+        write_text_atomic(std.path.join(repo_dir, special_tracked), "v2-modified\n")?
+        write_text_atomic(std.path.join(repo_dir, special_untracked), "untracked-body\n")?
+
+        let roots: [str; 1] = [repo_dir.clone()]
+        let diff_raw = handle_git_tool(
+            roots,
+            state_dir,
+            parse_json_ok("{\"op\":\"diff\",\"compare\":\"uncommitted\",\"detail\":\"summary\",\"artifacts\":true}")?,
+        )?
+        let diff_j = parse_json_ok(diff_raw)?
+        let tsv_alias = match diff_j.get_view("artifacts") {
+            .Some(av) => match av.get_view("files_tsv") { .Some(tv) => tv.as_str() ?? "", .None => "" },
+            .None => "",
+        }
+        assert !tsv_alias.is_empty()
+        let real_tsv = std.sys.Fs.read_text(std.path.join(state_dir, tsv_alias))?
+        let real_lines = real_tsv.lines()
+        assert real_lines.len() == 3
+        for li in 0..real_lines.len() {
+            assert real_lines[li].split("\t").len() == 6
+        }
+        let r_tracked_cols = real_lines[1].split("\t")
+        assert unescape_tsv_field(r_tracked_cols[4]) == special_tracked
+        let r_untracked_cols = real_lines[2].split("\t")
+        assert unescape_tsv_field(r_untracked_cols[4]) == special_untracked
+    }
+}

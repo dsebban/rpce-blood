@@ -41,6 +41,14 @@ pub struct DiffArtifacts {
     pub manifest_alias: str
 }
 
+/// Resolved review diff bundle including truncation telemetry and omitted file paths.
+@derive(std.Eq, std.Show)
+pub struct ReviewDiffCollection {
+    pub diff: str
+    pub truncated: bool = false
+    pub omitted_paths: Vec<str> = []
+}
+
 /// Active diff snapshot pointer persisted at `<state_dir>/_git_data/repos/<repo_key>/latest.json`.
 @derive(std.Eq, std.Show, std.Json)
 pub struct LatestDiffSnapshot {
@@ -629,6 +637,39 @@ pub fn cap_patch_lines(patch: str, max_lines: u64) -> (str, bool, u64) {
     (out.into_str_lossy(), true, total)
 }
 
+/// Escape `\`, TAB, LF, and CR in a TSV field so every `files.tsv` record stays single-line
+/// with an exact 6-column tab structure, while leaving ordinary paths unchanged.
+pub fn escape_tsv_field(raw: str) -> str {
+    let b: [u8] = raw
+    let needs_escape = for i in 0..b.len() {
+        let c = b[i]
+        if c == '\\' || c == '\t' || c == '\n' || c == '\r' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_escape {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
 /// Write `_git_data/repos/<repo_key>/<snapshot_id>/{MAP.txt,files.tsv,diff.patch,manifest.json}`
 /// under `state_dir` and return artifact paths + aliases.
 pub fn write_diff_artifacts(
@@ -672,22 +713,22 @@ pub fn write_diff_artifacts(
         tsv.push_byte('\t')
         tsv.push_str(if s.binary { "true" } else { "false" })
         tsv.push_byte('\t')
-        tsv.push_str(s.path)
+        tsv.push_str(escape_tsv_field(s.path))
         tsv.push_byte('\t')
-        tsv.push_str(s.old_path)
+        tsv.push_str(escape_tsv_field(s.old_path))
         tsv.push_byte('\n')
     }
     for i in 0..untracked.len() {
         tsv.push_str("?\t0\t0\tfalse\t")
-        tsv.push_str(untracked[i])
+        tsv.push_str(escape_tsv_field(untracked[i]))
         tsv.push_str("\t\n")
     }
     let tsv_str = tsv.into_str_lossy()
 
     // Build MAP.txt
     let map_b = std.bytes.Bytes.new()
-    map_b.push_str("Repo: ${repo_root}\n")
-    map_b.push_str("Compare: ${compare_label}\n")
+    map_b.push_str("Repo: ${escape_tsv_field(repo_root)}\n")
+    map_b.push_str("Compare: ${escape_tsv_field(compare_label)}\n")
     map_b.push_str("HEAD: ${head_sha}\n")
     map_b.push_str("Files: ${stats.len()} changed, ${untracked.len()} untracked (+${total_add} -${total_del})\n")
     map_b.push_str("Artifacts:\n")
@@ -698,16 +739,18 @@ pub fn write_diff_artifacts(
     map_b.push_str("Changed files:\n")
     for i in 0..stats.len() {
         let s = stats[i]
+        let safe_p = escape_tsv_field(s.path)
         if !s.old_path.is_empty() {
-            map_b.push_str("  [${s.status}] ${s.old_path} -> ${s.path} (+${s.additions}/-${s.deletions})\n")
+            let safe_old = escape_tsv_field(s.old_path)
+            map_b.push_str("  [${s.status}] ${safe_old} -> ${safe_p} (+${s.additions}/-${s.deletions})\n")
         } else {
-            map_b.push_str("  [${s.status}] ${s.path} (+${s.additions}/-${s.deletions})\n")
+            map_b.push_str("  [${s.status}] ${safe_p} (+${s.additions}/-${s.deletions})\n")
         }
     }
     if untracked.len() > 0 {
         map_b.push_str("\nUntracked files:\n")
         for i in 0..untracked.len() {
-            map_b.push_str("  [?] ${untracked[i]}\n")
+            map_b.push_str("  [?] ${escape_tsv_field(untracked[i])}\n")
         }
     }
     let map_str = map_b.into_str_lossy()
@@ -1279,6 +1322,338 @@ pub fn get_full_tracked_review_diff_with_state(
     get_full_tracked_review_diff_bounded(repo_dir, state_dir, untracked_filter_paths, compare_override, MAX_REVIEW_DIFF_BYTES)?
 }
 
+/// Validate an explicit `compare` specification (or `latest.json` saved fallback when `compare_override` is `.None`)
+/// against `repo_dir` without rendering patch text, so multi-root review diff collection never skips validation
+/// on later repositories when an earlier repository exhausts the 512 KiB patch budget.
+pub fn validate_repo_compare_spec_checked(
+    repo_dir: str,
+    state_dir: str,
+    compare_override: Option<str>,
+) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let root = git_top_level(repo_dir)?
+    if compare_override is .Some(cmp_raw) && !cmp_raw.trim().is_empty() {
+        let _ = resolve_compare_spec(root, cmp_raw)?
+        return
+    }
+    let _ = resolve_compare_spec(root, "uncommitted")?
+    if non_uncommitted_saved_compare(state_dir, root) is .Some(saved_cmp) {
+        let _ = resolve_fallback_compare_spec_checked(root, saved_cmp)?
+    }
+}
+
+/// Classify test-like repository-relative paths so production files are rendered first in bounded review diffs.
+pub fn is_test_like_rel_path(p: str) -> bool {
+    let low = std.text.ascii_lower_str(p)
+    low.ends_with("_tests.blood")
+        || low.ends_with("_test.blood")
+        || low.ends_with(".test.ts")
+        || low.ends_with(".spec.ts")
+        || low.ends_with(".tear.ts")
+        || low.ends_with("_test.go")
+        || low.ends_with("_test.py")
+        || low.starts_with("tests/")
+        || low.starts_with("test/")
+        || low.contains("/tests/")
+        || low.contains("/__tests__/")
+}
+
+priv fn partition_prod_and_test_paths(paths: [str]) -> (Vec<str>, Vec<str>) {
+    let prod: Vec<str> = []
+    let tests: Vec<str> = []
+    for i in 0..paths.len() {
+        let p = paths[i]
+        if is_test_like_rel_path(p) {
+            tests.push(p.clone())
+        } else {
+            prod.push(p.clone())
+        }
+    }
+    (prod, tests)
+}
+
+priv fn strip_subroot_display_rel(git_rel: str, sub_prefix: str) -> str {
+    if sub_prefix.is_empty() {
+        return git_rel.clone()
+    }
+    let slash_pfx = "${sub_prefix}/"
+    if git_rel.starts_with(slash_pfx) && git_rel.len() > slash_pfx.len() {
+        let v: view str = git_rel[slash_pfx.len()..]
+        return v.to_owned()
+    }
+    git_rel.clone()
+}
+
+priv fn is_path_within_subprefix(git_rel: str, sub_prefix: str) -> bool {
+    if sub_prefix.is_empty() {
+        return true
+    }
+    let slash_pfx = "${sub_prefix}/"
+    git_rel.starts_with(slash_pfx) && git_rel.len() > slash_pfx.len()
+}
+
+priv fn list_changed_tracked_in_subprefix(
+    root: str,
+    spec: CompareSpec,
+    sub_prefix: str,
+) -> Vec<str> needs { std.sys.Process } fails { rp_core.RpError } {
+    let filter_args: Vec<str> = if sub_prefix.is_empty() { [] } else { [sub_prefix.clone()] }
+    let stats = collect_diff_file_stats(root, spec, true, filter_args.view_of())?
+    let all = unique_paths_from_diff_stats(stats.view_of())
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        if is_path_within_subprefix(all[i], sub_prefix) {
+            out.push(all[i].clone())
+        }
+    }
+    out
+}
+
+priv fn append_diff_segment(mut buf: std.bytes.Bytes, chunk: str) {
+    if chunk.is_empty() {
+        return
+    }
+    if buf.len() > 0 && buf.byte(buf.len() - 1) != '\n' {
+        buf.push_byte('\n')
+    }
+    buf.push_str(chunk)
+    if !chunk.ends_with("\n") {
+        buf.push_byte('\n')
+    }
+}
+
+priv fn remaining_segment_cap(byte_cap: u64, cur_len: u64) -> u64 {
+    if byte_cap == 0u64 {
+        return 0u64
+    }
+    if byte_cap > cur_len {
+        (byte_cap - cur_len) + 512u64
+    } else {
+        256u64
+    }
+}
+
+priv fn append_bounded_untracked_group(
+    root: str,
+    mut buf: std.bytes.Bytes,
+    untracked: [str],
+    byte_cap: u64,
+    mut rendered_untracked: Vec<str>,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    for i in 0..untracked.len() {
+        let up = untracked[i]
+        if should_skip_untracked_diff_file(root, up, true) {
+            continue
+        }
+        rendered_untracked.push(up.clone())
+        if byte_cap > 0u64 && buf.len() > byte_cap {
+            continue
+        }
+        let rem = remaining_segment_cap(byte_cap, buf.len())
+        let chunk = render_single_untracked_file_diff(root, up, true, rem)?
+        append_diff_segment(mut buf, chunk)
+    }
+}
+
+priv fn diff_header_appears_complete_before_truncation(
+    capped_diff: str,
+    idx_in_order: u64,
+    ordered_paths: [str],
+) -> bool {
+    let p = ordered_paths[idx_in_order]
+    let hdr = "diff --git a/${p} b/${p}\n"
+    let alt_hdr = " b/${p}\n"
+    let pos_opt: Option<u64> = match (try capped_diff.find(hdr)).ok() {
+        .Some(pos) => .Some(pos),
+        .None => (try capped_diff.find(alt_hdr)).ok(),
+    }
+    let .Some(pos) = pos_opt else {
+        return false
+    }
+    // If a later ordered file's `diff --git` header appears in `capped_diff`, then `p`'s patch finished completely!
+    for j in (idx_in_order + 1u64)..ordered_paths.len() {
+        let nxt = ordered_paths[j]
+        let nxt_hdr = "diff --git a/${nxt} b/${nxt}\n"
+        let nxt_alt = " b/${nxt}\n"
+        if (try capped_diff.find_from(nxt_hdr, pos + 1u64)).is_ok()
+            || (try capped_diff.find_from(nxt_alt, pos + 1u64)).is_ok() {
+            return true
+        }
+    }
+    // `p` is the last file whose header made it into `capped_diff` before the truncation cut -> partially truncated!
+    false
+}
+
+priv fn collect_omitted_review_paths(
+    capped_diff: str,
+    ordered_git_paths: [str],
+    sub_prefix: str,
+) -> Vec<str> {
+    let omitted: Vec<str> = []
+    for i in 0..ordered_git_paths.len() {
+        if omitted.len() >= 50u64 {
+            break
+        }
+        if !diff_header_appears_complete_before_truncation(capped_diff, i, ordered_git_paths) {
+            let disp = strip_subroot_display_rel(ordered_git_paths[i], sub_prefix)
+            if !disp.is_empty() && !omitted.contains(disp) {
+                omitted.push(move disp)
+            }
+        }
+    }
+    omitted
+}
+
+priv fn resolve_bounded_tracked_spec_and_paths(
+    root: str,
+    state_dir: str,
+    sub_prefix: str,
+    compare_override: Option<str>,
+    fallback_to_main: bool,
+) -> (Option<CompareSpec>, Vec<str>, bool) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if compare_override is .Some(cmp_raw) && !cmp_raw.trim().is_empty() {
+        let spec = resolve_compare_spec(root, cmp_raw)?
+        let paths = list_changed_tracked_in_subprefix(root, spec, sub_prefix)?
+        let inc_u = spec.mode == "uncommitted" || spec.mode == "unstaged" || spec.mode == "uncommitted_ref"
+        return (.Some(spec), paths, inc_u)
+    }
+
+    let uncomm_spec = resolve_compare_spec(root, "uncommitted")?
+    let uncomm_paths = list_changed_tracked_in_subprefix(root, uncomm_spec, sub_prefix)?
+    if !uncomm_paths.is_empty() {
+        return (.Some(uncomm_spec), uncomm_paths, true)
+    }
+
+    if non_uncommitted_saved_compare(state_dir, root) is .Some(saved_cmp) {
+        if resolve_fallback_compare_spec_checked(root, saved_cmp)? is .Some(saved_spec) {
+            let saved_paths = list_changed_tracked_in_subprefix(root, saved_spec, sub_prefix)?
+            if !saved_paths.is_empty() {
+                return (.Some(saved_spec), saved_paths, true)
+            }
+        }
+    }
+
+    if fallback_to_main {
+        if resolve_fallback_compare_spec_checked(root, "main")? is .Some(main_spec) {
+            let main_paths = list_changed_tracked_in_subprefix(root, main_spec, sub_prefix)?
+            if !main_paths.is_empty() {
+                return (.Some(main_spec), main_paths, true)
+            }
+        }
+    }
+    (.None, [], true)
+}
+
+/// Bounded whole-repo review diff collector that prioritizes production files before test files
+/// and reports truncation + omitted paths (`ReviewDiffCollection`).
+pub fn get_full_tracked_review_diff_collection_bounded(
+    repo_dir: str,
+    state_dir: str,
+    untracked_filter_paths: [str],
+    compare_override: Option<str>,
+    byte_cap: u64,
+) -> ReviewDiffCollection needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let eff_cap = if byte_cap > 0u64 { byte_cap } else { MAX_REVIEW_DIFF_BYTES }
+    let root = git_top_level(repo_dir)?
+    let .Some(sub_prefix) = repo_subroot_prefix(root, repo_dir) else {
+        return ReviewDiffCollection { diff: "", truncated: false, omitted_paths: [] }
+    }
+    let untracked_rel_vec = normalize_selected_untracked_filter_paths(root, repo_dir, untracked_filter_paths)
+    let (spec_opt, tracked_changed, include_untracked) = resolve_bounded_tracked_spec_and_paths(
+        root,
+        state_dir,
+        sub_prefix,
+        compare_override,
+        true,
+    )?
+    let untracked_all: Vec<str> = if include_untracked {
+        collect_review_untracked_checked(root, [], .Some(untracked_rel_vec.view_of()))?
+    } else {
+        []
+    }
+
+    let (prod_tracked, test_tracked) = partition_prod_and_test_paths(tracked_changed.view_of())
+    let (prod_untracked, test_untracked) = partition_prod_and_test_paths(untracked_all.view_of())
+
+    let buf = std.bytes.Bytes.new()
+    if spec_opt is .Some(spec) {
+        if !prod_tracked.is_empty() {
+            let rem = remaining_segment_cap(eff_cap, buf.len())
+            let p_chunk = render_tracked_diff_for_spec(root, spec, prod_tracked.view_of(), rem)?
+            append_diff_segment(mut buf, p_chunk)
+        }
+    }
+    let rendered_prod_untracked: Vec<str> = []
+    append_bounded_untracked_group(root, mut buf, prod_untracked.view_of(), eff_cap, mut rendered_prod_untracked)?
+
+    if spec_opt is .Some(spec) {
+        if !test_tracked.is_empty() && buf.len() <= eff_cap {
+            let rem = remaining_segment_cap(eff_cap, buf.len())
+            let t_chunk = render_tracked_diff_for_spec(root, spec, test_tracked.view_of(), rem)?
+            append_diff_segment(mut buf, t_chunk)
+        }
+    }
+    let rendered_test_untracked: Vec<str> = []
+    append_bounded_untracked_group(root, mut buf, test_untracked.view_of(), eff_cap, mut rendered_test_untracked)?
+
+    let raw_str = buf.into_str_lossy()
+    let truncated = raw_str.len() > eff_cap
+    let capped = cap_review_diff_bytes(raw_str, eff_cap)
+    if !truncated {
+        return ReviewDiffCollection { diff: capped, truncated: false, omitted_paths: [] }
+    }
+
+    let ordered: Vec<str> = []
+    for i in 0..prod_tracked.len() { ordered.push(prod_tracked[i].clone()) }
+    for i in 0..rendered_prod_untracked.len() { ordered.push(rendered_prod_untracked[i].clone()) }
+    for i in 0..test_tracked.len() { ordered.push(test_tracked[i].clone()) }
+    for i in 0..rendered_test_untracked.len() { ordered.push(rendered_test_untracked[i].clone()) }
+
+    let omitted = collect_omitted_review_paths(capped, ordered.view_of(), sub_prefix)
+    ReviewDiffCollection {
+        diff: move capped,
+        truncated: true,
+        omitted_paths: move omitted,
+    }
+}
+
+/// List all changed and selected-untracked display paths for `repo_dir` (for omitted-path reporting when an earlier repo already exhausted the 512 KiB review diff cap).
+pub fn list_review_candidate_display_paths_checked(
+    repo_dir: str,
+    state_dir: str,
+    untracked_filter_paths: [str],
+    compare_override: Option<str>,
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let root = git_top_level(repo_dir)?
+    let .Some(sub_prefix) = repo_subroot_prefix(root, repo_dir) else {
+        return []
+    }
+    let untracked_rel_vec = normalize_selected_untracked_filter_paths(root, repo_dir, untracked_filter_paths)
+    let (_spec_opt, tracked_changed, include_untracked) = resolve_bounded_tracked_spec_and_paths(
+        root,
+        state_dir,
+        sub_prefix,
+        compare_override,
+        true,
+    )?
+    let untracked_all: Vec<str> = if include_untracked {
+        collect_review_untracked_checked(root, [], .Some(untracked_rel_vec.view_of()))?
+    } else {
+        []
+    }
+    let out: Vec<str> = []
+    for i in 0..tracked_changed.len() {
+        let d = strip_subroot_display_rel(tracked_changed[i], sub_prefix)
+        if !d.is_empty() && !out.contains(d) { out.push(move d) }
+    }
+    for i in 0..untracked_all.len() {
+        if !should_skip_untracked_diff_file(root, untracked_all[i], true) {
+            let d = strip_subroot_display_rel(untracked_all[i], sub_prefix)
+            if !d.is_empty() && !out.contains(d) { out.push(move d) }
+        }
+    }
+    out
+}
+
 /// Bounded variant of `get_full_tracked_review_diff_with_state` accepting an explicit `byte_cap`.
 pub fn get_full_tracked_review_diff_bounded(
     repo_dir: str,
@@ -1287,16 +1662,13 @@ pub fn get_full_tracked_review_diff_bounded(
     compare_override: Option<str>,
     byte_cap: u64,
 ) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
-    let eff_cap = if byte_cap > 0u64 { byte_cap } else { MAX_REVIEW_DIFF_BYTES }
-    resolve_review_diff_with_fallback(
+    get_full_tracked_review_diff_collection_bounded(
         repo_dir,
         state_dir,
-        [],
-        .Some(untracked_filter_paths),
+        untracked_filter_paths,
         compare_override,
-        eff_cap,
-        true,
-    )?
+        byte_cap,
+    )?.diff
 }
 
 priv fn unique_paths_from_diff_stats(stats: [DiffFileStat]) -> Vec<str> {

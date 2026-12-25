@@ -96,6 +96,12 @@ printf '%s\n' "$json" | jq -r '
   | select(.status != "completed")
   | "::warning::review lane \(.model_id) failed (\(.status)): \((.error // "unknown error") | gsub("[\\r\\n]+"; " "))"
 ' >&2
+if [ "$(printf '%s\n' "$json" | jq -r '.diff_truncated // false')" = "true" ]; then
+  printf '%s\n' "$json" | jq -r '
+    (.omitted_diff_paths // []) as $om |
+    "::warning::review git diff was truncated at 512 KiB; omitted \($om | length) file(s)" + (if ($om | length) > 0 then ": " + (($om | map(gsub("[\\r\\n]+"; " ")) | .[0:10] | join(", ")) + (if ($om | length) > 10 then ", ..." else "" end)) else "" end)
+  ' >&2
+fi
 if [ "$(printf '%s\n' "$json" | jq -r '.included_git_diff // false')" != "true" ]; then
   if ! diff_summary="$("$bin" --state-dir "$REPOPROMPT_STATE_DIR" -c git -j "$(jq -nc --arg c "$compare" '{op:"diff", compare:$c, detail:"summary"}')" --raw-json)"; then
     printf '%s\n' "$diff_summary" >&2
@@ -121,6 +127,13 @@ fi
 {
   echo "## rpce-blood review"
   echo
+  if [ "$(printf '%s\n' "$json" | jq -r '.diff_truncated // false')" = "true" ]; then
+    printf '%s\n' "$json" | jq -r '
+      (.omitted_diff_paths // []) as $om |
+      "> **Note:** Git diff exceeded 512 KiB and was truncated (production files prioritized; omitted \($om | length) file(s)" + (if ($om | length) > 0 then ": " + (($om | .[0:10] | map("`" + gsub("[\\r\\n`]+"; " ") + "`") | join(", ")) + (if ($om | length) > 10 then ", ..." else "" end)) else "" end) + ")."
+    '
+    echo
+  fi
   printf '%s\n' "$json" | jq -r '
     if (.lane_results // [] | length) > 1 then
       .lane_results[] | "### `\(.model_id)`\n\n" + (if .status == "completed" then .response else "> Lane failed (\(.status)) — see CI logs for details" end) + "\n"

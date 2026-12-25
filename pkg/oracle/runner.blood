@@ -324,6 +324,7 @@ pub struct BuilderTurnContext {
     pub expected_roots: Vec<str> = []
     pub has_expected_roots: bool = false
     pub allow_live_review_diff: bool = true
+    pub unbound_frozen_pack: bool = false
 }
 
 /// Active workspace/tab snapshot loaded before running an Oracle turn.
@@ -338,6 +339,9 @@ priv struct ResolvedOracleContext {
     pub selected_count: u64
     pub codemap_count: u64
     pub included_git_diff: bool
+    pub diff_truncated: bool = false
+    pub omitted_diff_paths: Vec<str> = []
+    pub frozen_unbound: bool = false
 }
 
 priv struct ResolvedTargetSelection {
@@ -400,7 +404,7 @@ priv fn workspace_active_tab_selection(
 }
 
 /// Ensure an explicit `context_id` (when non-empty) does not conflict with a resolved `(ws_id, tab_id)`.
-pub fn validate_tab_matches_explicit_context_arg(
+priv fn validate_tab_matches_explicit_context_arg(
     ws_id: str,
     tab_id: str,
     explicit_context_id: Option<str>,
@@ -411,6 +415,29 @@ pub fn validate_tab_matches_explicit_context_arg(
             fail rp_core.RpError.invalid_params("tab_id '$tab_id' belongs to workspace '$ws_id' and conflicts with context_id '$cid'")
         }
     }
+}
+
+/// Store-aware variant of `validate_tab_matches_explicit_context_arg` that also accepts matching tab or workspace names.
+pub fn validate_tab_matches_explicit_context_in_store(
+    store: rp_context.WorkspaceStore,
+    ws_id: str,
+    tab_id: str,
+    explicit_context_id: Option<str>,
+) fails { rp_core.RpError } {
+    if (try validate_tab_matches_explicit_context_arg(ws_id, tab_id, explicit_context_id)).is_ok() {
+        return
+    }
+    let cid = (explicit_context_id ?? "").trim()
+    if find_tab_in_any_workspace(store, cid) is .Some((c_ws, c_tab)) {
+        if c_ws.id == ws_id && c_tab.id == tab_id {
+            return
+        }
+    } else if store.find_workspace_index(cid) is .Some(widx) {
+        if store.workspaces[widx].id == ws_id {
+            return
+        }
+    }
+    fail rp_core.RpError.invalid_params("tab_id '$tab_id' belongs to workspace '$ws_id' and conflicts with context_id '$cid'")
 }
 
 priv fn resolve_pinned_workspace_tab(
@@ -425,7 +452,7 @@ priv fn resolve_pinned_workspace_tab(
     let ws = store.workspaces[widx].clone()
     if explicit_tab_id is .Some(tid) && !tid.trim().is_empty() {
         if ws.find_tab_index(tid) is .Some(tidx) {
-            validate_tab_matches_explicit_context_arg(ws.id, ws.tabs[tidx].id, explicit_context_id)?
+            validate_tab_matches_explicit_context_in_store(store, ws.id, ws.tabs[tidx].id, explicit_context_id)?
             return explicit_tab_selection(ws, ws.tabs[tidx])
         }
         fail rp_core.RpError.not_found("unknown tab_id '$tid' in workspace '${ws.id}'")
@@ -439,7 +466,23 @@ priv fn resolve_pinned_workspace_tab(
     if ws.find_tab_index(cid_arg) is .Some(tidx) {
         return explicit_tab_selection(ws, ws.tabs[tidx])
     }
+    if store.find_workspace_index(cid_arg) is .Some(cw_idx) {
+        if store.workspaces[cw_idx].id == ws.id {
+            return workspace_active_tab_selection(ws, true, false)
+        }
+    }
     fail rp_core.RpError.not_found("unknown tab_id or context_id '$cid_arg' in workspace '${ws.id}'")
+}
+
+priv fn empty_unbound_target_selection() -> ResolvedTargetSelection {
+    ResolvedTargetSelection {
+        workspace_id: "",
+        context_id: "",
+        roots: [],
+        tab: .None,
+        has_explicit_ws_target: false,
+        has_explicit_tab_target: false,
+    }
 }
 
 /// Strictly resolve target workspace and compose tab from a single `WorkspaceStore` snapshot:
@@ -458,7 +501,7 @@ priv fn resolve_target_workspace_and_tab(
     }
     if explicit_tab_id is .Some(tid) && !tid.trim().is_empty() {
         if find_tab_in_any_workspace(store, tid) is .Some((ws, tab)) {
-            validate_tab_matches_explicit_context_arg(ws.id, tab.id, explicit_context_id)?
+            validate_tab_matches_explicit_context_in_store(store, ws.id, tab.id, explicit_context_id)?
             return explicit_tab_selection(ws, tab)
         }
         fail rp_core.RpError.not_found("unknown tab_id '$tid'")
@@ -474,14 +517,7 @@ priv fn resolve_target_workspace_and_tab(
     }
     match store.active_workspace() {
         .Some(ws) => workspace_active_tab_selection(ws, false, false),
-        .None => ResolvedTargetSelection {
-            workspace_id: "",
-            context_id: "",
-            roots: [],
-            tab: .None,
-            has_explicit_ws_target: false,
-            has_explicit_tab_target: false,
-        },
+        .None => empty_unbound_target_selection(),
     }
 }
 
@@ -504,15 +540,15 @@ priv fn collect_review_diff_if_needed(
     state_dir: str,
     untracked_paths: [str],
     compare_override: Option<str>,
-) -> (str, bool, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { rp_core.RpError } {
+) -> (rp_vcs.ReviewDiffCollection, bool, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { rp_core.RpError } {
     if mode != .Review {
-        return ("", false, 0u64)
+        return (rp_vcs.ReviewDiffCollection { diff: "", truncated: false, omitted_paths: [] }, false, 0u64)
     }
     let ws_roots = rp_context.build_workspace_roots(roots)
-    let diff = rp_context.collect_review_git_diff_checked(ws_roots.view_of(), state_dir, untracked_paths, compare_override)?
-    let has_diff = !diff.trim().is_empty()
-    let toks = if has_diff { rp_core.estimate_tokens_str(diff) } else { 0u64 }
-    (diff, has_diff, toks)
+    let col = rp_context.collect_review_git_diff_collection_checked(ws_roots.view_of(), state_dir, untracked_paths, compare_override)?
+    let has_diff = !col.diff.trim().is_empty()
+    let toks = if has_diff { rp_core.estimate_tokens_str(col.diff) } else { 0u64 }
+    (col, has_diff, toks)
 }
 
 /// Package the resolved workspace/compose tab's context via `rp_context.package_context` from the
@@ -529,6 +565,7 @@ priv fn package_active_workspace_context(
     mode: OracleMode,
     builder_ctx: Option<BuilderTurnContext>,
     compare_override: Option<str>,
+    frozen_unbound: bool,
 ) -> ResolvedOracleContext needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { rp_core.RpError } {
     let export_base = if !roots.is_empty() && !roots[0].trim().is_empty() {
         roots[0].clone()
@@ -543,7 +580,7 @@ priv fn package_active_workspace_context(
     // externally; a file that merely mentions `<git_diff>` must not suppress it.
     if builder_ctx is .Some(bctx) {
         let frozen = bctx.packaged_context.clone()
-        let (ext_diff, has_ext_diff, diff_toks) = if bctx.allow_live_review_diff {
+        let (ext_col, has_ext_diff, diff_toks) = if bctx.allow_live_review_diff {
             collect_review_diff_if_needed(
                 mode,
                 roots.view_of(),
@@ -552,7 +589,7 @@ priv fn package_active_workspace_context(
                 compare_override,
             )?
         } else {
-            ("", false, 0u64)
+            (rp_vcs.ReviewDiffCollection { diff: "", truncated: false, omitted_paths: [] }, false, 0u64)
         }
         let toks = rp_core.estimate_tokens_str(frozen) + diff_toks
         return ResolvedOracleContext {
@@ -561,33 +598,43 @@ priv fn package_active_workspace_context(
             roots: roots,
             export_base_dir: export_base,
             packaged_context: frozen,
-            git_diff_text: move ext_diff,
+            git_diff_text: ext_col.diff,
             packaged_tokens: toks,
             selected_count: 0,
             codemap_count: 0,
             included_git_diff: has_ext_diff,
+            diff_truncated: ext_col.truncated,
+            omitted_diff_paths: ext_col.omitted_paths,
+            frozen_unbound: bctx.unbound_frozen_pack || frozen_unbound,
         }
     }
 
     let Some(tab) = tab_opt else {
-        let (no_tab_diff, has_no_tab_diff, no_tab_toks) = collect_review_diff_if_needed(
-            mode,
-            roots.view_of(),
-            state_dir,
-            [],
-            compare_override,
-        )?
+        let (no_tab_col, has_no_tab_diff, no_tab_toks) = if frozen_unbound {
+            (rp_vcs.ReviewDiffCollection { diff: "", truncated: false, omitted_paths: [] }, false, 0u64)
+        } else {
+            collect_review_diff_if_needed(
+                mode,
+                roots.view_of(),
+                state_dir,
+                [],
+                compare_override,
+            )?
+        }
         return ResolvedOracleContext {
             workspace_id: ws_id,
             context_id: ctx_id,
             roots: roots,
             export_base_dir: export_base,
             packaged_context: "",
-            git_diff_text: move no_tab_diff,
+            git_diff_text: no_tab_col.diff,
             packaged_tokens: no_tab_toks,
             selected_count: 0,
             codemap_count: 0,
             included_git_diff: has_no_tab_diff,
+            diff_truncated: no_tab_col.truncated,
+            omitted_diff_paths: no_tab_col.omitted_paths,
+            frozen_unbound: frozen_unbound,
         }
     }
 
@@ -623,7 +670,7 @@ priv fn package_active_workspace_context(
         cm_disabled,
     )?
 
-    let (diff_text, has_diff, diff_toks) = collect_review_diff_if_needed(
+    let (diff_col, has_diff, diff_toks) = collect_review_diff_if_needed(
         mode,
         roots.view_of(),
         state_dir,
@@ -637,11 +684,14 @@ priv fn package_active_workspace_context(
         roots: roots,
         export_base_dir: export_base,
         packaged_context: packaged.content,
-        git_diff_text: move diff_text,
+        git_diff_text: diff_col.diff,
         packaged_tokens: packaged.breakdown.total_tokens + diff_toks,
         selected_count: packaged.selected_count,
         codemap_count: packaged.codemap_count,
         included_git_diff: has_diff,
+        diff_truncated: diff_col.truncated,
+        omitted_diff_paths: diff_col.omitted_paths,
+        frozen_unbound: frozen_unbound,
     }
 }
 
@@ -1340,7 +1390,52 @@ pub fn execute_oracle_turn_with_builder_context(
     )?
 }
 
+priv fn tab_selector_matches_bound_tab(
+    store: rp_context.WorkspaceStore,
+    bound_ws: str,
+    bound_tab: str,
+    raw_tid: str,
+) -> bool {
+    let t = raw_tid.trim()
+    if t.is_empty() || t == bound_tab {
+        return true
+    }
+    if store.find_workspace_index(bound_ws) is .Some(widx) {
+        if store.workspaces[widx].find_tab_index(t) is .Some(tidx) {
+            if store.workspaces[widx].tabs[tidx].id == bound_tab {
+                return true
+            }
+        }
+    }
+    if find_tab_in_any_workspace(store, t) is .Some((_ws, tab)) {
+        return tab.id == bound_tab
+    }
+    false
+}
+
+priv fn context_selector_matches_bound_ids(
+    store: rp_context.WorkspaceStore,
+    bound_ws: str,
+    bound_tab: str,
+    raw_cid: str,
+) -> bool {
+    let c = raw_cid.trim()
+    if c.is_empty() || c == bound_ws || (!bound_tab.is_empty() && c == bound_tab) {
+        return true
+    }
+    if !bound_tab.is_empty() && tab_selector_matches_bound_tab(store, bound_ws, bound_tab, c) {
+        return true
+    }
+    if store.find_workspace_index(c) is .Some(widx) {
+        if store.workspaces[widx].id == bound_ws {
+            return true
+        }
+    }
+    false
+}
+
 priv fn resolve_builder_pinned_ids(
+    store: rp_context.WorkspaceStore,
     args: std.json.Value,
     builder_ctx: Option<BuilderTurnContext>,
 ) -> (str, Option<str>, Option<str>) fails { rp_core.RpError } {
@@ -1350,14 +1445,14 @@ priv fn resolve_builder_pinned_ids(
         let bound_ws = bctx.workspace_id.trim()
         let bound_tab = bctx.tab_id.trim()
         if !bound_tab.is_empty() {
-            if arg_tab_opt is .Some(t) && !t.trim().is_empty() && t.trim() != bound_tab {
+            if arg_tab_opt is .Some(t) && !tab_selector_matches_bound_tab(store, bound_ws, bound_tab, t) {
                 fail rp_core.RpError.invalid_params("context_pack_ref is bound to tab '$bound_tab', not targeted tab '${t.trim()}'")
             }
-            if arg_ctx_opt is .Some(c) && !c.trim().is_empty() && c.trim() != bound_tab && c.trim() != bound_ws {
+            if arg_ctx_opt is .Some(c) && !context_selector_matches_bound_ids(store, bound_ws, bound_tab, c) {
                 fail rp_core.RpError.invalid_params("context_pack_ref is bound to workspace '$bound_ws' / tab '$bound_tab', not targeted context_id '${c.trim()}'")
             }
         } else if !bound_ws.is_empty() {
-            if arg_ctx_opt is .Some(c) && !c.trim().is_empty() && c.trim() != bound_ws {
+            if arg_ctx_opt is .Some(c) && !context_selector_matches_bound_ids(store, bound_ws, "", c) {
                 fail rp_core.RpError.invalid_params("context_pack_ref is bound to workspace '$bound_ws', not targeted context_id '${c.trim()}'")
             }
         }
@@ -1462,6 +1557,12 @@ priv fn reconcile_target_with_continued_session(
     move target: ResolvedTargetSelection,
 ) -> ResolvedTargetSelection fails { rp_core.RpError } {
     validate_session_matches_explicit_target(existing, target)?
+    if existing.frozen_unbound {
+        if target.has_explicit_ws_target || target.has_explicit_tab_target {
+            return target
+        }
+        return empty_unbound_target_selection()
+    }
     if target.has_explicit_tab_target {
         return target
     }
@@ -1654,19 +1755,30 @@ priv fn run_continuation_turn(
         timestamp: tenv.now.clone(),
         context_pack_ref: cont_pack_ref,
     }
+    let eff_ws_id = if existing.workspace_id.is_empty() && !ctx.workspace_id.is_empty() && !ctx.frozen_unbound {
+        ctx.workspace_id.clone()
+    } else {
+        existing.workspace_id.clone()
+    }
+    let eff_ctx_id = if existing.context_id.is_empty() && !ctx.context_id.is_empty() && !ctx.frozen_unbound {
+        ctx.context_id.clone()
+    } else {
+        existing.context_id.clone()
+    }
     let running_msgs = existing.messages.clone()
     running_msgs.push(new_user_msg.clone())
     let running_session = OracleSession {
         id: existing.id.clone(),
         short_id: existing.short_id.clone(),
-        workspace_id: existing.workspace_id.clone(),
-        context_id: existing.context_id.clone(),
+        workspace_id: eff_ws_id.clone(),
+        context_id: eff_ctx_id.clone(),
         name: existing.name.clone(),
         mode: tenv.mode.as_str(),
         status: "running",
         primary_model: display_id.clone(),
         additional_models: existing.additional_models.clone(),
         lane_index: existing.lane_index,
+        frozen_unbound: ctx.frozen_unbound,
         messages: move running_msgs,
         created_at: existing.created_at.clone(),
         updated_at: tenv.now.clone(),
@@ -1694,14 +1806,15 @@ priv fn run_continuation_turn(
             let failed_session = OracleSession {
                 id: existing.id.clone(),
                 short_id: existing.short_id.clone(),
-                workspace_id: existing.workspace_id.clone(),
-                context_id: existing.context_id.clone(),
+                workspace_id: eff_ws_id,
+                context_id: eff_ctx_id,
                 name: existing.name.clone(),
                 mode: tenv.mode.as_str(),
                 status: "failed",
                 primary_model: display_id.clone(),
                 additional_models: existing.additional_models.clone(),
                 lane_index: existing.lane_index,
+                frozen_unbound: ctx.frozen_unbound,
                 messages: move failed_msgs,
                 created_at: existing.created_at.clone(),
                 updated_at: rp_core.now_rfc3339(),
@@ -1717,14 +1830,15 @@ priv fn run_continuation_turn(
     let updated_session = OracleSession {
         id: existing.id.clone(),
         short_id: existing.short_id.clone(),
-        workspace_id: existing.workspace_id.clone(),
-        context_id: existing.context_id.clone(),
+        workspace_id: eff_ws_id,
+        context_id: eff_ctx_id,
         name: existing.name.clone(),
         mode: tenv.mode.as_str(),
         status: "completed",
         primary_model: display_id.clone(),
         additional_models: existing.additional_models.clone(),
         lane_index: existing.lane_index,
+        frozen_unbound: ctx.frozen_unbound,
         messages: move updated_msgs,
         created_at: existing.created_at.clone(),
         updated_at: rp_core.now_rfc3339(),
@@ -1775,6 +1889,7 @@ priv fn run_new_single_oracle_turn(
         primary_model: primary_display.clone(),
         additional_models: [],
         lane_index: 0,
+        frozen_unbound: ctx.frozen_unbound,
         messages: [initial_user_msg.clone()],
         created_at: tenv.now.clone(),
         updated_at: tenv.now.clone(),
@@ -1808,6 +1923,7 @@ priv fn run_new_single_oracle_turn(
                 primary_model: primary_display.clone(),
                 additional_models: [],
                 lane_index: 0,
+                frozen_unbound: ctx.frozen_unbound,
                 messages: [initial_user_msg.clone()],
                 created_at: tenv.now.clone(),
                 updated_at: rp_core.now_rfc3339(),
@@ -1829,6 +1945,7 @@ priv fn run_new_single_oracle_turn(
         primary_model: primary_display.clone(),
         additional_models: [],
         lane_index: 0,
+        frozen_unbound: ctx.frozen_unbound,
         messages: [
             initial_user_msg.clone(),
             OracleMessage { role: "assistant", text: resp.text.clone(), timestamp: finished_at.clone() },
@@ -1892,6 +2009,7 @@ priv fn persist_multi_oracle_preflight(
             primary_model: l_disp.clone(),
             additional_models: move lane_add,
             lane_index: i,
+            frozen_unbound: ctx.frozen_unbound,
             messages: [initial_user_msg.clone()],
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -1957,6 +2075,7 @@ priv fn persist_multi_oracle_finished(
             primary_model: lr.model_id.clone(),
             additional_models: move lane_additional,
             lane_index: lr.lane_index,
+            frozen_unbound: ctx.frozen_unbound,
             messages: move lane_msgs,
             created_at: now.clone(),
             updated_at: finished_at.clone(),
@@ -1964,6 +2083,16 @@ priv fn persist_multi_oracle_finished(
         save_oracle_session_at(oracle_dir, lane_sess)?
     }
     save_oracle_group_result_at(oracle_dir, group_res)?
+}
+
+priv fn push_oracle_diff_metadata_fields(mut out: std.bytes.Bytes, ctx: ResolvedOracleContext) {
+    rp_core.json_push_bool_field(mut out, "included_git_diff", ctx.included_git_diff, false)
+    rp_core.json_push_bool_field(mut out, "diff_truncated", ctx.diff_truncated, false)
+    if !ctx.omitted_diff_paths.is_empty() {
+        rp_core.json_push_key(mut out, "omitted_diff_paths", false)
+        rp_core.json_push_str_list(mut out, ctx.omitted_diff_paths.view_of())
+    }
+    rp_core.json_push_u64_field(mut out, "context_tokens", ctx.packaged_tokens, false)
 }
 
 priv fn encode_multi_oracle_group_response(
@@ -1994,8 +2123,7 @@ priv fn encode_multi_oracle_group_response(
     rp_core.json_push_str_field(mut out, "mode", mode.as_str(), false)
     rp_core.json_push_str_field(mut out, "model", primary_display, false)
     rp_core.json_push_u64_field(mut out, "oracle_count", group_res.oracle_count, false)
-    rp_core.json_push_bool_field(mut out, "included_git_diff", ctx.included_git_diff, false)
-    rp_core.json_push_u64_field(mut out, "context_tokens", ctx.packaged_tokens, false)
+    push_oracle_diff_metadata_fields(mut out, ctx)
     rp_core.json_push_u64_field(mut out, "input_tokens", primary_in_tok, false)
     rp_core.json_push_u64_field(mut out, "output_tokens", primary_out_tok, false)
     rp_core.json_push_u64_field(mut out, "cache_read_tokens", primary_cache_read, false)
@@ -2016,27 +2144,26 @@ priv fn encode_multi_oracle_group_response(
     out.into_str_lossy()
 }
 
-priv fn execute_oracle_turn_core(
-    args: std.json.Value,
-    store_path: str,
-    settings_path: str,
+priv fn resolve_turn_target_and_session(
     oracle_dir: str,
+    store_snap: rp_context.WorkspaceStore,
+    args: std.json.Value,
+    vargs: ValidatedOracleTurnArgs,
     when_missing_chat_id: MissingChatIdPolicy,
     builder_ctx: Option<BuilderTurnContext>,
-) -> str needs { std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
-    let vargs = validate_oracle_turn_args(args)?
-    let settings = rp_settings.load_settings_at(settings_path)?
-    let timeout_ms = resolve_effective_oracle_timeout_ms(args, settings)?
-    let (pinned_ws_id, explicit_tab_id, explicit_context_id) = resolve_builder_pinned_ids(args, builder_ctx)?
-
-    // Load WorkspaceStore ONCE so session lookup and context packaging see the exact same snapshot.
-    let store_snap = rp_context.load_workspace_store_at(store_path, true)?
-    let target = resolve_target_workspace_and_tab(
-        store_snap,
-        pinned_ws_id,
-        explicit_tab_id,
-        explicit_context_id,
-    )?
+) -> (ResolvedTargetSelection, Option<OracleSession>, bool) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let (pinned_ws_id, explicit_tab_id, explicit_context_id) = resolve_builder_pinned_ids(store_snap, args, builder_ctx)?
+    let is_initial_unbound_frozen = builder_ctx is .Some(bctx_u) && bctx_u.unbound_frozen_pack
+    let target = if is_initial_unbound_frozen {
+        empty_unbound_target_selection()
+    } else {
+        resolve_target_workspace_and_tab(
+            store_snap,
+            pinned_ws_id,
+            explicit_tab_id,
+            explicit_context_id,
+        )?
+    }
     if builder_ctx is .Some(bctx) && bctx.has_expected_roots {
         if !str_slices_equal(target.roots.view_of(), bctx.expected_roots.view_of()) {
             fail rp_core.RpError.conflict("workspace '${target.workspace_id}' folders changed before oracle dispatch; retry context_builder")
@@ -2054,16 +2181,23 @@ priv fn execute_oracle_turn_core(
     if continue_session_opt is .Some(existing) {
         target = reconcile_target_with_continued_session(store_snap, existing, move target)?
     }
-
-    // On continuation, preserve `existing.mode` when caller omitted `"mode"` (do not reset `plan`/`review` to `chat`).
-    let mode: OracleMode = match vargs.explicit_mode_opt {
-        .Some(m) => m
-        .None => match continue_session_opt {
-            .Some(existing) => (try parse_oracle_mode(existing.mode)).ok() ?? .Chat
-            .None => .Chat
+    let is_continued_unbound_frozen = match continue_session_opt {
+        .Some(existing) => existing.frozen_unbound && !target.has_explicit_ws_target && !target.has_explicit_tab_target,
+        .None => false,
+    }
+    let session_frozen_unbound = is_initial_unbound_frozen || is_continued_unbound_frozen
+    if session_frozen_unbound {
+        if vargs.compare_override is .Some(cmp_u) && !cmp_u.trim().is_empty() {
+            fail rp_core.RpError.invalid_params("explicit 'compare' with an unbound frozen conversation requires 'tab_id' or 'context_id' to identify the target repository")
         }
     }
+    (target, continue_session_opt, session_frozen_unbound)
+}
 
+priv fn validate_continuation_overrides(
+    continue_session_opt: Option<OracleSession>,
+    vargs: ValidatedOracleTurnArgs,
+) fails { rp_core.RpError } {
     if continue_session_opt.is_some() {
         if vargs.model_override.is_some() {
             fail rp_core.RpError.invalid_params("'model' override is not allowed when continuing an existing oracle conversation; pass new_chat=true to start a new conversation")
@@ -2072,6 +2206,44 @@ priv fn execute_oracle_turn_core(
             fail rp_core.RpError.invalid_params("'additional_oracles' override is not allowed when continuing an existing oracle conversation; pass new_chat=true to start a new conversation")
         }
     }
+}
+
+priv fn resolve_effective_turn_mode(
+    explicit_mode_opt: Option<OracleMode>,
+    continue_session_opt: Option<OracleSession>,
+) -> OracleMode {
+    match explicit_mode_opt {
+        .Some(m) => m
+        .None => match continue_session_opt {
+            .Some(existing) => (try parse_oracle_mode(existing.mode)).ok() ?? .Chat
+            .None => .Chat
+        }
+    }
+}
+
+priv fn execute_oracle_turn_core(
+    args: std.json.Value,
+    store_path: str,
+    settings_path: str,
+    oracle_dir: str,
+    when_missing_chat_id: MissingChatIdPolicy,
+    builder_ctx: Option<BuilderTurnContext>,
+) -> str needs { std.sys.Stdio, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+    let vargs = validate_oracle_turn_args(args)?
+    let settings = rp_settings.load_settings_at(settings_path)?
+    let timeout_ms = resolve_effective_oracle_timeout_ms(args, settings)?
+    // Load WorkspaceStore ONCE so session lookup and context packaging see the exact same snapshot.
+    let store_snap = rp_context.load_workspace_store_at(store_path, true)?
+    let (target, continue_session_opt, session_frozen_unbound) = resolve_turn_target_and_session(
+        oracle_dir,
+        store_snap,
+        args,
+        vargs,
+        when_missing_chat_id,
+        builder_ctx,
+    )?
+    let mode = resolve_effective_turn_mode(vargs.explicit_mode_opt, continue_session_opt)
+    validate_continuation_overrides(continue_session_opt, vargs)?
 
     let ctx = package_active_workspace_context(
         store_snap,
@@ -2084,6 +2256,7 @@ priv fn execute_oracle_turn_core(
         mode,
         builder_ctx,
         vargs.compare_override,
+        session_frozen_unbound,
     )?
 
     let tenv = OracleTurnExecEnv {
@@ -2247,8 +2420,7 @@ priv fn encode_single_oracle_response(
     rp_core.json_push_str_field(mut out, "model", display_id, false)
     rp_core.json_push_str_field(mut out, "provider", provider, false)
     rp_core.json_push_u64_field(mut out, "oracle_count", 1, false)
-    rp_core.json_push_bool_field(mut out, "included_git_diff", ctx.included_git_diff, false)
-    rp_core.json_push_u64_field(mut out, "context_tokens", ctx.packaged_tokens, false)
+    push_oracle_diff_metadata_fields(mut out, ctx)
     let cache_hit_pct = compute_cache_hit_pct(
         provider,
         resp.input_tokens,

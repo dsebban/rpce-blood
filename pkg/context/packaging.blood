@@ -547,6 +547,96 @@ priv fn append_repo_diff_chunk(
     emitted += 1
 }
 
+priv fn push_qualified_omitted_paths(
+    mut omitted: Vec<str>,
+    multi_roots: bool,
+    alias: str,
+    rel_paths: [str],
+) {
+    for i in 0..rel_paths.len() {
+        if omitted.len() >= 50u64 {
+            return
+        }
+        let p = rp_vcs.escape_tsv_field(rel_paths[i])
+        if p.is_empty() {
+            continue
+        }
+        let qual = if multi_roots && !alias.is_empty() {
+            "${alias}/${p}"
+        } else {
+            p
+        }
+        if !omitted.contains(qual) {
+            omitted.push(move qual)
+        }
+    }
+}
+
+/// Collect whole-repo tracked git diff plus ONLY selected untracked files (`untracked_filter_paths`),
+/// capped at `rp_vcs.MAX_REVIEW_DIFF_BYTES` (`512 KiB`) across workspace roots, prioritizing production
+/// files before test files, reporting truncation + omitted paths, and failing closed on invalid
+/// `compare_override` or git execution errors across ALL roots (even when an earlier root exceeds 512 KiB).
+pub fn collect_review_git_diff_collection_checked(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    untracked_filter_paths: [str],
+    compare_override: Option<str>,
+) -> rp_vcs.ReviewDiffCollection needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { rp_core.RpError } {
+    let unique_roots = deduplicate_git_roots_checked(roots)?
+    if compare_override is .Some(c) && !c.trim().is_empty() && unique_roots.is_empty() {
+        fail rp_core.RpError.invalid_params("explicit git compare '${c.trim()}' requires at least one Git repository root")
+    }
+    // Pre-validate `compare_override` (and saved `latest.json` compare specs) across EVERY git root FIRST
+    // so an oversized diff in an earlier repository never skips validation on subsequent repositories!
+    for i in 0..unique_roots.len() {
+        rp_vcs.validate_repo_compare_spec_checked(unique_roots[i].0.path, state_dir, compare_override)?
+    }
+
+    let out = std.bytes.Bytes.new()
+    let emitted: u64 = 0
+    let multi = roots.len() > 1
+    let any_truncated = false
+    let omitted: Vec<str> = []
+    let rendered_roots: Vec<(str, Vec<str>)> = []
+    for i in 0..unique_roots.len() {
+        let (r, _norm_r) = unique_roots[i].clone()
+        let scoped = scope_strict_review_filter_paths_for_root(r, roots, untracked_filter_paths)
+        if out.len() > rp_vcs.MAX_REVIEW_DIFF_BYTES {
+            any_truncated = true
+            let rem_paths = rp_vcs.list_review_candidate_display_paths_checked(r.path, state_dir, scoped.view_of(), compare_override)?
+            push_qualified_omitted_paths(mut omitted, multi, r.alias, rem_paths.view_of())
+            continue
+        }
+        let rem = if rp_vcs.MAX_REVIEW_DIFF_BYTES > out.len() {
+            rp_vcs.MAX_REVIEW_DIFF_BYTES - out.len()
+        } else {
+            1u64
+        }
+        let col = rp_vcs.get_full_tracked_review_diff_collection_bounded(r.path, state_dir, scoped.view_of(), compare_override, rem)?
+        if col.truncated {
+            any_truncated = true
+            push_qualified_omitted_paths(mut omitted, multi, r.alias, col.omitted_paths.view_of())
+        } else if !col.diff.trim().is_empty() {
+            let cand_paths = rp_vcs.list_review_candidate_display_paths_checked(r.path, state_dir, scoped.view_of(), compare_override)?
+            rendered_roots.push((r.alias.clone(), move cand_paths))
+        }
+        append_repo_diff_chunk(mut out, mut emitted, multi, r.alias, col.diff)
+    }
+
+    let raw_all = out.into_str_lossy()
+    let final_trunc = any_truncated || raw_all.len() > rp_vcs.MAX_REVIEW_DIFF_BYTES
+    let capped = rp_vcs.cap_review_diff_bytes(raw_all, rp_vcs.MAX_REVIEW_DIFF_BYTES)
+    if final_trunc && omitted.is_empty() && !rendered_roots.is_empty() {
+        let last_entry = rendered_roots[rendered_roots.len() - 1].clone()
+        push_qualified_omitted_paths(mut omitted, multi, last_entry.0, last_entry.1.view_of())
+    }
+    rp_vcs.ReviewDiffCollection {
+        diff: move capped,
+        truncated: final_trunc,
+        omitted_paths: move omitted,
+    }
+}
+
 /// Collect whole-repo tracked git diff plus ONLY selected untracked files (`untracked_filter_paths`),
 /// capped at `rp_vcs.MAX_REVIEW_DIFF_BYTES` (`512 KiB`) across workspace roots, failing closed on
 /// invalid explicit `compare_override` or git execution errors.
@@ -556,24 +646,7 @@ pub fn collect_review_git_diff_checked(
     untracked_filter_paths: [str],
     compare_override: Option<str>,
 ) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { rp_core.RpError } {
-    let unique_roots = deduplicate_git_roots_checked(roots)?
-    if compare_override is .Some(c) && !c.trim().is_empty() && unique_roots.is_empty() {
-        fail rp_core.RpError.invalid_params("explicit git compare '${c.trim()}' requires at least one Git repository root")
-    }
-    let out = std.bytes.Bytes.new()
-    let emitted: u64 = 0
-    let multi = roots.len() > 1
-    for i in 0..unique_roots.len() {
-        if out.len() > rp_vcs.MAX_REVIEW_DIFF_BYTES {
-            break
-        }
-        let rem = (rp_vcs.MAX_REVIEW_DIFF_BYTES - out.len()) + 512u64
-        let (r, _norm_r) = unique_roots[i].clone()
-        let scoped = scope_strict_review_filter_paths_for_root(r, untracked_filter_paths)
-        let d = rp_vcs.get_full_tracked_review_diff_bounded(r.path, state_dir, scoped.view_of(), compare_override, rem)?
-        append_repo_diff_chunk(mut out, mut emitted, multi, r.alias, d)
-    }
-    rp_vcs.cap_review_diff_bytes(out.into_str_lossy(), rp_vcs.MAX_REVIEW_DIFF_BYTES)
+    collect_review_git_diff_collection_checked(roots, state_dir, untracked_filter_paths, compare_override)?.diff
 }
 
 /// Collect whole-repo tracked git diff plus ONLY selected untracked files (`untracked_filter_paths`),
@@ -588,7 +661,85 @@ pub fn collect_review_git_diff(
     rp_vcs.cap_review_diff_bytes(raw, rp_vcs.MAX_REVIEW_DIFF_BYTES)
 }
 
-priv fn scope_strict_review_filter_paths_for_root(r: rp_fs.WorkspaceRoot, filter_paths: [str]) -> Vec<str> needs { std.sys.Fs } {
+priv fn same_workspace_root(a: rp_fs.WorkspaceRoot, b: rp_fs.WorkspaceRoot) -> bool {
+    a.path == b.path && a.alias == b.alias
+}
+
+priv fn confined_join_if_within(canon_r: str, rel_part: str) -> Option<str> {
+    let cand = std.path.normalize(std.path.join(canon_r, rel_part))
+    if rp_fs.is_path_within_root(canon_r, cand) {
+        .Some(cand)
+    } else {
+        .None
+    }
+}
+
+priv fn match_alias_qualified_for_root(
+    r: rp_fs.WorkspaceRoot,
+    canon_r: str,
+    all_roots: [rp_fs.WorkspaceRoot],
+    alias: str,
+    rel_part: str,
+) -> Option<str> {
+    let .Some(matched) = rp_fs.find_root_by_alias_or_basename(all_roots, alias.trim()) else {
+        return .None
+    }
+    if same_workspace_root(matched, r) {
+        return confined_join_if_within(canon_r, rel_part)
+    }
+    .None
+}
+
+priv fn try_match_single_slash_alias_prefix(
+    r: rp_fs.WorkspaceRoot,
+    canon_r: str,
+    all_roots: [rp_fs.WorkspaceRoot],
+    p: str,
+) -> Option<Option<str>> {
+    if all_roots.len() <= 1 {
+        if !r.alias.is_empty() && p.starts_with("${r.alias}/") {
+            let sub_v: view str = p[(r.alias.len() + 1)..]
+            return .Some(confined_join_if_within(canon_r, sub_v.to_owned()))
+        }
+        return .None
+    }
+    let .Some(sidx) = (try p.find("/")).ok() else {
+        return .None
+    }
+    if sidx == 0 {
+        return .None
+    }
+    let first_v: view str = p[0..sidx]
+    let .Some(matched_root) = rp_fs.find_root_by_alias_or_basename(all_roots, first_v.to_owned()) else {
+        return .None
+    }
+    if same_workspace_root(matched_root, r) {
+        let sub_v: view str = p[(sidx + 1)..]
+        return .Some(confined_join_if_within(canon_r, sub_v.to_owned()))
+    }
+    .Some(.None)
+}
+
+priv fn resolve_relative_for_strict_root(
+    r: rp_fs.WorkspaceRoot,
+    canon_r: str,
+    all_roots: [rp_fs.WorkspaceRoot],
+    p: str,
+) -> Option<str> {
+    if rp_fs.split_root_alias_prefix(p) is .Some((alias, rel_part)) {
+        return match_alias_qualified_for_root(r, canon_r, all_roots, alias, rel_part)
+    }
+    if try_match_single_slash_alias_prefix(r, canon_r, all_roots, p) is .Some(resolved_opt) {
+        return resolved_opt
+    }
+    confined_join_if_within(canon_r, p)
+}
+
+priv fn scope_strict_review_filter_paths_for_root(
+    r: rp_fs.WorkspaceRoot,
+    all_roots: [rp_fs.WorkspaceRoot],
+    filter_paths: [str],
+) -> Vec<str> needs { std.sys.Fs } {
     let scoped: Vec<str> = []
     let canon_r = (try std.sys.Fs.resolve(r.path)).ok() ?? std.path.normalize(r.path)
     for k in 0..filter_paths.len() {
@@ -599,33 +750,37 @@ priv fn scope_strict_review_filter_paths_for_root(r: rp_fs.WorkspaceRoot, filter
             if rp_fs.is_path_within_root(r.path, norm_p) || rp_fs.is_path_within_root(canon_r, norm_p) {
                 scoped.push(norm_p)
             }
-        } else {
-            if rp_fs.split_root_alias_prefix(p) is .Some((alias, rel_part)) {
-                if alias == r.alias {
-                    scoped.push(std.path.normalize(std.path.join(canon_r, rel_part)))
-                }
-            } else if !r.alias.is_empty() && p.starts_with("${r.alias}/") {
-                let sub_v: view str = p[(r.alias.len() + 1)..]
-                scoped.push(std.path.normalize(std.path.join(canon_r, sub_v.to_owned())))
-            } else {
-                let cand = std.path.normalize(std.path.join(canon_r, p))
-                if rp_fs.is_path_within_root(canon_r, cand) {
-                    scoped.push(cand)
-                }
-            }
+        } else if resolve_relative_for_strict_root(r, canon_r, all_roots, p) is .Some(cand) {
+            scoped.push(move cand)
         }
     }
     scoped
 }
 
-priv fn scope_filter_paths_for_root(r: rp_fs.WorkspaceRoot, filter_paths: [str]) -> Vec<str> needs { std.sys.Fs } {
+priv fn scope_filter_paths_for_root(
+    r: rp_fs.WorkspaceRoot,
+    all_roots: [rp_fs.WorkspaceRoot],
+    filter_paths: [str],
+) -> Vec<str> needs { std.sys.Fs } {
     let scoped: Vec<str> = []
+    let canon_r = (try std.sys.Fs.resolve(r.path)).ok() ?? std.path.normalize(r.path)
     for k in 0..filter_paths.len() {
         let p = filter_paths[k]
-        if rp_fs.is_path_within_root(r.path, p) {
+        if p.is_empty() { continue }
+        if rp_fs.is_path_within_root(r.path, p) || rp_fs.is_path_within_root(canon_r, p) {
             scoped.push(p.clone())
         } else if !std.path.is_abs(p) {
-            if (try rp_fs.resolve_in_roots([r.clone()], p)).ok() is .Some(res) {
+            if all_roots.len() > 1 {
+                if (try rp_fs.resolve_in_roots(all_roots, p)).ok() is .Some(res) {
+                    if rp_fs.is_path_within_root(r.path, res.full_path) || rp_fs.is_path_within_root(canon_r, res.full_path) {
+                        scoped.push(res.full_path)
+                    }
+                    continue
+                }
+                if resolve_relative_for_strict_root(r, canon_r, all_roots, p) is .Some(cand) {
+                    scoped.push(move cand)
+                }
+            } else if (try rp_fs.resolve_in_roots([r.clone()], p)).ok() is .Some(res) {
                 scoped.push(res.full_path)
             }
         }
@@ -739,7 +894,11 @@ priv fn collect_roots_git_diff_inner(
     let multi = roots.len() > 1
     for i in 0..unique_roots.len() {
         let (r, _norm_r) = unique_roots[i].clone()
-        let scoped = scope_filter_paths_for_root(r, filter_paths)
+        let scoped = if full_tracked_review {
+            scope_strict_review_filter_paths_for_root(r, roots, filter_paths)
+        } else {
+            scope_filter_paths_for_root(r, roots, filter_paths)
+        }
         if !full_tracked_review && filter_paths.len() > 0 && scoped.is_empty() { continue }
         if fetch_one_root_git_diff(r.path, state_dir, scoped.view_of(), compare_override, full_tracked_review) is .Some(d) {
             append_repo_diff_chunk(mut out, mut emitted, multi, r.alias, d)

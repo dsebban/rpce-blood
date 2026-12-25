@@ -1290,13 +1290,13 @@ priv fn discover_builder_context(
         rp_providers.debug_log("builder.heuristic", "ms=${scan_timer.elapsed_ms()} scanned=$scanned candidates=${cands.len()} selected=${h_rels.len()} tokens=$h_used budget=$budget")
     }
 
+    let ws_roots = rp_context.build_workspace_roots(roots_raw)
+    if ws_roots.is_empty() {
+        return (run_autonomous_discovery_with_git(roots_raw, raw_instructions, sanitized_instructions, response_type, ignore, git_changed_rel_paths)?, "heuristic")
+    }
     let .Some(target) = context_builder_agent_target(settings) else {
-        if cands.is_empty() && roots_raw.is_empty() {
-            return (run_autonomous_discovery_with_git(roots_raw, raw_instructions, sanitized_instructions, response_type, ignore, git_changed_rel_paths)?, "heuristic")
-        }
         return (finish_discovery(roots_raw, move h_paths, h_rels, h_used, budget, scanned, sanitized_instructions, response_type, ignore)?, "heuristic")
     }
-    let ws_roots = rp_context.build_workspace_roots(roots_raw)
     let root_aliases: Vec<str> = if ws_roots.len() > 1 {
         let ra: Vec<str> = Vec.with_capacity(ws_roots.len())
         for ri in 0..ws_roots.len() {
@@ -1312,7 +1312,7 @@ priv fn discover_builder_context(
         model: target.model.clone(),
         prompt: build_agent_discovery_prompt(raw_instructions, ws_roots.view_of(), response_type, git_changed_rel_paths, cands.view_of(), budget),
         system_prompt: "You are RepoPrompt's context discovery agent. Explore the repository with read-only tools and answer only with the requested <selected_files> block.",
-        cwd: if roots_raw.is_empty() { "." } else { roots_raw[0].clone() },
+        cwd: ws_roots[0].path.clone(),
         sandbox: "read-only",
         reasoning_effort: "",
         mcp_config_path: "",
@@ -1378,6 +1378,13 @@ priv fn build_followup_oracle_turn_args(
 priv fn push_forwarded_oracle_fields(mut out: std.bytes.Bytes, oracle_json: std.json.Value) {
     if oracle_json.get_view("included_git_diff") is .Some(v) && v.as_bool() is .Some(b) {
         rp_core.json_push_bool_field(mut out, "included_git_diff", b, false)
+    }
+    if oracle_json.get_view("diff_truncated") is .Some(dt) && dt.as_bool() is .Some(tb) {
+        rp_core.json_push_bool_field(mut out, "diff_truncated", tb, false)
+    }
+    if oracle_json.get_view("omitted_diff_paths") is .Some(odp) && odp.is_array() {
+        rp_core.json_push_key(mut out, "omitted_diff_paths", false)
+        out.push_str(odp.encode())
     }
     let str_keys: [str; 9] = [
         "chat_id",
@@ -1609,13 +1616,13 @@ priv fn find_builder_tab_across_store(
     target_id: str,
 ) -> Option<(u64, Option<str>)> {
     if store.active_workspace_index() is .Some(aw_idx) {
-        if store.workspaces[aw_idx].find_tab_index(target_id).is_some() {
-            return .Some((aw_idx, .Some(target_id.clone())))
+        if store.workspaces[aw_idx].find_tab_index(target_id) is .Some(tidx) {
+            return .Some((aw_idx, .Some(store.workspaces[aw_idx].tabs[tidx].id.clone())))
         }
     }
     for i in 0..store.workspaces.len() {
-        if store.workspaces[i].find_tab_index(target_id).is_some() {
-            return .Some((i, .Some(target_id.clone())))
+        if store.workspaces[i].find_tab_index(target_id) is .Some(tidx) {
+            return .Some((i, .Some(store.workspaces[i].tabs[tidx].id.clone())))
         }
     }
     .None
@@ -1629,7 +1636,8 @@ priv fn resolve_builder_target_workspace(
     if rp_core.arg_opt_str(args, "tab_id") is .Some(tid_raw) && !tid_raw.trim().is_empty() {
         let tid = tid_raw.trim()
         if find_builder_tab_across_store(store, tid) is .Some(found) {
-            validate_tab_matches_explicit_context_arg(store.workspaces[found.0].id, tid, explicit_ctx_opt)?
+            let canon_tid = found.1 ?? tid.clone()
+            validate_tab_matches_explicit_context_in_store(store, store.workspaces[found.0].id, canon_tid, explicit_ctx_opt)?
             return found
         }
         fail rp_core.RpError.not_found("unknown tab_id '$tid'")
@@ -1813,6 +1821,42 @@ priv fn persist_builder_pack_ref(
     save_context_pack_at(oracle_dir, pack_body)?
 }
 
+priv fn canonicalize_tab_selector_in_store(store: rp_context.WorkspaceStore, raw_tid: str) -> str {
+    let trimmed = raw_tid.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if find_builder_tab_across_store(store, trimmed) is .Some(found) {
+        return found.1 ?? trimmed
+    }
+    trimmed
+}
+
+priv fn entry_matches_context_selector_in_store(
+    store: rp_context.WorkspaceStore,
+    entry: ContextPackBindingEntry,
+    raw_cid: str,
+) -> bool {
+    let trimmed = raw_cid.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    if entry.tab_id == trimmed || entry.workspace_id == trimmed {
+        return true
+    }
+    if find_builder_tab_across_store(store, trimmed) is .Some(found) {
+        if (found.1 ?? "") == entry.tab_id {
+            return true
+        }
+    }
+    if store.find_workspace_index(trimmed) is .Some(widx) {
+        if store.workspaces[widx].id == entry.workspace_id {
+            return true
+        }
+    }
+    false
+}
+
 priv fn select_frozen_pack_binding(
     entries: [ContextPackBindingEntry],
     pack_ref: str,
@@ -1823,21 +1867,20 @@ priv fn select_frozen_pack_binding(
     let cid_opt = rp_core.arg_opt_str(args, "context_id")
     let has_tid = tid_opt is .Some(t) && !t.trim().is_empty()
     let has_cid = cid_opt is .Some(c) && !c.trim().is_empty()
+    let canon_tid = canonicalize_tab_selector_in_store(store, tid_opt ?? "")
     if has_tid {
         let tid = (tid_opt ?? "").trim()
         if find_builder_tab_across_store(store, tid) is .Some(found) {
-            validate_tab_matches_explicit_context_arg(store.workspaces[found.0].id, tid, cid_opt)?
+            let found_tid = found.1 ?? tid.clone()
+            validate_tab_matches_explicit_context_in_store(store, store.workspaces[found.0].id, found_tid, cid_opt)?
         }
     }
     let matching: Vec<ContextPackBindingEntry> = []
     for i in 0..entries.len() {
         let e = entries[i]
-        let ok_tid = match tid_opt {
-            .Some(t) => t.trim().is_empty() || e.tab_id == t.trim(),
-            .None => true,
-        }
+        let ok_tid = canon_tid.is_empty() || e.tab_id == canon_tid
         let ok_cid = match cid_opt {
-            .Some(c) => c.trim().is_empty() || e.tab_id == c.trim() || e.workspace_id == c.trim(),
+            .Some(c) => entry_matches_context_selector_in_store(store, e, c),
             .None => true,
         }
         if ok_tid && ok_cid {
@@ -1851,7 +1894,7 @@ priv fn select_frozen_pack_binding(
         fail rp_core.RpError.conflict("context_pack_ref '$pack_ref' is bound to multiple tabs; pass explicit 'tab_id' to disambiguate")
     }
     if has_tid || has_cid {
-        validate_tab_matches_explicit_context_arg(matching[0].workspace_id, matching[0].tab_id, cid_opt)?
+        validate_tab_matches_explicit_context_in_store(store, matching[0].workspace_id, matching[0].tab_id, cid_opt)?
     }
     matching[0].clone()
 }
@@ -1876,6 +1919,7 @@ priv fn build_frozen_pack_turn_context(
                 expected_roots: meta.roots.clone(),
                 has_expected_roots: true,
                 allow_live_review_diff: true,
+                unbound_frozen_pack: false,
             }
         }
     }
@@ -1889,6 +1933,7 @@ priv fn build_frozen_pack_turn_context(
     BuilderTurnContext {
         packaged_context: pack_txt,
         allow_live_review_diff: has_explicit_target,
+        unbound_frozen_pack: !has_explicit_target,
     }
 }
 

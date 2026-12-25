@@ -310,6 +310,30 @@ EOF3
     [ "$fake_diff_rc" -ne 0 ] || { printf '  [FAIL] expected failing git diff verification to fail closed!\n' >&2; exit 46; }
     grep -q 'failed to verify git diff summary' "$REVIEW_ERR" \
         || { printf '  [FAIL] missing git diff summary error message: %s\n' "$(cat "$REVIEW_ERR")" >&2; exit 47; }
+
+    # `diff_truncated == true` emits `::warning::review git diff was truncated` on stderr AND a visible Note callout in `review.md`!
+    FAKE_TRUNC_BIN="$TMPSTATE/fake-rpce-trunc-bin.sh"
+    cat > "$FAKE_TRUNC_BIN" <<EOF4
+#!/bin/sh
+for arg in "\$@"; do
+    if [ "\$arg" = "context_builder" ]; then
+        echo '{"ok":true,"response_type":"review","discovery_mode":"heuristic","included_git_diff":true,"diff_truncated":true,"omitted_diff_paths":["pkg/foo/foo_tests.blood","pkg/bar/bar_tests.blood"],"input_tokens":120,"output_tokens":30,"response":"Verdict: Truncation surfaced"}'
+        exit 0
+    fi
+done
+exec "$ABS_BIN" "\$@"
+EOF4
+    chmod +x "$FAKE_TRUNC_BIN"
+    run_review_checked "review.sh diff_truncated warning + markdown callout" env \
+        RPCE_REVIEW_DISCOVERY_MODEL="builtin" \
+        RPCE_REVIEW_ORACLE_MODEL="claudeCode:claude-sonnet-5-6:high" \
+        RPCE_REVIEW_SECOND_ORACLE="none" \
+        ANTHROPIC_API_KEY="sk-ant-smoke-dummy" \
+        "$REVIEW_SH" "$FAKE_TRUNC_BIN" "HEAD~1" "$TMPSTATE/review-trunc.md"
+    grep -q '^::warning::review git diff was truncated at 512 KiB; omitted 2 file(s): pkg/foo/foo_tests.blood, pkg/bar/bar_tests.blood' "$REVIEW_ERR" \
+        || { printf '  [FAIL] missing ::warning:: line for truncated diff: %s\n' "$(cat "$REVIEW_ERR")" >&2; exit 48; }
+    grep -q '> \*\*Note:\*\* Git diff exceeded 512 KiB and was truncated (production files prioritized; omitted 2 file(s): `pkg/foo/foo_tests.blood`, `pkg/bar/bar_tests.blood`).' "$TMPSTATE/review-trunc.md" \
+        || { printf '  [FAIL] review-trunc.md missing truncation Note callout: %s\n' "$(cat "$TMPSTATE/review-trunc.md")" >&2; exit 49; }
 )
 [ -z "$(ls -A "$CALLER_PROF")" ] || { rm -rf "$CALLER_PROF"; fail "review.sh mutated caller REPOPROMPT_MCP_HEADLESS_PROFILE_DIR!"; }
 rm -rf "$CALLER_PROF"

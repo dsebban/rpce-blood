@@ -155,43 +155,39 @@ priv fn truncate_bytes_utf8_prefix(move buf: std.bytes.Bytes, max_len: u64) -> s
     buf.into_str_lossy()
 }
 
-priv fn drain_bounded_stderr_nonblocking(mut child: std.sys.IoChild, mut stderr_buf: std.bytes.Bytes) {
-    loop (steps: u64 = 0u64) {
-        if steps >= 32u64 || stderr_buf.len() >= 65_536u64 {
-            break
-        }
-        let n = try {
-            child.read_stderr_some(mut stderr_buf)?
-        } catch {
-            std.sys.IoError { .. } => break
-        }
-        if n == 0u64 {
-            break
-        }
-        continue(steps + 1u64)
+priv fn truncate_str_utf8_prefix(s: str, max_len: u64) -> str {
+    if s.len() <= max_len {
+        return s.clone()
     }
+    let end = s.floor_char_boundary(max_len)
+    let v: view str = s[0..end]
+    v.to_owned()
 }
 
-priv fn finish_bounded_git_eof(
+priv fn finish_bounded_command_eof(
     move child: std.sys.IoChild,
     move out_buf: std.bytes.Bytes,
-    move stderr_buf: std.bytes.Bytes,
+    limit: u64,
     eff_timeout: u64,
     elapsed_ms: u64,
 ) -> GitOutput needs { std.sys.Process } fails { rp_core.RpError } {
-    drain_bounded_stderr_nonblocking(mut child, mut stderr_buf)
-    let exit_res: Result<std.sys.Exit, (std.sys.IoKind, str)> = try {
-        .Ok(child.close_exit()?)
+    let close_res: Result<std.sys.Output, (std.sys.IoKind, str)> = try {
+        .Ok(child.close()?)
     } catch {
         std.sys.IoError { kind, path } => .Err((kind, path))
     }
-    match exit_res {
-        .Ok(status) => GitOutput {
-            exit_code: exit_status_to_code(status),
-            stdout: out_buf.into_str_lossy(),
-            stderr: stderr_buf.into_str_lossy(),
-            timed_out: false,
-            elapsed_ms: elapsed_ms,
+    match close_res {
+        .Ok(full_out) => {
+            if !full_out.stdout.is_empty() && out_buf.len() < limit {
+                out_buf.push_str(full_out.stdout)
+            }
+            GitOutput {
+                exit_code: exit_status_to_code(full_out.status),
+                stdout: truncate_bytes_utf8_prefix(move out_buf, limit),
+                stderr: truncate_str_utf8_prefix(full_out.stderr, 65_536u64),
+                timed_out: false,
+                elapsed_ms: elapsed_ms,
+            }
         },
         .Err((kind, path)) => {
             if kind is std.sys.IoKind.TimedOut {
@@ -241,19 +237,11 @@ priv fn find_git_executable() -> str needs { std.sys.Process, std.sys.Fs } {
     "git"
 }
 
-/// Run `git` while capping captured `stdout` in memory: once `stdout` reaches
-/// `max_stdout_bytes + 4096` bytes, aborts `git` early so huge diffs never buffer unbounded RAM.
-pub fn run_git_bounded(
-    repo_dir: str,
-    args: [str],
-    timeout_sec: u64,
+priv fn run_command_bounded(
+    cmd: std.sys.Command,
+    eff_timeout: u64,
     max_stdout_bytes: u64,
-) -> GitOutput needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { rp_core.RpError } {
-    if max_stdout_bytes == 0u64 {
-        return run_git(repo_dir, args, timeout_sec)?
-    }
-    let (cmd, eff_timeout) = build_git_command(repo_dir, args, timeout_sec, .None)
-    cmd.program = find_git_executable()
+) -> GitOutput needs { std.sys.Process, std.sys.Clock } fails { rp_core.RpError } {
     let timeout_ns = cmd.timeout_ns
     let timer = std.time.Timer.start()
     let child = try {
@@ -273,7 +261,6 @@ pub fn run_git_bounded(
 
     let limit = max_stdout_bytes + 4096u64
     let out_buf = std.bytes.Bytes.with_capacity(if limit < 65_536u64 { limit } else { 65_536u64 })
-    let stderr_buf = std.bytes.Bytes.new()
 
     loop {
         let elapsed_ns = timer.elapsed_ms() * 1_000_000u64
@@ -295,7 +282,6 @@ pub fn run_git_bounded(
         }
         match read_res {
             .Ok(n) => {
-                drain_bounded_stderr_nonblocking(mut child, mut stderr_buf)
                 if out_buf.len() >= limit {
                     child.abort()
                     return GitOutput {
@@ -307,7 +293,7 @@ pub fn run_git_bounded(
                     }
                 }
                 if n == 0u64 {
-                    return finish_bounded_git_eof(move child, move out_buf, move stderr_buf, eff_timeout, timer.elapsed_ms())?
+                    return finish_bounded_command_eof(move child, move out_buf, limit, eff_timeout, timer.elapsed_ms())?
                 }
             },
             .Err((kind, path)) => {
@@ -325,6 +311,22 @@ pub fn run_git_bounded(
             },
         }
     }
+}
+
+/// Run `git` while capping captured `stdout` in memory: once `stdout` reaches
+/// `max_stdout_bytes + 4096` bytes, aborts `git` early so huge diffs never buffer unbounded RAM.
+pub fn run_git_bounded(
+    repo_dir: str,
+    args: [str],
+    timeout_sec: u64,
+    max_stdout_bytes: u64,
+) -> GitOutput needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { rp_core.RpError } {
+    if max_stdout_bytes == 0u64 {
+        return run_git(repo_dir, args, timeout_sec)?
+    }
+    let (cmd, eff_timeout) = build_git_command(repo_dir, args, timeout_sec, .None)
+    cmd.program = find_git_executable()
+    run_command_bounded(cmd, eff_timeout, max_stdout_bytes)?
 }
 
 /// Checked variant of `run_git_bounded` failing on timeout or non-zero exit code.

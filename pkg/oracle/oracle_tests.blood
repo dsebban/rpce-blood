@@ -4040,6 +4040,288 @@ test "round7: fallback git operational errors propagate and >1 MiB review diffs 
     }
 }
 
+test "round8: unbound frozen pack continuation stays isolated from active workspace and tab names work on frozen pack reuse" {
+    let stub_body = "{\"id\":\"cmpl-r8-unbound\",\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Isolated frozen reply.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":12}}"
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, stub_body)
+        provide { std.sys.Stdio.Null } {
+            let tmp = std.r#test.TempDir.with_prefix("rp-r8-unbound-")?
+            defer { std.r#test.TempDir.close_quiet(move tmp) }
+            let base = tmp.path()
+            let repo1 = std.path.join(base, "repo1")
+            let repo2 = std.path.join(base, "repo2")
+            let state_dir = std.path.join(base, "state")
+            let store_path = std.path.join(state_dir, "workspaces/store.json")
+            let settings_path = std.path.join(state_dir, "settings.json")
+            let oracle_dir = std.path.join(state_dir, "oracle")
+
+            init_test_git_repo(repo1, "feat.blood", "namespace feat\npub fn f1() -> u64 { 10 }\n")?
+            init_test_git_repo(repo2, "ws2.blood", "namespace ws2\npub fn dirty_ws2_fn() -> u64 { 20 }\n")?
+
+            let ws1 = rp_context.create_workspace_record("WS1", [repo1.clone()])
+            let ws1_id = ws1.id.clone()
+            let feat_tab = rp_context.ComposeTab.new(rp_core.new_uuid(), "FeatureTab", "2026-01-01T00:00:00Z")
+            let feat_tab_id = feat_tab.id.clone()
+            ws1.tabs.push(move feat_tab)
+
+            let ws2 = rp_context.create_workspace_record("WS2", [repo2.clone()])
+            let ws2_id = ws2.id.clone()
+            let ws2_file_canon = std.sys.Fs.resolve(std.path.join(repo2, "ws2.blood"))?
+            ws2.tabs[0].selection.selected_paths = [ws2_file_canon]
+
+            // Dirty WS2's file so both live file selection AND live git diff in WS2 have distinct markers!
+            write_text_atomic(std.path.join(repo2, "ws2.blood"), "namespace ws2\npub fn dirty_ws2_fn() -> u64 { 999 }\n// WS2_CONTINUATION_FORBIDDEN_MARKER\n")?
+
+            rp_context.save_workspace_store_at(store_path, rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [ws1, ws2],
+                active_workspace_id: .Some(ws2_id),
+                custom_presets: [],
+            })?
+
+            let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+            let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+            let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+            // 1. Legacy unbound frozen pack invoked while WS2 is active (no `tab_id` / `context_id`):
+            //    saved `OracleSession` MUST record `workspace_id: ""`, `context_id: ""`, `frozen_unbound: true`,
+            //    and continuing via `handle_oracle_send_at` MUST NOT inject WS2's selected file OR WS2's git diff!
+            let legacy_ref = save_context_pack_at(oracle_dir, "<file_contents>\nFROZEN_PACK_ONLY_ANCHOR\n</file_contents>")?
+            let leg_raw = handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Review legacy pack\",\"response_type\":\"review\",\"context_pack_ref\":\"${legacy_ref}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?
+            let leg_j = parse_json_t(leg_raw)?
+            let leg_cid = match leg_j.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+            assert !leg_cid.is_empty()
+            let saved_leg = load_oracle_session_at(oracle_dir, leg_cid)?
+            assert saved_leg.workspace_id == ""
+            assert saved_leg.context_id == ""
+            assert saved_leg.frozen_unbound
+
+            let cont_raw = handle_oracle_send_at(
+                parse_json_t("{\"chat_id\":\"${leg_cid}\",\"message\":\"Follow-up review question\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?
+            let cont_j = parse_json_t(cont_raw)?
+            assert cont_j.get_view("included_git_diff") is .Some(cgd) && cgd.as_bool() == .Some(false)
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 2
+            let cont_body = request_body_str(reqs[1])?
+            assert cont_body.contains("FROZEN_PACK_ONLY_ANCHOR")
+            assert !cont_body.contains("WS2_CONTINUATION_FORBIDDEN_MARKER")
+            assert !cont_body.contains("dirty_ws2_fn")
+            assert !cont_body.contains("<updated_workspace_context>")
+            assert !cont_body.contains("<git_diff>\n")
+            assert !cont_body.contains("</git_diff>")
+
+            // 2. Build frozen pack using tab NAME `tab_id: "FeatureTab"`, then reuse `context_pack_ref`
+            //    with `tab_id: "FeatureTab"`, case-insensitive `tab_id: "featuretab"`, and `context_id: "FeatureTab"`!
+            let build_named = parse_json_t(handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Check f1\",\"response_type\":\"clarify\",\"tab_id\":\"FeatureTab\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?)?
+            let named_ref = match build_named.get_view("context_pack_ref") { .Some(v) => v.as_str() ?? "", .None => "" }
+            assert named_ref.starts_with(ORACLE_PACK_PREFIX)
+
+            let reuse_exact = parse_json_t(handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Ask exact name\",\"response_type\":\"question\",\"context_pack_ref\":\"${named_ref}\",\"tab_id\":\"FeatureTab\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?)?
+            let cid_exact = match reuse_exact.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let sess_exact = load_oracle_session_at(oracle_dir, cid_exact)?
+            assert sess_exact.workspace_id == ws1_id
+            assert sess_exact.context_id == feat_tab_id
+
+            let reuse_ci = parse_json_t(handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Ask ci name\",\"response_type\":\"question\",\"context_pack_ref\":\"${named_ref}\",\"tab_id\":\"featuretab\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?)?
+            let cid_ci = match reuse_ci.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+            assert load_oracle_session_at(oracle_dir, cid_ci)?.context_id == feat_tab_id
+
+            let reuse_ctx_name = parse_json_t(handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Ask ctx name\",\"response_type\":\"question\",\"context_pack_ref\":\"${named_ref}\",\"context_id\":\"FeatureTab\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?)?
+            let cid_ctx_name = match reuse_ctx_name.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+            assert load_oracle_session_at(oracle_dir, cid_ctx_name)?.context_id == feat_tab_id
+        }
+    }
+}
+
+test "round8: empty-root workspace never spawns discovery CLI agent, multi-repo compare validates all roots, prod files precede tests in bounded review diff, and alias untracked paths stay confined" {
+    let stub_body = "{\"id\":\"cmpl-r8-git\",\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Review complete.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":25}}"
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, stub_body)
+        provide { std.sys.Stdio.Null } {
+            let tmp = std.r#test.TempDir.with_prefix("rp-r8-review-git-")?
+            defer { std.r#test.TempDir.close_quiet(move tmp) }
+            let base = tmp.path()
+            let state_dir = std.path.join(base, "state")
+            let store_path = std.path.join(state_dir, "workspaces/store.json")
+            let settings_path = std.path.join(state_dir, "settings.json")
+            let oracle_dir = std.path.join(state_dir, "oracle")
+
+            // 1. Empty-root workspace (`folders: []`) with a configured discovery CLI agent MUST NOT spawn the CLI!
+            let marker_file = std.path.join(base, "agent_spawned.marker")
+            let mock_cli = std.path.join(base, "mock_disc_agent.sh")
+            write_text_atomic(mock_cli, "#!/bin/sh\necho spawned > \"${marker_file}\"\necho '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"<selected_files>\\n</selected_files>\"}}'\n")?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", mock_cli.clone()],
+                cwd: base.clone(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
+
+            let empty_ws = rp_context.create_workspace_record("EmptyRootsWS", [])
+            let empty_ws_id = empty_ws.id.clone()
+            rp_context.save_workspace_store_at(store_path, rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [empty_ws],
+                active_workspace_id: .Some(empty_ws_id),
+                custom_presets: [],
+            })?
+
+            let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+            let _ = settings.set_value("context_builder.model", std.json.Value.Str { value: "codexExec:gpt-5.3-codex:low" })?
+            let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+            let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("REPOPROMPT_CODEX_COMMAND", mock_cli)
+                let cb_empty_raw = handle_context_builder_at(
+                    parse_json_t("{\"instructions\":\"Explore empty workspace\",\"response_type\":\"clarify\"}")?,
+                    store_path,
+                    settings_path,
+                    oracle_dir,
+                )?
+                let cb_empty_j = parse_json_t(cb_empty_raw)?
+                assert cb_empty_j.get_view("discovery_mode") is .Some(dm) && dm.as_str() == .Some("heuristic")
+                assert !(std.sys.Fs.exists(marker_file)?)
+            }
+
+            // 2. Multi-repo workspace where Repo 1 has a > 600 KiB diff from `v1-tag` and Repo 2 does NOT have `v1-tag`:
+            //    `collect_review_git_diff_checked` AND `handle_ask_oracle_at` (`review`, `compare: "v1-tag"`) MUST fail `not_found`!
+            let m_repo1 = std.path.join(base, "m_repo1")
+            let m_repo2 = std.path.join(base, "m_repo2")
+            init_test_git_repo(m_repo1, "pkg/foo/foo_tests.blood", "namespace foo\n")?
+            let _ = rp_vcs.run_git_checked(m_repo1, ["tag", "v1-tag"], 5)?
+            init_test_git_repo(m_repo2, "only2.blood", "namespace r2\n")?
+
+            let huge_test_buf = std.bytes.Bytes.with_capacity(650_000)
+            for idx in 0..10_500u64 {
+                huge_test_buf.push_str("// test_case_line_${idx}_0123456789abcdef0123456789abcdef0123456789\n")
+            }
+            write_text_atomic(std.path.join(m_repo1, "pkg/foo/foo_tests.blood"), huge_test_buf.into_str_lossy())?
+            write_text_atomic(std.path.join(m_repo1, "pkg/z_last/prod.blood"), "namespace z_last\npub fn prod_priority_target() -> u64 { 1337 }\n")?
+            let _ = rp_vcs.run_git_checked(m_repo1, ["add", "."], 10)?
+            let _ = rp_vcs.run_git_checked(m_repo1, ["commit", "--no-gpg-sign", "-m", "huge test + prod change"], 10)?
+
+            let multi_roots = rp_context.build_workspace_roots([m_repo1.clone(), m_repo2.clone()])
+            let multi_bad_cmp = try rp_context.collect_review_git_diff_checked(multi_roots.view_of(), state_dir, [], .Some("v1-tag"))
+            match multi_bad_cmp {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.code == "not_found",
+            }
+
+            let multi_ws = rp_context.create_workspace_record("MultiCmpWS", [m_repo1.clone(), m_repo2])
+            let multi_ws_id = multi_ws.id.clone()
+            rp_context.save_workspace_store_at(store_path, rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [multi_ws],
+                active_workspace_id: .Some(multi_ws_id),
+                custom_presets: [],
+            })?
+            let ao_bad_cmp = try handle_ask_oracle_at(
+                parse_json_t("{\"mode\":\"review\",\"message\":\"Review tag\",\"compare\":\"v1-tag\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match ao_bad_cmp {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.code == "not_found",
+            }
+            assert http.ClientStubCtrl.requests().is_empty()
+
+            // 3. Production files (`pkg/z_last/prod.blood`) are prioritized BEFORE test files (`pkg/foo/foo_tests.blood`),
+            //    and `diff_truncated` + `omitted_diff_paths` are surfaced in both collection and Oracle / Builder JSON!
+            let r1_roots = rp_context.build_workspace_roots([m_repo1.clone()])
+            let r1_col = rp_context.collect_review_git_diff_collection_checked(r1_roots.view_of(), state_dir, [], .Some("v1-tag"))?
+            assert r1_col.truncated
+            assert r1_col.diff.contains("pub fn prod_priority_target() -> u64 { 1337 }")
+            assert r1_col.omitted_paths.contains("pkg/foo/foo_tests.blood")
+            assert !r1_col.omitted_paths.contains("pkg/z_last/prod.blood")
+
+            let single_ws = rp_context.create_workspace_record("ProdFirstWS", [m_repo1])
+            let single_ws_id = single_ws.id.clone()
+            rp_context.save_workspace_store_at(store_path, rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [single_ws],
+                active_workspace_id: .Some(single_ws_id),
+                custom_presets: [],
+            })?
+            let _ = settings.set_value("context_builder.agent", std.json.Value.Str { value: "builtin" })?
+            let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+            let cb_trunc_raw = handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Review v1-tag\",\"response_type\":\"review\",\"compare\":\"v1-tag\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?
+            let cb_trunc_j = parse_json_t(cb_trunc_raw)?
+            assert cb_trunc_j.get_view("diff_truncated") is .Some(dt) && dt.as_bool() == .Some(true)
+            let odp_str = match cb_trunc_j.get_view("omitted_diff_paths") { .Some(v) => v.encode(), .None => "" }
+            assert odp_str.contains("pkg/foo/foo_tests.blood")
+            assert !odp_str.contains("pkg/z_last/prod.blood")
+
+            // 4. Single-slash alias-qualified untracked selection `"app/report.txt"` across roots `app` and `service`
+            //    includes ONLY `<app>/report.txt` and NEVER `<service>/app/report.txt`!
+            let app_root = std.path.join(base, "app")
+            let service_root = std.path.join(base, "service")
+            init_test_git_repo(app_root, "init.txt", "a\n")?
+            init_test_git_repo(service_root, "init.txt", "s\n")?
+            write_text_atomic(std.path.join(app_root, "report.txt"), "INTENDED_APP_REPORT_CONTENT\n")?
+            write_text_atomic(std.path.join(service_root, "app/report.txt"), "FORBIDDEN_SERVICE_APP_REPORT_LEAK\n")?
+
+            let alias_roots = rp_context.build_workspace_roots([app_root, service_root])
+            let alias_diff = rp_context.collect_review_git_diff_checked(
+                alias_roots.view_of(),
+                state_dir,
+                ["app/report.txt"],
+                .None,
+            )?
+            assert alias_diff.contains("INTENDED_APP_REPORT_CONTENT")
+            assert !alias_diff.contains("FORBIDDEN_SERVICE_APP_REPORT_LEAK")
+        }
+    }
+}
+
 /// Execute autonomous file discovery across `roots`, returning top-scored files within
 /// `budget_tokens` plus 1-hop auto-codemap dependencies (parallelized via `std.tasks.par_map`).
 priv fn run_autonomous_discovery(
