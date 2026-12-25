@@ -263,8 +263,9 @@ priv fn consume_kv_secret_value(b: [u8], val_start: u64) -> Option<(u64, u8, str
     }
 }
 
-priv fn format_redacted_kv(kname: str, key_quote: u8, sep_byte: u8, val_quote: u8, auth_scheme: str) -> str {
+priv fn format_redacted_kv(kname: str, key_quote: u8, sep_byte: u8, has_space_after_sep: bool, val_quote: u8, auth_scheme: str) -> str {
     let sep_ch = if sep_byte == ':' { ":" } else { "=" }
+    let sp = if has_space_after_sep { " " } else { "" }
     let core_redacted = if !auth_scheme.is_empty() { "${auth_scheme} [REDACTED]" } else { "[REDACTED]" }
     let v_str = if val_quote == '"' {
         "\"${core_redacted}\""
@@ -275,32 +276,83 @@ priv fn format_redacted_kv(kname: str, key_quote: u8, sep_byte: u8, val_quote: u
     }
     if key_quote != 0u8 {
         let q_str = if key_quote == '"' { "\"" } else { "'" }
-        return "${q_str}${kname}${q_str}${sep_ch}${v_str}"
+        return "${q_str}${kname}${q_str}${sep_ch}${sp}${v_str}"
     }
     if sep_byte == ':' { "${kname}: ${v_str}" } else { "${kname}=${v_str}" }
 }
 
-priv fn try_match_single_kv_key(text: str, b: [u8], pos: u64, key_quote: u8, kname: str) -> Option<(str, u64)> {
-    let key_pos = if key_quote != 0u8 { pos + 1 } else { pos }
-    if !match_icase_prefix_at(b, key_pos, kname) {
-        return .None
-    }
-    let after_key = key_pos + kname.len()
-    let after_quote = if key_quote != 0u8 {
-        if after_key >= b.len() || b[after_key] != key_quote { return .None }
-        after_key + 1
-    } else {
-        after_key
-    }
+priv fn is_kv_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '_'
+        || c == '-'
+}
+
+priv fn is_secret_kv_key_name(key_raw: str) -> bool {
+    let low = std.text.ascii_lower_str(key_raw)
+    low == "authorization"
+        || low == "x-api-key"
+        || low == "api-key"
+        || low == "api_key"
+        || low == "access_token"
+        || low == "access-token"
+        || low == "secret_key"
+        || low == "secret-key"
+        || low == "auth_token"
+        || low == "auth-token"
+        || low.ends_with("_api_key")
+        || low.ends_with("-api-key")
+        || low.ends_with("_access_token")
+        || low.ends_with("-access-token")
+        || low.ends_with("_secret_key")
+        || low.ends_with("-secret-key")
+        || low.ends_with("_auth_token")
+        || low.ends_with("-auth-token")
+}
+
+priv fn finish_kv_key_match(
+    b: [u8],
+    orig_key: str,
+    key_quote: u8,
+    after_quote: u64,
+) -> Option<(str, u64)> {
     let sep_pos = skip_inline_ws(b, after_quote)
     if sep_pos >= b.len() || (b[sep_pos] != ':' && b[sep_pos] != '=') {
         return .None
     }
-    let .Some((end_pos, val_quote, auth_scheme)) = consume_kv_secret_value(b, sep_pos + 1) else {
+    let after_sep = sep_pos + 1
+    let has_sp = after_sep < b.len() && (b[after_sep] == ' ' || b[after_sep] == '\t')
+    let .Some((end_pos, val_quote, auth_scheme)) = consume_kv_secret_value(b, after_sep) else {
         return .None
     }
-    let orig_key_view: view str = text[key_pos..after_key]
-    .Some((format_redacted_kv(orig_key_view.to_owned(), key_quote, b[sep_pos], val_quote, auth_scheme), end_pos))
+    .Some((format_redacted_kv(orig_key, key_quote, b[sep_pos], has_sp, val_quote, auth_scheme), end_pos))
+}
+
+priv fn try_match_quoted_kv_key(text: str, b: [u8], pos: u64, key_quote: u8) -> Option<(str, u64)> {
+    let key_pos = pos + 1
+    let cur = key_pos
+    while cur < b.len() && is_kv_ident_byte(b[cur]) {
+        cur += 1
+    }
+    if cur == key_pos || cur >= b.len() || b[cur] != key_quote {
+        return .None
+    }
+    let orig_key_view: view str = text[key_pos..cur]
+    let orig_key = orig_key_view.to_owned()
+    if !is_secret_kv_key_name(orig_key) {
+        return .None
+    }
+    finish_kv_key_match(b, orig_key, key_quote, cur + 1)
+}
+
+priv fn try_match_single_kv_key(text: str, b: [u8], pos: u64, kname: str) -> Option<(str, u64)> {
+    if !match_icase_prefix_at(b, pos, kname) {
+        return .None
+    }
+    let after_key = pos + kname.len()
+    let orig_key_view: view str = text[pos..after_key]
+    finish_kv_key_match(b, orig_key_view.to_owned(), 0u8, after_key)
 }
 
 priv fn is_env_key_left_boundary_ok(b: [u8], pos: u64, kname: str) -> bool {
@@ -315,10 +367,13 @@ priv fn is_env_key_left_boundary_ok(b: [u8], pos: u64, kname: str) -> bool {
 }
 
 /// Detect header / key-value secret patterns (`Authorization:`, `x-api-key:`, `api-key:`,
-/// `api_key=`, `*_API_KEY=`, `"api_key":"..."`) starting at `pos`, returning `(replacement_str, next_pos)`.
+/// `api_key=`, `*_API_KEY=`, `"AZURE_OPENAI_API_KEY":"..."`) starting at `pos`, returning `(replacement_str, next_pos)`.
 priv fn detect_kv_secret_at(text: str, b: [u8], pos: u64) -> Option<(str, u64)> {
     let key_quote = if b[pos] == '"' || b[pos] == '\'' { b[pos] } else { 0u8 }
-    let key_names: [str; 8] = [
+    if key_quote != 0u8 {
+        return try_match_quoted_kv_key(text, b, pos, key_quote)
+    }
+    let key_names: [str; 10] = [
         "authorization",
         "x-api-key",
         "api-key",
@@ -326,14 +381,16 @@ priv fn detect_kv_secret_at(text: str, b: [u8], pos: u64) -> Option<(str, u64)> 
         "access_token",
         "access-token",
         "secret_key",
+        "secret-key",
         "auth_token",
+        "auth-token",
     ]
     for idx in 0..key_names.len() {
         let kname = key_names[idx]
-        if key_quote == 0u8 && !is_env_key_left_boundary_ok(b, pos, kname) {
+        if !is_env_key_left_boundary_ok(b, pos, kname) {
             continue
         }
-        if try_match_single_kv_key(text, b, pos, key_quote, kname) is .Some(hit) {
+        if try_match_single_kv_key(text, b, pos, kname) is .Some(hit) {
             return .Some(hit)
         }
     }

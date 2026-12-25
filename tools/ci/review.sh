@@ -91,9 +91,18 @@ if ! printf '%s\n' "$json" | jq -e '.ok and (.response // "" | length > 0)' >/de
   echo "::error::context_builder returned no review" >&2
   exit 1
 fi
+printf '%s\n' "$json" | jq -r '
+  (.lane_results // [])[]
+  | select(.status != "completed")
+  | "::warning::review lane \(.model_id) failed (\(.status)): \((.error // "unknown error") | gsub("[\\r\\n]+"; " "))"
+' >&2
 if [ "$(printf '%s\n' "$json" | jq -r '.included_git_diff // false')" != "true" ]; then
-  if "$bin" --state-dir "$REPOPROMPT_STATE_DIR" -c git -j "$(jq -nc --arg c "$compare" '{op:"diff", compare:$c, detail:"summary"}')" --raw-json 2>/dev/null \
-    | jq -e '((.files_changed // 0) + (.untracked_count // 0)) > 0' >/dev/null 2>&1; then
+  if ! diff_summary="$("$bin" --state-dir "$REPOPROMPT_STATE_DIR" -c git -j "$(jq -nc --arg c "$compare" '{op:"diff", compare:$c, detail:"summary"}')" --raw-json)"; then
+    printf '%s\n' "$diff_summary" >&2
+    echo "::error::failed to verify git diff summary for compare '$compare'" >&2
+    exit 1
+  fi
+  if ! printf '%s\n' "$diff_summary" | jq -e '(.files_changed | type == "number") and (.untracked_count | type == "number") and ((.files_changed + .untracked_count) == 0)' >/dev/null; then
     printf '%s\n' "$json" >&2
     echo "::error::context_builder review omitted non-empty git diff for compare '$compare'" >&2
     exit 1

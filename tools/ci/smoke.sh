@@ -258,6 +258,58 @@ mkdir -p "$REVIEW_REPO"
     fname_cmp_rc=$?
     set -e
     [ "$fname_cmp_rc" -ne 0 ] || { printf '  [FAIL] expected filename compare ref a.txt to fail closed!\n' >&2; exit 43; }
+    git checkout -q -- a.txt
+
+    # Secondary reviewer lane failure emits `::warning::review lane ... failed` to stderr while primary review succeeds!
+    MOCK_BAD_CODEX="$TMPSTATE/mock-bad-codex.sh"
+    cat > "$MOCK_BAD_CODEX" <<'EOF2'
+#!/bin/sh
+echo 'secondary-lane-quota-exceeded' >&2
+exit 2
+EOF2
+    chmod +x "$MOCK_BAD_CODEX"
+    run_review_checked "review.sh partial lane failure warning" env \
+        RPCE_REVIEW_DISCOVERY_MODEL="builtin" \
+        RPCE_REVIEW_ORACLE_MODEL="claudeCode:claude-sonnet-5-6:high" \
+        RPCE_REVIEW_SECOND_ORACLE="codexExec:gpt-5.3-codex" \
+        REPOPROMPT_CLAUDE_COMMAND="$MOCK_CLAUDE" \
+        REPOPROMPT_CODEX_COMMAND="$MOCK_BAD_CODEX" \
+        ANTHROPIC_API_KEY="sk-ant-smoke-dummy" \
+        OPENAI_API_KEY="sk-openai-smoke-dummy" \
+        "$REVIEW_SH" "$ABS_BIN" "HEAD~1" "$TMPSTATE/review-partial.md"
+    grep -q '^::warning::review lane codexExec:gpt-5.3-codex failed (failed): .*secondary-lane-quota-exceeded' "$REVIEW_ERR" \
+        || { printf '  [FAIL] missing ::warning:: line on stderr for failed secondary lane: %s\n' "$(cat "$REVIEW_ERR")" >&2; exit 44; }
+    grep -q 'Lane failed (failed)' "$TMPSTATE/review-partial.md" \
+        || { printf '  [FAIL] review-partial.md missing failed lane note!\n' >&2; exit 45; }
+
+    # `included_git_diff == false` with failing `git diff` verification MUST fail closed (NOT silently pass)!
+    FAKE_BIN="$TMPSTATE/fake-rpce-bin.sh"
+    cat > "$FAKE_BIN" <<EOF3
+#!/bin/sh
+for arg in "\$@"; do
+    if [ "\$arg" = "git" ]; then
+        echo '{"ok":false,"error":{"code":"internal_error","message":"simulated git diff failure"}}'
+        exit 1
+    fi
+    if [ "\$arg" = "context_builder" ]; then
+        echo '{"ok":true,"response_type":"review","discovery_mode":"heuristic","included_git_diff":false,"response":"Verdict: No findings"}'
+        exit 0
+    fi
+done
+exec "$ABS_BIN" "\$@"
+EOF3
+    chmod +x "$FAKE_BIN"
+    set +e
+    RPCE_REVIEW_DISCOVERY_MODEL="builtin" \
+    RPCE_REVIEW_ORACLE_MODEL="claudeCode:claude-sonnet-5-6:high" \
+    RPCE_REVIEW_SECOND_ORACLE="none" \
+    ANTHROPIC_API_KEY="sk-ant-smoke-dummy" \
+    "$REVIEW_SH" "$FAKE_BIN" "HEAD~1" "$TMPSTATE/review-fakediff-fail.md" >"$REVIEW_ERR" 2>&1
+    fake_diff_rc=$?
+    set -e
+    [ "$fake_diff_rc" -ne 0 ] || { printf '  [FAIL] expected failing git diff verification to fail closed!\n' >&2; exit 46; }
+    grep -q 'failed to verify git diff summary' "$REVIEW_ERR" \
+        || { printf '  [FAIL] missing git diff summary error message: %s\n' "$(cat "$REVIEW_ERR")" >&2; exit 47; }
 )
 [ -z "$(ls -A "$CALLER_PROF")" ] || { rm -rf "$CALLER_PROF"; fail "review.sh mutated caller REPOPROMPT_MCP_HEADLESS_PROFILE_DIR!"; }
 rm -rf "$CALLER_PROF"

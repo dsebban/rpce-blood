@@ -2021,3 +2021,91 @@ test "round4: claude_stream_result_fields rejects non-numeric secrets, redact_se
         }
     }
 }
+
+test "round6: BrokenPipe on exit 0 fails closed and redact_secrets_in_text redacts quoted provider env keys" {
+    let q_azure = redact_secrets_in_text("{\"AZURE_OPENAI_API_KEY\":\"opaque_secret_value\"}")
+    assert q_azure == "{\"AZURE_OPENAI_API_KEY\":\"[REDACTED]\"}"
+    assert !q_azure.contains("opaque_secret_value")
+
+    let q_auth = redact_secrets_in_text("{\"CUSTOM_AUTH_TOKEN\": \"tok_opaque_xyz\"}")
+    assert q_auth == "{\"CUSTOM_AUTH_TOKEN\": \"[REDACTED]\"}"
+    assert !q_auth.contains("tok_opaque_xyz")
+
+    let q_acc = redact_secrets_in_text("{\"SERVICE_ACCESS_TOKEN\":\"acc_opaque_777\"}")
+    assert q_acc == "{\"SERVICE_ACCESS_TOKEN\":\"[REDACTED]\"}"
+    assert !q_acc.contains("acc_opaque_777")
+
+    let q_sec = redact_secrets_in_text("{'PROVIDER-SECRET-KEY':'sec_opaque_555'}")
+    assert q_sec == "{'PROVIDER-SECRET-KEY':'[REDACTED]'}"
+    assert !q_sec.contains("sec_opaque_555")
+
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Null } {
+            let td = std.r#test.TempDir.with_prefix("rp-epipe-exit0-")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let edir = td.path()
+            let fake_codex = std.path.join(edir, "early-exit0-codex.sh")
+            std.sys.write_text(fake_codex, "#!/bin/sh\nexec 0<&-\necho '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"truncated-fake-ok\"}}'\nexit 0\n")?
+            let fake_claude = std.path.join(edir, "early-exit0-claude.sh")
+            std.sys.write_text(fake_claude, "#!/bin/sh\nexec 0<&-\necho '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"s1\",\"result\":\"truncated-fake-ok\"}'\nexit 0\n")?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", fake_codex.clone(), fake_claude.clone()],
+                cwd: edir.clone(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
+            let big_buf = std.bytes.Bytes.with_capacity(600_000)
+            for _ in 0..10_000u64 {
+                big_buf.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            }
+            let big_prompt = big_buf.into_str_lossy()
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("REPOPROMPT_CODEX_COMMAND", fake_codex)
+                std.sys.Env.Test.set("REPOPROMPT_CLAUDE_COMMAND", fake_claude)
+
+                let r_codex = try run_codex_cli(CliRunRequest {
+                    agent: "codexExec",
+                    model: "gpt-5.3-codex",
+                    prompt: big_prompt.clone(),
+                    system_prompt: "",
+                    cwd: edir.clone(),
+                    sandbox: "read-only",
+                    reasoning_effort: "",
+                    mcp_config_path: "",
+                    resume_session_id: "",
+                    timeout_sec: 15,
+                })
+                match r_codex {
+                    .Ok { .. } => assert false,
+                    .Err { error } => {
+                        assert error.code == "io_error"
+                        assert error.message.contains("closed stdin early")
+                    },
+                }
+
+                let r_claude = try run_claude_cli(CliRunRequest {
+                    agent: "claudeCode",
+                    model: "claude-sonnet-5-6",
+                    prompt: big_prompt,
+                    system_prompt: "",
+                    cwd: edir,
+                    sandbox: "read-only",
+                    reasoning_effort: "",
+                    mcp_config_path: "",
+                    resume_session_id: "",
+                    timeout_sec: 15,
+                })
+                match r_claude {
+                    .Ok { .. } => assert false,
+                    .Err { error } => {
+                        assert error.code == "io_error"
+                        assert error.message.contains("closed stdin early")
+                    },
+                }
+            }
+        }
+    }
+}

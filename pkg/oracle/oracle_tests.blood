@@ -3348,6 +3348,299 @@ test "round5: checked review git errors propagate, filename compare fails closed
     }
 }
 
+test "round6: frozen context_pack_ref binds to originating workspace/tab and legacy unbound packs omit live review diff" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        provide { std.sys.Stdio.Null } {
+            let tmp = std.r#test.TempDir.with_prefix("rp-r6-pack-bind-")?
+            defer { std.r#test.TempDir.close_quiet(move tmp) }
+            let base = tmp.path()
+            let repo1 = std.path.join(base, "repo1")
+            let repo2 = std.path.join(base, "repo2")
+            let state_dir = std.path.join(base, "state")
+            let store_path = std.path.join(state_dir, "workspaces/store.json")
+            let settings_path = std.path.join(state_dir, "settings.json")
+            let oracle_dir = std.path.join(state_dir, "oracle")
+
+            init_test_git_repo(repo1, "ws1_core.blood", "namespace ws1\npub fn ws1_fn() -> u64 { 1 }\n")?
+            init_test_git_repo(repo2, "ws2_core.blood", "namespace ws2\npub fn ws2_fn() -> u64 { 2 }\n")?
+
+            let ws1 = rp_context.create_workspace_record("WS1", [repo1.clone()])
+            let ws1_id = ws1.id.clone()
+            let ws1_tab_a_id = ws1.tabs[0].id.clone()
+            let ws1_tab_b = rp_context.ComposeTab.new(rp_core.new_uuid(), "TabB", "2026-01-01T00:00:00Z")
+            let ws1_tab_b_id = ws1_tab_b.id.clone()
+            ws1.tabs.push(move ws1_tab_b)
+
+            let ws2 = rp_context.create_workspace_record("WS2", [repo2.clone()])
+            let ws2_id = ws2.id.clone()
+
+            let store = rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [ws1, ws2],
+                active_workspace_id: .Some(ws1_id.clone()),
+                custom_presets: [],
+            }
+            rp_context.save_workspace_store_at(store_path, store)?
+
+            let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+            let _ = settings.set_value("context_builder.agent", std.json.Value.Str { value: "builtin" })?
+            let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+            let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+            http.ClientStubCtrl.on_post(
+                "/v1/chat/completions",
+                200u16,
+                "{\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"review-ok\"},\"finish_reason\":\"stop\"}]}",
+            )
+
+            // (a) Build frozen pack in WS1 (`clarify`), then modify both WS1 and WS2, switch active workspace to WS2,
+            //     and reuse `context_pack_ref` in `review` mode: MUST attach WS1's diff (NEVER WS2's diff)!
+            let clarify_raw = handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Inspect ws1_fn\",\"response_type\":\"clarify\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?
+            let clarify_j = parse_json_t(clarify_raw)?
+            let pack_ref = match clarify_j.get_view("context_pack_ref") { .Some(v) => v.as_str() ?? "", .None => "" }
+            assert pack_ref.starts_with(ORACLE_PACK_PREFIX)
+
+            let loaded_meta = load_context_pack_binding_at(oracle_dir, pack_ref)?
+            let .Some(meta) = loaded_meta else { assert false; return }
+            assert meta.workspace_id == ws1_id
+            assert meta.tab_id == ws1_tab_a_id
+            assert meta.roots.len() == 1
+
+            write_text_atomic(std.path.join(repo1, "ws1_core.blood"), "namespace ws1\npub fn ws1_fn() -> u64 { 101 }\n// WS1_EXPECTED_DIFF_MARKER\n")?
+            write_text_atomic(std.path.join(repo2, "ws2_core.blood"), "namespace ws2\npub fn ws2_fn() -> u64 { 202 }\n// WS2_FORBIDDEN_DIFF_LEAK\n")?
+
+            let store_sw = rp_context.load_workspace_store_at(store_path, false)?
+            store_sw.active_workspace_id = .Some(ws2_id.clone())
+            rp_context.save_workspace_store_at(store_path, store_sw)?
+
+            let rev_raw = handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Review changes\",\"response_type\":\"review\",\"context_pack_ref\":\"${pack_ref}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?
+            let rev_j = parse_json_t(rev_raw)?
+            assert rev_j.get_view("included_git_diff") is .Some(igd) && igd.as_bool() == .Some(true)
+            let reqs1 = http.ClientStubCtrl.requests()
+            assert reqs1.len() == 1
+            let body1 = request_body_str(reqs1[0])?
+            assert body1.contains("WS1_EXPECTED_DIFF_MARKER")
+            assert !body1.contains("WS2_FORBIDDEN_DIFF_LEAK")
+
+            // Conflicting explicit `tab_id` (Tab B vs bound Tab A) or `context_id` (WS2 vs bound WS1) fails `invalid_params`!
+            let bad_tab_res = try handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Review tab mix\",\"response_type\":\"review\",\"context_pack_ref\":\"${pack_ref}\",\"tab_id\":\"${ws1_tab_b_id}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match bad_tab_res {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.code == "invalid_params",
+            }
+            let bad_ws_res = try handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Review ws mix\",\"response_type\":\"review\",\"context_pack_ref\":\"${pack_ref}\",\"context_id\":\"${ws2_id}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match bad_ws_res {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.code == "invalid_params",
+            }
+
+            // (b) Legacy pack saved directly via `save_context_pack_at` (no `.meta.json`):
+            //     calling `context_builder` (`review`) while WS2 is active without explicit targeting omits live diff!
+            let legacy_ref = save_context_pack_at(oracle_dir, "<file_contents>\nlegacy_pack_body\n</file_contents>")?
+            assert load_context_pack_binding_at(oracle_dir, legacy_ref)?.is_none()
+
+            let leg_raw = handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Review legacy pack\",\"response_type\":\"review\",\"context_pack_ref\":\"${legacy_ref}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?
+            let leg_j = parse_json_t(leg_raw)?
+            assert leg_j.get_view("included_git_diff") is .Some(ligd) && ligd.as_bool() == .Some(false)
+            let reqs2 = http.ClientStubCtrl.requests()
+            assert reqs2.len() == 2
+            let body2 = request_body_str(reqs2[1])?
+            assert body2.contains("legacy_pack_body")
+            assert !body2.contains("WS2_FORBIDDEN_DIFF_LEAK")
+            assert !body2.contains("</git_diff>")
+
+            // Retargeting WS1's folders causes bound `pack_ref` reuse to fail closed with `conflict`,
+            // and deleting WS1 causes it to fail closed with `not_found`!
+            let store_retarget = rp_context.load_workspace_store_at(store_path, false)?
+            store_retarget.workspaces[0].folders = [repo2.clone()]
+            rp_context.save_workspace_store_at(store_path, store_retarget)?
+
+            let retarget_res = try handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Review retargeted\",\"response_type\":\"review\",\"context_pack_ref\":\"${pack_ref}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match retarget_res {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.code == "conflict",
+            }
+
+            let store_del = rp_context.load_workspace_store_at(store_path, false)?
+            let only_ws2: Vec<rp_context.WorkspaceRecord> = [store_del.workspaces[1].clone()]
+            store_del.workspaces = move only_ws2
+            rp_context.save_workspace_store_at(store_path, store_del)?
+
+            let del_res = try handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Review deleted ws\",\"response_type\":\"review\",\"context_pack_ref\":\"${pack_ref}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match del_res {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.code == "not_found",
+            }
+            assert http.ClientStubCtrl.requests().len() == 2
+        }
+    }
+}
+
+test "round6: invalid compare in context_builder fails before discovery/mutation, file-to-dir swap blocks untracked expansion, and non-English locale works" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        provide { std.sys.Stdio.Null } {
+            let tmp = std.r#test.TempDir.with_prefix("rp-r6-builder-git-")?
+            defer { std.r#test.TempDir.close_quiet(move tmp) }
+            let base = tmp.path()
+            let repo_dir = std.path.join(base, "repo")
+            let plain_dir = std.path.join(base, "plain_non_git")
+            let state_dir = std.path.join(base, "state")
+            let store_path = std.path.join(state_dir, "workspaces/store.json")
+            let settings_path = std.path.join(state_dir, "settings.json")
+            let oracle_dir = std.path.join(state_dir, "oracle")
+            std.sys.Fs.make_dir_all(plain_dir)?
+
+            init_test_git_repo(repo_dir, "base.txt", "v1\n")?
+            write_text_atomic(std.path.join(repo_dir, "base.txt"), "v2-dirty\n")?
+
+            // 1. Mock discovery CLI counter: invalid `compare` (`"nonexistent-ref"` and filename `"base.txt"`)
+            //    in `handle_context_builder_at` MUST fail BEFORE invoking discovery CLI or mutating `store.json`!
+            let count_file = std.path.join(base, "disc_invocations.log")
+            let mock_codex = std.path.join(base, "mock_codex_count.sh")
+            write_text_atomic(mock_codex, "#!/bin/sh\necho invoked >> \"${count_file}\"\necho '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"<selected_files>\\nbase.txt\\n</selected_files>\"}}'\n")?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", mock_codex.clone()],
+                cwd: base.clone(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
+
+            let canon_base = std.sys.Fs.resolve(std.path.join(repo_dir, "base.txt"))?
+            let ws = rp_context.create_workspace_record("BuilderCmpWS", [repo_dir.clone()])
+            let ws_id = ws.id.clone()
+            ws.tabs[0].selection.selected_paths = [canon_base.clone()]
+            ws.tabs[0].prompt_text = "INITIAL_TAB_PROMPT"
+            let store_init = rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [ws],
+                active_workspace_id: .Some(ws_id),
+                custom_presets: [],
+            }
+            rp_context.save_workspace_store_at(store_path, store_init)?
+
+            let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+            let _ = settings.set_value("context_builder.model", std.json.Value.Str { value: "codexExec:gpt-5.3-codex" })?
+            let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+            let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("REPOPROMPT_CODEX_COMMAND", mock_codex)
+
+                let bad_ref_cb = try handle_context_builder_at(
+                    parse_json_t("{\"instructions\":\"Review bad ref\",\"response_type\":\"review\",\"compare\":\"nonexistent-ref\"}")?,
+                    store_path,
+                    settings_path,
+                    oracle_dir,
+                )
+                assert bad_ref_cb.is_err()
+
+                let fname_cb = try handle_context_builder_at(
+                    parse_json_t("{\"instructions\":\"Review filename ref\",\"response_type\":\"review\",\"compare\":\"base.txt\"}")?,
+                    store_path,
+                    settings_path,
+                    oracle_dir,
+                )
+                assert fname_cb.is_err()
+
+                assert !(std.sys.Fs.exists(count_file)?)
+                let after_store = rp_context.load_workspace_store_at(store_path, false)?
+                assert after_store.workspaces[0].tabs.len() == 1
+                assert after_store.workspaces[0].tabs[0].prompt_text == "INITIAL_TAB_PROMPT"
+                assert after_store.workspaces[0].tabs[0].selection.selected_paths == [canon_base]
+
+                // Explicit `compare` on non-git workspace in `context_builder` (even `clarify`) also fails closed immediately!
+                let ws_plain = rp_context.create_workspace_record("PlainWS", [plain_dir.clone()])
+                let ws_plain_id = ws_plain.id.clone()
+                rp_context.save_workspace_store_at(store_path, rp_context.WorkspaceStore {
+                    version: rp_context.WORKSPACE_STORE_VERSION,
+                    workspaces: [ws_plain],
+                    active_workspace_id: .Some(ws_plain_id),
+                    custom_presets: [],
+                })?
+                let plain_cmp_cb = try handle_context_builder_at(
+                    parse_json_t("{\"instructions\":\"Clarify plain\",\"response_type\":\"clarify\",\"compare\":\"main\"}")?,
+                    store_path,
+                    settings_path,
+                    oracle_dir,
+                )
+                match plain_cmp_cb {
+                    .Ok { .. } => assert false,
+                    .Err { error } => assert error.code == "invalid_params",
+                }
+                assert !(std.sys.Fs.exists(count_file)?)
+
+                // 2. Non-English locale (`LC_ALL=fr_FR.UTF-8`, `LANG=de_DE.UTF-8`, `LANGUAGE=fr:de`):
+                //    `git_top_level_opt_checked(plain_dir)` returns `.None` cleanly instead of failing on translated stderr!
+                std.sys.Env.Test.set("LC_ALL", "fr_FR.UTF-8")
+                std.sys.Env.Test.set("LANG", "de_DE.UTF-8")
+                std.sys.Env.Test.set("LANGUAGE", "fr:de")
+                let top_non_git = rp_vcs.git_top_level_opt_checked(plain_dir)?
+                assert top_non_git.is_none()
+            }
+
+            // 3. Selected file `notes` replaced on disk by directory `notes/` containing untracked `notes/secret.txt`:
+            //    `collect_review_git_diff_checked` MUST NOT expand `notes/` or leak `notes/secret.txt`!
+            let notes_path = std.path.join(repo_dir, "notes")
+            write_text_atomic(notes_path, "initial notes file\n")?
+            let canon_notes = std.sys.Fs.resolve(notes_path)?
+            std.sys.Fs.remove(canon_notes)?
+            std.sys.Fs.make_dir_all(canon_notes)?
+            write_text_atomic(std.path.join(canon_notes, "secret.txt"), "SWAPPED_DIR_UNTRACKED_SECRET_999\n")?
+
+            let ws_roots = rp_context.build_workspace_roots([repo_dir])
+            let swapped_diff = rp_context.collect_review_git_diff_checked(ws_roots.view_of(), state_dir, [canon_notes], .None)?
+            assert !swapped_diff.contains("SWAPPED_DIR_UNTRACKED_SECRET_999")
+            assert !swapped_diff.contains("secret.txt")
+        }
+    }
+}
+
 /// Execute autonomous file discovery across `roots`, returning top-scored files within
 /// `budget_tokens` plus 1-hop auto-codemap dependencies (parallelized via `std.tasks.par_map`).
 priv fn run_autonomous_discovery(

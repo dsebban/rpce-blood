@@ -1360,6 +1360,8 @@ priv fn build_followup_oracle_turn_args(
     if args.get_view("timeout_sec") is .Some(tv) { turn_obj.push("timeout_sec", tv.clone()) }
     if args.get_view("timeout") is .Some(tv) { turn_obj.push("timeout", tv.clone()) }
     if args.get_view("additional_oracles") is .Some(ao) { turn_obj.push("additional_oracles", ao.clone()) }
+    if args.get_view("tab_id") is .Some(tid) { turn_obj.push("tab_id", tid.clone()) }
+    if args.get_view("context_id") is .Some(cid) { turn_obj.push("context_id", cid.clone()) }
     turn_obj.finish()
 }
 
@@ -1537,28 +1539,50 @@ priv fn commit_builder_selection_locked(
     mut_res?
 }
 
+priv fn ensure_git_root_for_explicit_compare(
+    ws_roots: [rp_fs.WorkspaceRoot],
+    compare_override: Option<str>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { rp_core.RpError } {
+    let .Some(c) = compare_override else { return }
+    let trimmed = c.trim()
+    if trimmed.is_empty() { return }
+    for i in 0..ws_roots.len() {
+        if rp_vcs.git_top_level_opt_checked(ws_roots[i].path)?.is_some() {
+            return
+        }
+    }
+    fail rp_core.RpError.invalid_params("explicit git compare '$trimmed' requires at least one Git repository root")
+}
+
+priv fn append_qualified_git_paths(
+    mut acc: Vec<str>,
+    alias: str,
+    multi_root: bool,
+    paths: [str],
+) {
+    for pi in 0..paths.len() {
+        let qual = if multi_root { "${alias}/${paths[pi]}" } else { paths[pi].clone() }
+        if !acc.contains(qual) {
+            acc.push(move qual)
+        }
+    }
+}
+
 priv fn collect_builder_git_changed_paths(
     roots: [str],
     state_dir: str,
     response_type: ContextBuilderResponseType,
     compare_override: Option<str>,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { rp_core.RpError } {
     let git_timer = std.time.Timer.start()
     let git_changed: Vec<str> = if response_type == .Review || compare_override.is_some() {
         let ws_roots_git = rp_context.build_workspace_roots(roots)
+        ensure_git_root_for_explicit_compare(ws_roots_git.view_of(), compare_override)?
         let acc: Vec<str> = []
+        let multi = ws_roots_git.len() > 1
         for ri in 0..ws_roots_git.len() {
-            let paths = rp_vcs.list_git_changed_rel_paths(ws_roots_git[ri].path, state_dir, compare_override)
-            for pi in 0..paths.len() {
-                let qual = if ws_roots_git.len() > 1 {
-                    "${ws_roots_git[ri].alias}/${paths[pi]}"
-                } else {
-                    paths[pi].clone()
-                }
-                if !acc.contains(qual) {
-                    acc.push(move qual)
-                }
-            }
+            let paths = rp_vcs.list_git_changed_rel_paths_checked(ws_roots_git[ri].path, state_dir, compare_override)?
+            append_qualified_git_paths(mut acc, ws_roots_git[ri].alias, multi, paths.view_of())
         }
         acc
     } else {
@@ -1569,6 +1593,53 @@ priv fn collect_builder_git_changed_paths(
     }
     git_changed
 }
+
+priv fn find_builder_tab_across_store(
+    store: rp_context.WorkspaceStore,
+    target_id: str,
+) -> Option<(u64, Option<str>)> {
+    if store.active_workspace_index() is .Some(aw_idx) {
+        if store.workspaces[aw_idx].find_tab_index(target_id).is_some() {
+            return .Some((aw_idx, .Some(target_id.clone())))
+        }
+    }
+    for i in 0..store.workspaces.len() {
+        if store.workspaces[i].find_tab_index(target_id).is_some() {
+            return .Some((i, .Some(target_id.clone())))
+        }
+    }
+    .None
+}
+
+priv fn resolve_builder_target_workspace(
+    store: rp_context.WorkspaceStore,
+    args: std.json.Value,
+) -> (u64, Option<str>) fails { rp_core.RpError } {
+    if rp_core.arg_opt_str(args, "tab_id") is .Some(tid_raw) && !tid_raw.trim().is_empty() {
+        let tid = tid_raw.trim()
+        if find_builder_tab_across_store(store, tid) is .Some(found) {
+            return found
+        }
+        fail rp_core.RpError.not_found("unknown tab_id '$tid'")
+    }
+    if rp_core.arg_opt_str(args, "context_id") is .Some(cid_raw) && !cid_raw.trim().is_empty() {
+        let cid = cid_raw.trim()
+        if find_builder_tab_across_store(store, cid) is .Some(found) {
+            return found
+        }
+        if store.find_workspace_index(cid) is .Some(widx) {
+            let atab: Option<str> = match store.workspaces[widx].active_tab() { .Some(t) => .Some(t.id.clone()), .None => .None }
+            return (widx, atab)
+        }
+        fail rp_core.RpError.not_found("unknown tab_id or context_id '$cid'")
+    }
+    let .Some(ws_idx) = store.active_workspace_index() else {
+        fail rp_core.RpError.not_found("no active workspace found in workspace store")
+    }
+    let atab: Option<str> = match store.workspaces[ws_idx].active_tab() { .Some(t) => .Some(t.id.clone()), .None => .None }
+    (ws_idx, atab)
+}
+
 priv struct BuiltDiscoverySnapshot {
     pub discovery_mode: str
     pub pinned_ws_id: str
@@ -1582,6 +1653,7 @@ priv struct BuiltDiscoverySnapshot {
 priv struct RunBuilderDiscoveryInput {
     pub store_path: str
     pub state_dir: str
+    pub args: std.json.Value
     pub raw_instructions: str
     pub sanitized_instructions: str
     pub response_type: ContextBuilderResponseType
@@ -1595,16 +1667,11 @@ priv fn run_and_commit_builder_discovery(
     ignore: rp_fs.IgnoreSettings,
     inp: RunBuilderDiscoveryInput,
 ) -> BuiltDiscoverySnapshot needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
-    let .Some(ws_idx) = store.active_workspace_index() else {
-        fail rp_core.RpError.not_found("no active workspace found in workspace store")
-    }
+    let (ws_idx, resolved_tab_opt) = resolve_builder_target_workspace(store, inp.args)?
     let target_ws_id = store.workspaces[ws_idx].id.clone()
     let initial_folders = store.workspaces[ws_idx].folders.clone()
     let initial_tab_id_opt: Option<str> = if !inp.new_tab {
-        match store.workspaces[ws_idx].active_tab() {
-            .Some(t) => .Some(t.id.clone()),
-            .None => .None,
-        }
+        resolved_tab_opt
     } else {
         .None
     }
@@ -1613,7 +1680,7 @@ priv fn run_and_commit_builder_discovery(
         inp.state_dir,
         inp.response_type,
         inp.compare_override,
-    )
+    )?
     let (disc, mode_used) = discover_builder_context(
         initial_folders.view_of(),
         inp.raw_instructions,
@@ -1734,6 +1801,36 @@ priv fn persist_builder_pack_ref(
     save_context_pack_at(oracle_dir, pack_body)?
 }
 
+priv fn build_frozen_pack_turn_context(
+    oracle_dir: str,
+    pack_ref_arg: Option<str>,
+    move pack_txt: str,
+    args: std.json.Value,
+) -> BuilderTurnContext needs { std.sys.Fs } fails { rp_core.RpError } {
+    let binding_opt: Option<ContextPackBindingMeta> = match pack_ref_arg {
+        .Some(pref) => load_context_pack_binding_at(oracle_dir, pref)?,
+        .None => .None,
+    }
+    if binding_opt is .Some(meta) {
+        return BuilderTurnContext {
+            packaged_context: pack_txt,
+            workspace_id: meta.workspace_id,
+            tab_id: meta.tab_id,
+            selected_paths: meta.selected_paths,
+            has_explicit_selected: true,
+            expected_roots: meta.roots.clone(),
+            has_expected_roots: !meta.roots.is_empty(),
+            allow_live_review_diff: true,
+        }
+    }
+    let has_explicit_target = rp_core.arg_opt_str(args, "tab_id").is_some()
+        || rp_core.arg_opt_str(args, "context_id").is_some()
+    BuilderTurnContext {
+        packaged_context: pack_txt,
+        allow_live_review_diff: has_explicit_target,
+    }
+}
+
 ///
 /// Parameters:
 /// - `instructions` (aliases: `task`, `prompt`, `query`): task description (may include `<task>`, `<context>`, `<discovery_agent-guidelines>`)
@@ -1794,6 +1891,7 @@ pub fn handle_context_builder_at(
             RunBuilderDiscoveryInput {
                 store_path: store_path.clone(),
                 state_dir: state_dir,
+                args: args.clone(),
                 raw_instructions: raw_instructions,
                 sanitized_instructions: sanitized_instructions.clone(),
                 response_type: response_type,
@@ -1817,6 +1915,18 @@ pub fn handle_context_builder_at(
         discovery_opt,
         sanitized_instructions,
     )?
+    if built_snap_opt is .Some(bs) {
+        save_context_pack_binding_at(
+            oracle_dir,
+            saved_pack_ref,
+            ContextPackBindingMeta {
+                workspace_id: bs.pinned_ws_id.clone(),
+                tab_id: bs.effective_tab_id.clone(),
+                roots: bs.committed_pack_roots.clone(),
+                selected_paths: bs.discovery.selected_paths.clone(),
+            },
+        )?
+    }
 
     if !response_type.generates_response() {
         return encode_clarify_builder_response(
@@ -1865,10 +1975,9 @@ pub fn handle_context_builder_at(
                 has_explicit_selected: true,
                 expected_roots: bs.committed_pack_roots.clone(),
                 has_expected_roots: true,
+                allow_live_review_diff: true,
             }),
-            .None => .Some(BuilderTurnContext {
-                packaged_context: pack_txt,
-            }),
+            .None => .Some(build_frozen_pack_turn_context(oracle_dir, pack_ref_arg, move pack_txt, args)?),
         },
         .None => .None,
     }
