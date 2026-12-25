@@ -21,7 +21,7 @@ export PATH="$HOME/.local/bin:$PATH"
 rpce-blood --version
 ```
 
-Flags: `--version v0.3.0`, `--bin-dir /custom/bin`, `--no-cli-symlink` (keep an existing `rpce-cli` untouched), `--with-skills`.
+Flags: `--version v0.4.0`, `--bin-dir /custom/bin`, `--no-cli-symlink` (keep an existing `rpce-cli` untouched), `--with-skills`.
 
 ### Copy-Paste Zero-Touch Agent Self-Bootstrap Playbook
 
@@ -47,7 +47,7 @@ rpce-blood -c bind_context -j "{\"op\":\"bind\",\"working_dirs\":[\"$PWD\"]}" --
 rpce-blood -e 'tree --max-depth 2'
 ```
 
-### Option B — Manual Verified Linux Release Tarball (`v0.3.0`)
+### Option B — Manual Verified Linux Release Tarball (`v0.4.0`)
 
 Targets: `linux-x86_64`, `linux-arm64`.
 
@@ -57,7 +57,7 @@ mkdir -p "${HOME}/.local/bin"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 TARGET="linux-x86_64" # or linux-arm64
-TAG="v0.3.0"
+TAG="v0.4.0"
 ARCHIVE="rpce-blood-${TAG}-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/dsebban/rpce-blood/releases/download/${TAG}/${ARCHIVE}"
 curl -fsSLO "https://github.com/dsebban/rpce-blood/releases/download/${TAG}/SHA256SUMS.txt"
