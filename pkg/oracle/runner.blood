@@ -319,7 +319,7 @@ pub struct BuilderTurnContext {
     pub workspace_id: str
     pub context_id: str
     pub roots: Vec<str>
-    pub root_repo_dirs: Vec<str> = []
+    pub root_identities: Vec<PinnedRootIdentity> = []
     pub selected_paths: Vec<str>
     pub packaged_context: str
     pub contains_git_diff: Option<bool>
@@ -327,12 +327,53 @@ pub struct BuilderTurnContext {
     pub include_unselected_untracked: bool = true
 }
 
+priv fn stat_matches_pinned(st: std.sys.Stat, dev: u64, ino: u64, ino_hi: u64) -> bool {
+    if dev == 0u64 && ino == 0u64 && ino_hi == 0u64 {
+        return true
+    }
+    st.dev == dev && st.inode == ino && st.inode_hi == ino_hi
+}
+
+priv fn verify_pinned_root_identity(
+    actual_root: str,
+    pin: PinnedRootIdentity,
+) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let root_st = try {
+        std.sys.Fs.stat(actual_root)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail rp_core.RpError.conflict("frozen context_pack_ref root cannot be statted: ${actual_root}")
+        }
+    }
+    if !stat_matches_pinned(root_st, pin.root_dev, pin.root_inode, pin.root_inode_hi) {
+        fail rp_core.RpError.conflict("frozen context_pack_ref root directory was replaced at '${actual_root}'")
+    }
+    if pin.repo_common_dir.is_empty() {
+        return
+    }
+    let actual_common = (try rp_vcs.git_common_dir(actual_root)).ok() ?? ""
+    if actual_common != pin.repo_common_dir {
+        fail rp_core.RpError.conflict("frozen context_pack_ref repository identity changed for '${actual_root}'")
+    }
+    let repo_st = try {
+        std.sys.Fs.stat(actual_common)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail rp_core.RpError.conflict("frozen context_pack_ref repository metadata missing for '${actual_root}'")
+        }
+    }
+    if !stat_matches_pinned(repo_st, pin.repo_dev, pin.repo_inode, pin.repo_inode_hi) {
+        fail rp_core.RpError.conflict("frozen context_pack_ref repository metadata was replaced for '${actual_root}'")
+    }
+}
+
 /// Verify that every canonical root recorded in a frozen context pack still resolves to the exact
-/// same canonical directory AND the exact same Git common repository directory (`git_common_dir`),
-/// failing closed with `conflict` if a directory was replaced, deleted, or symlinked to another checkout!
+/// same canonical directory AND `(dev, inode, inode_hi)` filesystem identity — and that its Git
+/// common repository directory (`git_common_dir`) also retains its exact canonical path and inode!
+/// Fails closed with `conflict` if a directory or `.git` was replaced, deleted, or symlinked elsewhere.
 pub fn verify_frozen_pack_roots(
     recorded_roots: [str],
-    recorded_repo_dirs: [str],
+    recorded_identities: [PinnedRootIdentity],
 ) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
     for i in 0..recorded_roots.len() {
         let expected_root = recorded_roots[i]
@@ -346,29 +387,47 @@ pub fn verify_frozen_pack_roots(
         if actual_root != expected_root {
             fail rp_core.RpError.conflict("frozen context_pack_ref root moved or was symlinked elsewhere: '${expected_root}' -> '${actual_root}'")
         }
-        if i < recorded_repo_dirs.len() && !recorded_repo_dirs[i].is_empty() {
-            let actual_common = (try rp_vcs.git_common_dir(actual_root)).ok() ?? ""
-            if actual_common != recorded_repo_dirs[i] {
-                fail rp_core.RpError.conflict("frozen context_pack_ref repository identity changed for '${expected_root}'")
-            }
+        if i < recorded_identities.len() {
+            verify_pinned_root_identity(actual_root, recorded_identities[i])?
         }
     }
 }
 
-/// Canonicalize `roots` via `Fs.resolve` (normalizing if missing) and capture per-root `git_common_dir`.
-pub fn snapshot_canonical_roots_and_repos(
+/// Canonicalize `roots` via `Fs.resolve` and capture per-root `(dev, inode, inode_hi)` + `git_common_dir` identity.
+pub fn snapshot_canonical_roots_and_identities(
     roots: [str],
-) -> (Vec<str>, Vec<str>) needs { std.sys.Process, std.sys.Fs } {
+) -> (Vec<str>, Vec<PinnedRootIdentity>) needs { std.sys.Process, std.sys.Fs } {
     let ws_roots = rp_context.build_workspace_roots(roots)
     let canon_roots: Vec<str> = Vec.with_capacity(ws_roots.len())
-    let repo_dirs: Vec<str> = Vec.with_capacity(ws_roots.len())
+    let ids: Vec<PinnedRootIdentity> = Vec.with_capacity(ws_roots.len())
     for i in 0..ws_roots.len() {
         let p = ws_roots[i].path.clone()
+        let rst_opt = (try std.sys.Fs.stat(p)).ok()
+        let (r_dev, r_ino, r_hi) = match rst_opt {
+            .Some(st) => (st.dev, st.inode, st.inode_hi),
+            .None => (0u64, 0u64, 0u64),
+        }
         let gcommon = (try rp_vcs.git_common_dir(p)).ok() ?? ""
+        let (g_dev, g_ino, g_hi) = if gcommon.is_empty() {
+            (0u64, 0u64, 0u64)
+        } else {
+            match (try std.sys.Fs.stat(gcommon)).ok() {
+                .Some(gst) => (gst.dev, gst.inode, gst.inode_hi),
+                .None => (0u64, 0u64, 0u64),
+            }
+        }
         canon_roots.push(move p)
-        repo_dirs.push(move gcommon)
+        ids.push(PinnedRootIdentity {
+            root_dev: r_dev,
+            root_inode: r_ino,
+            root_inode_hi: r_hi,
+            repo_common_dir: move gcommon,
+            repo_dev: g_dev,
+            repo_inode: g_ino,
+            repo_inode_hi: g_hi,
+        })
     }
-    (canon_roots, repo_dirs)
+    (canon_roots, ids)
 }
 
 /// Active workspace/tab snapshot loaded before running an Oracle turn.
@@ -439,7 +498,7 @@ priv fn resolve_builder_turn_context(
     }
     let rev_diff = if mode == .Review && !already_has_diff && !bctx.roots.is_empty() {
         if bctx.verify_frozen_roots {
-            verify_frozen_pack_roots(bctx.roots.view_of(), bctx.root_repo_dirs.view_of())?
+            verify_frozen_pack_roots(bctx.roots.view_of(), bctx.root_identities.view_of())?
         }
         let ignore = rp_context.ignore_settings_from_doc(settings)
         collect_turn_review_diff(
