@@ -244,6 +244,10 @@ review MOCK_PATCH='{diff_truncated:true, omitted_diff_count:4}' -- "$MOCK/rpce-b
     || fail "review.sh truncated diff: $review_log"
 printf '%s' "$review_log" | grep -q '::warning::Review diff was truncated; 4 files omitted' \
     || fail "review.sh did not warn about omitted_diff_count: $review_log"
+if review MOCK_PATCH='{diff_truncated:false, omitted_diff_count:1, omitted_diff_paths:["hidden.txt"]}' \
+    -- "$MOCK/rpce-blood" HEAD~1 "$MOCK/missing.md"; then
+    fail "review.sh accepted a PR review with ignore-excluded tracked files"
+fi
 if review MOCK_PATCH='{included_git_diff:false}' -- "$MOCK/rpce-blood" HEAD~1 "$MOCK/missing.md"; then
     fail "review.sh accepted a review without the git diff"
 fi

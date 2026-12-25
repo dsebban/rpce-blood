@@ -23,6 +23,8 @@ pub struct RepoReviewPlan {
     pub test_tracked: Vec<(str, str)>
     pub prod_untracked: Vec<str>
     pub test_untracked: Vec<str>
+    pub excluded_tracked: Vec<str> = []
+    pub omitted_tracked: Vec<str> = []
 }
 
 /// Parsed diff file stat row from `--numstat` + `--name-status`.
@@ -784,7 +786,8 @@ priv fn is_in_subroot(repo_rel: str, sub_prefix: str) -> bool {
     !repo_rel.is_empty() && (sub_prefix.is_empty() || repo_rel.starts_with("${sub_prefix}/"))
 }
 
-priv fn is_review_test_path(repo_rel: str) -> bool {
+/// Return true when `repo_rel` is a test file or sits inside a `tests/` / `__tests__/` directory.
+pub fn is_review_test_path(repo_rel: str) -> bool {
     let norm = std.text.ascii_lower_str(normalize_host_rel_slashes(repo_rel))
     let leaf = match std.path.file_name_view_in(std.path.host_flavor(), norm) {
         .Some(lv) => lv.to_owned()
@@ -943,61 +946,12 @@ priv fn verify_selected_untracked_confined(
     out
 }
 
-priv fn resolve_effective_review_spec(
-    root: str,
-    sub_prefix: str,
-    state_dir: str,
-    compare_override: Option<str>,
-    has_uncomm_untracked: bool,
-) -> (Option<CompareSpec>, Vec<DiffFileStat>) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
-    if compare_override is .Some(cmp_raw) && !cmp_raw.trim().is_empty() {
-        let spec = resolve_compare_spec(root, cmp_raw)?
-        let stats = spec_tracked_stats_confined(root, spec, sub_prefix)?
-        return (.Some(move spec), move stats)
-    }
-
-    let uncomm_spec = resolve_compare_spec(root, "uncommitted")?
-    let uncomm_stats = spec_tracked_stats_confined(root, uncomm_spec, sub_prefix)?
-    if !uncomm_stats.is_empty() || has_uncomm_untracked {
-        return (.Some(move uncomm_spec), move uncomm_stats)
-    }
-
-    if load_latest_diff_snapshot(state_dir, root) is .Some(latest) {
-        let saved_cmp = latest.compare.trim()
-        if !saved_cmp.is_empty() && std.text.ascii_lower_str(saved_cmp) != "uncommitted" {
-            let saved_spec_opt = (try resolve_compare_spec(root, saved_cmp)).ok()
-            if saved_spec_opt is .Some(saved_spec) {
-                let saved_stats = spec_tracked_stats_confined(root, saved_spec, sub_prefix)?
-                if !saved_stats.is_empty() {
-                    return (.Some(move saved_spec), move saved_stats)
-                }
-            }
-        }
-    }
-
-    let main_res = try resolve_compare_spec(root, "main")
-    match main_res {
-        .Ok(main_spec) => {
-            let main_stats = spec_tracked_stats_confined(root, main_spec, sub_prefix)?
-            if !main_stats.is_empty() {
-                return (.Some(move main_spec), move main_stats)
-            }
-        }
-        .Err(err) => {
-            if err.code != "not_found" {
-                fail err
-            }
-        }
-    }
-
-    (.Some(move uncomm_spec), [])
-}
-
-priv fn partition_review_tracked(
+priv fn partition_confined_tracked_stats(
     stats: [DiffFileStat],
     sub_prefix: str,
     mut prod_tracked: Vec<(str, str)>,
     mut test_tracked: Vec<(str, str)>,
+    mut excluded_tracked: Vec<str>,
 ) {
     for i in 0..stats.len() {
         let s = stats[i]
@@ -1006,8 +960,14 @@ priv fn partition_review_tracked(
         let (eff_p, eff_old) = if p_in && o_in {
             (s.path.clone(), s.old_path.clone())
         } else if p_in {
+            if !s.old_path.is_empty() && !excluded_tracked.contains(s.old_path) {
+                excluded_tracked.push(s.old_path.clone())
+            }
             (s.path.clone(), "")
         } else if o_in {
+            if !excluded_tracked.contains(s.path) {
+                excluded_tracked.push(s.path.clone())
+            }
             (s.old_path.clone(), "")
         } else {
             continue
@@ -1020,14 +980,61 @@ priv fn partition_review_tracked(
     }
 }
 
-/// Prepare a subroot-confined, production-vs-test two-phase review diff plan for `repo_dir`.
-pub fn prepare_repo_review_plan(
-    repo_dir: str,
-    state_dir: str,
+priv fn spec_includes_worktree_untracked(spec_opt: Option<CompareSpec>) -> bool {
+    match spec_opt {
+        .Some(sp) => sp.mode == "uncommitted" || sp.mode == "unstaged" || sp.mode == "uncommitted_ref"
+        .None => false
+    }
+}
+
+priv fn build_review_plan_from_spec(
+    root: str,
+    sub_prefix: str,
+    spec_opt: Option<CompareSpec>,
+    stats: [DiffFileStat],
     selected_untracked_abs: [str],
-    compare_override: Option<str>,
-) -> Option<RepoReviewPlan> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
-    let has_override = compare_override is .Some(cr) && !cr.trim().is_empty()
+) -> RepoReviewPlan needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let prod_tracked: Vec<(str, str)> = []
+    let test_tracked: Vec<(str, str)> = []
+    let excluded_tracked: Vec<str> = []
+    partition_confined_tracked_stats(stats, sub_prefix, mut prod_tracked, mut test_tracked, mut excluded_tracked)
+
+    let prod_untracked: Vec<str> = []
+    let test_untracked: Vec<str> = []
+    if spec_includes_worktree_untracked(spec_opt) && selected_untracked_abs.len() > 0 {
+        let verified = verify_selected_untracked_confined(root, sub_prefix, selected_untracked_abs)?
+        for i in 0..verified.len() {
+            let up = verified[i]
+            if is_review_test_path(up) {
+                test_untracked.push(up.clone())
+            } else {
+                prod_untracked.push(up.clone())
+            }
+        }
+    }
+
+    let final_spec_opt: Option<CompareSpec> = if prod_tracked.is_empty() && test_tracked.is_empty() && prod_untracked.is_empty() && test_untracked.is_empty() {
+        Option.None
+    } else {
+        spec_opt.clone()
+    }
+    RepoReviewPlan {
+        root: root.clone(),
+        sub_prefix: sub_prefix.clone(),
+        spec_opt: move final_spec_opt,
+        prod_tracked,
+        test_tracked,
+        prod_untracked,
+        test_untracked,
+        excluded_tracked,
+        omitted_tracked: [],
+    }
+}
+
+priv fn resolve_review_root_and_subprefix(
+    repo_dir: str,
+    has_override: bool,
+) -> Option<(str, str)> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
     let root = match git_top_level_opt_checked(repo_dir)? {
         .Some(r) => r
         .None => {
@@ -1046,65 +1053,52 @@ pub fn prepare_repo_review_plan(
             return .None
         }
     }
-    let pre_untracked = if !has_override {
-        verify_selected_untracked_confined(root, sub_prefix, selected_untracked_abs)?
-    } else {
-        []
-    }
-    let (spec_opt, stats) = resolve_effective_review_spec(
-        root,
-        sub_prefix,
-        state_dir,
-        compare_override,
-        !pre_untracked.is_empty(),
-    )?
-    let prod_tracked: Vec<(str, str)> = []
-    let test_tracked: Vec<(str, str)> = []
-    partition_review_tracked(stats.view_of(), sub_prefix, mut prod_tracked, mut test_tracked)
+    .Some((root, sub_prefix))
+}
 
-    let include_untracked = match spec_opt {
-        .Some(sp) => sp.mode == "uncommitted" || sp.mode == "unstaged" || sp.mode == "uncommitted_ref"
-        .None => false
+/// Prepare a subroot-confined review plan for an explicit compare spec (`"uncommitted"`, `"main"`, etc.).
+/// Pass `require_git == true` when `compare_raw` was explicitly requested by the caller (so non-git or
+/// outside-worktree directories fail closed with `invalid_params`), or `false` for implicit `"uncommitted"` probing.
+pub fn prepare_repo_review_plan_for_spec(
+    repo_dir: str,
+    selected_untracked_abs: [str],
+    compare_raw: str,
+    require_git: bool,
+) -> Option<RepoReviewPlan> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let .Some((root, sub_prefix)) = resolve_review_root_and_subprefix(repo_dir, require_git)? else {
+        return .None
     }
-    let prod_untracked: Vec<str> = []
-    let test_untracked: Vec<str> = []
-    if include_untracked && selected_untracked_abs.len() > 0 {
-        let verified = if has_override {
-            verify_selected_untracked_confined(root, sub_prefix, selected_untracked_abs)?
-        } else {
-            move pre_untracked
-        }
-        for i in 0..verified.len() {
-            let up = verified[i]
-            if is_review_test_path(up) {
-                test_untracked.push(up.clone())
-            } else {
-                prod_untracked.push(up.clone())
+    let spec = resolve_compare_spec(root, compare_raw)?
+    let stats = spec_tracked_stats_confined(root, spec, sub_prefix)?
+    .Some(build_review_plan_from_spec(root, sub_prefix, .Some(move spec), stats.view_of(), selected_untracked_abs)?)
+}
+
+/// Return the ordered fallback compare specs (`saved_latest` then `"main"`) when `"uncommitted"` has no surviving changes.
+pub fn fallback_review_compare_candidates(
+    repo_dir: str,
+    state_dir: str,
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let out: Vec<str> = []
+    let .Some(root) = git_top_level_opt_checked(repo_dir)? else {
+        return out
+    }
+    if load_latest_diff_snapshot(state_dir, root) is .Some(latest) {
+        let saved_cmp = latest.compare.trim()
+        if !saved_cmp.is_empty() && std.text.ascii_lower_str(saved_cmp) != "uncommitted" {
+            if (try resolve_compare_spec(root, saved_cmp)).is_ok() {
+                out.push(move saved_cmp)
             }
         }
     }
-
-    if prod_tracked.is_empty() && test_tracked.is_empty() && prod_untracked.is_empty() && test_untracked.is_empty() {
-        return .Some(RepoReviewPlan {
-            root,
-            sub_prefix,
-            spec_opt: .None,
-            prod_tracked: [],
-            test_tracked: [],
-            prod_untracked: [],
-            test_untracked: [],
-        })
+    match (try resolve_compare_spec(root, "main")) {
+        .Ok(_) => out.push("main"),
+        .Err(err) => {
+            if err.code != "not_found" {
+                fail err
+            }
+        }
     }
-
-    .Some(RepoReviewPlan {
-        root,
-        sub_prefix,
-        spec_opt,
-        prod_tracked,
-        test_tracked,
-        prod_untracked,
-        test_untracked,
-    })
+    out
 }
 
 priv fn display_path_for_subroot(repo_rel: str, sub_prefix: str) -> str {
@@ -1133,18 +1127,79 @@ priv fn build_base_tracked_diff_args(spec: CompareSpec) -> Vec<str> {
     args
 }
 
+priv fn append_literal_exclude_pathspecs(
+    mut args: Vec<str>,
+    included_paths: [str],
+    all_plan_paths: [str],
+    excluded_tracked: [str],
+) {
+    let inc_set: Set<str> = Set.new()
+    for i in 0..included_paths.len() {
+        if !included_paths[i].is_empty() {
+            inc_set.insert(included_paths[i].clone())
+        }
+    }
+    let emitted_excl: Set<str> = Set.new()
+    for i in 0..excluded_tracked.len() {
+        let ex = excluded_tracked[i]
+        if !ex.is_empty() && !inc_set.contains(ex) && !emitted_excl.contains(ex) {
+            emitted_excl.insert(ex.clone())
+            args.push(":(literal,exclude)${ex}")
+        }
+    }
+    // Also exclude authorized descendants belonging to OTHER entries/phases when an included path
+    // is a prefix of them (e.g. file-to-directory transition `D config` + `A config/public.txt`)!
+    for i in 0..included_paths.len() {
+        let p = included_paths[i]
+        if p.is_empty() {
+            continue
+        }
+        let pref = if p.ends_with("/") { p.clone() } else { "${p}/" }
+        for j in 0..all_plan_paths.len() {
+            let cand = all_plan_paths[j]
+            if cand.starts_with(pref) && !inc_set.contains(cand) && !emitted_excl.contains(cand) {
+                emitted_excl.insert(cand.clone())
+                args.push(":(literal,exclude)${cand}")
+            }
+        }
+    }
+}
+
+priv fn collect_all_plan_tracked_paths(plan: RepoReviewPlan) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..plan.prod_tracked.len() {
+        out.push(plan.prod_tracked[i].0.clone())
+        if !plan.prod_tracked[i].1.is_empty() {
+            out.push(plan.prod_tracked[i].1.clone())
+        }
+    }
+    for i in 0..plan.test_tracked.len() {
+        out.push(plan.test_tracked[i].0.clone())
+        if !plan.test_tracked[i].1.is_empty() {
+            out.push(plan.test_tracked[i].1.clone())
+        }
+    }
+    out
+}
+
 priv fn render_tracked_entry_bounded(
     root: str,
     spec: CompareSpec,
     pair: (str, str),
+    all_plan_paths: [str],
+    excluded_tracked: [str],
     max_bytes: u64,
 ) -> (str, bool) needs { std.sys.Process } fails { rp_core.RpError } {
     let args = build_base_tracked_diff_args(spec)
+    let inc: Vec<str> = []
     if !pair.1.is_empty() && pair.1 != pair.0 {
-        args.push(pair.1.clone())
+        inc.push(pair.1.clone())
+        args.push(":(literal)${pair.1}")
     }
-    args.push(pair.0.clone())
-    let out = run_git_checked_bounded_literal(root, args.view_of(), 20, max_bytes)?
+    inc.push(pair.0.clone())
+    args.push(":(literal)${pair.0}")
+    append_literal_exclude_pathspecs(mut args, inc.view_of(), all_plan_paths, excluded_tracked)
+    let out = run_git_checked_bounded_pathspecs(root, args.view_of(), 20, max_bytes)?
     (out.stdout, out.stdout_truncated)
 }
 
@@ -1208,19 +1263,25 @@ priv fn try_render_batch_tracked(
     root: str,
     spec: CompareSpec,
     tracked: [(str, str)],
+    all_plan_paths: [str],
+    excluded_tracked: [str],
     avail_bytes: u64,
 ) -> Option<str> needs { std.sys.Process } fails { rp_core.RpError } {
     if tracked.len() == 0 {
         return .Some("")
     }
     let args = build_base_tracked_diff_args(spec)
+    let inc: Vec<str> = []
     for i in 0..tracked.len() {
         if !tracked[i].1.is_empty() && tracked[i].1 != tracked[i].0 {
-            args.push(tracked[i].1.clone())
+            inc.push(tracked[i].1.clone())
+            args.push(":(literal)${tracked[i].1}")
         }
-        args.push(tracked[i].0.clone())
+        inc.push(tracked[i].0.clone())
+        args.push(":(literal)${tracked[i].0}")
     }
-    let out = run_git_checked_bounded_literal(root, args.view_of(), 20, avail_bytes)?
+    append_literal_exclude_pathspecs(mut args, inc.view_of(), all_plan_paths, excluded_tracked)
+    let out = run_git_checked_bounded_pathspecs(root, args.view_of(), 20, avail_bytes)?
     if !out.stdout_truncated && out.stdout.len() <= avail_bytes {
         return .Some(out.stdout)
     }
@@ -1232,6 +1293,8 @@ priv fn render_tracked_phase_into(
     sub_prefix: str,
     spec: CompareSpec,
     tracked: [(str, str)],
+    all_plan_paths: [str],
+    excluded_tracked: [str],
     avail_bytes: u64,
     mut buf: std.bytes.Bytes,
     mut omitted_paths: Vec<str>,
@@ -1240,7 +1303,7 @@ priv fn render_tracked_phase_into(
     if tracked.len() == 0 {
         return false
     }
-    if try_render_batch_tracked(root, spec, tracked, avail_bytes)? is .Some(batch_txt) {
+    if try_render_batch_tracked(root, spec, tracked, all_plan_paths, excluded_tracked, avail_bytes)? is .Some(batch_txt) {
         buf.push_str(batch_txt)
         return false
     }
@@ -1252,7 +1315,7 @@ priv fn render_tracked_phase_into(
             continue
         }
         let rem = avail_bytes - buf.len()
-        let (piece, piece_trunc) = render_tracked_entry_bounded(root, spec, tracked[i], rem)?
+        let (piece, piece_trunc) = render_tracked_entry_bounded(root, spec, tracked[i], all_plan_paths, excluded_tracked, rem)?
         if append_capped_patch_piece(mut buf, piece, piece_trunc, avail_bytes) {
             truncated = true
         }
@@ -1293,11 +1356,16 @@ pub fn render_repo_review_phase(
 ) -> (str, bool, u64, Vec<str>) needs { std.sys.Process } fails { rp_core.RpError } {
     let tracked = if test_phase { plan.test_tracked.view_of() } else { plan.prod_tracked.view_of() }
     let untracked = if test_phase { plan.test_untracked.view_of() } else { plan.prod_untracked.view_of() }
-    if tracked.len() == 0 && untracked.len() == 0 {
-        return ("", false, 0u64, [])
-    }
     let omitted_paths: Vec<str> = []
     let omitted_count: u64 = 0u64
+    if !test_phase {
+        for i in 0..plan.omitted_tracked.len() {
+            push_omitted_sample(mut omitted_paths, mut omitted_count, display_path_for_subroot(plan.omitted_tracked[i], plan.sub_prefix))
+        }
+    }
+    if tracked.len() == 0 && untracked.len() == 0 {
+        return ("", false, omitted_count, move omitted_paths)
+    }
     if avail_bytes == 0u64 {
         for i in 0..tracked.len() {
             push_omitted_sample(mut omitted_paths, mut omitted_count, display_path_for_subroot(tracked[i].0, plan.sub_prefix))
@@ -1308,6 +1376,7 @@ pub fn render_repo_review_phase(
         return ("", true, omitted_count, move omitted_paths)
     }
 
+    let all_plan_paths = collect_all_plan_tracked_paths(plan)
     let buf = std.bytes.Bytes.new()
     let truncated = if plan.spec_opt is .Some(spec) {
         render_tracked_phase_into(
@@ -1315,6 +1384,8 @@ pub fn render_repo_review_phase(
             plan.sub_prefix,
             spec,
             tracked,
+            all_plan_paths.view_of(),
+            plan.excluded_tracked.view_of(),
             avail_bytes,
             mut buf,
             mut omitted_paths,

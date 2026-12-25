@@ -783,6 +783,46 @@ priv fn collect_allowed_untracked_for_root(
     filter_untracked_against_walked(root_path, git_untracked.view_of(), ignore)?
 }
 
+priv fn is_repo_rel_authorized_for_review(
+    ws_root: str,
+    sub_prefix: str,
+    git_root: str,
+    repo_rel: str,
+    explicit_selected_abs: Set<str>,
+    ignore: rp_fs.IgnoreSettings,
+) -> bool needs { std.sys.Fs } {
+    if repo_rel.is_empty() {
+        return false
+    }
+    let abs_p = std.path.join(git_root, repo_rel)
+    if explicit_selected_abs.contains(abs_p) {
+        return true
+    }
+    match rp_vcs.strip_subroot_prefix(repo_rel, sub_prefix) {
+        .Some(wrel) => !rp_fs.is_workspace_rel_path_ignored(ws_root, wrel, ignore)
+        .None => false
+    }
+}
+
+priv fn push_unique_nonempty_str(mut vec: Vec<str>, item: str) {
+    if !item.is_empty() && !vec.contains(item) {
+        vec.push(item.clone())
+    }
+}
+
+priv fn push_authorized_tracked_pair(
+    cur_rel: str,
+    old_rel: str,
+    mut prod_out: Vec<(str, str)>,
+    mut test_out: Vec<(str, str)>,
+) {
+    if rp_vcs.is_review_test_path(cur_rel) {
+        test_out.push((cur_rel.clone(), old_rel.clone()))
+    } else {
+        prod_out.push((cur_rel.clone(), old_rel.clone()))
+    }
+}
+
 priv fn filter_tracked_pairs_for_ignore(
     ws_root: str,
     sub_prefix: str,
@@ -790,37 +830,45 @@ priv fn filter_tracked_pairs_for_ignore(
     explicit_selected_abs: Set<str>,
     git_root: str,
     ignore: rp_fs.IgnoreSettings,
-) -> Vec<(str, str)> needs { std.sys.Fs } {
-    let out: Vec<(str, str)> = []
+    mut prod_out: Vec<(str, str)>,
+    mut test_out: Vec<(str, str)>,
+    mut excluded_out: Vec<str>,
+    mut omitted_out: Vec<str>,
+) needs { std.sys.Fs } {
     for i in 0..pairs.len() {
         let (cur_rel, old_rel) = pairs[i]
-        let cur_abs = std.path.join(git_root, cur_rel)
-        if explicit_selected_abs.contains(cur_abs) {
-            out.push((cur_rel.clone(), old_rel.clone()))
-            continue
-        }
-        let cur_ignored = match rp_vcs.strip_subroot_prefix(cur_rel, sub_prefix) {
-            .Some(wrel) => rp_fs.is_workspace_rel_path_ignored(ws_root, wrel, ignore)
-            .None => true
-        }
-        if cur_ignored {
-            continue
-        }
-        if !old_rel.is_empty() {
-            let old_abs = std.path.join(git_root, old_rel)
-            if !explicit_selected_abs.contains(old_abs) {
-                let old_ignored = match rp_vcs.strip_subroot_prefix(old_rel, sub_prefix) {
-                    .Some(orel) => rp_fs.is_workspace_rel_path_ignored(ws_root, orel, ignore)
-                    .None => true
-                }
-                if old_ignored {
-                    continue
-                }
+        let cur_ok = is_repo_rel_authorized_for_review(ws_root, sub_prefix, git_root, cur_rel, explicit_selected_abs, ignore)
+        if old_rel.is_empty() || old_rel == cur_rel {
+            if cur_ok {
+                push_authorized_tracked_pair(cur_rel, "", mut prod_out, mut test_out)
+            } else {
+                push_unique_nonempty_str(mut excluded_out, cur_rel)
+                push_unique_nonempty_str(mut omitted_out, cur_rel)
             }
+            continue
         }
-        out.push((cur_rel.clone(), old_rel.clone()))
+        let old_ok = is_repo_rel_authorized_for_review(ws_root, sub_prefix, git_root, old_rel, explicit_selected_abs, ignore)
+        if cur_ok && old_ok {
+            push_authorized_tracked_pair(cur_rel, old_rel, mut prod_out, mut test_out)
+        } else if cur_ok {
+            // Destination is authorized while rename source is ignored: render ONLY `cur_rel`
+            // (so `cur_rel` appears as a pure addition without leaking removed lines from `old_rel`)
+            // and record `old_rel` in both `excluded_tracked` and `omitted_tracked`!
+            push_unique_nonempty_str(mut excluded_out, old_rel)
+            push_unique_nonempty_str(mut omitted_out, old_rel)
+            push_authorized_tracked_pair(cur_rel, "", mut prod_out, mut test_out)
+        } else if old_ok {
+            // Source is authorized while rename destination is ignored: render ONLY `old_rel`
+            // (deletion of the non-ignored file) and exclude/report `cur_rel`!
+            push_unique_nonempty_str(mut excluded_out, cur_rel)
+            push_unique_nonempty_str(mut omitted_out, cur_rel)
+            push_authorized_tracked_pair(old_rel, "", mut prod_out, mut test_out)
+        } else {
+            push_unique_nonempty_str(mut excluded_out, old_rel)
+            push_unique_nonempty_str(mut excluded_out, cur_rel)
+            push_unique_nonempty_str(mut omitted_out, cur_rel)
+        }
     }
-    out
 }
 
 priv fn filter_plan_tracked_against_ignore(
@@ -833,12 +881,84 @@ priv fn filter_plan_tracked_against_ignore(
     for i in 0..explicit_selected_abs.len() {
         sel_set.insert(explicit_selected_abs[i].clone())
     }
-    plan.prod_tracked = filter_tracked_pairs_for_ignore(ws_root, plan.sub_prefix, plan.prod_tracked.view_of(), sel_set, plan.root, ignore)
-    plan.test_tracked = filter_tracked_pairs_for_ignore(ws_root, plan.sub_prefix, plan.test_tracked.view_of(), sel_set, plan.root, ignore)
+    let new_prod: Vec<(str, str)> = []
+    let new_test: Vec<(str, str)> = []
+    let excluded = plan.excluded_tracked
+    let omitted = plan.omitted_tracked
+    filter_tracked_pairs_for_ignore(
+        ws_root,
+        plan.sub_prefix,
+        plan.prod_tracked.view_of(),
+        sel_set,
+        plan.root,
+        ignore,
+        mut new_prod,
+        mut new_test,
+        mut excluded,
+        mut omitted,
+    )
+    filter_tracked_pairs_for_ignore(
+        ws_root,
+        plan.sub_prefix,
+        plan.test_tracked.view_of(),
+        sel_set,
+        plan.root,
+        ignore,
+        mut new_prod,
+        mut new_test,
+        mut excluded,
+        mut omitted,
+    )
+    plan.prod_tracked = move new_prod
+    plan.test_tracked = move new_test
+    plan.excluded_tracked = move excluded
+    plan.omitted_tracked = move omitted
     if plan.prod_tracked.is_empty() && plan.test_tracked.is_empty() && plan.prod_untracked.is_empty() && plan.test_untracked.is_empty() {
         plan.spec_opt = .None
     }
     plan
+}
+
+priv fn plan_has_surviving_changes(plan: rp_vcs.RepoReviewPlan) -> bool {
+    !plan.prod_tracked.is_empty() || !plan.test_tracked.is_empty() || !plan.prod_untracked.is_empty() || !plan.test_untracked.is_empty()
+}
+
+priv fn prepare_filtered_root_review_plan(
+    root_path: str,
+    state_dir: str,
+    eff_untracked: [str],
+    explicit_selected_abs: [str],
+    ignore: rp_fs.IgnoreSettings,
+    compare_override: Option<str>,
+) -> Option<rp_vcs.RepoReviewPlan> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if compare_override is .Some(cmp_raw) && !cmp_raw.trim().is_empty() {
+        let .Some(raw_plan) = rp_vcs.prepare_repo_review_plan_for_spec(root_path, eff_untracked, cmp_raw, true)? else {
+            return .None
+        }
+        return .Some(filter_plan_tracked_against_ignore(root_path, move raw_plan, explicit_selected_abs, ignore))
+    }
+
+    // No explicit compare override: try `"uncommitted"` first, and if ALL uncommitted changes
+    // were filtered out by ignore rules, fall back to `latest.json` `compare` then `"main"`!
+    let .Some(uncomm_raw) = rp_vcs.prepare_repo_review_plan_for_spec(root_path, eff_untracked, "uncommitted", false)? else {
+        return .None
+    }
+    let uncomm_clean = filter_plan_tracked_against_ignore(root_path, move uncomm_raw, explicit_selected_abs, ignore)
+    if plan_has_surviving_changes(uncomm_clean) {
+        return .Some(move uncomm_clean)
+    }
+
+    let fallbacks = rp_vcs.fallback_review_compare_candidates(root_path, state_dir)?
+    for fi in 0..fallbacks.len() {
+        let .Some(fb_raw) = rp_vcs.prepare_repo_review_plan_for_spec(root_path, eff_untracked, fallbacks[fi], false)? else {
+            continue
+        }
+        let fb_clean = filter_plan_tracked_against_ignore(root_path, move fb_raw, explicit_selected_abs, ignore)
+        if plan_has_surviving_changes(fb_clean) {
+            return .Some(move fb_clean)
+        }
+    }
+    .Some(move uncomm_clean)
 }
 
 /// Collect a whole-workspace, subroot-confined, production-first bounded review diff across `roots`.
@@ -870,15 +990,16 @@ pub fn collect_review_git_diff_checked_pinned(
         } else {
             filter_untracked_against_walked(roots[0].path, scoped_one[0].view_of(), ignore)?
         }
-        let .Some(raw_plan) = rp_vcs.prepare_repo_review_plan(
+        let .Some(clean_plan) = prepare_filtered_root_review_plan(
             roots[0].path,
             state_dir,
             eff_untracked.view_of(),
+            scoped_one[0].view_of(),
+            ignore,
             compare_override,
         )? else {
             return rp_vcs.ReviewDiffResult { diff: "", truncated: false, omitted_count: 0u64, omitted_paths: [] }
         }
-        let clean_plan = filter_plan_tracked_against_ignore(roots[0].path, move raw_plan, scoped_one[0].view_of(), ignore)
         return rp_vcs.render_single_repo_review_plan(clean_plan, rp_vcs.MAX_REVIEW_DIFF_BYTES)?
     }
 
@@ -898,14 +1019,15 @@ pub fn collect_review_git_diff_checked_pinned(
         } else {
             filter_untracked_against_walked(r.path, scoped_by_root[i].view_of(), ignore)?
         }
-        let plan_opt = rp_vcs.prepare_repo_review_plan(
+        let plan_opt = prepare_filtered_root_review_plan(
             r.path,
             state_dir,
             eff_untracked.view_of(),
+            scoped_by_root[i].view_of(),
+            ignore,
             compare_override,
         )?
-        if plan_opt is .Some(raw_plan) {
-            let plan = filter_plan_tracked_against_ignore(r.path, move raw_plan, scoped_by_root[i].view_of(), ignore)
+        if plan_opt is .Some(plan) {
             let dedup_key = "${plan.root}\x00${plan.sub_prefix}"
             if seen_keys.contains(dedup_key) {
                 continue

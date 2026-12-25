@@ -843,6 +843,7 @@ priv fn stat_regular_file_len(path: str, fallback_size: u64) -> Option<u64> need
 priv fn score_candidate_metadata(
     rel_bytes: [u8],
     name_bytes: [u8],
+    full_path: str,
     rel_path: str,
     hints: DiscoveryHints,
     git_changed_set: Set<str>,
@@ -850,8 +851,8 @@ priv fn score_candidate_metadata(
     has_git_changes: bool,
 ) -> u64 {
     let score: u64 = 0
-    if has_git_changes && !git_changed_low.is_empty() {
-        let matched_git = if git_changed_set.contains(rel_path) {
+    if has_git_changes && (!git_changed_set.is_empty() || !git_changed_low.is_empty()) {
+        let matched_git = if git_changed_set.contains(full_path) || git_changed_set.contains(rel_path) {
             true
         } else {
             git_changed_low.contains(std.text.ascii_lower_str(rel_path))
@@ -949,6 +950,7 @@ priv fn score_candidate_file(
     let score = score_candidate_metadata(
         rel_bytes,
         name_bytes,
+        entry.full_path,
         entry.rel_path,
         hints,
         git_changed_set,
@@ -1131,6 +1133,21 @@ priv fn collect_unique_file_entries(walked_by_root: [Vec<rp_fs.FileEntry>]) -> V
     all_entries
 }
 
+priv fn build_git_changed_ranking_sets(git_changed_paths: [str]) -> (Set<str>, Set<str>) {
+    let exact: Set<str> = Set.new()
+    let lower_rel: Set<str> = Set.new()
+    for gi in 0..git_changed_paths.len() {
+        let gtrim = git_changed_paths[gi].trim()
+        if !gtrim.is_empty() {
+            exact.insert(gtrim.clone())
+            if !std.path.is_abs_in(std.path.host_flavor(), gtrim) {
+                lower_rel.insert(std.text.ascii_lower_str(gtrim))
+            }
+        }
+    }
+    (exact, lower_rel)
+}
+
 /// Score every walked file against hints from `raw_instructions`, best candidate first.
 /// Workers claim atomic mini-batches so uneven file sizes stay balanced.
 priv fn rank_builder_candidates(
@@ -1143,16 +1160,8 @@ priv fn rank_builder_candidates(
     // while the clarified prompt and follow-up Oracle only see the sanitized instructions.
     let is_review = response_type == .Review || !git_changed_rel_paths.is_empty()
     let hints = extract_discovery_hints_for_mode(raw_instructions, is_review)
-    let git_changed_set: Set<str> = Set.new()
-    let git_changed_low: Set<str> = Set.new()
-    for gi in 0..git_changed_rel_paths.len() {
-        let gtrim = git_changed_rel_paths[gi].trim()
-        if !gtrim.is_empty() {
-            git_changed_set.insert(gtrim.clone())
-            git_changed_low.insert(std.text.ascii_lower_str(gtrim))
-        }
-    }
-    let has_any_signal = !git_changed_low.is_empty() || !hints.path_hints.is_empty()
+    let (git_changed_set, git_changed_low) = build_git_changed_ranking_sets(git_changed_rel_paths)
+    let has_any_signal = !git_changed_set.is_empty() || !hints.path_hints.is_empty()
 
     let all_entries = collect_unique_file_entries(walked_by_root)
 
@@ -1556,34 +1565,35 @@ priv fn collect_builder_git_changes_by_root(
 
 /// Filter per-root Git changed paths against that root's walked `FileEntry` set so `.repoignore` /
 /// `.cursorignore` exclusions never leak into `<git_changed_files>` in the discovery agent prompt,
-/// and qualify multi-root paths with `<alias>/` so distinct roots never authorize one another.
+/// and return `(canonical_full_paths_for_ranking, alias_qualified_display_paths_for_prompt)` so a
+/// Git change in one root NEVER boosts an unchanged file with the same relative path in another root!
 priv fn build_filtered_git_changed_lists(
     ws_roots: [rp_fs.WorkspaceRoot],
     walked_by_root: [Vec<rp_fs.FileEntry>],
     raw_by_root: [Vec<str>],
 ) -> (Vec<str>, Vec<str>) {
-    let rank_rels: Vec<str> = []
+    let rank_full_paths: Vec<str> = []
     let prompt_display: Vec<str> = []
     let multi = ws_roots.len() > 1
     for r in 0..ws_roots.len() {
         if r >= walked_by_root.len() || r >= raw_by_root.len() {
             break
         }
-        let walked_set: Set<str> = Set.new()
+        let walked_full_by_rel: Map<str, str> = Map.new()
         let entries = walked_by_root[r].view_of()
         for e in 0..entries.len() {
             if !entries[e].is_dir {
-                walked_set.insert(entries[e].rel_path.clone())
+                walked_full_by_rel.insert(entries[e].rel_path.clone(), entries[e].full_path.clone())
             }
         }
         let raw_list = raw_by_root[r].view_of()
         for p in 0..raw_list.len() {
             let rel = raw_list[p]
-            if !walked_set.contains(rel) {
+            let .Some(full_p) = walked_full_by_rel.lookup(rel) else {
                 continue
             }
-            if !rank_rels.contains(rel) {
-                rank_rels.push(rel.clone())
+            if !rank_full_paths.contains(full_p) {
+                rank_full_paths.push(move full_p)
             }
             let disp = if multi { "${ws_roots[r].alias}/${rel}" } else { rel.clone() }
             if !prompt_display.contains(disp) {
@@ -1591,7 +1601,7 @@ priv fn build_filtered_git_changed_lists(
             }
         }
     }
-    (rank_rels, prompt_display)
+    (rank_full_paths, prompt_display)
 }
 
 priv struct BuilderDiscovery {

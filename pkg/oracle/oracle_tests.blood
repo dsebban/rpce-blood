@@ -2669,5 +2669,89 @@ test "context_builder frozen pack pins provenance across workspace switches and 
         assert tig_res.diff.contains("ALLOWED_TRAILING_SPACE_NOTES")
         assert !tig_res.diff.contains("TRACKED_REPOIGNORE_DIFF_LEAK")
         assert !tig_res.diff.contains("IGNORED_NOTES_NO_SPACE")
+        assert tig_res.omitted_count == 1u64
+        assert tig_res.omitted_paths.contains("tracked_secret.txt")
+
+        // 9. Rename from ignored source (`secret_cfg.txt`) to selected public destination (`public_cfg.txt`)
+        //    + file-to-directory replacement (`D config` -> `A config/public.txt` + ignored `A config/private.txt`)
+        //    + uncommitted-ignored branch fallback:
+        let repo_ren = std.path.join(base_dir, "repo_rename_and_dir_swap")
+        std.sys.Fs.make_dir_all(repo_ren)?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["config", "user.name", "RP Test"], 10)?
+        write_text_atomic(std.path.join(repo_ren, ".repoignore"), "secret_cfg.txt\nconfig/private.txt\nuncomm_ignored.txt\n")?
+        write_text_atomic(std.path.join(repo_ren, "secret_cfg.txt"), "common 1\ncommon 2\ncommon 3\ncommon 4\nOLD_IGNORED_CREDENTIAL_LINE\n")?
+        write_text_atomic(std.path.join(repo_ren, "config"), "LEGACY_FILE_CONFIG\n")?
+        write_text_atomic(std.path.join(repo_ren, "uncomm_ignored.txt"), "v1\n")?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["add", "-f", ".repoignore", "secret_cfg.txt", "config", "uncomm_ignored.txt"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["commit", "--no-gpg-sign", "-m", "base"], 10)?
+
+        let _ = rp_vcs.run_git_checked(repo_ren, ["checkout", "-b", "feat/safe-move"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["mv", "secret_cfg.txt", "public_cfg.txt"], 10)?
+        write_text_atomic(std.path.join(repo_ren, "public_cfg.txt"), "common 1\ncommon 2\ncommon 3\ncommon 4\nSAFE_PUBLIC_REPLACEMENT\n")?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["rm", "config"], 10)?
+        write_text_atomic(std.path.join(repo_ren, "config/public.txt"), "PUBLIC_SUBFILE_OK\n")?
+        write_text_atomic(std.path.join(repo_ren, "config/private.txt"), "IGNORED_DESCENDANT_SECRET\n")?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["add", "-f", "public_cfg.txt", "config/public.txt", "config/private.txt"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["commit", "--no-gpg-sign", "-m", "move and replace"], 10)?
+
+        // Dirty ONLY the ignored tracked file (`uncomm_ignored.txt`) in working tree:
+        // With `compare_override == .None`, `"uncommitted"` has 0 surviving changes after ignore filtering,
+        // so `collect_review_git_diff_checked_pinned` MUST fall back to `"main"` branch diff!
+        write_text_atomic(std.path.join(repo_ren, "uncomm_ignored.txt"), "DIRTY_IGNORED_ONLY\n")?
+
+        let pub_cfg_abs = std.path.join(repo_ren, "public_cfg.txt")
+        let ws_ren = rp_context.build_workspace_roots([repo_ren])
+        let ren_res = rp_context.collect_review_git_diff_checked_pinned(
+            ws_ren.view_of(),
+            base_dir,
+            [pub_cfg_abs],
+            true,
+            false,
+            rp_fs.IgnoreSettings.default(),
+            .None,
+        )?
+        // `public_cfg.txt` renders as a pure addition WITHOUT leaking `OLD_IGNORED_CREDENTIAL_LINE` from `secret_cfg.txt`!
+        assert ren_res.diff.contains("+SAFE_PUBLIC_REPLACEMENT")
+        assert !ren_res.diff.contains("OLD_IGNORED_CREDENTIAL_LINE")
+        assert !ren_res.diff.contains("rename from secret_cfg.txt")
+        // `D config` + `A config/public.txt` both render while `config/private.txt` is strictly excluded!
+        assert ren_res.diff.contains("-LEGACY_FILE_CONFIG")
+        assert ren_res.diff.contains("+PUBLIC_SUBFILE_OK")
+        assert !ren_res.diff.contains("IGNORED_DESCENDANT_SECRET")
+        // Both `secret_cfg.txt` and `config/private.txt` are transparently reported in `omitted_paths`!
+        assert ren_res.omitted_count == 2u64
+        assert ren_res.omitted_paths.contains("secret_cfg.txt")
+        assert ren_res.omitted_paths.contains("config/private.txt")
+
+        // 10. Multi-root Git change ranking isolation: changing `frontend/src/config.ts` MUST NOT
+        //     boost unchanged `backend/src/config.ts`!
+        let fe_root = std.path.join(base_dir, "fe_root")
+        let be_root = std.path.join(base_dir, "be_root")
+        let fe_cfg = std.path.join(fe_root, "src/config.ts")
+        let be_cfg = std.path.join(be_root, "src/config.ts")
+        write_text_atomic(fe_cfg, "export const FE = 'modified_large_payload_1234567890';\n")?
+        write_text_atomic(be_cfg, "export const BE = 1;\n")?
+        let mr_two = rp_context.build_workspace_roots([fe_root.clone(), be_root.clone()])
+        let walked_fe = rp_fs.walk_workspace(fe_root, rp_fs.IgnoreSettings.default())?
+        let walked_be = rp_fs.walk_workspace(be_root, rp_fs.IgnoreSettings.default())?
+        let (rank_fulls, _) = build_filtered_git_changed_lists(
+            mr_two.view_of(),
+            [walked_fe.clone(), walked_be.clone()],
+            [["src/config.ts"], []],
+        )
+        let canon_fe_cfg = std.sys.Fs.resolve(fe_cfg)?
+        assert rank_fulls.contains(canon_fe_cfg)
+        let mr_ranked = rank_builder_candidates(
+            [walked_fe, walked_be],
+            "Review uncommitted changes",
+            .Review,
+            rank_fulls.view_of(),
+        )
+        assert mr_ranked.len() == 2u64
+        assert mr_ranked[0].full_path == canon_fe_cfg
+        assert mr_ranked[0].score >= 95u64
+        assert mr_ranked[1].score == 0u64
     }
 }
