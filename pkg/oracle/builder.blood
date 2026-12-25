@@ -1587,9 +1587,11 @@ priv fn builder_selection(disc: ContextDiscoveryResult) -> rp_context.StoredSele
 }
 
 /// Write the discovered selection to the active tab (or a new isolated tab). The caller holds the store lock.
+/// Fails closed with `conflict` if `target_ws_id` was deleted or its roots changed while discovery ran.
 priv fn write_builder_selection(
     store_path: str,
     target_ws_id: str,
+    expected_roots: [str],
     disc: ContextDiscoveryResult,
     response_type: ContextBuilderResponseType,
     sanitized_instructions: str,
@@ -1598,12 +1600,14 @@ priv fn write_builder_selection(
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
     let fresh_store = rp_context.load_workspace_store_at(store_path, true)?
     out.custom_presets = fresh_store.custom_presets.clone()
-    let ws_idx_opt: Option<u64> = match fresh_store.find_workspace_index(target_ws_id) {
-        .Some(idx) => .Some(idx),
-        .None => fresh_store.active_workspace_index(),
+    let .Some(ws_idx) = fresh_store.find_workspace_index(target_ws_id) else {
+        fail rp_core.RpError.conflict("target workspace '${target_ws_id}' was deleted during context discovery")
     }
-    let .Some(ws_idx) = ws_idx_opt else { return }
-    out.pack_roots = fresh_store.workspaces[ws_idx].folders.clone()
+    let fresh_roots = fresh_store.workspaces[ws_idx].folders.clone()
+    if fresh_roots != expected_roots.to_vec() {
+        fail rp_core.RpError.conflict("target workspace '${target_ws_id}' roots changed during context discovery")
+    }
+    out.pack_roots = fresh_roots
     let now = rp_core.now_rfc3339()
     if new_tab {
         let tab_id = rp_core.new_uuid()
@@ -1650,7 +1654,7 @@ priv fn persist_builder_selection(
     let out = PersistedBuilderSelection { pack_roots: roots.to_vec(), tab: .None, custom_presets: [], created_tab_id: .None }
     let store_lock = rp_context.acquire_store_lock(store_path)?
     let written = try {
-        write_builder_selection(store_path, target_ws_id, disc, response_type, sanitized_instructions, new_tab, mut out)?
+        write_builder_selection(store_path, target_ws_id, roots, disc, response_type, sanitized_instructions, new_tab, mut out)?
     }
     rp_context.release_store_lock(move store_lock)
     written?
@@ -1888,33 +1892,49 @@ pub fn handle_context_builder_at(
         .Some(idx) => store.workspaces[idx].folders.clone()
         .None => []
     }
-    // Collect changed paths upfront so an invalid `compare` (or an explicit compare outside git)
-    // fails closed before any selection, tab, or context pack is persisted.
-    let git_changed: Vec<str> = if compare_override.is_some() || (response_type == .Review && pack_ref_arg.is_none()) {
-        collect_builder_git_changes(active_folders.view_of(), state_dir, compare_override)?
-    } else {
-        []
-    }
 
-    // Branch 1: Explicit `context_pack_ref` resolves a frozen persisted blob directly.
+    // Branch 1: Explicit `context_pack_ref` resolves a frozen persisted blob + its provenance sidecar
+    // BEFORE running any workspace git checks, so frozen packs never attach diffs from an unrelated workspace!
     let frozen_pack_opt: Option<str> = match pack_ref_arg {
         .Some(pref) => .Some(load_context_pack_at(oracle_dir, pref)?),
         .None => .None,
     }
+    let frozen_prov_opt: Option<ContextPackProvenance> = match pack_ref_arg {
+        .Some(pref) => load_context_pack_provenance_at(oracle_dir, pref)?,
+        .None => .None,
+    }
     let discovery_mode = "frozen_pack"
 
-    // Snapshot pinned for the follow-up Oracle turn (overwritten by discovery below).
+    let effective_git_folders: Vec<str> = if pack_ref_arg.is_some() {
+        match frozen_prov_opt {
+            .Some(prov) => prov.roots.clone(),
+            .None => [],
+        }
+    } else {
+        active_folders
+    }
+    if compare_override.is_some() && pack_ref_arg.is_some() && effective_git_folders.is_empty() {
+        fail rp_core.RpError.conflict("frozen context_pack_ref has no recorded repository provenance for compare")
+    }
+    // Collect changed paths upfront so an invalid `compare` (or an explicit compare outside git)
+    // fails closed before any selection, tab, or context pack is persisted.
+    let git_changed: Vec<str> = if compare_override.is_some() || (response_type == .Review && pack_ref_arg.is_none()) {
+        collect_builder_git_changes(effective_git_folders.view_of(), state_dir, compare_override)?
+    } else {
+        []
+    }
+
+    // Snapshot pinned for the follow-up Oracle turn: frozen packs use ONLY their recorded provenance
+    // (never the mutable active workspace), while fresh discovery overwrites these fields below.
     let turn_workspace_id = ""
     let turn_context_id = ""
     let turn_roots: Vec<str> = []
     let turn_selected_paths: Vec<str> = []
-    if frozen_pack_opt.is_some() && store.active_workspace_index() is .Some(idx) {
-        turn_workspace_id = store.workspaces[idx].id.clone()
-        turn_roots = store.workspaces[idx].folders.clone()
-        if store.workspaces[idx].active_tab_index() is .Some(t_idx) {
-            turn_context_id = store.workspaces[idx].tabs[t_idx].id.clone()
-            turn_selected_paths = store.workspaces[idx].tabs[t_idx].selection.selected_paths.clone()
-        }
+    if frozen_prov_opt is .Some(prov) {
+        turn_workspace_id = prov.workspace_id
+        turn_context_id = prov.context_id
+        turn_roots = prov.roots
+        turn_selected_paths = prov.selected_paths
     }
 
     let packaged_pack_body_opt: Option<str> = .None
@@ -1971,7 +1991,7 @@ pub fn handle_context_builder_at(
         .None
     }
 
-    // Persist a frozen content-addressed context pack for newly built context so callers can reuse it.
+    // Persist a frozen content-addressed context pack (+ provenance sidecar) for newly built context.
     let saved_pack_ref = match pack_ref_arg {
         .Some(existing_ref) => existing_ref,
         .None => {
@@ -1982,7 +2002,14 @@ pub fn handle_context_builder_at(
             } else {
                 sanitized_instructions.clone()
             }
-            save_context_pack_at(oracle_dir, pack_body)?
+            let pref = save_context_pack_at(oracle_dir, pack_body)?
+            save_context_pack_provenance_at(oracle_dir, pref, ContextPackProvenance {
+                workspace_id: turn_workspace_id.clone(),
+                context_id: turn_context_id.clone(),
+                roots: turn_roots.clone(),
+                selected_paths: turn_selected_paths.clone(),
+            })?
+            pref
         },
     }
 

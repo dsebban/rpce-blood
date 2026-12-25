@@ -2247,3 +2247,96 @@ test "context_builder review sends the whole-repo diff and reports omitted files
         assert omitted_paths.encode().contains("trailing.blood")
     }
 }
+
+test "context_builder frozen pack pins provenance across workspace switches and deleted target workspace fails closed" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-oracle-prov-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let base_dir = tmp.path()
+        let repo_a = std.path.join(base_dir, "repo-a")
+        let repo_b = std.path.join(base_dir, "repo-b")
+        let state_dir = std.path.join(base_dir, "state")
+        let store_path = std.path.join(state_dir, "workspaces/store.json")
+        let settings_path = std.path.join(state_dir, "settings.json")
+        let oracle_dir = std.path.join(state_dir, "oracle")
+        std.sys.Fs.make_dir_all(repo_a)?
+        std.sys.Fs.make_dir_all(repo_b)?
+
+        for rdir in [repo_a.clone(), repo_b.clone()] {
+            let _ = rp_vcs.run_git_checked(rdir, ["init", "-b", "main"], 10)?
+            let _ = rp_vcs.run_git_checked(rdir, ["config", "user.email", "test@repoprompt.dev"], 10)?
+            let _ = rp_vcs.run_git_checked(rdir, ["config", "user.name", "RP Test"], 10)?
+        }
+        write_text_atomic(std.path.join(repo_a, "alpha.blood"), "namespace alpha\npub fn alpha() -> u64 { 1 }\n")?
+        let _ = rp_vcs.run_git_checked(repo_a, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_a, ["commit", "--no-gpg-sign", "-m", "init a"], 10)?
+        write_text_atomic(std.path.join(repo_a, "alpha.blood"), "namespace alpha\npub fn alpha() -> u64 { 2 }\n")?
+
+        write_text_atomic(std.path.join(repo_b, "beta.blood"), "namespace beta\npub fn beta() -> u64 { 1 }\n")?
+        let _ = rp_vcs.run_git_checked(repo_b, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_b, ["commit", "--no-gpg-sign", "-m", "init b"], 10)?
+        write_text_atomic(std.path.join(repo_b, "beta.blood"), "namespace beta\npub fn beta() -> u64 { 999 } // UNRELATED_REPO_B_DIFF\n")?
+
+        let ws_a = rp_context.create_workspace_record("RepoA", [repo_a])
+        let ws_b = rp_context.create_workspace_record("RepoB", [repo_b])
+        let ws_a_id = ws_a.id.clone()
+        let ws_b_id = ws_b.id.clone()
+        let store = rp_context.WorkspaceStore {
+            version: rp_context.WORKSPACE_STORE_VERSION,
+            workspaces: [ws_a, ws_b],
+            active_workspace_id: .Some(ws_a_id),
+            custom_presets: [],
+        }
+        rp_context.save_workspace_store_at(store_path, store)?
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Reviewed A\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        // 1. Build frozen pack on RepoA, then switch active workspace to RepoB before running review:
+        //    review MUST attach RepoA's diff (`+pub fn alpha() -> u64 { 2 }`) and NEVER RepoB's diff!
+        let clarify_j = parse_json_t(handle_context_builder_at(
+            parse_json_t("{\"instructions\":\"Inspect alpha\",\"response_type\":\"clarify\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?)?
+        let pack_ref = match clarify_j.get_view("context_pack_ref") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert pack_ref.starts_with("oracle-pack:sha256:")
+
+        let switched = rp_context.load_workspace_store_at(store_path, true)?
+        switched.active_workspace_id = .Some(ws_b_id)
+        rp_context.save_workspace_store_at(store_path, switched)?
+
+        let rev_args = "{\"context_pack_ref\":\"${pack_ref}\",\"instructions\":\"Review frozen RepoA\",\"response_type\":\"review\"}"
+        let _ = handle_context_builder_at(parse_json_t(rev_args)?, store_path, settings_path, oracle_dir)?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        let sent_body = request_body_str(reqs[0])?
+        assert sent_body.contains("+pub fn alpha() -> u64 { 2 }")
+        assert !sent_body.contains("UNRELATED_REPO_B_DIFF")
+
+        // 2. `persist_builder_selection` fails closed with `conflict` if target_ws_id was deleted!
+        let dummy_disc = ContextDiscoveryResult {
+            clarified_prompt: "test",
+            selected_paths: [],
+            auto_codemap_paths: [],
+            file_tree_preview: "",
+            selected_tokens: 0,
+            budget_tokens: 1000,
+            scanned_files: 0,
+        }
+        match (try persist_builder_selection(store_path, "deleted-ws-id", [], dummy_disc, .Clarify, "test", false)) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "conflict",
+        }
+    }
+}

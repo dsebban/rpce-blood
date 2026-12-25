@@ -248,6 +248,12 @@ if review -- "$ABS_BIN" no-such-ref "$MOCK/missing.md"; then
     fail "review.sh accepted an invalid compare ref"
 fi
 [ ! -e "$MOCK/missing.md" ] || fail "review.sh wrote a review after failing"
-pass "review.sh omitted_diff_count warning, missing diff and invalid compare ref fail closed"
+echo "KEEP_TARGET" >"$MOCK/symlink-target.txt"
+ln -s "$MOCK/symlink-target.txt" "$MOCK/symlink-debug.log"
+if review -- "$ABS_BIN" HEAD~1 "$MOCK/missing.md" "$MOCK/symlink-debug.log"; then
+    fail "review.sh accepted a symlink debug_log path"
+fi
+grep -q '^KEEP_TARGET$' "$MOCK/symlink-target.txt" || fail "review.sh truncated symlink target!"
+pass "review.sh omitted_diff_count warning, missing diff, symlink debug_log, and invalid compare ref fail closed"
 
 printf 'smoke: all checks passed!\n'

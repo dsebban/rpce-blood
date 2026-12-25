@@ -2,7 +2,7 @@
 # Dual-Oracle review of the diff from <compare-ref> with rpce-blood's context_builder, as Markdown.
 # usage: tools/ci/review.sh <rpce-blood-bin> <compare-ref> <out.md> [<debug.log>]
 #
-#   RPCE_REVIEW_DISCOVERY_MODEL  context_builder.model (headless discovery itself is heuristic)
+#   RPCE_REVIEW_DISCOVERY_MODEL  context_builder.model (CLI discovery agent with heuristic fallback)
 #   RPCE_REVIEW_ORACLE_MODEL     primary Oracle (fallback: RPCE_REVIEW_MODEL)
 #   RPCE_REVIEW_SECOND_ORACLE    second Oracle; empty disables it; skipped without its provider key
 #   RPCE_REVIEW_PR_COMMENT_OUT   also write a copy of at most 60000 characters for a PR comment
@@ -52,8 +52,19 @@ unset REPOPROMPT_MCP_HEADLESS_PROFILE_DIR REPOPROMPT_MCP_WORKING_DIRS REPOPROMPT
 
 if [ "$debug_log" != /dev/null ]; then
     [[ "$debug_log" == /* ]] || debug_log="$PWD/$debug_log"
-    mkdir -p "$(dirname "$debug_log")"
-    : >"$debug_log"
+    if [ -L "$debug_log" ]; then
+        echo "::error::refusing symlink debug_log path: $debug_log" >&2
+        exit 2
+    fi
+    if [ -e "$debug_log" ] && [ ! -f "$debug_log" ]; then
+        echo "::error::debug_log path is not a regular file: $debug_log" >&2
+        exit 2
+    fi
+    debug_dir="$(dirname "$debug_log")"
+    mkdir -p "$debug_dir"
+    tmp_debug="$(mktemp "$debug_dir/.rpce-debug.XXXXXX")"
+    chmod 0600 "$tmp_debug"
+    mv -f "$tmp_debug" "$debug_log"
     export REPOPROMPT_DEBUG_LOG="$debug_log"
 fi
 

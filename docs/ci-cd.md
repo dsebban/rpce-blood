@@ -15,12 +15,10 @@ CI passed on both architectures for `50cdf7d` in under 3 minutes.
 The `review` job installs Blood, Claude Code and the toolchain's `blood` skill, then runs the release binary under the name `rpce-blood-debug`, which turns on debug logging.
 
 - `tools/ci/dogfood-e2e.sh <bin>` runs workflows in parallel on a 3-file Blood repo. The overseer/worker and edit/patch workflows need no model. With `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, a third runs `context_builder` clarify, a plan from the frozen `context_pack_ref`, and an `oracle_send` continuation. `RPCE_DOGFOOD_FAST_MODEL` overrides its model.
-- `tools/ci/review.sh <bin> <compare-ref> <out.md> [<debug.log>]` asks for concrete P0/P1 defects only. The primary Oracle is `claudeCode:claude-sonnet-5-6:high` (`RPCE_REVIEW_ORACLE_MODEL`, or `RPCE_REVIEW_MODEL`). The second is `openai/gpt-6.3-astra:medium` (`RPCE_REVIEW_SECOND_ORACLE`, empty to disable), skipped when its provider key is unset. `RPCE_REVIEW_DISCOVERY_MODEL` sets `context_builder.model`; headless file discovery itself is heuristic and calls no model.
-- The review fails on a bad compare ref, or when files changed but the diff did not reach the Oracle. A failed second lane is a `::warning::`.
-- The job summary gets the full review and the redacted debug lines. The PR comment gets a copy cut to 60,000 characters, because GitHub rejects comments over 65,536.
+- `tools/ci/review.sh <bin> <compare-ref> <out.md> [<debug.log>]` asks for concrete P0/P1 defects only. The primary Oracle is `claudeCode:claude-sonnet-5-6:high` (`RPCE_REVIEW_ORACLE_MODEL`, or `RPCE_REVIEW_MODEL`). The second is `openai/gpt-6.3-astra:medium` (`RPCE_REVIEW_SECOND_ORACLE`, empty to disable), skipped when its provider key is unset. `RPCE_REVIEW_DISCOVERY_MODEL` sets `context_builder.model` (`claudeCode:claude-sonnet-5-6:low` by default, running a confined read-only CLI discovery agent with deterministic heuristic fallback).
+- The review fails on a bad compare ref, or when files changed but the diff did not reach the Oracle. A failed second lane or a truncated review diff (`diff_truncated: true` with `omitted_diff_count`) emits a `::warning::`.
+- The job summary gets the full review and the structural debug telemetry lines. The PR comment gets a copy cut to 60,000 characters, because GitHub rejects comments over 65,536.
 - The job needs the `ANTHROPIC_API_KEY` repo secret for the review and skips it when the secret is missing. `OPENAI_API_KEY` is optional.
-
-The truncated-diff warning reads `diff_truncated` from `context_builder`, which does not return that field yet (see `pkg/oracle/builder.blood`), so it does not fire today.
 
 ## What made it fast
 
