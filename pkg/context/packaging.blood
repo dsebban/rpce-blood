@@ -715,6 +715,7 @@ priv struct ReviewByteBudget {
     pub truncated: bool
     pub omitted_count: u64
     pub omitted_paths: Vec<str>
+    pub policy_excluded_count: u64
 }
 
 priv fn render_review_phase_across_roots(
@@ -725,6 +726,9 @@ priv fn render_review_phase_across_roots(
 ) needs { std.sys.Process } fails { rp_core.RpError } {
     let max_bytes = rp_vcs.MAX_REVIEW_DIFF_BYTES
     for i in 0..prepared.len() {
+        if !test_phase {
+            budget.policy_excluded_count += prepared[i].plan.policy_excluded_count
+        }
         // The `# Repo:` header is charged to the first non-empty phase of each root.
         let needs_header = multi_root && (!test_phase || prepared[i].prod_diff.is_empty())
         let hdr_overhead = if needs_header { prepared[i].alias.len() + 10u64 } else { 0u64 }
@@ -833,7 +837,7 @@ priv fn filter_tracked_pairs_for_ignore(
     mut prod_out: Vec<(str, str)>,
     mut test_out: Vec<(str, str)>,
     mut excluded_out: Vec<str>,
-    mut omitted_out: Vec<str>,
+    mut policy_excluded_set: Vec<str>,
 ) needs { std.sys.Fs } {
     for i in 0..pairs.len() {
         let (cur_rel, old_rel) = pairs[i]
@@ -843,7 +847,7 @@ priv fn filter_tracked_pairs_for_ignore(
                 push_authorized_tracked_pair(cur_rel, "", mut prod_out, mut test_out)
             } else {
                 push_unique_nonempty_str(mut excluded_out, cur_rel)
-                push_unique_nonempty_str(mut omitted_out, cur_rel)
+                push_unique_nonempty_str(mut policy_excluded_set, cur_rel)
             }
             continue
         }
@@ -852,21 +856,20 @@ priv fn filter_tracked_pairs_for_ignore(
             push_authorized_tracked_pair(cur_rel, old_rel, mut prod_out, mut test_out)
         } else if cur_ok {
             // Destination is authorized while rename source is ignored: render ONLY `cur_rel`
-            // (so `cur_rel` appears as a pure addition without leaking removed lines from `old_rel`)
-            // and record `old_rel` in both `excluded_tracked` and `omitted_tracked`!
+            // (so `cur_rel` appears as a pure addition without leaking removed lines OR ignored filenames)!
             push_unique_nonempty_str(mut excluded_out, old_rel)
-            push_unique_nonempty_str(mut omitted_out, old_rel)
+            push_unique_nonempty_str(mut policy_excluded_set, old_rel)
             push_authorized_tracked_pair(cur_rel, "", mut prod_out, mut test_out)
         } else if old_ok {
             // Source is authorized while rename destination is ignored: render ONLY `old_rel`
-            // (deletion of the non-ignored file) and exclude/report `cur_rel`!
+            // (deletion of the non-ignored file) and exclude `cur_rel` without disclosing its filename!
             push_unique_nonempty_str(mut excluded_out, cur_rel)
-            push_unique_nonempty_str(mut omitted_out, cur_rel)
+            push_unique_nonempty_str(mut policy_excluded_set, cur_rel)
             push_authorized_tracked_pair(old_rel, "", mut prod_out, mut test_out)
         } else {
             push_unique_nonempty_str(mut excluded_out, old_rel)
             push_unique_nonempty_str(mut excluded_out, cur_rel)
-            push_unique_nonempty_str(mut omitted_out, cur_rel)
+            push_unique_nonempty_str(mut policy_excluded_set, cur_rel)
         }
     }
 }
@@ -884,7 +887,7 @@ priv fn filter_plan_tracked_against_ignore(
     let new_prod: Vec<(str, str)> = []
     let new_test: Vec<(str, str)> = []
     let excluded = plan.excluded_tracked
-    let omitted = plan.omitted_tracked
+    let policy_excl: Vec<str> = []
     filter_tracked_pairs_for_ignore(
         ws_root,
         plan.sub_prefix,
@@ -895,7 +898,7 @@ priv fn filter_plan_tracked_against_ignore(
         mut new_prod,
         mut new_test,
         mut excluded,
-        mut omitted,
+        mut policy_excl,
     )
     filter_tracked_pairs_for_ignore(
         ws_root,
@@ -907,15 +910,45 @@ priv fn filter_plan_tracked_against_ignore(
         mut new_prod,
         mut new_test,
         mut excluded,
-        mut omitted,
+        mut policy_excl,
     )
     plan.prod_tracked = move new_prod
     plan.test_tracked = move new_test
     plan.excluded_tracked = move excluded
-    plan.omitted_tracked = move omitted
+    plan.policy_excluded_count = policy_excl.len()
     if plan.prod_tracked.is_empty() && plan.test_tracked.is_empty() && plan.prod_untracked.is_empty() && plan.test_untracked.is_empty() {
         plan.spec_opt = .None
     }
+    plan
+}
+
+priv fn record_unselected_allowed_untracked(
+    ws_root: str,
+    move plan: rp_vcs.RepoReviewPlan,
+    ignore: rp_fs.IgnoreSettings,
+) -> rp_vcs.RepoReviewPlan needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if !rp_vcs.plan_spec_includes_worktree_untracked(plan) {
+        return plan
+    }
+    let all_allowed_abs = collect_allowed_untracked_for_root(ws_root, ignore)?
+    if all_allowed_abs.is_empty() {
+        return plan
+    }
+    let inc_rels: Set<str> = Set.new()
+    for i in 0..plan.prod_untracked.len() {
+        inc_rels.insert(plan.prod_untracked[i].clone())
+    }
+    for i in 0..plan.test_untracked.len() {
+        inc_rels.insert(plan.test_untracked[i].clone())
+    }
+    let unsel: Vec<str> = []
+    for i in 0..all_allowed_abs.len() {
+        let rel = std.path.relative(plan.root, all_allowed_abs[i])
+        if !rel.is_empty() && !rel.starts_with("..") && !inc_rels.contains(rel) {
+            unsel.push(move rel)
+        }
+    }
+    plan.unselected_untracked = move unsel
     plan
 }
 
@@ -961,6 +994,37 @@ priv fn prepare_filtered_root_review_plan(
     .Some(move uncomm_clean)
 }
 
+priv fn build_root_review_plan_with_untracked(
+    root_path: str,
+    state_dir: str,
+    scoped_selected: [str],
+    auto_untracked: bool,
+    ignore: rp_fs.IgnoreSettings,
+    compare_override: Option<str>,
+) -> Option<rp_vcs.RepoReviewPlan> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let eff_untracked = if auto_untracked {
+        collect_allowed_untracked_for_root(root_path, ignore)?
+    } else {
+        filter_untracked_against_walked(root_path, scoped_selected, ignore)?
+    }
+    let .Some(clean_plan) = prepare_filtered_root_review_plan(
+        root_path,
+        state_dir,
+        eff_untracked.view_of(),
+        scoped_selected,
+        ignore,
+        compare_override,
+    )? else {
+        return .None
+    }
+    let final_plan = if auto_untracked {
+        move clean_plan
+    } else {
+        record_unselected_allowed_untracked(root_path, move clean_plan, ignore)?
+    }
+    .Some(move final_plan)
+}
+
 /// Collect a whole-workspace, subroot-confined, production-first bounded review diff across `roots`.
 /// - Deduplicates roots sharing the same `(git_top_level, sub_prefix)`.
 /// - Pre-validates `compare_override` across all roots (failing closed on invalid `compare` or ambiguous
@@ -985,22 +1049,17 @@ pub fn collect_review_git_diff_checked_pinned(
     let auto_untracked = include_unselected_untracked && selected_paths.len() == 0
     if roots.len() == 1 {
         let scoped_one = scope_selected_untracked_by_root(roots, selected_paths, pin_canonical_selected)?
-        let eff_untracked = if auto_untracked {
-            collect_allowed_untracked_for_root(roots[0].path, ignore)?
-        } else {
-            filter_untracked_against_walked(roots[0].path, scoped_one[0].view_of(), ignore)?
-        }
-        let .Some(clean_plan) = prepare_filtered_root_review_plan(
+        let .Some(final_plan) = build_root_review_plan_with_untracked(
             roots[0].path,
             state_dir,
-            eff_untracked.view_of(),
             scoped_one[0].view_of(),
+            auto_untracked,
             ignore,
             compare_override,
         )? else {
             return rp_vcs.ReviewDiffResult { diff: "", truncated: false, omitted_count: 0u64, omitted_paths: [] }
         }
-        return rp_vcs.render_single_repo_review_plan(clean_plan, rp_vcs.MAX_REVIEW_DIFF_BYTES)?
+        return rp_vcs.render_single_repo_review_plan(final_plan, rp_vcs.MAX_REVIEW_DIFF_BYTES)?
     }
 
     let scoped_by_root = scope_selected_untracked_by_root(roots, selected_paths, pin_canonical_selected)?
@@ -1014,16 +1073,11 @@ pub fn collect_review_git_diff_checked_pinned(
             continue
         }
         saw_git_root = true
-        let eff_untracked = if auto_untracked {
-            collect_allowed_untracked_for_root(r.path, ignore)?
-        } else {
-            filter_untracked_against_walked(r.path, scoped_by_root[i].view_of(), ignore)?
-        }
-        let plan_opt = prepare_filtered_root_review_plan(
+        let plan_opt = build_root_review_plan_with_untracked(
             r.path,
             state_dir,
-            eff_untracked.view_of(),
             scoped_by_root[i].view_of(),
+            auto_untracked,
             ignore,
             compare_override,
         )?
@@ -1051,7 +1105,13 @@ pub fn collect_review_git_diff_checked_pinned(
 
     let multi_root = roots.len() > 1
     let max_bytes = rp_vcs.MAX_REVIEW_DIFF_BYTES
-    let budget = ReviewByteBudget { used_bytes: 0u64, truncated: false, omitted_count: 0u64, omitted_paths: [] }
+    let budget = ReviewByteBudget {
+        used_bytes: 0u64,
+        truncated: false,
+        omitted_count: 0u64,
+        omitted_paths: [],
+        policy_excluded_count: 0u64,
+    }
     // Production changes across ALL roots first, then tests with the remaining budget.
     render_review_phase_across_roots(mut prepared, false, multi_root, mut budget)?
     render_review_phase_across_roots(mut prepared, true, multi_root, mut budget)?
@@ -1062,6 +1122,7 @@ pub fn collect_review_git_diff_checked_pinned(
         truncated: budget.truncated,
         omitted_count: budget.omitted_count,
         omitted_paths: budget.omitted_paths.clone(),
+        policy_excluded_count: budget.policy_excluded_count,
     }
 }
 

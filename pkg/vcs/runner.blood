@@ -32,12 +32,12 @@ priv fn build_git_command(
     eff_timeout_sec: u64,
     literal_pathspecs: bool,
 ) -> std.sys.Command {
-    // Scrub all 15 `git rev-parse --local-env-vars` repository/worktree/config overrides
-    // so inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, etc. from hooks or parent shells
-    // can NEVER redirect Git subprocesses away from the verified `repo_dir` checkout!
-    let extra = if literal_pathspecs { 44u64 } else { 43u64 }
+    // Scrub all 15 `git rev-parse --local-env-vars` repository/worktree/config overrides plus
+    // all 4 `GIT_*_PATHSPECS` mode overrides so inherited hooks/parent shells can NEVER redirect Git
+    // subprocesses or break `:(literal)` / `:(literal,exclude)` pathspecs!
+    let extra = if literal_pathspecs { 52u64 } else { 51u64 }
     let full_args: Vec<str> = Vec.with_capacity(args.len() + extra)
-    let scrubbed_vars: [str; 15] = [
+    let scrubbed_vars: [str; 19] = [
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_INDEX_FILE",
@@ -53,6 +53,10 @@ priv fn build_git_command(
         "GIT_CONFIG_COUNT",
         "GIT_NO_REPLACE_OBJECTS",
         "GIT_REPLACE_REF_BASE",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
     ]
     for u in 0..scrubbed_vars.len() {
         full_args.push("-u")
@@ -148,12 +152,25 @@ priv fn append_bounded_stderr(mut err_buf: std.bytes.Bytes, chunk: [u8]) {
     }
 }
 
+priv fn remaining_deadline_slice_ns(deadline_ns: u64, step_ns: u64) -> Option<u64> {
+    let now = std.perf.now_ns()
+    if now >= deadline_ns {
+        return .None
+    }
+    let rem = deadline_ns - now
+    .Some(if rem < step_ns { rem } else { step_ns })
+}
+
 priv fn poll_stderr_bounded(
     mut child: std.sys.IoChild,
     mut err_chunk: std.bytes.Bytes,
     mut err_buf: std.bytes.Bytes,
-) {
+    deadline_ns: u64,
+) -> bool {
     loop {
+        if std.perf.now_ns() >= deadline_ns {
+            return true
+        }
         err_chunk.clear()
         let got = try {
             child.read_stderr_within(mut err_chunk, 0u64)?
@@ -161,7 +178,7 @@ priv fn poll_stderr_bounded(
             std.sys.IoError { .. } => 0u64
         }
         if got == 0u64 {
-            break
+            return false
         }
         append_bounded_stderr(mut err_buf, err_chunk.view_of())
     }
@@ -219,27 +236,30 @@ priv fn stream_stdout_bounded(
     mut err_buf: std.bytes.Bytes,
     abort_threshold: u64,
     step_ns: u64,
-    max_slices: u64,
-) -> (BoundedStreamState, u64) fails { rp_core.RpError } {
-    let slices: u64 = 0u64
+    deadline_ns: u64,
+) -> BoundedStreamState fails { rp_core.RpError } {
     loop {
-        if slices >= max_slices {
-            return (.TimedOut, slices)
+        let .Some(wait_ns) = remaining_deadline_slice_ns(deadline_ns, step_ns) else {
+            return .TimedOut
         }
-        let (n, timed_out) = read_stdout_slice(mut child, mut out_buf, step_ns)?
-        poll_stderr_bounded(mut child, mut err_chunk, mut err_buf)
+        let (n, timed_out) = read_stdout_slice(mut child, mut out_buf, wait_ns)?
+        if poll_stderr_bounded(mut child, mut err_chunk, mut err_buf, deadline_ns) {
+            return .TimedOut
+        }
         if out_buf.len() >= abort_threshold {
-            return (.Aborted, slices)
+            return .Aborted
         }
         if timed_out {
-            slices += 1u64
+            if std.perf.now_ns() >= deadline_ns {
+                return .TimedOut
+            }
             if child_exited_and_drained(mut child, mut out_buf) {
-                return (.Eof, slices)
+                return .Eof
             }
             continue
         }
         if n == 0u64 {
-            return (.Eof, slices)
+            return .Eof
         }
     }
 }
@@ -249,17 +269,16 @@ priv fn drain_stderr_bounded(
     mut err_chunk: std.bytes.Bytes,
     mut err_buf: std.bytes.Bytes,
     step_ns: u64,
-    max_slices: u64,
-    mut slices: u64,
+    deadline_ns: u64,
 ) -> bool fails { rp_core.RpError } {
     loop {
-        if slices >= max_slices {
+        let .Some(wait_ns) = remaining_deadline_slice_ns(deadline_ns, step_ns) else {
             return true
         }
         err_chunk.clear()
         let timed_out_slice = false
         let got = try {
-            child.read_stderr_within(mut err_chunk, step_ns)?
+            child.read_stderr_within(mut err_chunk, wait_ns)?
         } catch {
             std.sys.IoError { kind, path } => {
                 if kind == .WouldBlock || kind == .TimedOut {
@@ -277,15 +296,16 @@ priv fn drain_stderr_bounded(
         if !timed_out_slice {
             return false
         }
-        slices += 1u64
+        if std.perf.now_ns() >= deadline_ns {
+            return true
+        }
         let exited = try {
             child.try_wait()?
         } catch {
             std.sys.IoError { .. } => .None
         }
         if exited.is_some() {
-            poll_stderr_bounded(mut child, mut err_chunk, mut err_buf)
-            return false
+            return poll_stderr_bounded(mut child, mut err_chunk, mut err_buf, deadline_ns)
         }
     }
 }
@@ -327,13 +347,14 @@ priv fn run_git_bounded_opts(
         }
     }
 
+    let t0_ns = std.perf.now_ns()
+    let deadline_ns = t0_ns + timeout_ns
     let abort_threshold = max_stdout_bytes + 4096u64
     let init_cap = if abort_threshold < 65_536u64 { abort_threshold } else { 65_536u64 }
     let out_buf = std.bytes.Bytes.with_capacity(init_cap)
     let err_buf = std.bytes.Bytes.new()
     let err_chunk = std.bytes.Bytes.with_capacity(4096u64)
     let step_ns = if timeout_ns < 50_000_000u64 { timeout_ns } else { 50_000_000u64 }
-    let max_slices = (timeout_ns / step_ns) + 1u64
 
     let stream_res = try stream_stdout_bounded(
         mut child,
@@ -342,10 +363,10 @@ priv fn run_git_bounded_opts(
         mut err_buf,
         abort_threshold,
         step_ns,
-        max_slices,
+        deadline_ns,
     )
-    let (state, slices) = match stream_res {
-        .Ok(pair) => pair
+    let state = match stream_res {
+        .Ok(st) => st
         .Err(err) => {
             child.abort()
             fail err
@@ -357,17 +378,18 @@ priv fn run_git_bounded_opts(
     }
     if state is .Aborted {
         child.abort()
+        let elapsed_abort = (std.perf.now_ns() - t0_ns) / 1_000_000u64
         return GitOutput {
             exit_code: 0,
             stdout: bytes_to_utf8_capped(out_buf.view_of(), max_stdout_bytes),
             stderr: bytes_to_utf8_capped(err_buf.view_of(), MAX_GIT_STDERR_BYTES),
             timed_out: false,
             stdout_truncated: true,
-            elapsed_ms: slices * 50u64,
+            elapsed_ms: elapsed_abort,
         }
     }
 
-    let drain_res = try drain_stderr_bounded(mut child, mut err_chunk, mut err_buf, step_ns, max_slices, mut slices)
+    let drain_res = try drain_stderr_bounded(mut child, mut err_chunk, mut err_buf, step_ns, deadline_ns)
     let drain_timed_out = match drain_res {
         .Ok(timed) => timed
         .Err(err) => {
@@ -391,13 +413,14 @@ priv fn run_git_bounded_opts(
         }
     }
     let was_trunc = out_buf.len() > max_stdout_bytes
+    let elapsed_done = (std.perf.now_ns() - t0_ns) / 1_000_000u64
     GitOutput {
         exit_code: git_exit_code(status),
         stdout: bytes_to_utf8_capped(out_buf.view_of(), max_stdout_bytes),
         stderr: bytes_to_utf8_capped(err_buf.view_of(), MAX_GIT_STDERR_BYTES),
         timed_out: false,
         stdout_truncated: was_trunc,
-        elapsed_ms: slices * 50u64,
+        elapsed_ms: elapsed_done,
     }
 }
 

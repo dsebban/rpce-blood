@@ -244,10 +244,15 @@ review MOCK_PATCH='{diff_truncated:true, omitted_diff_count:4}' -- "$MOCK/rpce-b
     || fail "review.sh truncated diff: $review_log"
 printf '%s' "$review_log" | grep -q '::warning::Review diff was truncated; 4 files omitted' \
     || fail "review.sh did not warn about omitted_diff_count: $review_log"
-if review MOCK_PATCH='{diff_truncated:false, omitted_diff_count:1, omitted_diff_paths:["hidden.txt"]}' \
+if review MOCK_PATCH='{policy_excluded_diff_count:1}' \
     -- "$MOCK/rpce-blood" HEAD~1 "$MOCK/missing.md"; then
-    fail "review.sh accepted a PR review with ignore-excluded tracked files"
+    fail "review.sh accepted a PR review with policy-excluded tracked files"
 fi
+review MOCK_PATCH='{diff_truncated:false, omitted_diff_count:1, omitted_diff_paths:["new_pkg.blood"]}' \
+    -- "$MOCK/rpce-blood" HEAD~1 "$MOCK/out-unsel.md" \
+    || fail "review.sh rejected unselected untracked warning: $review_log"
+printf '%s' "$review_log" | grep -q '::warning::Review diff omitted 1 unselected untracked file(s)' \
+    || fail "review.sh did not warn about unselected untracked omission: $review_log"
 if review MOCK_PATCH='{included_git_diff:false}' -- "$MOCK/rpce-blood" HEAD~1 "$MOCK/missing.md"; then
     fail "review.sh accepted a review without the git diff"
 fi
@@ -280,6 +285,9 @@ git_env_out="$(
     GIT_DIR="$DECOY_REPO/.git" \
     GIT_WORK_TREE="$DECOY_REPO" \
     GIT_INDEX_FILE="$DECOY_REPO/.git/index" \
+    GIT_LITERAL_PATHSPECS=1 \
+    GIT_NOGLOB_PATHSPECS=1 \
+    GIT_ICASE_PATHSPECS=1 \
     REPOPROMPT_STATE_DIR="$MOCK/git-env-state" \
     "$ABS_BIN" -c git -j '{"op":"diff","compare":"HEAD~1","detail":"patches"}' --raw-json
 )"

@@ -90,12 +90,6 @@ run_tool bind_context "$(jq -nc --arg d "$PWD" '{op:"bind", working_dirs:[$d]}')
 set_setting models.planning_model "$(jq -nc --arg m "$oracle_model" '$m')"
 set_setting models.additional_oracle_models "$(jq -nc --arg m "$second_oracle" 'if $m == "" then [] else [$m] end')"
 set_setting context_builder.model "$(jq -nc --arg m "$discovery_model" '$m')"
-# In CI PR review, evaluate EVERY tracked change against the base ref so a PR can never
-# self-exempt its own modified tracked files via `.repoignore`, `.cursorignore`, `.gitignore`, or built-in globs.
-set_setting file_system.respect_gitignore false
-set_setting file_system.respect_repo_ignore false
-set_setting file_system.respect_cursorignore false
-set_setting file_system.global_ignore_defaults false
 
 # Fail closed on a bad compare ref before any model is called.
 summary="$(run_tool git "$(jq -nc --arg c "$compare" '{op:"diff", compare:$c, detail:"summary"}')")"
@@ -120,9 +114,9 @@ if [ "$changed" -ne 0 ] && ! printf '%s\n' "$json" | jq -e '.included_git_diff =
     echo "::error::the review did not include the git diff although ${changed} files changed" >&2
     exit 1
 fi
-if ! printf '%s\n' "$json" | jq -e '(.diff_truncated == true) or ((.omitted_diff_count // 0) == 0)' >/dev/null; then
-    omitted_list="$(printf '%s\n' "$json" | jq -r '(.omitted_diff_paths // []) | join(", ")')"
-    echo "::error::PR review diff excluded changed file(s) via ignore rules: ${omitted_list}" >&2
+if ! printf '%s\n' "$json" | jq -e '(.policy_excluded_diff_count // 0) == 0' >/dev/null; then
+    excl_n="$(printf '%s\n' "$json" | jq -r '.policy_excluded_diff_count // 0')"
+    echo "::error::PR review diff excluded ${excl_n} tracked file(s) via workspace ignore rules" >&2
     exit 1
 fi
 
@@ -131,7 +125,9 @@ printf '%s\n' "$json" | jq -r '
   ((.lane_results // [])[] | select(.status != "completed")
     | "::warning::Oracle lane \(.lane_index) (\(.model_id)) failed: \(.error | one_line)"),
   (select(.diff_truncated == true)
-    | "::warning::Review diff was truncated; \(.omitted_diff_count // (.omitted_diff_paths // [] | length)) files omitted")'
+    | "::warning::Review diff was truncated; \(.omitted_diff_count // (.omitted_diff_paths // [] | length)) files omitted"),
+  (select((.diff_truncated != true) and ((.omitted_diff_count // 0) > 0))
+    | "::warning::Review diff omitted \(.omitted_diff_count // (.omitted_diff_paths // [] | length)) unselected untracked file(s)")'
 
 skill_count=0
 blood_doc_count=0
@@ -152,7 +148,7 @@ fi
       | if .diff_truncated == true then
           "\n> **Diff truncated:** \(.omitted_diff_count // (.omitted_diff_paths // [] | length)) files were not reviewed."
         else
-          "\n> **Diff paths omitted by ignore rules:** \(.omitted_diff_count // (.omitted_diff_paths // [] | length)) file(s) (\((.omitted_diff_paths // []) | join(", ")))."
+          "\n> **Unselected untracked files omitted from diff:** \(.omitted_diff_count // (.omitted_diff_paths // [] | length)) file(s) (\((.omitted_diff_paths // []) | join(", ")))."
         end'
     echo
     printf '%s\n' "$json" | jq -r \
