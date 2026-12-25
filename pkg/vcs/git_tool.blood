@@ -913,11 +913,34 @@ priv fn spec_tracked_stats_confined(
     out
 }
 
+priv fn verify_selected_untracked_confined(
+    root: str,
+    sub_prefix: str,
+    selected_untracked_abs: [str],
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if selected_untracked_abs.len() == 0 {
+        return []
+    }
+    let cands = normalize_selected_untracked_candidates(root, sub_prefix, selected_untracked_abs)
+    if cands.is_empty() {
+        return []
+    }
+    let verified = collect_untracked_files_literal(root, cands.view_of())?
+    let out: Vec<str> = []
+    for i in 0..verified.len() {
+        if is_in_subroot(verified[i], sub_prefix) {
+            out.push(verified[i].clone())
+        }
+    }
+    out
+}
+
 priv fn resolve_effective_review_spec(
     root: str,
     sub_prefix: str,
     state_dir: str,
     compare_override: Option<str>,
+    has_uncomm_untracked: bool,
 ) -> (Option<CompareSpec>, Vec<DiffFileStat>) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
     if compare_override is .Some(cmp_raw) && !cmp_raw.trim().is_empty() {
         let spec = resolve_compare_spec(root, cmp_raw)?
@@ -927,7 +950,7 @@ priv fn resolve_effective_review_spec(
 
     let uncomm_spec = resolve_compare_spec(root, "uncommitted")?
     let uncomm_stats = spec_tracked_stats_confined(root, uncomm_spec, sub_prefix)?
-    if !uncomm_stats.is_empty() {
+    if !uncomm_stats.is_empty() || has_uncomm_untracked {
         return (.Some(move uncomm_spec), move uncomm_stats)
     }
 
@@ -1006,8 +1029,27 @@ pub fn prepare_repo_review_plan(
             return .None
         }
     }
-    let sub_prefix = repo_subroot_prefix(root, repo_dir) ?? ""
-    let (spec_opt, stats) = resolve_effective_review_spec(root, sub_prefix, state_dir, compare_override)?
+    let sub_prefix = match repo_subroot_prefix(root, repo_dir) {
+        .Some(sp) => sp
+        .None => {
+            if has_override {
+                fail rp_core.RpError.invalid_params("workspace directory is outside git worktree '${root}': ${repo_dir}")
+            }
+            return .None
+        }
+    }
+    let pre_untracked = if !has_override {
+        verify_selected_untracked_confined(root, sub_prefix, selected_untracked_abs)?
+    } else {
+        []
+    }
+    let (spec_opt, stats) = resolve_effective_review_spec(
+        root,
+        sub_prefix,
+        state_dir,
+        compare_override,
+        !pre_untracked.is_empty(),
+    )?
     let prod_tracked: Vec<(str, str)> = []
     let test_tracked: Vec<(str, str)> = []
     partition_review_tracked(stats.view_of(), sub_prefix, mut prod_tracked, mut test_tracked)
@@ -1019,16 +1061,17 @@ pub fn prepare_repo_review_plan(
     let prod_untracked: Vec<str> = []
     let test_untracked: Vec<str> = []
     if include_untracked && selected_untracked_abs.len() > 0 {
-        let cands = normalize_selected_untracked_candidates(root, sub_prefix, selected_untracked_abs)
-        let verified = collect_untracked_files_literal(root, cands.view_of())?
+        let verified = if has_override {
+            verify_selected_untracked_confined(root, sub_prefix, selected_untracked_abs)?
+        } else {
+            move pre_untracked
+        }
         for i in 0..verified.len() {
             let up = verified[i]
-            if is_in_subroot(up, sub_prefix) {
-                if is_review_test_path(up) {
-                    test_untracked.push(up.clone())
-                } else {
-                    prod_untracked.push(up.clone())
-                }
+            if is_review_test_path(up) {
+                test_untracked.push(up.clone())
+            } else {
+                prod_untracked.push(up.clone())
             }
         }
     }
@@ -1087,21 +1130,21 @@ priv fn render_tracked_entry_bounded(
     spec: CompareSpec,
     pair: (str, str),
     max_bytes: u64,
-) -> str needs { std.sys.Process } fails { rp_core.RpError } {
+) -> (str, bool) needs { std.sys.Process } fails { rp_core.RpError } {
     let args = build_base_tracked_diff_args(spec)
     if !pair.1.is_empty() && pair.1 != pair.0 {
         args.push(pair.1.clone())
     }
     args.push(pair.0.clone())
     let out = run_git_checked_bounded_literal(root, args.view_of(), 20, max_bytes)?
-    out.stdout
+    (out.stdout, out.stdout_truncated)
 }
 
 priv fn render_untracked_entry_bounded(
     root: str,
     rel_path: str,
     max_bytes: u64,
-) -> str needs { std.sys.Process } fails { rp_core.RpError } {
+) -> (str, bool) needs { std.sys.Process } fails { rp_core.RpError } {
     let args: Vec<str> = [
         "diff",
         "--no-index",
@@ -1121,16 +1164,17 @@ priv fn render_untracked_entry_bounded(
     if out.exit_code != 0 && out.exit_code != 1 {
         fail rp_core.RpError.internal("git diff --no-index failed for ${rel_path}: ${out.stderr.trim()}")
     }
-    out.stdout
+    (out.stdout, out.stdout_truncated)
 }
 
 priv fn append_capped_patch_piece(
     mut buf: std.bytes.Bytes,
     piece: str,
+    piece_truncated: bool,
     avail_bytes: u64,
 ) -> bool {
     if piece.is_empty() {
-        return false
+        return piece_truncated
     }
     let sep_len = if !buf.is_empty() && buf.byte(buf.len() - 1u64) != '\n' { 1u64 } else { 0u64 }
     if buf.len() + sep_len >= avail_bytes {
@@ -1140,7 +1184,7 @@ priv fn append_capped_patch_piece(
         buf.push_byte('\n')
     }
     let rem = avail_bytes - buf.len()
-    if piece.len() <= rem {
+    if piece.len() <= rem && !piece_truncated {
         buf.push_str(piece)
         if !piece.ends_with("\n") && buf.len() < avail_bytes {
             buf.push_byte('\n')
@@ -1156,7 +1200,7 @@ priv fn try_render_batch_tracked(
     root: str,
     spec: CompareSpec,
     tracked: [(str, str)],
-    probe_cap: u64,
+    avail_bytes: u64,
 ) -> Option<str> needs { std.sys.Process } fails { rp_core.RpError } {
     if tracked.len() == 0 {
         return .Some("")
@@ -1168,8 +1212,8 @@ priv fn try_render_batch_tracked(
         }
         args.push(tracked[i].0.clone())
     }
-    let out = run_git_checked_bounded_literal(root, args.view_of(), 20, probe_cap)?
-    if out.stdout.len() < probe_cap {
+    let out = run_git_checked_bounded_literal(root, args.view_of(), 20, avail_bytes)?
+    if !out.stdout_truncated && out.stdout.len() <= avail_bytes {
         return .Some(out.stdout)
     }
     .None
@@ -1188,7 +1232,7 @@ priv fn render_tracked_phase_into(
     if tracked.len() == 0 {
         return false
     }
-    if try_render_batch_tracked(root, spec, tracked, avail_bytes + 1u64)? is .Some(batch_txt) {
+    if try_render_batch_tracked(root, spec, tracked, avail_bytes)? is .Some(batch_txt) {
         buf.push_str(batch_txt)
         return false
     }
@@ -1200,8 +1244,8 @@ priv fn render_tracked_phase_into(
             continue
         }
         let rem = avail_bytes - buf.len()
-        let piece = render_tracked_entry_bounded(root, spec, tracked[i], rem + 64u64)?
-        if append_capped_patch_piece(mut buf, piece, avail_bytes) {
+        let (piece, piece_trunc) = render_tracked_entry_bounded(root, spec, tracked[i], rem)?
+        if append_capped_patch_piece(mut buf, piece, piece_trunc, avail_bytes) {
             truncated = true
         }
     }
@@ -1225,8 +1269,8 @@ priv fn render_untracked_phase_into(
             continue
         }
         let rem = avail_bytes - buf.len()
-        let piece = render_untracked_entry_bounded(root, untracked[i], rem + 64u64)?
-        if append_capped_patch_piece(mut buf, piece, avail_bytes) {
+        let (piece, piece_trunc) = render_untracked_entry_bounded(root, untracked[i], rem)?
+        if append_capped_patch_piece(mut buf, piece, piece_trunc, avail_bytes) {
             truncated = true
         }
     }
@@ -1496,6 +1540,21 @@ priv fn changed_rel_paths_for_spec(
     out
 }
 
+priv fn resolve_saved_changed_rel_paths(
+    root: str,
+    sub_prefix: str,
+    state_dir: str,
+) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let .Some(latest) = load_latest_diff_snapshot(state_dir, root) else { return .None }
+    let saved_cmp = latest.compare.trim()
+    if saved_cmp.is_empty() || std.text.ascii_lower_str(saved_cmp) == "uncommitted" {
+        return .None
+    }
+    let .Some(saved_spec) = (try resolve_compare_spec(root, saved_cmp)).ok() else { return .None }
+    let saved_paths = changed_rel_paths_for_spec(root, sub_prefix, saved_spec)?
+    if saved_paths.is_empty() { .None } else { .Some(move saved_paths) }
+}
+
 /// Checked variant of `list_git_changed_rel_paths`: propagates operational Git errors,
 /// confines changed paths to `repo_dir`'s subroot prefix, and returns paths relative to `repo_dir`.
 pub fn list_git_changed_rel_paths_checked(
@@ -1513,7 +1572,15 @@ pub fn list_git_changed_rel_paths_checked(
             return []
         }
     }
-    let sub_prefix = repo_subroot_prefix(root, repo_dir) ?? ""
+    let sub_prefix = match repo_subroot_prefix(root, repo_dir) {
+        .Some(sp) => sp
+        .None => {
+            if has_override {
+                fail rp_core.RpError.invalid_params("workspace directory is outside git worktree '${root}': ${repo_dir}")
+            }
+            return []
+        }
+    }
 
     if compare_override is .Some(cmp_raw) && !cmp_raw.trim().is_empty() {
         let spec = resolve_compare_spec(root, cmp_raw)?
@@ -1526,16 +1593,8 @@ pub fn list_git_changed_rel_paths_checked(
         return uncomm_paths
     }
 
-    if load_latest_diff_snapshot(state_dir, root) is .Some(latest) {
-        let saved_cmp = latest.compare.trim()
-        if !saved_cmp.is_empty() && std.text.ascii_lower_str(saved_cmp) != "uncommitted" {
-            if (try resolve_compare_spec(root, saved_cmp)).ok() is .Some(saved_spec) {
-                let saved_paths = changed_rel_paths_for_spec(root, sub_prefix, saved_spec)?
-                if !saved_paths.is_empty() {
-                    return saved_paths
-                }
-            }
-        }
+    if resolve_saved_changed_rel_paths(root, sub_prefix, state_dir)? is .Some(saved_paths) {
+        return saved_paths
     }
 
     let main_res = try resolve_compare_spec(root, "main")

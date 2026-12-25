@@ -648,3 +648,71 @@ test "review plan: renames, diff.noprefix immunity, monorepo subroot confinement
         assert !tight.omitted_paths[0].starts_with("apps/api/")
     }
 }
+
+test "review plan: selected untracked files on ahead branch stay uncommitted, multi-byte UTF-8 boundary marks truncated, and separate-git-dir fails closed" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-p1-guards")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo_dir = std.path.join(base, "repo")
+        let state_dir = std.path.join(base, "state")
+        init_test_repo(repo_dir)?
+
+        // 1. Feature branch ahead of `main` with NO tracked working-tree edits, PLUS a selected new untracked file:
+        //    default review MUST keep `uncommitted` and render `brand_new.blood` instead of silently falling back to `main`!
+        let _ = run_git_checked(repo_dir, ["checkout", "-b", "feat/ahead-untracked"], 10)?
+        write_text_atomic(std.path.join(repo_dir, "committed_on_branch.txt"), "branch commit\n")?
+        let _ = run_git_checked(repo_dir, ["add", "."], 10)?
+        let _ = run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "ahead of main"], 10)?
+
+        let new_untracked = std.path.join(repo_dir, "brand_new.blood")
+        write_text_atomic(new_untracked, "namespace fresh\npub fn brand_new_symbol() -> u64 { 42 }\n")?
+        let uncomm_res = collect_single_repo_review_diff(repo_dir, state_dir, [new_untracked], .None, 65_536u64)?
+        assert !uncomm_res.truncated
+        assert uncomm_res.diff.contains("brand_new_symbol")
+
+        // 2. Multi-byte UTF-8 boundary truncation: 2-byte `é` (`0xC3 0xA9`) diff exceeding `byte_cap`
+        //    where `byte_cap` splits a multi-byte character MUST still report `truncated: true` and omit `z_last.txt`!
+        std.sys.Fs.remove(std.path.join(repo_dir, "brand_new.blood"))?
+        let utf8_body = std.bytes.Bytes.with_capacity(4_096)
+        for _ in 0..800u64 {
+            utf8_body.push_str("éééé\n")
+        }
+        write_text_atomic(std.path.join(repo_dir, "a_utf8.txt"), utf8_body.into_str_lossy())?
+        write_text_atomic(std.path.join(repo_dir, "z_last.txt"), "tail file\n")?
+        let _ = run_git_checked(repo_dir, ["add", "."], 10)?
+        let _ = run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "utf8 batch"], 10)?
+
+        for cap in [1_000u64, 1_001u64, 1_002u64, 1_003u64] {
+            let u_res = collect_single_repo_review_diff(repo_dir, state_dir, [], .Some("HEAD~1"), cap)?
+            assert u_res.truncated
+            assert u_res.omitted_count >= 1u64
+            assert u_res.omitted_paths.contains("z_last.txt")
+        }
+
+        // 3. Separate git metadata directory outside worktree: must NOT widen `sub_prefix` to `""`!
+        let sep_work = std.path.join(base, "sep-work")
+        let sep_git = std.path.join(base, "sep-meta.git")
+        std.sys.Fs.make_dir_all(sep_work)?
+        let _ = run_git_checked(sep_work, ["init", "-b", "main", "--separate-git-dir", sep_git.clone()], 10)?
+        let _ = run_git_checked(sep_work, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = run_git_checked(sep_work, ["config", "user.name", "RP Test"], 10)?
+        write_text_atomic(std.path.join(sep_work, "secret_worktree.txt"), "TOP_SECRET_WORKTREE_LINE\n")?
+        let _ = run_git_checked(sep_work, ["add", "."], 10)?
+        let _ = run_git_checked(sep_work, ["commit", "--no-gpg-sign", "-m", "init sep"], 10)?
+        write_text_atomic(std.path.join(sep_work, "secret_worktree.txt"), "MODIFIED_WORKTREE_SECRET\n")?
+
+        // Implicit review plan on `sep_git` (outside `sep_work`) returns `.None` (0 leaked lines);
+        // explicit compare on `sep_git` fails closed with `invalid_params`!
+        assert prepare_repo_review_plan(sep_git, state_dir, [], .None)?.is_none()
+        assert list_git_changed_rel_paths(sep_git, state_dir, .None).is_empty()
+        match (try prepare_repo_review_plan(sep_git, state_dir, [], .Some("HEAD"))) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "invalid_params",
+        }
+        match (try list_git_changed_rel_paths_checked(sep_git, state_dir, .Some("HEAD"))) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "invalid_params",
+        }
+    }
+}

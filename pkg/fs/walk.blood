@@ -90,8 +90,10 @@ priv fn build_walk_options(resolved_root: str, settings: IgnoreSettings) -> walk
     }
 }
 
-/// Resolve a symlink target safely; returns `.Some((is_dir, canon_target, size))` or `.None` if broken/cyclic/special.
+/// Resolve a symlink target safely within `canon_workspace_root`; returns
+/// `.Some((is_dir, canon_target, size))` or `.None` if outside root, broken, cyclic, or special.
 priv fn resolve_symlink_target(
+    canon_workspace_root: str,
     child_full: str,
     visited: Set<str>,
 ) -> Option<(bool, str, u64)> needs { std.sys.Fs } {
@@ -99,6 +101,9 @@ priv fn resolve_symlink_target(
         std.sys.Fs.resolve(child_full)?
     } catch {
         std.sys.IoError { .. } => return .None
+    }
+    if !is_path_within_root(canon_workspace_root, target_path) {
+        return .None
     }
     let target_stat = try {
         std.sys.Fs.stat(target_path)?
@@ -283,7 +288,7 @@ pub fn walk_workspace(root: str, settings: IgnoreSettings) -> Vec<FileEntry> nee
 
     let visited: Set<str> = Set.new()
     visited.insert(resolved_root.clone())
-    let raw_entries = walk_with_native_walker(resolved_root, "", settings, true, mut visited)?
+    let raw_entries = walk_with_native_walker(resolved_root, resolved_root, "", settings, true, mut visited)?
     let total_raw = raw_entries.len()
     let tree = DirBucket { rel_prefix: "", dir_entry: .None, subdirs: [], files: [] }
     while !raw_entries.is_empty() {
@@ -295,9 +300,52 @@ pub fn walk_workspace(root: str, settings: IgnoreSettings) -> Vec<FileEntry> nee
     out
 }
 
+priv fn classify_full_walk_entry(
+    canon_workspace_root: str,
+    entry_kind: std.sys.FileKind,
+    entry_path: str,
+    skip_symlinks: bool,
+    visited: Set<str>,
+) -> Option<(bool, u64, str, str)> needs { std.sys.Fs } {
+    if entry_kind == std.sys.FileKind.Dir {
+        return .Some((true, 0u64, "", entry_path.clone()))
+    }
+    if entry_kind == std.sys.FileKind.File {
+        return .Some((false, 0u64, "", entry_path.clone()))
+    }
+    let sym_cand = if entry_kind == std.sys.FileKind.Symlink {
+        true
+    } else if entry_kind == std.sys.FileKind.Other {
+        let lstat = try {
+            std.sys.Fs.stat(entry_path)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if lstat.kind == std.sys.FileKind.Dir { return .Some((true, 0u64, "", entry_path.clone())) }
+        if lstat.kind == std.sys.FileKind.File { return .Some((false, lstat.len, "", entry_path.clone())) }
+        lstat.kind == std.sys.FileKind.Symlink
+    } else {
+        false
+    }
+    if !sym_cand || skip_symlinks {
+        return .None
+    }
+    match resolve_symlink_target(canon_workspace_root, entry_path, visited) {
+        .Some((sym_is_dir, canon_target, sym_size)) => {
+            if sym_is_dir {
+                .Some((true, 0u64, canon_target, entry_path.clone()))
+            } else {
+                .Some((false, sym_size, "", canon_target))
+            }
+        }
+        .None => .None
+    }
+}
+
 /// Core native `walk.Walk` traversal shared by `walk_workspace` (with directories) and `walk_files`
 /// (files only, avoiding `DirBucket` tree construction and per-file `stat` unless needed).
 priv fn walk_with_native_walker(
+    canon_workspace_root: str,
     resolved_root: str,
     rel_prefix: str,
     settings: IgnoreSettings,
@@ -348,56 +396,14 @@ priv fn walk_with_native_walker(
             continue
         }
 
-        let kind = entry.kind
-        let is_dir = kind == std.sys.FileKind.Dir
-        let is_symlink = kind == std.sys.FileKind.Symlink
-
-        if is_symlink && settings.skip_symlinks {
+        let .Some((is_dir, size, sym_target_dir, resolved_file_path)) = classify_full_walk_entry(
+            canon_workspace_root,
+            entry.kind,
+            entry.path,
+            settings.skip_symlinks,
+            visited,
+        ) else {
             continue
-        }
-
-        let size: u64 = 0
-        let sym_target_dir = ""
-
-        if is_symlink {
-            match resolve_symlink_target(entry.path, visited) {
-                .Some((sym_is_dir, canon_target, sym_size)) => {
-                    is_dir = sym_is_dir
-                    size = sym_size
-                    if sym_is_dir {
-                        sym_target_dir = canon_target
-                    }
-                }
-                .None => continue
-            }
-        } else if kind == std.sys.FileKind.Other {
-            // Fallback stat on filesystems without d_type.
-            let lstat = try {
-                std.sys.Fs.stat(entry.path)?
-            } catch {
-                std.sys.IoError { .. } => continue
-            }
-            if lstat.kind == std.sys.FileKind.Symlink {
-                if settings.skip_symlinks { continue }
-                match resolve_symlink_target(entry.path, visited) {
-                    .Some((sym_is_dir, canon_target, sym_size)) => {
-                        is_dir = sym_is_dir
-                        size = sym_size
-                        if sym_is_dir {
-                            sym_target_dir = canon_target
-                            is_symlink = true
-                        }
-                    }
-                    .None => continue
-                }
-            } else if lstat.kind == std.sys.FileKind.Dir {
-                is_dir = true
-            } else if lstat.kind == std.sys.FileKind.File {
-                is_dir = false
-                size = lstat.len
-            } else {
-                continue
-            }
         }
 
         // Check `extra_ig` (`.cursorignore`, `.repoignore`, and root-only `.gitignore` if non-hierarchical).
@@ -440,7 +446,7 @@ priv fn walk_with_native_walker(
         } else {
             out.push(FileEntry {
                 rel_path: full_rel,
-                full_path: entry.path,
+                full_path: resolved_file_path,
                 name: entry.name,
                 is_dir: false,
                 size: size,
@@ -452,7 +458,7 @@ priv fn walk_with_native_walker(
     // Recurse into any non-cyclic symlinked subdirectories discovered during the walk.
     for i in 0..sym_queue.len() {
         let (target_dir, sub_rel) = sym_queue[i]
-        let sub_entries = walk_with_native_walker(target_dir, sub_rel, settings, include_dirs, mut visited)?
+        let sub_entries = walk_with_native_walker(canon_workspace_root, target_dir, sub_rel, settings, include_dirs, mut visited)?
         for k in 0..sub_entries.len() {
             out.push(sub_entries[k].clone())
         }
@@ -483,7 +489,7 @@ pub fn walk_files(root: str, settings: IgnoreSettings) -> Vec<FileEntry> needs {
     let resolved_root = validate_walk_root(root)?
     let visited: Set<str> = Set.new()
     visited.insert(resolved_root.clone())
-    let files = walk_with_native_walker(resolved_root, "", settings, false, mut visited)?
+    let files = walk_with_native_walker(resolved_root, resolved_root, "", settings, false, mut visited)?
     files.sort_by { a, b => std.text.cmp(a.rel_path, b.rel_path) }
     files
 }
@@ -534,6 +540,7 @@ priv fn unwind_extra_scopes(rel: str, mut extra_ig: walk.Ignore, mut extra_scope
 }
 
 priv fn classify_rel_walk_kind(
+    canon_workspace_root: str,
     entry_kind: std.sys.FileKind,
     entry_path: str,
     skip_symlinks: bool,
@@ -562,7 +569,7 @@ priv fn classify_rel_walk_kind(
     if !sym_cand || skip_symlinks {
         return .None
     }
-    match resolve_symlink_target(entry_path, visited) {
+    match resolve_symlink_target(canon_workspace_root, entry_path, visited) {
         .Some((sym_is_dir, canon_target, _)) => {
             .Some((sym_is_dir, if sym_is_dir { canon_target } else { "" }))
         }
@@ -592,6 +599,7 @@ priv fn push_walk_dir_scope(
 }
 
 priv fn step_rel_path_entry(
+    canon_workspace_root: str,
     entry: walk.Entry,
     rel_prefix: str,
     use_extra_ig: bool,
@@ -611,7 +619,7 @@ priv fn step_rel_path_entry(
         skipped_dir_prefix = ""
     }
     if is_always_ignored_path(rel) { return }
-    let .Some((is_dir, sym_target_dir)) = classify_rel_walk_kind(entry.kind, entry.path, settings.skip_symlinks, visited) else {
+    let .Some((is_dir, sym_target_dir)) = classify_rel_walk_kind(canon_workspace_root, entry.kind, entry.path, settings.skip_symlinks, visited) else {
         return
     }
     if extra_ig.has_any_rules() {
@@ -633,6 +641,7 @@ priv fn step_rel_path_entry(
 }
 
 priv fn walk_rel_paths_inner(
+    canon_workspace_root: str,
     resolved_root: str,
     rel_prefix: str,
     settings: IgnoreSettings,
@@ -650,6 +659,7 @@ priv fn walk_rel_paths_inner(
     loop {
         let .Some(entry) = walker.next() else { break }
         step_rel_path_entry(
+            canon_workspace_root,
             entry,
             rel_prefix,
             use_extra_ig,
@@ -665,7 +675,7 @@ priv fn walk_rel_paths_inner(
 
     for i in 0..sym_queue.len() {
         let (target_dir, sub_rel) = sym_queue[i]
-        walk_rel_paths_inner(target_dir, sub_rel, settings, mut visited, mut out)?
+        walk_rel_paths_inner(canon_workspace_root, target_dir, sub_rel, settings, mut visited, mut out)?
     }
 }
 
@@ -676,7 +686,7 @@ pub fn walk_rel_paths(root: str, settings: IgnoreSettings) -> Vec<str> needs { s
     let visited: Set<str> = Set.new()
     visited.insert(resolved_root.clone())
     let out: Vec<str> = []
-    walk_rel_paths_inner(resolved_root, "", settings, mut visited, mut out)?
+    walk_rel_paths_inner(resolved_root, resolved_root, "", settings, mut visited, mut out)?
     out.sort()
     out
 }
