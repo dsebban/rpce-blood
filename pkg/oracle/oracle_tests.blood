@@ -2057,8 +2057,8 @@ test "multi-turn KV cache anchoring: Turn 1 mentioning <workspace_context> prese
         let revert_sess = OracleSession {
             id: "33333333-2222-4333-8444-555555555555",
             short_id: "33333333",
-            workspace_id: "",
-            context_id: "",
+            workspace_id: persisted_after_t6.workspace_id.clone(),
+            context_id: persisted_after_t6.context_id.clone(),
             name: "RevertAfterMissingUpdate",
             mode: "chat",
             status: "completed",
@@ -2807,7 +2807,10 @@ test "context_builder frozen pack pins provenance across workspace switches and 
         // 12. Unselected untracked-only worktree change on an ahead branch:
         //     When an unchanged file is selected (`main.blood`) and the ONLY worktree change is an
         //     unselected new untracked file (`new_helper.blood`), implicit review MUST stay on `"uncommitted"`
-        //     (never falling back to older committed branch changes!) and report `omitted_count == 1`!
+        // 12. Unselected untracked-only worktree file on an ahead branch (plus stale saved `back:99` snapshot):
+        //     - Stale `back:99` in `latest.json` MUST be skipped cleanly (never crashing automatic review)!
+        //     - Implicit review MUST still render the committed branch diff (`+pub fn v() -> u64 { 2 }`)
+        //       while ALSO reporting the unselected worktree untracked file (`new_helper.blood`) in `omitted_paths`!
         let repo_uonly = std.path.join(base_dir, "repo_untracked_only")
         std.sys.Fs.make_dir_all(repo_uonly)?
         let _ = rp_vcs.run_git_checked(repo_uonly, ["init", "-b", "main"], 10)?
@@ -2821,6 +2824,9 @@ test "context_builder frozen pack pins provenance across workspace switches and 
         write_text_atomic(uonly_main, "pub fn v() -> u64 { 2 }\n")?
         let _ = rp_vcs.run_git_checked(repo_uonly, ["add", "."], 10)?
         let _ = rp_vcs.run_git_checked(repo_uonly, ["commit", "--no-gpg-sign", "-m", "committed branch change"], 10)?
+        let canon_uonly = std.sys.Fs.resolve(repo_uonly)?
+        let latest_uonly = rp_vcs.latest_diff_snapshot_path(base_dir, canon_uonly)
+        write_text_atomic(latest_uonly, "{\"compare\":\"back:99\",\"snap_id\":\"s1\",\"patch_path\":\"\"}")?
         // Now dirty worktree ONLY with an unselected new untracked file:
         write_text_atomic(std.path.join(repo_uonly, "new_helper.blood"), "pub fn helper() {}\n")?
         let ws_uonly = rp_context.build_workspace_roots([repo_uonly.clone()])
@@ -2833,7 +2839,7 @@ test "context_builder frozen pack pins provenance across workspace switches and 
             rp_fs.IgnoreSettings.default(),
             .None,
         )?
-        assert uonly_res.diff.is_empty()
+        assert uonly_res.diff.contains("+pub fn v() -> u64 { 2 }")
         assert uonly_res.omitted_count == 1u64
         assert uonly_res.omitted_paths.contains("new_helper.blood")
 
@@ -2890,10 +2896,91 @@ test "context_builder frozen pack pins provenance across workspace switches and 
             oracle_dir,
             .Chat,
             .None,
-            .Some(cont_sess),
+            .Some(cont_sess.clone()),
             .None,
         )?
         assert resolved_cont_ctx.packaged_context.contains("ORIG_WS_ONLY_DATA")
         assert !resolved_cont_ctx.packaged_context.contains("UNRELATED_ACTIVE_WS_SECRET")
+
+        // 15. Continuing a legacy provenance-free frozen-pack session (empty `workspace_id` + `context_id`)
+        //     MUST replay ONLY the legacy pack blob — NEVER adopting `active_workspace_id`!
+        let legacy_pack_ref = save_context_pack_at(oracle_dir, "LEGACY_FROZEN_PACK_ONLY")?
+        let legacy_sess = OracleSession {
+            id: "sess-legacy-pack-1",
+            short_id: "sess-leg",
+            workspace_id: "",
+            context_id: "",
+            name: "Legacy Pack Continuation",
+            mode: "chat",
+            status: "completed",
+            primary_model: "claudeCode:claude-sonnet-4-6",
+            additional_models: [],
+            lane_index: 0,
+            messages: [
+                OracleMessage { role: "user", text: "first", timestamp: "2026-01-01T00:00:00Z", context_pack_ref: legacy_pack_ref },
+                OracleMessage { role: "assistant", text: "ack", timestamp: "2026-01-01T00:00:01Z", context_pack_ref: "" },
+            ],
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:01Z",
+        }
+        let legacy_cont_ctx = package_active_workspace_context(
+            store_path,
+            sdoc_ollama,
+            oracle_dir,
+            .Chat,
+            .None,
+            .Some(legacy_sess),
+            .None,
+        )?
+        assert legacy_cont_ctx.packaged_context == "LEGACY_FROZEN_PACK_ONLY"
+        assert !legacy_cont_ctx.packaged_context.contains("UNRELATED_ACTIVE_WS_SECRET")
+
+        // 16. Continuing a provenance-bound pack session when the workspace's `folders` were mutated
+        //     MUST fail closed with `conflict`!
+        let (orig_c_roots, orig_r_ids) = snapshot_canonical_roots_and_identities([ws_orig_dir.clone()])?
+        let bound_pref = save_context_pack_with_provenance_at(oracle_dir, "BOUND_PACK_BODY", ContextPackProvenance {
+            workspace_id: cont_sess.workspace_id.clone(),
+            context_id: cont_sess.context_id.clone(),
+            roots: orig_c_roots,
+            root_identities: orig_r_ids,
+            selected_paths: [],
+            contains_git_diff: false,
+        })?
+        let st_mut_folders = rp_context.load_workspace_store_at(store_path, true)?
+        for wi in 0..st_mut_folders.workspaces.len() {
+            if st_mut_folders.workspaces[wi].id == cont_sess.workspace_id {
+                st_mut_folders.workspaces[wi].folders = [ws_other_dir.clone()]
+            }
+        }
+        rp_context.save_workspace_store_at(store_path, st_mut_folders)?
+        let bound_sess = OracleSession {
+            id: "sess-bound-mut-1",
+            short_id: "sess-bnd",
+            workspace_id: cont_sess.workspace_id,
+            context_id: cont_sess.context_id,
+            name: "Bound Mutated",
+            mode: "chat",
+            status: "completed",
+            primary_model: "claudeCode:claude-sonnet-4-6",
+            additional_models: [],
+            lane_index: 0,
+            messages: [
+                OracleMessage { role: "user", text: "first", timestamp: "2026-01-01T00:00:00Z", context_pack_ref: bound_pref },
+            ],
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:01Z",
+        }
+        match (try package_active_workspace_context(
+            store_path,
+            sdoc_ollama,
+            oracle_dir,
+            .Chat,
+            .None,
+            .Some(bound_sess),
+            .None,
+        )) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "conflict",
+        }
     }
 }

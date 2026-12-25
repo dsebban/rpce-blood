@@ -584,26 +584,15 @@ priv fn find_live_pinned_ws_and_tab(
     .None
 }
 
-priv fn load_frozen_continuation_bctx(
+priv fn load_first_turn_verified_pack(
     messages: [OracleMessage],
     oracle_dir: str,
-) -> Option<BuilderTurnContext> needs { std.sys.Fs } {
+) -> Option<(str, str, Option<ContextPackProvenance>)> needs { std.sys.Fs } {
     for mi in 0..messages.len() {
         let pref = messages[mi].context_pack_ref.trim()
         if messages[mi].role == "user" && !pref.is_empty() {
-            if (try load_context_pack_verified_at(oracle_dir, pref)) is .Ok((body, .Some(prov))) {
-                return .Some(BuilderTurnContext {
-                    workspace_id: prov.workspace_id,
-                    context_id: prov.context_id,
-                    roots: prov.roots,
-                    root_identities: prov.root_identities,
-                    selected_paths: prov.selected_paths,
-                    packaged_context: body,
-                    pack_ref: pref.clone(),
-                    contains_git_diff: .Some(prov.contains_git_diff),
-                    verify_frozen_roots: true,
-                    include_unselected_untracked: false,
-                })
+            if (try load_context_pack_verified_at(oracle_dir, pref)) is .Ok((body, prov_opt)) {
+                return .Some((pref.clone(), body, prov_opt))
             }
             return .None
         }
@@ -611,19 +600,75 @@ priv fn load_frozen_continuation_bctx(
     .None
 }
 
+priv fn verify_live_ws_matches_pack_prov(
+    ws: rp_context.WorkspaceRecord,
+    prov: ContextPackProvenance,
+) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    verify_frozen_pack_roots(prov.roots.view_of(), prov.root_identities.view_of())?
+    let (canon_live, _) = snapshot_canonical_roots_and_identities(ws.folders.view_of())?
+    if canon_live != prov.roots {
+        fail rp_core.RpError.conflict("continued oracle session workspace roots no longer match frozen pack provenance")
+    }
+}
+
 priv fn resolve_pinned_continuation_target(
     store: rp_context.WorkspaceStore,
     existing: OracleSession,
     oracle_dir: str,
-) -> (Option<BuilderTurnContext>, Option<(rp_context.WorkspaceRecord, Option<rp_context.ComposeTab>)>) needs { std.sys.Fs } fails { rp_core.RpError } {
-    if find_live_pinned_ws_and_tab(store, existing.workspace_id, existing.context_id) is .Some(live_pair) {
+    has_compare_override: bool,
+) -> (Option<BuilderTurnContext>, Option<(rp_context.WorkspaceRecord, Option<rp_context.ComposeTab>)>) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let pack_opt = load_first_turn_verified_pack(existing.messages.view_of(), oracle_dir)
+
+    // Case 1: Session originated from a provenance-bound `context_pack_ref`: ALWAYS verify `(dev, inode)`
+    // + repository identity before allowing live workspace updates!
+    if pack_opt is .Some((pref, body, .Some(prov))) {
+        if find_live_pinned_ws_and_tab(store, existing.workspace_id, existing.context_id) is .Some((ws, tab_opt)) {
+            verify_live_ws_matches_pack_prov(ws, prov)?
+            return (.None, .Some((move ws, move tab_opt)))
+        }
+        return (.Some(BuilderTurnContext {
+            workspace_id: prov.workspace_id.clone(),
+            context_id: prov.context_id.clone(),
+            roots: prov.roots.clone(),
+            root_identities: prov.root_identities.clone(),
+            selected_paths: prov.selected_paths.clone(),
+            packaged_context: body.clone(),
+            pack_ref: pref.clone(),
+            contains_git_diff: .Some(prov.contains_git_diff),
+            verify_frozen_roots: true,
+            include_unselected_untracked: false,
+        }), .None)
+    }
+
+    // Case 2: Session is bound to `(workspace_id, context_id)`:
+    if !existing.workspace_id.is_empty() || !existing.context_id.is_empty() {
+        let .Some(live_pair) = find_live_pinned_ws_and_tab(store, existing.workspace_id, existing.context_id) else {
+            fail rp_core.RpError.conflict("continued oracle session's pinned workspace or tab is no longer available")
+        }
         return (.None, .Some(move live_pair))
     }
-    if load_frozen_continuation_bctx(existing.messages.view_of(), oracle_dir) is .Some(fbctx) {
-        return (.Some(move fbctx), .None)
-    }
-    if !existing.workspace_id.is_empty() || !existing.context_id.is_empty() {
-        fail rp_core.RpError.conflict("continued oracle session's pinned workspace or tab is no longer available")
+
+    // Case 3: Unbound session (empty `workspace_id` and `context_id`):
+    // - If Turn 1 recorded a valid legacy provenance-free `context_pack_ref`, keep ONLY that verified
+    //   frozen pack blob (with empty roots and no live diff) so it NEVER adopts an unrelated active workspace!
+    // - Otherwise (e.g. pre-`context_pack_ref` legacy session record or deleted pack), fall back to `.None`
+    //   unless an explicit `compare` override was requested on a legacy frozen pack.
+    if pack_opt is .Some((_, body, .None)) {
+        if has_compare_override {
+            fail rp_core.RpError.conflict("continued oracle session has no recorded repository provenance for compare")
+        }
+        return (.Some(BuilderTurnContext {
+            workspace_id: "",
+            context_id: "",
+            roots: [],
+            root_identities: [],
+            selected_paths: [],
+            packaged_context: body.clone(),
+            pack_ref: "",
+            contains_git_diff: .Some(false),
+            verify_frozen_roots: false,
+            include_unselected_untracked: false,
+        }), .None)
     }
     (.None, .None)
 }
@@ -649,7 +694,8 @@ priv fn package_active_workspace_context(
 
     let store = rp_context.load_workspace_store_at(store_path, true)?
     let pinned_ws_tab_opt: Option<(rp_context.WorkspaceRecord, Option<rp_context.ComposeTab>)> = if continue_session_opt is .Some(existing) {
-        let (frozen_bctx_opt, live_pair_opt) = resolve_pinned_continuation_target(store, existing, oracle_dir)?
+        let has_cmp = compare_override is .Some(cr) && !cr.trim().is_empty()
+        let (frozen_bctx_opt, live_pair_opt) = resolve_pinned_continuation_target(store, existing, oracle_dir, has_cmp)?
         if frozen_bctx_opt is .Some(fbctx) {
             return resolve_builder_turn_context(fbctx, state_dir, oracle_dir, settings, mode, compare_override)?
         }
