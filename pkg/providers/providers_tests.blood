@@ -1977,4 +1977,47 @@ test "round4: claude_stream_result_fields rejects non-numeric secrets, redact_se
     assert !err_sum.contains("\n")
     assert !err_sum.contains("\r")
     assert err_sum.contains("provider 'custom_injected_prov' HTTP 401")
+
+    // 4. Deterministic BrokenPipe (`EPIPE`) reproduction: child closes stdin (`exec 0<&-`) and exits non-zero
+    // while parent writes >512 KiB prompt to stdin — must surface real exit code + stderr (`early-auth-fail`)
+    // rather than aborting before `codex.exit` with an `io_error`!
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Null } {
+            let td_epipe = std.r#test.TempDir.with_prefix("rp-epipe-")?
+            defer { std.r#test.TempDir.close_quiet(move td_epipe) }
+            let edir = td_epipe.path()
+            let elog = std.path.join(edir, "epipe.log")
+            let early_cli = std.path.join(edir, "early-close-stdin.sh")
+            std.sys.write_text(early_cli, "#!/bin/sh\nexec 0<&-\necho 'early-auth-fail' >&2\nexit 3\n")?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", early_cli.clone()],
+                cwd: edir.clone(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
+            let big_buf = std.bytes.Bytes.with_capacity(600_000)
+            for _ in 0..10_000u64 {
+                big_buf.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            }
+            let big_prompt = big_buf.into_str_lossy()
+            provide { std.sys.Env.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+                std.sys.Env.Test.set("REPOPROMPT_DEBUG_LOG", elog)
+                std.sys.Env.Test.set("REPOPROMPT_CODEX_COMMAND", early_cli)
+                let r_epipe = try dispatch_completion(simple_completion_request("codexExec", "gpt-5.3-codex", big_prompt), edir, "read-only")
+                match r_epipe {
+                    .Ok { .. } => assert false,
+                    .Err { error } => {
+                        assert error.code == "internal_error"
+                        assert error.message.contains("codex CLI exited with code 3")
+                        assert error.message.contains("early-auth-fail")
+                    },
+                }
+            }
+            let elog_txt = std.sys.Fs.read_text(elog)?
+            assert elog_txt.contains("codex.exit code=3")
+        }
+    }
 }
