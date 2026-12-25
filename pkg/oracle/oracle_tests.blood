@@ -2790,5 +2790,110 @@ test "context_builder frozen pack pins provenance across workspace switches and 
         assert mr_ranked[0].full_path == canon_fe_cfg
         assert mr_ranked[0].score >= 95u64
         assert mr_ranked[1].score == 0u64
+
+        // 11. Symlinked `.repoignore` pointing to a shared monorepo ignore file outside workspace root:
+        //     `walk_workspace` MUST honor the exclusion rules instead of silently dropping them!
+        let mono_parent = std.path.join(base_dir, "mono_shared")
+        let sub_pkg = std.path.join(mono_parent, "packages/app")
+        std.sys.Fs.make_dir_all(sub_pkg)?
+        write_text_atomic(std.path.join(mono_parent, "shared.repoignore"), "local_secret.env\n")?
+        std.sys.Fs.symlink(std.path.join(mono_parent, "shared.repoignore"), std.path.join(sub_pkg, ".repoignore"))?
+        write_text_atomic(std.path.join(sub_pkg, "local_secret.env"), "SHARED_IGNORE_SECRET\n")?
+        write_text_atomic(std.path.join(sub_pkg, "main.blood"), "pub fn run() {}\n")?
+        let walked_sub = rp_fs.walk_rel_paths(sub_pkg, rp_fs.IgnoreSettings.default())?
+        assert walked_sub.contains("main.blood")
+        assert !walked_sub.contains("local_secret.env")
+
+        // 12. Unselected untracked-only worktree change on an ahead branch:
+        //     When an unchanged file is selected (`main.blood`) and the ONLY worktree change is an
+        //     unselected new untracked file (`new_helper.blood`), implicit review MUST stay on `"uncommitted"`
+        //     (never falling back to older committed branch changes!) and report `omitted_count == 1`!
+        let repo_uonly = std.path.join(base_dir, "repo_untracked_only")
+        std.sys.Fs.make_dir_all(repo_uonly)?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["config", "user.name", "RP Test"], 10)?
+        let uonly_main = std.path.join(repo_uonly, "main.blood")
+        write_text_atomic(uonly_main, "pub fn v() -> u64 { 1 }\n")?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["commit", "--no-gpg-sign", "-m", "init"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["checkout", "-b", "feat/ahead"], 10)?
+        write_text_atomic(uonly_main, "pub fn v() -> u64 { 2 }\n")?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["commit", "--no-gpg-sign", "-m", "committed branch change"], 10)?
+        // Now dirty worktree ONLY with an unselected new untracked file:
+        write_text_atomic(std.path.join(repo_uonly, "new_helper.blood"), "pub fn helper() {}\n")?
+        let ws_uonly = rp_context.build_workspace_roots([repo_uonly.clone()])
+        let uonly_res = rp_context.collect_review_git_diff_checked_pinned(
+            ws_uonly.view_of(),
+            base_dir,
+            [uonly_main],
+            true,
+            false,
+            rp_fs.IgnoreSettings.default(),
+            .None,
+        )?
+        assert uonly_res.diff.is_empty()
+        assert uonly_res.omitted_count == 1u64
+        assert uonly_res.omitted_paths.contains("new_helper.blood")
+
+        // 13. `resolve_builder_followup_model` preserves `:low`/`:minimal` tags for `ollama` and `custom`,
+        //     while stripping `:low`/`:minimal` reasoning effort suffixes on CLI/reasoning models!
+        let sdoc_ollama = rp_settings.load_settings_at(settings_path)?
+        let _ = sdoc_ollama.set_value("models.planning_model", std.json.Value.Null)?
+        let _ = sdoc_ollama.set_value("models.preferred_compose_model", std.json.Value.Null)?
+        let _ = sdoc_ollama.set_value("context_builder.model", std.json.Value.Str { value: "ollama/qwen3:low" })?
+        assert resolve_builder_followup_model(.None, sdoc_ollama) == .Some("ollama/qwen3:low")
+        let _ = sdoc_ollama.set_value("context_builder.model", std.json.Value.Str { value: "codexExec:gpt-5.4:low" })?
+        assert resolve_builder_followup_model(.None, sdoc_ollama) == .Some("codexExec:gpt-5.4")
+
+        // 14. Continuing an `OracleSession` via `chat_id` after switching `active_workspace_id` to an
+        //     unrelated workspace MUST keep the original session's workspace/tab (never leaking the new workspace)!
+        let ws_orig_dir = std.path.join(base_dir, "ws_cont_orig")
+        let ws_other_dir = std.path.join(base_dir, "ws_cont_other")
+        write_text_atomic(std.path.join(ws_orig_dir, "orig.txt"), "ORIG_WS_ONLY_DATA\n")?
+        write_text_atomic(std.path.join(ws_other_dir, "other.txt"), "UNRELATED_ACTIVE_WS_SECRET\n")?
+        let st_cont = rp_context.load_workspace_store_at(store_path, true)?
+        let w_orig = rp_context.create_workspace_record("OrigCont", [ws_orig_dir.clone()])
+        let w_orig_id = w_orig.id.clone()
+        let w_orig_tab_id = w_orig.tabs[0].id.clone()
+        w_orig.tabs[0].selection.selected_paths = [std.path.join(ws_orig_dir, "orig.txt")]
+        let w_other = rp_context.create_workspace_record("OtherCont", [ws_other_dir.clone()])
+        let w_other_id = w_other.id.clone()
+        w_other.tabs[0].selection.selected_paths = [std.path.join(ws_other_dir, "other.txt")]
+        st_cont.workspaces.push(w_orig)
+        st_cont.workspaces.push(w_other)
+        st_cont.active_workspace_id = .Some(w_other_id)
+        rp_context.save_workspace_store_at(store_path, st_cont)?
+
+        let cont_sess = OracleSession {
+            id: "sess-pinned-cont-1",
+            short_id: "sess-pin",
+            workspace_id: w_orig_id,
+            context_id: w_orig_tab_id,
+            name: "Pinned Continuation",
+            mode: "chat",
+            status: "completed",
+            primary_model: "claudeCode:claude-sonnet-4-6",
+            additional_models: [],
+            lane_index: 0,
+            messages: [
+                OracleMessage { role: "user", text: "first", timestamp: "2026-01-01T00:00:00Z", context_pack_ref: "" },
+                OracleMessage { role: "assistant", text: "ack", timestamp: "2026-01-01T00:00:01Z", context_pack_ref: "" },
+            ],
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:01Z",
+        }
+        let resolved_cont_ctx = package_active_workspace_context(
+            store_path,
+            sdoc_ollama,
+            oracle_dir,
+            .Chat,
+            .None,
+            .Some(cont_sess),
+            .None,
+        )?
+        assert resolved_cont_ctx.packaged_context.contains("ORIG_WS_ONLY_DATA")
+        assert !resolved_cont_ctx.packaged_context.contains("UNRELATED_ACTIVE_WS_SECRET")
     }
 }

@@ -322,6 +322,7 @@ pub struct BuilderTurnContext {
     pub root_identities: Vec<PinnedRootIdentity> = []
     pub selected_paths: Vec<str>
     pub packaged_context: str
+    pub pack_ref: str = ""
     pub contains_git_diff: Option<bool>
     pub verify_frozen_roots: bool = false
     pub include_unselected_untracked: bool = true
@@ -456,6 +457,7 @@ priv struct ResolvedOracleContext {
     pub roots: Vec<str>
     pub export_base_dir: str
     pub packaged_context: str
+    pub initial_pack_ref_override: str = ""
     pub git_diff_text: str
     pub diff_truncated: bool
     pub omitted_diff_count: u64
@@ -543,6 +545,7 @@ priv fn resolve_builder_turn_context(
         roots: bctx.roots.clone(),
         export_base_dir: export_base,
         packaged_context: bctx.packaged_context.clone(),
+        initial_pack_ref_override: bctx.pack_ref.clone(),
         git_diff_text: rev_diff.diff,
         diff_truncated: rev_diff.truncated,
         omitted_diff_count: rev_diff.omitted_count,
@@ -555,15 +558,87 @@ priv fn resolve_builder_turn_context(
     }
 }
 
-/// Load workspace store and package the active compose tab's context via `rp_context.package_context`.
-/// Keeps `<workspace_context>` free of `<git_diff>` (`cfg.include_git_diff = false`) for cross-mode
-/// KV-cache sharing, collecting whole-repo bounded `git_diff_text` separately when `mode == .Review`!
+priv fn find_live_pinned_ws_and_tab(
+    store: rp_context.WorkspaceStore,
+    workspace_id: str,
+    context_id: str,
+) -> Option<(rp_context.WorkspaceRecord, Option<rp_context.ComposeTab>)> {
+    if workspace_id.is_empty() {
+        return .None
+    }
+    for wi in 0..store.workspaces.len() {
+        if store.workspaces[wi].id == workspace_id {
+            let ws = store.workspaces[wi].clone()
+            if context_id.is_empty() {
+                return .Some((ws.clone(), ws.active_tab()))
+            }
+            for ti in 0..ws.tabs.len() {
+                if ws.tabs[ti].id == context_id {
+                    let found_tab = ws.tabs[ti].clone()
+                    return .Some((ws, .Some(found_tab)))
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn load_frozen_continuation_bctx(
+    messages: [OracleMessage],
+    oracle_dir: str,
+) -> Option<BuilderTurnContext> needs { std.sys.Fs } {
+    for mi in 0..messages.len() {
+        let pref = messages[mi].context_pack_ref.trim()
+        if messages[mi].role == "user" && !pref.is_empty() {
+            if (try load_context_pack_verified_at(oracle_dir, pref)) is .Ok((body, .Some(prov))) {
+                return .Some(BuilderTurnContext {
+                    workspace_id: prov.workspace_id,
+                    context_id: prov.context_id,
+                    roots: prov.roots,
+                    root_identities: prov.root_identities,
+                    selected_paths: prov.selected_paths,
+                    packaged_context: body,
+                    pack_ref: pref.clone(),
+                    contains_git_diff: .Some(prov.contains_git_diff),
+                    verify_frozen_roots: true,
+                    include_unselected_untracked: false,
+                })
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn resolve_pinned_continuation_target(
+    store: rp_context.WorkspaceStore,
+    existing: OracleSession,
+    oracle_dir: str,
+) -> (Option<BuilderTurnContext>, Option<(rp_context.WorkspaceRecord, Option<rp_context.ComposeTab>)>) needs { std.sys.Fs } fails { rp_core.RpError } {
+    if find_live_pinned_ws_and_tab(store, existing.workspace_id, existing.context_id) is .Some(live_pair) {
+        return (.None, .Some(move live_pair))
+    }
+    if load_frozen_continuation_bctx(existing.messages.view_of(), oracle_dir) is .Some(fbctx) {
+        return (.Some(move fbctx), .None)
+    }
+    if !existing.workspace_id.is_empty() || !existing.context_id.is_empty() {
+        fail rp_core.RpError.conflict("continued oracle session's pinned workspace or tab is no longer available")
+    }
+    (.None, .None)
+}
+
+/// Load workspace store and package the target compose tab's context via `rp_context.package_context`.
+/// On continuation (`continue_session_opt == .Some(...)`), resolves the continued session's EXACT
+/// `workspace_id` / `context_id` (or its verified frozen-pack provenance) — NEVER substituting an
+/// unrelated active workspace!
 priv fn package_active_workspace_context(
     store_path: str,
     settings: rp_settings.SettingsDocument,
     oracle_dir: str,
     mode: OracleMode,
     builder_ctx_opt: Option<BuilderTurnContext>,
+    continue_session_opt: Option<OracleSession>,
     compare_override: Option<str>,
 ) -> ResolvedOracleContext needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     let state_dir = (try std.path.parent(oracle_dir)).ok() ?? oracle_dir.clone()
@@ -573,17 +648,35 @@ priv fn package_active_workspace_context(
     }
 
     let store = rp_context.load_workspace_store_at(store_path, true)?
-    let ws_opt = store.active_workspace()
-    let (ws_id, ctx_id, roots, tab_opt): (str, str, Vec<str>, Option<rp_context.ComposeTab>) = match ws_opt {
-        .Some(ws) => {
-            let tab = ws.active_tab()
+    let pinned_ws_tab_opt: Option<(rp_context.WorkspaceRecord, Option<rp_context.ComposeTab>)> = if continue_session_opt is .Some(existing) {
+        let (frozen_bctx_opt, live_pair_opt) = resolve_pinned_continuation_target(store, existing, oracle_dir)?
+        if frozen_bctx_opt is .Some(fbctx) {
+            return resolve_builder_turn_context(fbctx, state_dir, oracle_dir, settings, mode, compare_override)?
+        }
+        live_pair_opt
+    } else {
+        .None
+    }
+
+    let (ws_id, ctx_id, roots, tab_opt): (str, str, Vec<str>, Option<rp_context.ComposeTab>) = match pinned_ws_tab_opt {
+        .Some((ws, tab)) => {
             let cid = match tab {
                 .Some(t) => t.id.clone(),
                 .None => "",
             }
-            (ws.id.clone(), cid, ws.folders.clone(), tab)
-        },
-        .None => ("", "", [], .None),
+            (ws.id, cid, ws.folders, tab)
+        }
+        .None => match store.active_workspace() {
+            .Some(ws) => {
+                let tab = ws.active_tab()
+                let cid = match tab {
+                    .Some(t) => t.id.clone(),
+                    .None => "",
+                }
+                (ws.id.clone(), cid, ws.folders.clone(), tab)
+            },
+            .None => ("", "", [], .None),
+        }
     }
 
     let export_base = if !roots.is_empty() && !roots[0].trim().is_empty() {
@@ -792,6 +885,16 @@ priv fn save_turn_pack_ref_if_nonempty(
         return ""
     }
     save_context_pack_at(oracle_dir, trimmed)?
+}
+
+priv fn resolve_initial_turn_pack_ref(
+    oracle_dir: str,
+    ctx: ResolvedOracleContext,
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    if !ctx.initial_pack_ref_override.is_empty() {
+        return ctx.initial_pack_ref_override.clone()
+    }
+    save_turn_pack_ref_if_nonempty(oracle_dir, ctx.packaged_context)?
 }
 
 /// Find `(first_user_idx, latest_prior_update_idx)` across persisted `OracleMessage`s (`prior.len()` if none).
@@ -1524,6 +1627,7 @@ pub fn execute_oracle_turn_at(
         oracle_dir,
         mode,
         builder_ctx_opt,
+        continue_session_opt,
         compare_override,
     )?
 
@@ -1683,7 +1787,7 @@ pub fn execute_oracle_turn_at(
     } else {
         resolve_additional_oracle_models(additional_override, primary_display, settings)?
     }
-    let initial_pack_ref = save_turn_pack_ref_if_nonempty(oracle_dir, ctx.packaged_context)?
+    let initial_pack_ref = resolve_initial_turn_pack_ref(oracle_dir, ctx)?
     let initial_user_msg = OracleMessage {
         role: "user",
         text: message.clone(),
