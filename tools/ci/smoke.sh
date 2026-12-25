@@ -19,6 +19,9 @@ command -v jq >/dev/null 2>&1 || {
 TMPSTATE="$(mktemp -d)"
 trap 'rm -rf "$TMPSTATE"' EXIT
 export REPOPROMPT_STATE_DIR="$TMPSTATE"
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_COMMON_DIR GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_IMPLICIT_WORK_TREE GIT_PREFIX \
+    GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_NO_REPLACE_OBJECTS GIT_REPLACE_REF_BASE
 
 pass() { printf '  [PASS] %s\n' "$1"; }
 fail() { printf '  [FAIL] %s\n' "$1" >&2; exit 1; }
@@ -150,5 +153,148 @@ grep -q 'allow_implicit_invocation: false' "$FAKE_HOME/.agents/skills/rp-reminde
 "$BIN" -s "$TMPSTATE/snap.json" >/dev/null
 jq -e '.tools | length == 32' "$TMPSTATE/snap.json" >/dev/null || fail "-s snapshot tool count != 32"
 pass "Managed skills installer (v65 MCP+CLI) & drop-in CLI flags (--list-tools=groups, -s)"
+
+# 8. dogfood-e2e.sh and review.sh, offline with a mock `claude`
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ABS_BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
+MOCK="$TMPSTATE/mock"
+mkdir -p "$MOCK"
+# The model name picks the behaviour: mock-fail exits 1, mock-big answers with over 65536 characters.
+cat >"$MOCK/claude" <<'EOF'
+#!/usr/bin/env bash
+cat >/dev/null
+case " $* " in
+    *" --model mock-fail "*) echo "mock failure" >&2; exit 1 ;;
+    *" --model mock-big "*) text="$(jq -nr '"```text\n" + ("é finding line\n" * 6000)')" ;;
+    *) text="MOCK_REVIEW_OK" ;;
+esac
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Skill","input":{"skill":"blood"}}]}}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}'
+jq -nc --arg t "$text" '{type:"result", subtype:"success", result:$t, usage:{input_tokens:7, output_tokens:3, cache_read_input_tokens:5}}'
+EOF
+# Wraps the binary and merges MOCK_PATCH into context_builder's JSON.
+cat >"$MOCK/rpce-blood" <<EOF
+#!/usr/bin/env bash
+if [ "\$2" = context_builder ]; then
+    "$ABS_BIN" "\$@" | jq -c ". + \$MOCK_PATCH"
+else
+    exec "$ABS_BIN" "\$@"
+fi
+EOF
+chmod +x "$MOCK/claude" "$MOCK/rpce-blood"
+
+offline() {
+    env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u RPCE_DOGFOOD_FAST_MODEL -u RPCE_REVIEW_MODEL \
+        -u RPCE_REVIEW_ORACLE_MODEL -u RPCE_REVIEW_DISCOVERY_MODEL -u RPCE_REVIEW_SECOND_ORACLE \
+        -u RPCE_REVIEW_PR_COMMENT_OUT REPOPROMPT_CLAUDE_COMMAND="$MOCK/claude" "$@"
+}
+
+dog_out="$(offline "$ROOT_DIR/tools/ci/dogfood-e2e.sh" "$ABS_BIN" 2>&1)" || fail "dogfood-e2e.sh without keys: $dog_out"
+printf '%s' "$dog_out" | grep -q '2 workflows passed' || fail "dogfood-e2e.sh without keys ran the wrong workflows: $dog_out"
+dog_out="$(offline ANTHROPIC_API_KEY=mock "$ROOT_DIR/tools/ci/dogfood-e2e.sh" "$ABS_BIN" 2>&1)" || fail "dogfood-e2e.sh mock model: $dog_out"
+printf '%s' "$dog_out" | grep -q '3 workflows passed' || fail "dogfood-e2e.sh mock model skipped a workflow: $dog_out"
+pass "dogfood-e2e.sh local and mock-model workflows"
+
+REVIEW_REPO="$TMPSTATE/review-repo"
+mkdir -p "$REVIEW_REPO"
+(
+    cd "$REVIEW_REPO"
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+    git init -q .
+    git config user.name smoke
+    git config user.email smoke@example.invalid
+    echo one >a.txt
+    git add a.txt
+    git commit -qm one
+    echo two >a.txt
+    git commit -qam two
+)
+
+# usage: review [VAR=value ...] -- <review.sh arguments>; output lands in $review_log.
+review() {
+    local vars=()
+    while [ "$1" != -- ]; do vars+=("$1"); shift; done
+    shift
+    review_log="$(cd "$REVIEW_REPO" && offline ${vars[@]+"${vars[@]}"} "$ROOT_DIR/tools/ci/review.sh" "$@" 2>&1)"
+}
+
+review -- "$ABS_BIN" HEAD~1 "$MOCK/out.md" || fail "review.sh 3-arg form: $review_log"
+grep -q 'MOCK_REVIEW_OK' "$MOCK/out.md" || fail "review.sh output lacks the review"
+grep -q '<sub>`claudeCode:claude-sonnet-5-6:high` · diff from `HEAD~1`' "$MOCK/out.md" \
+    || fail "review.sh footer without OPENAI_API_KEY should name one Oracle: $(cat "$MOCK/out.md")"
+
+review RPCE_REVIEW_SECOND_ORACLE=claudeCode:mock-fail -- "$ABS_BIN" HEAD~1 "$MOCK/out.md" "$MOCK/debug.log" \
+    || fail "review.sh 4-arg form with a failing second lane: $review_log"
+printf '%s' "$review_log" | grep -q '::warning::Oracle lane 1 (claudeCode:mock-fail) failed' \
+    || fail "review.sh did not warn about the failed lane: $review_log"
+grep -q '### Lane 0 (primary)' "$MOCK/out.md" && grep -q '### Lane 1 (secondary)' "$MOCK/out.md" \
+    || fail "review.sh did not render both lanes: $(cat "$MOCK/out.md")"
+grep -Eq 'Skill\(blood\) ×[1-9]' "$MOCK/out.md" || fail "review.sh footer lacks Skill(blood) telemetry: $(cat "$MOCK/out.md")"
+[ -s "$MOCK/debug.log" ] || fail "review.sh wrote no debug log"
+pass "review.sh 3-arg and 4-arg forms, two Oracle lanes"
+
+review RPCE_REVIEW_ORACLE_MODEL=claudeCode:mock-big RPCE_REVIEW_PR_COMMENT_OUT="$MOCK/comment.md" \
+    -- "$ABS_BIN" HEAD~1 "$MOCK/out.md" || fail "review.sh long review: $review_log"
+jq -Rse 'length > 65536' "$MOCK/out.md" >/dev/null || fail "mock review is not over 65536 characters"
+jq -Rse 'length <= 60000 and contains("job summary") and ([split("\n")[] | select(startswith("```"))] | length) == 2' \
+    "$MOCK/comment.md" >/dev/null || fail "PR comment copy is too long or leaves a code fence open"
+pass "review.sh RPCE_REVIEW_PR_COMMENT_OUT truncates to a closed, short comment"
+
+review MOCK_PATCH='{diff_truncated:true, omitted_diff_count:4}' -- "$MOCK/rpce-blood" HEAD~1 "$MOCK/out.md" \
+    || fail "review.sh truncated diff: $review_log"
+printf '%s' "$review_log" | grep -q '::warning::Review diff was truncated; 4 files omitted' \
+    || fail "review.sh did not warn about omitted_diff_count: $review_log"
+if review MOCK_PATCH='{policy_excluded_diff_count:1}' \
+    -- "$MOCK/rpce-blood" HEAD~1 "$MOCK/missing.md"; then
+    fail "review.sh accepted a PR review with policy-excluded tracked files"
+fi
+review MOCK_PATCH='{diff_truncated:false, omitted_diff_count:1, omitted_diff_paths:["new_pkg.blood"]}' \
+    -- "$MOCK/rpce-blood" HEAD~1 "$MOCK/out-unsel.md" \
+    || fail "review.sh rejected unselected untracked warning: $review_log"
+printf '%s' "$review_log" | grep -q '::warning::Review diff omitted 1 unselected untracked file(s)' \
+    || fail "review.sh did not warn about unselected untracked omission: $review_log"
+if review MOCK_PATCH='{included_git_diff:false}' -- "$MOCK/rpce-blood" HEAD~1 "$MOCK/missing.md"; then
+    fail "review.sh accepted a review without the git diff"
+fi
+if review -- "$ABS_BIN" no-such-ref "$MOCK/missing.md"; then
+    fail "review.sh accepted an invalid compare ref"
+fi
+[ ! -e "$MOCK/missing.md" ] || fail "review.sh wrote a review after failing"
+echo "KEEP_TARGET" >"$MOCK/symlink-target.txt"
+ln -s "$MOCK/symlink-target.txt" "$MOCK/symlink-debug.log"
+if review -- "$ABS_BIN" HEAD~1 "$MOCK/missing.md" "$MOCK/symlink-debug.log"; then
+    fail "review.sh accepted a symlink debug_log path"
+fi
+grep -q '^KEEP_TARGET$' "$MOCK/symlink-target.txt" || fail "review.sh truncated symlink target!"
+
+# Inherited GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE MUST NOT redirect git diff to an unrelated repo!
+DECOY_REPO="$MOCK/decoy-repo"
+mkdir -p "$DECOY_REPO"
+(
+    cd "$DECOY_REPO"
+    git init -q -b main
+    git config user.email smoke@example.invalid
+    git config user.name Smoke
+    echo decoy_v1 >decoy.txt
+    git add decoy.txt
+    git commit -qm init
+    echo DECOY_ENV_LEAK >decoy.txt
+)
+git_env_out="$(
+    cd "$REVIEW_REPO" && \
+    GIT_DIR="$DECOY_REPO/.git" \
+    GIT_WORK_TREE="$DECOY_REPO" \
+    GIT_INDEX_FILE="$DECOY_REPO/.git/index" \
+    GIT_LITERAL_PATHSPECS=1 \
+    GIT_NOGLOB_PATHSPECS=1 \
+    GIT_ICASE_PATHSPECS=1 \
+    REPOPROMPT_STATE_DIR="$MOCK/git-env-state" \
+    "$ABS_BIN" -c git -j '{"op":"diff","compare":"HEAD~1","detail":"patches"}' --raw-json
+)"
+printf '%s' "$git_env_out" | grep -q '+two' || fail "git diff missed REVIEW_REPO change under inherited GIT_DIR: $git_env_out"
+if printf '%s' "$git_env_out" | grep -q 'DECOY_ENV_LEAK'; then
+    fail "git diff leaked DECOY_REPO under inherited GIT_DIR: $git_env_out"
+fi
+pass "review.sh omitted_diff_count warning, missing diff, symlink debug_log, GIT_DIR scrub, and invalid compare ref fail closed"
 
 printf 'smoke: all checks passed!\n'

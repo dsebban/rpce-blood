@@ -851,7 +851,7 @@ test "run_codex_cli, run_claude_cli, and run_acp_cli fail cleanly on non-zero ex
         let run_err: Option<str> = try {
             // 1. Fake codex that prints NDJSON and exits non-zero -> must fail RpError, never return NDJSON as text.
             let bad_codex = std.path.join(dir, "bad-codex.sh")
-            std.sys.write_text(bad_codex, "#!/bin/sh\necho '{\"type\":\"turn.started\"}'\necho 'auth expired' >&2\nexit 1\n")?
+            std.sys.write_text(bad_codex, "#!/bin/sh\ncat >/dev/null\necho '{\"type\":\"turn.started\"}'\necho 'auth expired' >&2\nexit 1\n")?
             let _ = std.sys.Process.run_status(std.sys.Command {
                 program: "/bin/chmod",
                 args: ["+x", bad_codex.clone()],
@@ -862,9 +862,9 @@ test "run_codex_cli, run_claude_cli, and run_acp_cli fail cleanly on non-zero ex
                 timeout_ns: 5_000_000_000u64,
             })?
 
-            // 2. Fake claude that exits 0 with `"is_error": true` -> must fail RpError.
+            // 2. Fake claude that consumes stdin and exits 0 with `"is_error": true` -> must fail RpError.
             let err_claude = std.path.join(dir, "err-claude.sh")
-            std.sys.write_text(err_claude, "#!/bin/sh\necho '{\"type\":\"result\",\"is_error\":true,\"result\":\"credit balance too low\"}'\nexit 0\n")?
+            std.sys.write_text(err_claude, "#!/bin/sh\ncat >/dev/null\necho '{\"type\":\"result\",\"is_error\":true,\"result\":\"credit balance too low\"}'\nexit 0\n")?
             let _ = std.sys.Process.run_status(std.sys.Command {
                 program: "/bin/chmod",
                 args: ["+x", err_claude.clone()],
@@ -1743,5 +1743,230 @@ data: {"type":"message_stop"}
         let recorded = http.ClientStubCtrl.requests()
         assert recorded.len() == 1
         assert recorded[0].headers.get("Accept") == .Some("text/event-stream, application/json")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Debug Logger, Auth Redaction, Pipe Safety, :effort & Usage
+// ---------------------------------------------------------------------------
+
+test "debug_event formats redacted lines, appends 0600 regular file, and rejects symlinks" {
+    assert sanitize_model_id_for_debug("https://user:supersecret@gw.example.com/v1/gpt-5?api_key=abc#frag") == "https://gw.example.com/v1/gpt-5"
+    assert sanitize_debug_token("a b\tc\nd", 32) == "a_b_c_d"
+
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("REPOPROMPT_BLOOD_FLAVOR", "release")
+        std.sys.Env.Test.set("REPOPROMPT_DEBUG", "0")
+        std.sys.Env.Test.set("REPOPROMPT_DEBUG_LOG", "/logs/disabled.log")
+        debug_event("completion.start", "Authorization: Bearer\tsk-live-secret-12345678")
+        assert !(std.sys.Fs.exists("/logs/disabled.log")?)
+
+        std.sys.Env.Test.set("REPOPROMPT_DEBUG", "1")
+        std.sys.Env.Test.set("REPOPROMPT_DEBUG_LOG", "/logs/debug.log")
+        debug_event("completion.start", "model=gpt-5.2 Authorization:\tBearer\tsk-live-secret-12345678\napi_key=my_raw_secret")
+        let file_txt = std.sys.Fs.read_text("/logs/debug.log")?
+        assert file_txt.contains("[rpce-debug ")
+        assert file_txt.contains("completion.start")
+        assert file_txt.contains("[REDACTED]")
+        assert !file_txt.contains("sk-live-secret-12345678")
+        assert !file_txt.contains("my_raw_secret")
+
+        // Rejects symlink on leaf REPOPROMPT_DEBUG_LOG path via lstat + O_NOFOLLOW!
+        std.sys.Fs.write_atomic("/logs/target.txt", b"untouched\n")?
+        std.sys.Fs.symlink("/logs/target.txt", "/logs/symlink.log")?
+        std.sys.Env.Test.set("REPOPROMPT_DEBUG_LOG", "/logs/symlink.log")
+        debug_event("test.symlink", "ok=true")
+        assert std.sys.Fs.read_text("/logs/target.txt")? == "untouched\n"
+    }
+}
+
+layer FailingOpenModeFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, _how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Denied, path.display_safe())
+    }
+    ..
+}
+
+test "credentials save fails closed when 0600 open_mode_os fails (never falls back to 0644 write_atomic)" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", "/state/rp")
+        provide { std.sys.Fs = FailingOpenModeFs } {
+            let res = try set_stored_api_key("openai", .Some("sk-never-world-readable"))
+            assert res.is_err()
+        }
+        assert !(std.sys.Fs.exists("/state/rp/credentials.json")?)
+    }
+}
+
+test "split_model_effort, :effort dispatch wiring, real CLI token usage, Claude tool telemetry, and BrokenPipe handling" {
+    assert split_model_effort("gpt-5.3-codex:xhigh") == ("gpt-5.3-codex", "xhigh")
+    assert split_model_effort("claude-opus-4-6:MAX") == ("claude-opus-4-6", "max")
+    assert split_provider_model_effort("openai", "o3:high") == ("o3", "high")
+    assert split_provider_model_effort("ollama", "qwen2.5-coder:latest") == ("qwen2.5-coder:latest", "")
+    assert split_provider_model_effort("ollama", "llama3:high") == ("llama3:high", "")
+    assert split_provider_model_effort("custom", "my-gw:max") == ("my-gw:max", "")
+
+    // HTTP :effort wiring via dispatch_completion
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", "/state/rp")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-eff")
+        http.ClientStubCtrl.on_post(
+            "/v1/responses",
+            200u16,
+            "{\"model\":\"gpt-5.2\",\"status\":\"completed\",\"output_text\":\"eff-ok\",\"usage\":{\"input_tokens\":55,\"output_tokens\":12}}",
+        )
+        let req = simple_completion_request("", "openai/gpt-5.2:xhigh", "test")
+        let resp = dispatch_completion(req, ".", "read-only")?
+        assert resp.model == "gpt-5.2"
+        assert resp.input_tokens == 55
+        assert resp.output_tokens == 12
+        let recorded = http.ClientStubCtrl.requests()
+        let body_str = match recorded[0].body {
+            http.ClientBody.Json { data } => data,
+            _ => "",
+        }
+        let bval = std.json.Value.parse(body_str)?
+        assert bval.get("model")?.as_str() == .Some("gpt-5.2")
+        assert bval.get("reasoning")?.get("effort")?.as_str() == .Some("xhigh")
+    }
+
+    // Claude tool telemetry allowlist parser (never leaks bash args or prompts!)
+    let claude_ndjson = """
+    {"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"Skill","input":{"skill":"rp-review","args":"secret"}},{"type":"tool_use","id":"tu_2","name":"Bash","input":{"command":"blood show std.sys.Fs && echo sk-secret123456"}},{"type":"tool_use","id":"tu_3","name":"Bash","input":{"command":"ls -la /secret/dir"}}]}}
+    {"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","is_error":false},{"type":"tool_result","tool_use_id":"tu_2","is_error":false},{"type":"tool_result","tool_use_id":"tu_3","is_error":true}]}}
+    """
+    let tools = extract_claude_tool_telemetry(claude_ndjson)
+    assert tools.len() == 3
+    assert tools[0] == "name=Skill ok=true skill=rp-review"
+    assert tools[1] == "name=Bash ok=true blood_doc=true"
+    assert tools[2] == "name=Bash ok=false blood_doc=false"
+
+    // Host subprocess tests: BrokenPipe exit != 0 surfaces real error, BrokenPipe exit == 0 fails closed,
+    // and Claude/Codex real usage + session JSONL telemetry work end-to-end!
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("rp-prov-pipe-")?
+        let dir = td.path()
+        let sub_err: Option<str> = try {
+            // Large stdin (> 256 KB) ensures parent hits EPIPE / BrokenPipe when child closes fd 0 immediately.
+            let big_buf = std.bytes.Bytes.with_capacity(300_000)
+            for _ in 0..30_000 { big_buf.push_str("0123456789") }
+            let big_prompt = big_buf.into_str_lossy()
+
+            // 1. Child closes stdin immediately and exits 2 with non-credential sentinel in stderr/stdout
+            //    (plus attempts to read inherited REPOPROMPT_DEBUG_LOG): caller error surfaces detail,
+            //    while debug log records ONLY structural fields and scrubs REPOPROMPT_DEBUG_LOG in child env!
+            let pipe_fail = std.path.join(dir, "pipe-fail.sh")
+            std.sys.write_text(pipe_fail, "#!/bin/sh\nexec 0<&-\nif [ -n \"$$REPOPROMPT_DEBUG_LOG\" ]; then echo '[rpce-debug nested] CHILD_POLLUTION_SENTINEL' >> \"$$REPOPROMPT_DEBUG_LOG\"; fi\necho 'STDOUT_SOURCE_LEAK_SENTINEL'\necho 'invalid model flag STDERR_PROMPT_SENTINEL' >&2\nexit 2\n")?
+            // 2. Child closes stdin immediately and exits 0 -> fails closed!
+            let pipe_zero = std.path.join(dir, "pipe-zero.sh")
+            std.sys.write_text(pipe_zero, "#!/bin/sh\nexec 0<&-\nexit 0\n")?
+            // 3. Fake Claude CLI consuming stdin, emitting usage, with fallback session JSONL in ~/.claude/projects/proj/sess_u1.jsonl
+            let ok_claude = std.path.join(dir, "ok-claude.sh")
+            std.sys.write_text(ok_claude, "#!/bin/sh\ncat >/dev/null\necho '{\"type\":\"result\",\"session_id\":\"sess_u1\",\"result\":\"claude-usage-ok\",\"usage\":{\"input_tokens\":321,\"output_tokens\":45,\"cache_read_input_tokens\":1200,\"cache_creation_input_tokens\":88}}'\n")?
+            // 4. Fake Codex CLI consuming stdin, emitting turn.completed usage
+            let ok_codex = std.path.join(dir, "ok-codex.sh")
+            std.sys.write_text(ok_codex, "#!/bin/sh\ncat >/dev/null\necho '{\"type\":\"thread.started\",\"thread_id\":\"thr_u1\"}'\necho '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"codex-usage-ok\"}}'\necho '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":456,\"output_tokens\":78,\"cached_input_tokens\":300}}'\n")?
+
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", pipe_fail.clone(), pipe_zero.clone(), ok_claude.clone(), ok_codex.clone()],
+                cwd: dir.clone(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
+
+            let sess_dir = std.path.join(dir, ".claude/projects/demo")
+            std.sys.Fs.make_dir_all(sess_dir)?
+            std.sys.write_text(
+                std.path.join(sess_dir, "sess_u1.jsonl"),
+                "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"blood guide std\"}}]}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"is_error\":false}]}}\n",
+            )?
+            let dbg_log_file = std.path.join(dir, "rpce-debug.log")
+
+            provide { std.sys.Env.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+                std.sys.Env.Test.set("HOME", dir)
+                std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", std.path.join(dir, "state"))
+                std.sys.Env.Test.set("REPOPROMPT_DEBUG", "1")
+                std.sys.Env.Test.set("REPOPROMPT_DEBUG_LOG", dbg_log_file)
+
+                std.sys.Env.Test.set("REPOPROMPT_CODEX_COMMAND", pipe_fail)
+                let r_pf = try run_codex_cli(CliRunRequest {
+                    agent: "codexExec",
+                    model: "gpt-5.3-codex:high",
+                    prompt: big_prompt.clone(),
+                    system_prompt: "",
+                    cwd: dir.clone(),
+                    sandbox: "read-only",
+                    reasoning_effort: "",
+                    mcp_config_path: "",
+                    resume_session_id: "",
+                    timeout_sec: 10,
+                })
+                match r_pf {
+                    .Ok { .. } => assert false,
+                    .Err { error } => assert error.message.contains("invalid model flag") && error.message.contains("code 2"),
+                }
+
+                std.sys.Env.Test.set("REPOPROMPT_CODEX_COMMAND", pipe_zero)
+                let r_pz = try run_codex_cli(CliRunRequest {
+                    agent: "codexExec",
+                    model: "gpt-5.3-codex",
+                    prompt: big_prompt,
+                    system_prompt: "",
+                    cwd: dir.clone(),
+                    sandbox: "read-only",
+                    reasoning_effort: "",
+                    mcp_config_path: "",
+                    resume_session_id: "",
+                    timeout_sec: 10,
+                })
+                match r_pz {
+                    .Ok { .. } => assert false,
+                    .Err { error } => assert error.message.contains("closed stdin early despite exit code 0"),
+                }
+
+                std.sys.Env.Test.set("REPOPROMPT_CLAUDE_COMMAND", ok_claude)
+                let c_resp = dispatch_completion(simple_completion_request("", "claudeCode:claude-opus-4-6:max", "hi"), dir, "read-only")?
+                assert c_resp.text == "claude-usage-ok"
+                assert c_resp.model == "claude-opus-4-6"
+                assert c_resp.input_tokens == 321
+                assert c_resp.output_tokens == 45
+                assert c_resp.cache_read_tokens == 1200
+                assert c_resp.cache_creation_tokens == 88
+
+                std.sys.Env.Test.set("REPOPROMPT_CODEX_COMMAND", ok_codex)
+                let x_resp = dispatch_completion(simple_completion_request("", "codexExec:gpt-5.3-codex:high", "hi"), dir, "read-only")?
+                assert x_resp.text == "codex-usage-ok"
+                assert x_resp.model == "gpt-5.3-codex"
+                assert x_resp.input_tokens == 456
+                assert x_resp.output_tokens == 78
+                assert x_resp.cache_read_tokens == 300
+
+                let logged = std.sys.Fs.read_text(dbg_log_file)?
+                assert logged.contains("claude.spawn")
+                assert logged.contains("claude.tool name=Bash ok=true blood_doc=true")
+                assert logged.contains("claude.exit")
+                assert logged.contains("codex.spawn")
+                assert logged.contains("codex.exit ok=false code=2")
+                assert logged.contains("completion.done")
+                assert !logged.contains("STDOUT_SOURCE_LEAK_SENTINEL")
+                assert !logged.contains("STDERR_PROMPT_SENTINEL")
+                assert !logged.contains("CHILD_POLLUTION_SENTINEL")
+            }
+            .None
+        } catch {
+            std.sys.IoError { .. } => .Some("io error in pipe/usage test"),
+            std.Malformed { .. } => .Some("utf8 malformed in pipe/usage test"),
+            rp_core.RpError { message, .. } => .Some(message),
+        }
+        std.r#test.TempDir.close(move td)?
+        assert sub_err.is_none()
     }
 }

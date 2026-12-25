@@ -313,6 +313,143 @@ pub fn export_oracle_response_at(
     (full_path, instruction)
 }
 
+/// Pinned workspace/tab/selection/context snapshot passed from `context_builder` into `execute_oracle_turn_from_builder`
+/// so isolated `new_tab=true` or explicit `tab_id`/`context_id` turns never bleed across concurrent tabs.
+pub struct BuilderTurnContext {
+    pub workspace_id: str
+    pub context_id: str
+    pub roots: Vec<str>
+    pub root_identities: Vec<PinnedRootIdentity> = []
+    pub selected_paths: Vec<str>
+    pub packaged_context: str
+    pub pack_ref: str = ""
+    pub contains_git_diff: Option<bool>
+    pub verify_frozen_roots: bool = false
+    pub include_unselected_untracked: bool = true
+}
+
+priv fn stat_matches_pinned(st: std.sys.Stat, dev: u64, ino: u64, ino_hi: u64) -> bool {
+    if dev == 0u64 && ino == 0u64 && ino_hi == 0u64 {
+        return true
+    }
+    st.dev == dev && st.inode == ino && st.inode_hi == ino_hi
+}
+
+priv fn query_checked_git_common_dir(
+    root_dir: str,
+) -> Option<str> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if rp_vcs.git_top_level_opt_checked(root_dir)?.is_none() {
+        return .None
+    }
+    .Some(rp_vcs.git_common_dir(root_dir)?)
+}
+
+priv fn verify_pinned_root_identity(
+    actual_root: str,
+    pin: PinnedRootIdentity,
+) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let root_st = try {
+        std.sys.Fs.stat(actual_root)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail rp_core.RpError.conflict("frozen context_pack_ref root cannot be statted: ${actual_root}")
+        }
+    }
+    if !stat_matches_pinned(root_st, pin.root_dev, pin.root_inode, pin.root_inode_hi) {
+        fail rp_core.RpError.conflict("frozen context_pack_ref root directory was replaced at '${actual_root}'")
+    }
+    let actual_common_opt = query_checked_git_common_dir(actual_root)?
+    if !pin.repo_present && pin.repo_common_dir.is_empty() {
+        if actual_common_opt.is_some() {
+            fail rp_core.RpError.conflict("frozen context_pack_ref root was not in a git repository when captured: '${actual_root}'")
+        }
+        return
+    }
+    let .Some(actual_common) = actual_common_opt else {
+        fail rp_core.RpError.conflict("frozen context_pack_ref repository no longer exists for '${actual_root}'")
+    }
+    if actual_common != pin.repo_common_dir {
+        fail rp_core.RpError.conflict("frozen context_pack_ref repository identity changed for '${actual_root}'")
+    }
+    let repo_st = try {
+        std.sys.Fs.stat(actual_common)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail rp_core.RpError.conflict("frozen context_pack_ref repository metadata missing for '${actual_root}'")
+        }
+    }
+    if !stat_matches_pinned(repo_st, pin.repo_dev, pin.repo_inode, pin.repo_inode_hi) {
+        fail rp_core.RpError.conflict("frozen context_pack_ref repository metadata was replaced for '${actual_root}'")
+    }
+}
+
+/// Verify that every canonical root recorded in a frozen context pack still resolves to the exact
+/// same canonical directory AND `(dev, inode, inode_hi)` filesystem identity — and that its Git
+/// common repository directory (`git_common_dir`) also retains its exact canonical path and inode!
+/// Fails closed with `conflict` if a directory or `.git` was replaced, deleted, or symlinked elsewhere.
+pub fn verify_frozen_pack_roots(
+    recorded_roots: [str],
+    recorded_identities: [PinnedRootIdentity],
+) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    for i in 0..recorded_roots.len() {
+        let expected_root = recorded_roots[i]
+        let actual_root = try {
+            std.sys.Fs.resolve(expected_root)?
+        } catch {
+            std.sys.IoError { .. } => {
+                fail rp_core.RpError.conflict("frozen context_pack_ref root no longer exists: ${expected_root}")
+            }
+        }
+        if actual_root != expected_root {
+            fail rp_core.RpError.conflict("frozen context_pack_ref root moved or was symlinked elsewhere: '${expected_root}' -> '${actual_root}'")
+        }
+        if i < recorded_identities.len() {
+            verify_pinned_root_identity(actual_root, recorded_identities[i])?
+        }
+    }
+}
+
+/// Canonicalize `roots` via `Fs.resolve` and capture per-root `(dev, inode, inode_hi)` + `git_common_dir` identity.
+/// Propagates operational Git failures instead of silently treating them as non-Git directories!
+pub fn snapshot_canonical_roots_and_identities(
+    roots: [str],
+) -> (Vec<str>, Vec<PinnedRootIdentity>) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let ws_roots = rp_context.build_workspace_roots(roots)
+    let canon_roots: Vec<str> = Vec.with_capacity(ws_roots.len())
+    let ids: Vec<PinnedRootIdentity> = Vec.with_capacity(ws_roots.len())
+    for i in 0..ws_roots.len() {
+        let p = ws_roots[i].path.clone()
+        let rst_opt = (try std.sys.Fs.stat(p)).ok()
+        let (r_dev, r_ino, r_hi) = match rst_opt {
+            .Some(st) => (st.dev, st.inode, st.inode_hi),
+            .None => (0u64, 0u64, 0u64),
+        }
+        let gcommon_opt = query_checked_git_common_dir(p)?
+        let (has_repo, gcommon, g_dev, g_ino, g_hi) = match gcommon_opt {
+            .Some(gc) => {
+                let (d, ino, hi) = match (try std.sys.Fs.stat(gc)).ok() {
+                    .Some(gst) => (gst.dev, gst.inode, gst.inode_hi),
+                    .None => (0u64, 0u64, 0u64),
+                }
+                (true, gc, d, ino, hi)
+            },
+            .None => (false, "", 0u64, 0u64, 0u64),
+        }
+        canon_roots.push(move p)
+        ids.push(PinnedRootIdentity {
+            root_dev: r_dev,
+            root_inode: r_ino,
+            root_inode_hi: r_hi,
+            repo_present: has_repo,
+            repo_common_dir: move gcommon,
+            repo_dev: g_dev,
+            repo_inode: g_ino,
+            repo_inode_hi: g_hi,
+        })
+    }
+    (canon_roots, ids)
+}
+
 /// Active workspace/tab snapshot loaded before running an Oracle turn.
 priv struct ResolvedOracleContext {
     pub workspace_id: str
@@ -320,74 +457,278 @@ priv struct ResolvedOracleContext {
     pub roots: Vec<str>
     pub export_base_dir: str
     pub packaged_context: str
+    pub initial_pack_ref_override: str = ""
     pub git_diff_text: str
+    pub diff_truncated: bool
+    pub omitted_diff_count: u64
+    pub omitted_diff_paths: Vec<str>
+    pub policy_excluded_diff_count: u64
     pub packaged_tokens: u64
     pub selected_count: u64
     pub codemap_count: u64
     pub included_git_diff: bool
 }
 
-/// Load workspace store and package the active compose tab's context via `rp_context.package_context`.
-/// Keeps `<workspace_context>` free of `<git_diff>` (`cfg.include_git_diff = false`) for cross-mode
-/// KV-cache sharing, collecting `git_diff_text` separately when `mode == .Review`!
+/// Whether a frozen pack carries a rendered git diff block. Only text after the last
+/// `</file_contents>` counts, so selected source that merely mentions the tag never hides the diff.
+priv fn context_has_git_diff_block(packaged: str) -> bool {
+    let parts = packaged.split("</file_contents>")
+    let tail = if parts.is_empty() { packaged } else { parts[parts.len() - 1] }
+    tail.starts_with("<git_diff>\n") || tail.contains("\n<git_diff>\n") || tail.contains("\n## Git Diff\n")
+}
+
+priv fn collect_turn_review_diff(
+    roots: [str],
+    state_dir: str,
+    selected_paths: [str],
+    pin_canonical_selected: bool,
+    include_unselected_untracked: bool,
+    ignore: rp_fs.IgnoreSettings,
+    compare_override: Option<str>,
+) -> rp_vcs.ReviewDiffResult needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if roots.len() == 0 {
+        return rp_vcs.ReviewDiffResult { diff: "", truncated: false, omitted_count: 0u64, omitted_paths: [] }
+    }
+    let ws_roots = rp_context.build_workspace_roots(roots)
+    rp_context.collect_review_git_diff_checked_pinned(
+        ws_roots.view_of(),
+        state_dir,
+        selected_paths,
+        pin_canonical_selected,
+        include_unselected_untracked,
+        ignore,
+        compare_override,
+    )?
+}
+
+/// Oracle context for a `context_builder` turn: the frozen pack plus, for `.Review`, the whole-repo
+/// bounded diff (also for frozen `context_pack_ref` turns) unless the pack already carries one.
+priv fn resolve_builder_turn_context(
+    bctx: BuilderTurnContext,
+    state_dir: str,
+    oracle_dir: str,
+    settings: rp_settings.SettingsDocument,
+    mode: OracleMode,
+    compare_override: Option<str>,
+) -> ResolvedOracleContext needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if bctx.verify_frozen_roots && !bctx.roots.is_empty() {
+        verify_frozen_pack_roots(bctx.roots.view_of(), bctx.root_identities.view_of())?
+    }
+    let export_base = if !bctx.roots.is_empty() && !bctx.roots[0].trim().is_empty() {
+        bctx.roots[0].clone()
+    } else {
+        oracle_dir.clone()
+    }
+    let already_has_diff = match bctx.contains_git_diff {
+        .Some(flag) => flag,
+        .None => context_has_git_diff_block(bctx.packaged_context),
+    }
+    let rev_diff = if mode == .Review && !already_has_diff && !bctx.roots.is_empty() {
+        let ignore = rp_context.ignore_settings_from_doc(settings)
+        collect_turn_review_diff(
+            bctx.roots.view_of(),
+            state_dir,
+            bctx.selected_paths.view_of(),
+            bctx.verify_frozen_roots,
+            bctx.include_unselected_untracked,
+            ignore,
+            compare_override,
+        )?
+    } else {
+        rp_vcs.ReviewDiffResult { diff: "", truncated: false, omitted_count: 0u64, omitted_paths: [] }
+    }
+    let has_ext_diff = !rev_diff.diff.trim().is_empty()
+    let diff_toks = if has_ext_diff { rp_core.estimate_tokens_str(rev_diff.diff) } else { 0u64 }
+    ResolvedOracleContext {
+        workspace_id: bctx.workspace_id.clone(),
+        context_id: bctx.context_id.clone(),
+        roots: bctx.roots.clone(),
+        export_base_dir: export_base,
+        packaged_context: bctx.packaged_context.clone(),
+        initial_pack_ref_override: bctx.pack_ref.clone(),
+        git_diff_text: rev_diff.diff,
+        diff_truncated: rev_diff.truncated,
+        omitted_diff_count: rev_diff.omitted_count,
+        omitted_diff_paths: rev_diff.omitted_paths,
+        policy_excluded_diff_count: rev_diff.policy_excluded_count,
+        packaged_tokens: rp_core.estimate_tokens_str(bctx.packaged_context) + diff_toks,
+        selected_count: bctx.selected_paths.len(),
+        codemap_count: 0,
+        included_git_diff: already_has_diff || has_ext_diff,
+    }
+}
+
+priv fn find_live_pinned_ws_and_tab(
+    store: rp_context.WorkspaceStore,
+    workspace_id: str,
+    context_id: str,
+) -> Option<(rp_context.WorkspaceRecord, Option<rp_context.ComposeTab>)> {
+    if workspace_id.is_empty() {
+        return .None
+    }
+    for wi in 0..store.workspaces.len() {
+        if store.workspaces[wi].id == workspace_id {
+            let ws = store.workspaces[wi].clone()
+            if context_id.is_empty() {
+                return .Some((ws.clone(), ws.active_tab()))
+            }
+            for ti in 0..ws.tabs.len() {
+                if ws.tabs[ti].id == context_id {
+                    let found_tab = ws.tabs[ti].clone()
+                    return .Some((ws, .Some(found_tab)))
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn load_first_turn_verified_pack(
+    messages: [OracleMessage],
+    oracle_dir: str,
+) -> Option<(str, str, Option<ContextPackProvenance>)> needs { std.sys.Fs } {
+    for mi in 0..messages.len() {
+        let pref = messages[mi].context_pack_ref.trim()
+        if messages[mi].role == "user" && !pref.is_empty() {
+            if (try load_context_pack_verified_at(oracle_dir, pref)) is .Ok((body, prov_opt)) {
+                return .Some((pref.clone(), body, prov_opt))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn verify_live_ws_matches_pack_prov(
+    ws: rp_context.WorkspaceRecord,
+    prov: ContextPackProvenance,
+) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    verify_frozen_pack_roots(prov.roots.view_of(), prov.root_identities.view_of())?
+    let (canon_live, _) = snapshot_canonical_roots_and_identities(ws.folders.view_of())?
+    if canon_live != prov.roots {
+        fail rp_core.RpError.conflict("continued oracle session workspace roots no longer match frozen pack provenance")
+    }
+}
+
+priv fn resolve_pinned_continuation_target(
+    store: rp_context.WorkspaceStore,
+    existing: OracleSession,
+    oracle_dir: str,
+    has_compare_override: bool,
+) -> (Option<BuilderTurnContext>, Option<(rp_context.WorkspaceRecord, Option<rp_context.ComposeTab>)>) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let pack_opt = load_first_turn_verified_pack(existing.messages.view_of(), oracle_dir)
+
+    // Case 1: Session originated from a provenance-bound `context_pack_ref`: ALWAYS verify `(dev, inode)`
+    // + repository identity before allowing live workspace updates!
+    if pack_opt is .Some((pref, body, .Some(prov))) {
+        if find_live_pinned_ws_and_tab(store, existing.workspace_id, existing.context_id) is .Some((ws, tab_opt)) {
+            verify_live_ws_matches_pack_prov(ws, prov)?
+            return (.None, .Some((move ws, move tab_opt)))
+        }
+        return (.Some(BuilderTurnContext {
+            workspace_id: prov.workspace_id.clone(),
+            context_id: prov.context_id.clone(),
+            roots: prov.roots.clone(),
+            root_identities: prov.root_identities.clone(),
+            selected_paths: prov.selected_paths.clone(),
+            packaged_context: body.clone(),
+            pack_ref: pref.clone(),
+            contains_git_diff: .Some(prov.contains_git_diff),
+            verify_frozen_roots: true,
+            include_unselected_untracked: false,
+        }), .None)
+    }
+
+    // Case 2: Session is bound to `(workspace_id, context_id)`:
+    if !existing.workspace_id.is_empty() || !existing.context_id.is_empty() {
+        let .Some(live_pair) = find_live_pinned_ws_and_tab(store, existing.workspace_id, existing.context_id) else {
+            fail rp_core.RpError.conflict("continued oracle session's pinned workspace or tab is no longer available")
+        }
+        return (.None, .Some(move live_pair))
+    }
+
+    // Case 3: Unbound session (empty `workspace_id` and `context_id`):
+    // - If Turn 1 recorded a valid legacy provenance-free `context_pack_ref`, keep ONLY that verified
+    //   frozen pack blob (with empty roots and no live diff) so it NEVER adopts an unrelated active workspace!
+    // - Otherwise (e.g. pre-`context_pack_ref` legacy session record or deleted pack), fall back to `.None`
+    //   unless an explicit `compare` override was requested on a legacy frozen pack.
+    if pack_opt is .Some((_, body, .None)) {
+        if has_compare_override {
+            fail rp_core.RpError.conflict("continued oracle session has no recorded repository provenance for compare")
+        }
+        return (.Some(BuilderTurnContext {
+            workspace_id: "",
+            context_id: "",
+            roots: [],
+            root_identities: [],
+            selected_paths: [],
+            packaged_context: body.clone(),
+            pack_ref: "",
+            contains_git_diff: .Some(false),
+            verify_frozen_roots: false,
+            include_unselected_untracked: false,
+        }), .None)
+    }
+    (.None, .None)
+}
+
+/// Load workspace store and package the target compose tab's context via `rp_context.package_context`.
+/// On continuation (`continue_session_opt == .Some(...)`), resolves the continued session's EXACT
+/// `workspace_id` / `context_id` (or its verified frozen-pack provenance) — NEVER substituting an
+/// unrelated active workspace!
 priv fn package_active_workspace_context(
     store_path: str,
     settings: rp_settings.SettingsDocument,
     oracle_dir: str,
     mode: OracleMode,
-    context_pack_override: Option<str>,
+    builder_ctx_opt: Option<BuilderTurnContext>,
+    continue_session_opt: Option<OracleSession>,
     compare_override: Option<str>,
 ) -> ResolvedOracleContext needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+    let state_dir = (try std.path.parent(oracle_dir)).ok() ?? oracle_dir.clone()
+
+    if builder_ctx_opt is .Some(bctx) {
+        return resolve_builder_turn_context(bctx, state_dir, oracle_dir, settings, mode, compare_override)?
+    }
+
     let store = rp_context.load_workspace_store_at(store_path, true)?
-    let ws_opt = store.active_workspace()
-    let (ws_id, ctx_id, roots, tab_opt): (str, str, Vec<str>, Option<rp_context.ComposeTab>) = match ws_opt {
-        .Some(ws) => {
-            let tab = ws.active_tab()
+    let pinned_ws_tab_opt: Option<(rp_context.WorkspaceRecord, Option<rp_context.ComposeTab>)> = if continue_session_opt is .Some(existing) {
+        let has_cmp = compare_override is .Some(cr) && !cr.trim().is_empty()
+        let (frozen_bctx_opt, live_pair_opt) = resolve_pinned_continuation_target(store, existing, oracle_dir, has_cmp)?
+        if frozen_bctx_opt is .Some(fbctx) {
+            return resolve_builder_turn_context(fbctx, state_dir, oracle_dir, settings, mode, compare_override)?
+        }
+        live_pair_opt
+    } else {
+        .None
+    }
+
+    let (ws_id, ctx_id, roots, tab_opt): (str, str, Vec<str>, Option<rp_context.ComposeTab>) = match pinned_ws_tab_opt {
+        .Some((ws, tab)) => {
             let cid = match tab {
                 .Some(t) => t.id.clone(),
                 .None => "",
             }
-            (ws.id.clone(), cid, ws.folders.clone(), tab)
-        },
-        .None => ("", "", [], .None),
+            (ws.id, cid, ws.folders, tab)
+        }
+        .None => match store.active_workspace() {
+            .Some(ws) => {
+                let tab = ws.active_tab()
+                let cid = match tab {
+                    .Some(t) => t.id.clone(),
+                    .None => "",
+                }
+                (ws.id.clone(), cid, ws.folders.clone(), tab)
+            },
+            .None => ("", "", [], .None),
+        }
     }
 
     let export_base = if !roots.is_empty() && !roots[0].trim().is_empty() {
         roots[0].clone()
     } else {
         oracle_dir.clone()
-    }
-    let state_dir = (try std.path.parent(oracle_dir)).ok() ?? oracle_dir.clone()
-
-    // If a pre-frozen context pack was supplied (e.g. from `context_builder`), use it directly,
-    // collecting external `git_diff_text` for `.Review` unless the frozen pack already contains `<git_diff>`.
-    if context_pack_override is .Some(frozen) {
-        let already_has_diff = frozen.contains("<git_diff>") || frozen.contains("## Git Diff")
-        let ext_diff = if mode == .Review && !already_has_diff && !roots.is_empty() {
-            let ws_roots = rp_context.build_workspace_roots(roots.view_of())
-            let sel_paths: Vec<str> = match tab_opt {
-                .Some(t) => t.selection.selected_paths.clone(),
-                .None => [],
-            }
-            rp_context.collect_workspace_git_diff(ws_roots.view_of(), state_dir, sel_paths.view_of(), compare_override)
-        } else {
-            ""
-        }
-        let has_ext_diff = !ext_diff.trim().is_empty()
-        let diff_toks = if has_ext_diff { rp_core.estimate_tokens_str(ext_diff) } else { 0u64 }
-        let toks = rp_core.estimate_tokens_str(frozen) + diff_toks
-        return ResolvedOracleContext {
-            workspace_id: ws_id,
-            context_id: ctx_id,
-            roots: roots,
-            export_base_dir: export_base,
-            packaged_context: frozen.clone(),
-            git_diff_text: move ext_diff,
-            packaged_tokens: toks,
-            selected_count: 0,
-            codemap_count: 0,
-            included_git_diff: already_has_diff || has_ext_diff,
-        }
     }
 
     let Some(tab) = tab_opt else {
@@ -398,6 +739,10 @@ priv fn package_active_workspace_context(
             export_base_dir: export_base,
             packaged_context: "",
             git_diff_text: "",
+            diff_truncated: false,
+            omitted_diff_count: 0,
+            omitted_diff_paths: [],
+            policy_excluded_diff_count: 0,
             packaged_tokens: 0,
             selected_count: 0,
             codemap_count: 0,
@@ -437,19 +782,21 @@ priv fn package_active_workspace_context(
         cm_disabled,
     )?
 
-    let diff_text = if mode == .Review && !roots.is_empty() {
-        let ws_roots = rp_context.build_workspace_roots(roots.view_of())
-        rp_context.collect_workspace_git_diff(
-            ws_roots.view_of(),
+    let rev_diff = if mode == .Review && !roots.is_empty() {
+        collect_turn_review_diff(
+            roots.view_of(),
             state_dir,
             sorted_tab.selection.selected_paths.view_of(),
+            false,
+            true,
+            ignore,
             compare_override,
-        )
+        )?
     } else {
-        ""
+        rp_vcs.ReviewDiffResult { diff: "", truncated: false, omitted_count: 0u64, omitted_paths: [] }
     }
-    let has_diff = !diff_text.trim().is_empty()
-    let diff_toks = if has_diff { rp_core.estimate_tokens_str(diff_text) } else { 0u64 }
+    let has_diff = !rev_diff.diff.trim().is_empty()
+    let diff_toks = if has_diff { rp_core.estimate_tokens_str(rev_diff.diff) } else { 0u64 }
 
     ResolvedOracleContext {
         workspace_id: ws_id,
@@ -457,7 +804,11 @@ priv fn package_active_workspace_context(
         roots: roots,
         export_base_dir: export_base,
         packaged_context: packaged.content,
-        git_diff_text: move diff_text,
+        git_diff_text: rev_diff.diff,
+        diff_truncated: rev_diff.truncated,
+        omitted_diff_count: rev_diff.omitted_count,
+        omitted_diff_paths: rev_diff.omitted_paths,
+        policy_excluded_diff_count: rev_diff.policy_excluded_count,
         packaged_tokens: packaged.breakdown.total_tokens + diff_toks,
         selected_count: packaged.selected_count,
         codemap_count: packaged.codemap_count,
@@ -468,9 +819,39 @@ priv fn package_active_workspace_context(
 priv struct UserTurnPromptParts {
     pub packaged_context: str
     pub git_diff_text: str
+    pub omitted_diff_count: u64 = 0
+    pub omitted_diff_paths: Vec<str> = []
+    pub policy_excluded_diff_count: u64 = 0
     pub mode_directive: str
     pub message: str
     pub is_continuation: bool
+}
+
+priv fn render_git_diff_omitted_block(
+    omitted_count: u64,
+    omitted_paths: [str],
+    policy_excluded_count: u64,
+) -> str {
+    if omitted_count == 0u64 && policy_excluded_count == 0u64 {
+        return ""
+    }
+    let buf = std.bytes.Bytes.new()
+    if omitted_count > 0u64 {
+        buf.push_str("<git_diff_omitted count=\"")
+        buf.push_str("${omitted_count}")
+        buf.push_str("\">\n")
+        for i in 0..omitted_paths.len() {
+            buf.push_str(omitted_paths[i])
+            buf.push_byte('\n')
+        }
+        buf.push_str("</git_diff_omitted>\n\n")
+    }
+    if policy_excluded_count > 0u64 {
+        buf.push_str("<git_diff_policy_excluded count=\"")
+        buf.push_str("${policy_excluded_count}")
+        buf.push_str("\" />\n\n")
+    }
+    buf.into_str_lossy()
 }
 
 /// Build the user message text combining packaged workspace context (when non-empty),
@@ -479,7 +860,12 @@ priv struct UserTurnPromptParts {
 /// keeps the entire `[system_prompt + <workspace_context>...]` prefix 100% identical across `chat`, `plan`, and `review`!
 priv fn compose_user_turn_prompt(parts: UserTurnPromptParts) -> str {
     let user_block = "<user_instructions>\n${parts.message}\n</user_instructions>"
-    let tail = std.bytes.Bytes.with_capacity(parts.git_diff_text.len() + parts.mode_directive.len() + user_block.len() + 64)
+    let omitted_block = render_git_diff_omitted_block(
+        parts.omitted_diff_count,
+        parts.omitted_diff_paths.view_of(),
+        parts.policy_excluded_diff_count,
+    )
+    let tail = std.bytes.Bytes.with_capacity(parts.git_diff_text.len() + omitted_block.len() + parts.mode_directive.len() + user_block.len() + 64)
     let trimmed_diff = parts.git_diff_text.trim()
     if !trimmed_diff.is_empty() {
         tail.push_str("<git_diff>\n")
@@ -488,6 +874,9 @@ priv fn compose_user_turn_prompt(parts: UserTurnPromptParts) -> str {
             tail.push_byte('\n')
         }
         tail.push_str("</git_diff>\n\n")
+    }
+    if !omitted_block.is_empty() {
+        tail.push_str(omitted_block)
     }
     if !parts.mode_directive.is_empty() {
         tail.push_str(parts.mode_directive)
@@ -542,6 +931,16 @@ priv fn save_turn_pack_ref_if_nonempty(
         return ""
     }
     save_context_pack_at(oracle_dir, trimmed)?
+}
+
+priv fn resolve_initial_turn_pack_ref(
+    oracle_dir: str,
+    ctx: ResolvedOracleContext,
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    if !ctx.initial_pack_ref_override.is_empty() {
+        return ctx.initial_pack_ref_override.clone()
+    }
+    save_turn_pack_ref_if_nonempty(oracle_dir, ctx.packaged_context)?
 }
 
 /// Find `(first_user_idx, latest_prior_update_idx)` across persisted `OracleMessage`s (`prior.len()` if none).
@@ -620,6 +1019,9 @@ priv struct ContinuationPromptInput {
     pub oracle_dir: str
     pub current_context: str
     pub git_diff_text: str
+    pub omitted_diff_count: u64 = 0
+    pub omitted_diff_paths: Vec<str> = []
+    pub policy_excluded_diff_count: u64 = 0
     pub mode_directive: str
     pub message: str
 }
@@ -676,6 +1078,9 @@ priv fn build_continuation_messages_and_ref(
     let new_user_content = compose_user_turn_prompt(UserTurnPromptParts {
         packaged_context: move new_turn_ctx,
         git_diff_text: inp.git_diff_text.clone(),
+        omitted_diff_count: inp.omitted_diff_count,
+        omitted_diff_paths: inp.omitted_diff_paths.clone(),
+        policy_excluded_diff_count: inp.policy_excluded_diff_count,
         mode_directive: inp.mode_directive.clone(),
         message: inp.message.clone(),
         is_continuation: is_cont_wrap,
@@ -719,6 +1124,7 @@ priv fn lane_result_from_prepared(
         cache_read_tokens,
         cache_creation_tokens,
     )
+    let safe_err = if error.is_empty() { "" } else { rp_providers.redact_secrets_in_text(error) }
     OracleGroupLaneResult {
         lane_index: lane.lane_index,
         role: lane.role.clone(),
@@ -727,7 +1133,7 @@ priv fn lane_result_from_prepared(
         provider_id: lane.provider_id.clone(),
         status: status.clone(),
         response: response.clone(),
-        error: error.clone(),
+        error: move safe_err,
         input_tokens,
         output_tokens,
         cache_read_tokens,
@@ -747,15 +1153,22 @@ priv fn execute_prepared_lane(lane: PreparedLane) -> OracleGroupLaneResult needs
             let resp = try {
                 http.Client.execute(hreq)?
             } catch {
-                err => fail rp_core.RpError.io("HTTP request to '${lane.provider_id}' failed: ${err.describe()}")
+                err => {
+                    let desc = rp_providers.redact_secrets_in_text(err.describe())
+                    fail rp_core.RpError.io("HTTP request to '${lane.provider_id}' failed: $desc")
+                }
             }
             let body_text = try {
                 resp.text()?
             } catch {
-                err => fail rp_core.RpError.io("failed to decode UTF-8 response from '${lane.provider_id}': ${err.describe()}")
+                err => {
+                    let desc = rp_providers.redact_secrets_in_text(err.describe())
+                    fail rp_core.RpError.io("failed to decode UTF-8 response from '${lane.provider_id}': $desc")
+                }
             }
             if !resp.is_ok() {
-                fail rp_core.RpError.new("provider_error", "provider '${lane.provider_id}' HTTP ${resp.status}: $body_text")
+                let detail = rp_providers.extract_http_error_detail(body_text)
+                fail rp_core.RpError.new("provider_error", "provider '${lane.provider_id}' HTTP ${resp.status}: $detail")
             }
             let parsed = if lane.wire_mode == "anthropic" {
                 rp_providers.parse_anthropic_messages_response(body_text, lane.fallback_model)?
@@ -777,7 +1190,16 @@ priv fn execute_prepared_lane(lane: PreparedLane) -> OracleGroupLaneResult needs
                 value.cache_read_tokens,
                 value.cache_creation_tokens,
             ),
-            .Err { error } => lane_result_from_prepared(lane, "failed", "", error.message, 0, 0, 0, 0),
+            .Err { error } => lane_result_from_prepared(
+                lane,
+                "failed",
+                "",
+                rp_providers.redact_secrets_in_text(error.message),
+                0,
+                0,
+                0,
+                0,
+            ),
         }
     }
 
@@ -896,6 +1318,57 @@ priv fn prepare_lane(
     }
 }
 
+priv fn execute_cli_lane(lane: PreparedLane) -> OracleGroupLaneResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !lane.prep_error.is_empty() {
+        return lane_result_from_prepared(lane, "failed", "", lane.prep_error, 0, 0, 0, 0)
+    }
+    let .Some(creq) = lane.cli_req.clone() else {
+        return lane_result_from_prepared(lane, "failed", "", "missing CLI request for lane '${lane.model_id}'", 0, 0, 0, 0)
+    }
+    let est_in = rp_core.estimate_tokens_str(creq.system_prompt) + rp_core.estimate_tokens_str(creq.prompt)
+    let res = try rp_providers.run_cli_agent(creq)
+    match res {
+        .Ok { value } => {
+            if value.exit_code != 0 && value.text.is_empty() {
+                let clean_stderr = rp_providers.redact_secrets_in_text(value.stderr)
+                lane_result_from_prepared(
+                    lane,
+                    "failed",
+                    "",
+                    "CLI exited ${value.exit_code}: ${clean_stderr}",
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            } else {
+                let in_tok = if value.input_tokens > 0 { value.input_tokens } else { est_in }
+                let out_tok = if value.output_tokens > 0 { value.output_tokens } else { rp_core.estimate_tokens_str(value.text) }
+                lane_result_from_prepared(
+                    lane,
+                    "completed",
+                    value.text,
+                    "",
+                    in_tok,
+                    out_tok,
+                    value.cache_read_tokens,
+                    value.cache_creation_tokens,
+                )
+            }
+        }
+        .Err { error } => lane_result_from_prepared(
+            lane,
+            "failed",
+            "",
+            rp_providers.redact_secrets_in_text(error.message),
+            0,
+            0,
+            0,
+            0,
+        ),
+    }
+}
+
 /// Run a multi-lane Oracle group concurrently across `2..=5` lanes with an explicit `timeout_ms`.
 priv fn run_multi_oracle_lanes_with_timeout(
     oracle_group_id: str,
@@ -905,7 +1378,9 @@ priv fn run_multi_oracle_lanes_with_timeout(
     temperature: Option<f64>,
     cwd: str,
     timeout_ms: u64,
-) -> OracleGroupResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+) -> OracleGroupResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let group_t0 = std.sys.Clock.now()
+    rp_providers.debug_event("oracle.group.start", "group_id=${oracle_group_id} lanes=${lanes.len()}")
     let provider_cfg = rp_providers.load_provider_config()
     let prepared_http: Vec<PreparedLane> = []
     let prepared_cli: Vec<PreparedLane> = []
@@ -937,61 +1412,23 @@ priv fn run_multi_oracle_lanes_with_timeout(
         }
     }
 
-    // Dispatch all HTTP lanes concurrently via `std.tasks.par_map`.
-    let http_results: Vec<OracleGroupLaneResult> = if !prepared_http.is_empty() {
-        std.tasks.par_map(prepared_http.view_of(), |lane: PreparedLane| -> OracleGroupLaneResult {
-            execute_prepared_lane(lane)
-        })
-    } else {
-        []
-    }
-
-    // Execute any CLI lanes (which require non-shareable `Env`) sequentially.
-    let cli_results: Vec<OracleGroupLaneResult> = []
-    for i in 0..prepared_cli.len() {
-        let lane = prepared_cli[i]
-        if lane.cli_req is .Some(creq) {
-            let res = try rp_providers.run_cli_agent(creq)
-            match res {
-                .Ok { value } => {
-                    if value.exit_code != 0 && value.text.is_empty() {
-                        cli_results.push(OracleGroupLaneResult {
-                            lane_index: lane.lane_index,
-                            role: lane.role,
-                            chat_id: lane.chat_id,
-                            model_id: lane.model_id,
-                            provider_id: lane.provider_id,
-                            status: "failed",
-                            response: "",
-                            error: "CLI exited ${value.exit_code}: ${value.stderr}",
-                        })
-                    } else {
-                        cli_results.push(OracleGroupLaneResult {
-                            lane_index: lane.lane_index,
-                            role: lane.role,
-                            chat_id: lane.chat_id,
-                            model_id: lane.model_id,
-                            provider_id: lane.provider_id,
-                            status: "completed",
-                            response: value.text,
-                            error: "",
-                        })
-                    }
-                },
-                .Err { error } => {
-                    cli_results.push(OracleGroupLaneResult {
-                        lane_index: lane.lane_index,
-                        role: lane.role,
-                        chat_id: lane.chat_id,
-                        model_id: lane.model_id,
-                        provider_id: lane.provider_id,
-                        status: "failed",
-                        response: "",
-                        error: error.message,
-                    })
-                },
+    // Dispatch HTTP lanes concurrently with CLI lanes via `scope { let http_task = fork { ... } ... }`!
+    let (http_results, cli_results) = scope {
+        let http_task = fork {
+            if !prepared_http.is_empty() {
+                std.tasks.par_map(prepared_http.view_of(), |lane: PreparedLane| -> OracleGroupLaneResult {
+                    execute_prepared_lane(lane)
+                })
+            } else {
+                []
             }
         }
+        let local_cli: Vec<OracleGroupLaneResult> = Vec.with_capacity(prepared_cli.len())
+        for i in 0..prepared_cli.len() {
+            local_cli.push(execute_cli_lane(prepared_cli[i]))
+        }
+        let joined_http = std.tasks.Task.join_ok(move http_task)
+        (joined_http, local_cli)
     }
 
     // Merge results back in original lane order (`lane_index` ascending).
@@ -1012,9 +1449,14 @@ priv fn run_multi_oracle_lanes_with_timeout(
     let any_failed = false
     let warnings: Vec<str> = []
     for i in 0..merged.len() {
-        if merged[i].status != "completed" {
+        let lr = merged[i]
+        rp_providers.debug_event(
+            "oracle.lane",
+            "group_id=${oracle_group_id} lane=${lr.lane_index} model=${rp_providers.sanitize_model_id_for_debug(lr.model_id)} status=${lr.status} in_tok=${lr.input_tokens} out_tok=${lr.output_tokens} cache_read=${lr.cache_read_tokens}",
+        )
+        if lr.status != "completed" {
             any_failed = true
-            warnings.push("lane ${merged[i].lane_index} (${merged[i].model_id}) failed: ${merged[i].error}")
+            warnings.push("lane ${lr.lane_index} (${lr.model_id}) failed: ${lr.error}")
         }
     }
 
@@ -1025,6 +1467,8 @@ priv fn run_multi_oracle_lanes_with_timeout(
     } else {
         "completed"
     }
+    let group_ms = (std.sys.Clock.now() - group_t0) / 1_000_000u64
+    rp_providers.debug_event("oracle.group.done", "group_id=${oracle_group_id} status=${status} ms=${group_ms}")
 
     OracleGroupResult {
         oracle_group_id: oracle_group_id.clone(),
@@ -1130,7 +1574,7 @@ pub fn execute_oracle_turn_at(
     settings_path: str,
     oracle_dir: str,
     when_missing_chat_id: MissingChatIdPolicy,
-    context_pack_override: Option<str>,
+    builder_ctx_opt: Option<BuilderTurnContext>,
 ) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     // Reject `attachments` in direct headless mode.
     if args.get_view("attachments") is .Some(av) && !av.is_null() {
@@ -1228,7 +1672,8 @@ pub fn execute_oracle_turn_at(
         settings,
         oracle_dir,
         mode,
-        context_pack_override,
+        builder_ctx_opt,
+        continue_session_opt,
         compare_override,
     )?
 
@@ -1247,6 +1692,9 @@ pub fn execute_oracle_turn_at(
                 oracle_dir: oracle_dir.clone(),
                 current_context: ctx.packaged_context.clone(),
                 git_diff_text: ctx.git_diff_text.clone(),
+                omitted_diff_count: ctx.omitted_diff_count,
+                omitted_diff_paths: ctx.omitted_diff_paths.clone(),
+                policy_excluded_diff_count: ctx.policy_excluded_diff_count,
                 mode_directive: mode_directive.clone(),
                 message: message.clone(),
             },
@@ -1385,7 +1833,7 @@ pub fn execute_oracle_turn_at(
     } else {
         resolve_additional_oracle_models(additional_override, primary_display, settings)?
     }
-    let initial_pack_ref = save_turn_pack_ref_if_nonempty(oracle_dir, ctx.packaged_context)?
+    let initial_pack_ref = resolve_initial_turn_pack_ref(oracle_dir, ctx)?
     let initial_user_msg = OracleMessage {
         role: "user",
         text: message.clone(),
@@ -1395,6 +1843,9 @@ pub fn execute_oracle_turn_at(
     let user_prompt = compose_user_turn_prompt(UserTurnPromptParts {
         packaged_context: ctx.packaged_context.clone(),
         git_diff_text: ctx.git_diff_text.clone(),
+        omitted_diff_count: ctx.omitted_diff_count,
+        omitted_diff_paths: ctx.omitted_diff_paths.clone(),
+        policy_excluded_diff_count: ctx.policy_excluded_diff_count,
         mode_directive: mode_directive,
         message: message.clone(),
         is_continuation: false,
@@ -1688,6 +2139,7 @@ pub fn execute_oracle_turn_at(
     rp_core.json_push_str_field(mut out, "model", primary_display, false)
     rp_core.json_push_u64_field(mut out, "oracle_count", group_res.oracle_count, false)
     rp_core.json_push_bool_field(mut out, "included_git_diff", ctx.included_git_diff, false)
+    push_review_diff_meta_fields(mut out, mode, ctx)
     rp_core.json_push_u64_field(mut out, "context_tokens", ctx.packaged_tokens, false)
     rp_core.json_push_u64_field(mut out, "input_tokens", primary_in_tok, false)
     rp_core.json_push_u64_field(mut out, "output_tokens", primary_out_tok, false)
@@ -1707,6 +2159,21 @@ pub fn execute_oracle_turn_at(
     push_oracle_export_fields(mut out, export_opt, export_err_opt)
     out.push_byte('}')
     out.into_str_lossy()
+}
+
+priv fn push_review_diff_meta_fields(
+    mut out: std.bytes.Bytes,
+    mode: OracleMode,
+    ctx: ResolvedOracleContext,
+) {
+    if mode != .Review && !ctx.diff_truncated && ctx.omitted_diff_count == 0 && ctx.policy_excluded_diff_count == 0 {
+        return
+    }
+    rp_core.json_push_bool_field(mut out, "diff_truncated", ctx.diff_truncated, false)
+    rp_core.json_push_u64_field(mut out, "omitted_diff_count", ctx.omitted_diff_count, false)
+    rp_core.json_push_key(mut out, "omitted_diff_paths", false)
+    rp_core.json_push_str_list(mut out, ctx.omitted_diff_paths.view_of())
+    rp_core.json_push_u64_field(mut out, "policy_excluded_diff_count", ctx.policy_excluded_diff_count, false)
 }
 
 priv fn push_oracle_export_fields(
@@ -1747,6 +2214,7 @@ priv fn encode_single_oracle_response(
     rp_core.json_push_str_field(mut out, "provider", provider, false)
     rp_core.json_push_u64_field(mut out, "oracle_count", 1, false)
     rp_core.json_push_bool_field(mut out, "included_git_diff", ctx.included_git_diff, false)
+    push_review_diff_meta_fields(mut out, mode, ctx)
     rp_core.json_push_u64_field(mut out, "context_tokens", ctx.packaged_tokens, false)
     let cache_hit_pct = compute_cache_hit_pct(
         provider,
@@ -1783,4 +2251,15 @@ pub fn handle_oracle_send_at(
     oracle_dir: str,
 ) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     execute_oracle_turn_at(args, store_path, settings_path, oracle_dir, .ContinueCurrent, .None)?
+}
+
+/// Oracle turn executor with an explicit pinned `BuilderTurnContext` (used by `context_builder`).
+pub fn execute_oracle_turn_from_builder(
+    args: std.json.Value,
+    store_path: str,
+    settings_path: str,
+    oracle_dir: str,
+    move builder_ctx: BuilderTurnContext,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+    execute_oracle_turn_at(args, store_path, settings_path, oracle_dir, .StartNew, .Some(move builder_ctx))?
 }

@@ -112,28 +112,81 @@ test "walk_workspace sorts folders before files lex by name and skips .git and e
     }
 }
 
-test "walk_workspace handles symlinks safely including cycles and skip_symlinks" {
+test "walk_workspace handles symlinks safely including cycles, outside-root escapes, and skip_symlinks" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("rp-fs-sym-")?
         defer tmp.close_quiet()
+        let ext_tmp = std.r#test.TempDir.with_prefix("rp-fs-sym-ext-")?
+        defer ext_tmp.close_quiet()
         let root = tmp.path()
+        let ext_dir = ext_tmp.path()
         std.sys.Fs.make_dir_all(std.path.join(root, "real"))?
         std.sys.write_text(std.path.join(root, "real/hello.txt"), "hi")?
-        // Cyclic symlink back to root and broken symlink
+        std.sys.write_text(std.path.join(ext_dir, "outside_secret.txt"), "OUTSIDE_SECRET")?
+        // Cyclic symlink back to root, broken symlink, in-root symlink, outside-root symlinks,
+        // AND in-root symlinks targeting `.git/` or `.repoignore`-excluded paths!
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.write_text(std.path.join(root, ".git/config"), "[core]\n\trepositoryformatversion = 0\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "secret_dir"))?
+        std.sys.write_text(std.path.join(root, "secret_dir/private.txt"), "PRIVATE_IGNORED")?
+        std.sys.write_text(std.path.join(root, "real/private_child.txt"), "PATH_SPECIFIC_IGNORED")?
+        std.sys.write_text(std.path.join(root, ".repoignore"), "secret_dir/\nsecret_leaf.txt\nreal/private_child.txt\n")?
+        std.sys.write_text(std.path.join(root, "secret_leaf.txt"), "SECRET_LEAF")?
+        // Permitted directory symlink `alias_dir -> real`: `alias_dir/hello.txt` is allowed,
+        // while `alias_dir/private_child.txt` MUST be excluded by `real/private_child.txt`!
+        std.sys.Fs.symlink(std.path.join(root, "real"), std.path.join(root, "alias_dir"))?
+
         std.sys.Fs.symlink(root, std.path.join(root, "real/loop_back"))?
         std.sys.Fs.symlink("/nonexistent/rp_fs_missing_target", std.path.join(root, "broken_link"))?
         std.sys.Fs.symlink(std.path.join(root, "real/hello.txt"), std.path.join(root, "file_link.txt"))?
+        std.sys.Fs.symlink(std.path.join(ext_dir, "outside_secret.txt"), std.path.join(root, "escape_file.txt"))?
+        std.sys.Fs.symlink(ext_dir, std.path.join(root, "escape_dir"))?
+        std.sys.Fs.symlink(std.path.join(root, ".git/config"), std.path.join(root, "git_cfg_link.txt"))?
+        std.sys.Fs.symlink(std.path.join(root, ".git"), std.path.join(root, "git_dir_link"))?
+        std.sys.Fs.symlink(std.path.join(root, "secret_leaf.txt"), std.path.join(root, "ignored_leaf_link.txt"))?
+        std.sys.Fs.symlink(std.path.join(root, "secret_dir"), std.path.join(root, "ignored_dir_link"))?
 
-        // Following symlinks: terminates cleanly without infinite loop and skips broken_link
-        let followed = walk_workspace(root, IgnoreSettings { global_ignore_defaults: false, skip_symlinks: false })?
+        // Following symlinks: keeps valid non-ignored in-root symlinks, terminates cycles, and drops
+        // outside-root, `.git`-targeting, and `.repoignore`-targeting symlinks!
+        let sym_settings = IgnoreSettings { global_ignore_defaults: false, skip_symlinks: false }
+        let followed = walk_workspace(root, sym_settings)?
         let saw_link = false
+        let saw_alias_hello = false
         let saw_broken = false
+        let saw_escape = false
+        let saw_excluded_sym = false
         for i in 0..followed.len() {
-            if followed[i].rel_path == "file_link.txt" { saw_link = true }
-            if followed[i].rel_path == "broken_link" { saw_broken = true }
+            let rp = followed[i].rel_path
+            if rp == "file_link.txt" { saw_link = true }
+            if rp == "alias_dir/hello.txt" { saw_alias_hello = true }
+            if rp == "broken_link" { saw_broken = true }
+            if rp.starts_with("escape_") { saw_escape = true }
+            if rp == "git_cfg_link.txt"
+                || rp.starts_with("git_dir_link")
+                || rp == "ignored_leaf_link.txt"
+                || rp.starts_with("ignored_dir_link")
+                || rp == "alias_dir/private_child.txt"
+                || rp == "real/private_child.txt" {
+                saw_excluded_sym = true
+            }
         }
         assert saw_link
+        assert saw_alias_hello
         assert !saw_broken
+        assert !saw_escape
+        assert !saw_excluded_sym
+
+        let rels = walk_rel_paths(root, sym_settings)?
+        assert rels.contains("alias_dir/hello.txt")
+        for i in 0..rels.len() {
+            assert !rels[i].starts_with("escape_")
+            assert rels[i] != "git_cfg_link.txt"
+            assert !rels[i].starts_with("git_dir_link")
+            assert rels[i] != "ignored_leaf_link.txt"
+            assert !rels[i].starts_with("ignored_dir_link")
+            assert rels[i] != "alias_dir/private_child.txt"
+            assert rels[i] != "real/private_child.txt"
+        }
 
         // With skip_symlinks = true: file_link.txt is skipped too
         let skipped = walk_workspace(root, IgnoreSettings { global_ignore_defaults: false, skip_symlinks: true })?
@@ -1008,3 +1061,41 @@ test "walk_workspace respects .cursorignore, .repoignore, and non-hierarchical i
     }
 }
 
+
+test "search_workspace_par equals the sequential scan across work-stealing batches and the inline path" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-fs-work-steal-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        // 12 files stay on the calling thread; 13 and 100 are claimed in batches by workers.
+        let written: u64 = 0
+        for count in [12u64, 13, 100] {
+            for i in written..count {
+                let body = std.bytes.Bytes.new()
+                // Uneven sizes so batches finish out of order.
+                for _ in 0..(if i % 17 == 0 { 4000u64 } else { 3 }) {
+                    body.push_str("filler line\n")
+                }
+                body.push_str("before\nNEEDLE ${i}\nNEEDLE again\nafter")
+                std.sys.Fs.write_atomic(std.path.join(root, "f${1000 + i}.txt"), body.view_of())?
+            }
+            written = count
+
+            for max_results in [1u64, 7, 500] {
+                let options = SearchOptions {
+                    pattern: "NEEDLE",
+                    mode: SearchMode.Content,
+                    context_lines: 2,
+                    max_results: max_results,
+                    ignore: IgnoreSettings { global_ignore_defaults: false },
+                }
+                let par = search_workspace_par(root, options)?
+                assert par == search_workspace(root, options)?
+                assert par.files_scanned == count
+                assert par.total_matches == count * 2
+                assert par.content_matches.len() == std.num.min(max_results, count * 2)
+            }
+        }
+    }
+}

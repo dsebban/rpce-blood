@@ -558,6 +558,585 @@ pub fn collect_workspace_git_diff(
     out.into_str_lossy()
 }
 
+priv const MAX_REVIEW_OMITTED_SAMPLE: u64 = 50
+
+priv struct PreparedRootReview {
+    pub alias: str
+    pub plan: rp_vcs.RepoReviewPlan
+    pub prod_diff: str
+    pub test_diff: str
+}
+
+priv fn push_qualified_omitted_paths(
+    mut dst: Vec<str>,
+    src: [str],
+    alias: str,
+    multi_root: bool,
+) {
+    for i in 0..src.len() {
+        if dst.len() >= MAX_REVIEW_OMITTED_SAMPLE {
+            break
+        }
+        let item = if multi_root { "${alias}/${src[i]}" } else { src[i].clone() }
+        dst.push(move item)
+    }
+}
+
+priv fn is_symlink_on_disk(full_path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(full_path)).ok() {
+        .Some(st) => st.kind == std.sys.FileKind.Symlink
+        .None => false
+    }
+}
+
+priv fn resolve_abs_scoped_untracked(
+    roots: [rp_fs.WorkspaceRoot],
+    raw: str,
+    pin_canonical_selected: bool,
+) -> Option<Option<(str, str)>> needs { std.sys.Fs } {
+    for r in 0..roots.len() {
+        if rp_fs.is_path_within_root(roots[r].path, raw) {
+            let norm_raw = std.path.normalize(raw)
+            if is_symlink_on_disk(norm_raw) {
+                return .Some(.None)
+            }
+            let .Some(resolved_abs) = (try std.sys.Fs.resolve(norm_raw)).ok() else {
+                return .Some(.None)
+            }
+            if pin_canonical_selected && resolved_abs != norm_raw {
+                return .Some(.None)
+            }
+            if !rp_fs.is_path_within_root(roots[r].path, resolved_abs) {
+                return .Some(.None)
+            }
+            return .Some(.Some((roots[r].path.clone(), move resolved_abs)))
+        }
+    }
+    .None
+}
+
+priv fn resolve_scoped_untracked_entry(
+    roots: [rp_fs.WorkspaceRoot],
+    raw: str,
+    pin_canonical_selected: bool,
+) -> Option<(str, str)> needs { std.sys.Fs } fails { rp_core.RpError } {
+    if raw.is_empty() || raw == "_git_data" || raw.starts_with("_git_data/") {
+        return .None
+    }
+    let is_abs_raw = std.path.is_abs_in(std.path.host_flavor(), raw)
+    if is_abs_raw {
+        if resolve_abs_scoped_untracked(roots, raw, pin_canonical_selected) is .Some(direct) {
+            return direct
+        }
+    }
+    let resolved = match (try rp_fs.resolve_in_roots(roots, raw)) {
+        .Ok(rp) => rp
+        .Err(err) => {
+            if err.code == "conflict" {
+                fail err
+            }
+            return .None
+        }
+    }
+    if pin_canonical_selected && is_abs_raw {
+        if resolved.full_path != std.path.normalize(raw) {
+            return .None
+        }
+    } else if is_symlink_on_disk(std.path.join(resolved.root_path, resolved.rel_path)) {
+        return .None
+    }
+    .Some((resolved.root_path, resolved.full_path))
+}
+
+priv fn scope_selected_untracked_by_root(
+    roots: [rp_fs.WorkspaceRoot],
+    selected_paths: [str],
+    pin_canonical_selected: bool,
+) -> Vec<Vec<str>> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let by_root: Vec<Vec<str>> = Vec.with_capacity(roots.len())
+    for _ in 0..roots.len() {
+        by_root.push([])
+    }
+    for i in 0..selected_paths.len() {
+        let .Some((root_p, full_p)) = resolve_scoped_untracked_entry(roots, selected_paths[i], pin_canonical_selected)? else {
+            continue
+        }
+        for r in 0..roots.len() {
+            if roots[r].path == root_p {
+                if !by_root[r].contains(full_p) {
+                    by_root[r].push(full_p.clone())
+                }
+                break
+            }
+        }
+    }
+    by_root
+}
+
+priv fn combine_root_review_diffs(
+    items: [PreparedRootReview],
+    multi_root: bool,
+    max_bytes: u64,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let emitted: u64 = 0u64
+    for i in 0..items.len() {
+        let it = items[i]
+        if it.prod_diff.is_empty() && it.test_diff.is_empty() {
+            continue
+        }
+        if emitted > 0u64 {
+            out.push_byte('\n')
+        }
+        if multi_root {
+            out.push_str("# Repo: ")
+            out.push_str(it.alias)
+            out.push_byte('\n')
+        }
+        if !it.prod_diff.is_empty() {
+            out.push_str(it.prod_diff)
+            if !it.prod_diff.ends_with("\n") {
+                out.push_byte('\n')
+            }
+        }
+        if !it.test_diff.is_empty() {
+            out.push_str(it.test_diff)
+            if !it.test_diff.ends_with("\n") {
+                out.push_byte('\n')
+            }
+        }
+        emitted += 1u64
+    }
+    rp_vcs.cap_utf8_bytes(out.into_str_lossy(), max_bytes)
+}
+
+priv struct ReviewByteBudget {
+    pub used_bytes: u64
+    pub truncated: bool
+    pub omitted_count: u64
+    pub omitted_paths: Vec<str>
+    pub policy_excluded_count: u64
+}
+
+priv fn render_review_phase_across_roots(
+    mut prepared: Vec<PreparedRootReview>,
+    test_phase: bool,
+    multi_root: bool,
+    mut budget: ReviewByteBudget,
+) needs { std.sys.Process } fails { rp_core.RpError } {
+    let max_bytes = rp_vcs.MAX_REVIEW_DIFF_BYTES
+    for i in 0..prepared.len() {
+        if !test_phase {
+            budget.policy_excluded_count += prepared[i].plan.policy_excluded_count
+        }
+        // The `# Repo:` header is charged to the first non-empty phase of each root.
+        let needs_header = multi_root && (!test_phase || prepared[i].prod_diff.is_empty())
+        let hdr_overhead = if needs_header { prepared[i].alias.len() + 10u64 } else { 0u64 }
+        let avail = if !budget.truncated && budget.used_bytes + hdr_overhead < max_bytes {
+            max_bytes - budget.used_bytes - hdr_overhead
+        } else {
+            0u64
+        }
+        let (diff, truncated, omitted_n, omitted) = rp_vcs.render_repo_review_phase(prepared[i].plan, test_phase, avail)?
+        if !diff.is_empty() {
+            budget.used_bytes += hdr_overhead + diff.len()
+        }
+        if test_phase {
+            prepared[i].test_diff = move diff
+        } else {
+            prepared[i].prod_diff = move diff
+        }
+        if truncated {
+            budget.truncated = true
+        }
+        budget.omitted_count += omitted_n
+        push_qualified_omitted_paths(mut budget.omitted_paths, omitted.view_of(), prepared[i].alias, multi_root)
+    }
+}
+
+priv fn filter_untracked_against_walked(
+    root_path: str,
+    candidates_abs: [str],
+    ignore: rp_fs.IgnoreSettings,
+) -> Vec<str> needs { std.sys.Fs } fails { rp_core.RpError } {
+    if candidates_abs.len() == 0 {
+        return []
+    }
+    let walked_rels = rp_fs.walk_rel_paths(root_path, ignore)?
+    if walked_rels.is_empty() {
+        return []
+    }
+    let allowed_abs: Set<str> = Set.new()
+    for i in 0..walked_rels.len() {
+        allowed_abs.insert(std.path.join(root_path, walked_rels[i]))
+    }
+    let out: Vec<str> = []
+    for i in 0..candidates_abs.len() {
+        if allowed_abs.contains(candidates_abs[i]) {
+            out.push(candidates_abs[i].clone())
+        }
+    }
+    out
+}
+
+priv fn collect_allowed_untracked_for_root(
+    root_path: str,
+    ignore: rp_fs.IgnoreSettings,
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let git_untracked = rp_vcs.list_untracked_abs_confined(root_path)?
+    filter_untracked_against_walked(root_path, git_untracked.view_of(), ignore)?
+}
+
+priv fn is_repo_rel_authorized_for_review(
+    ws_root: str,
+    sub_prefix: str,
+    git_root: str,
+    repo_rel: str,
+    explicit_selected_abs: Set<str>,
+    ignore: rp_fs.IgnoreSettings,
+) -> bool needs { std.sys.Fs } {
+    if repo_rel.is_empty() {
+        return false
+    }
+    let abs_p = std.path.join(git_root, repo_rel)
+    if explicit_selected_abs.contains(abs_p) {
+        return true
+    }
+    match rp_vcs.strip_subroot_prefix(repo_rel, sub_prefix) {
+        .Some(wrel) => !rp_fs.is_workspace_rel_path_ignored(ws_root, wrel, ignore)
+        .None => false
+    }
+}
+
+priv fn push_unique_nonempty_str(mut vec: Vec<str>, item: str) {
+    if !item.is_empty() && !vec.contains(item) {
+        vec.push(item.clone())
+    }
+}
+
+priv fn push_authorized_tracked_pair(
+    cur_rel: str,
+    old_rel: str,
+    mut prod_out: Vec<(str, str)>,
+    mut test_out: Vec<(str, str)>,
+) {
+    if rp_vcs.is_review_test_path(cur_rel) {
+        test_out.push((cur_rel.clone(), old_rel.clone()))
+    } else {
+        prod_out.push((cur_rel.clone(), old_rel.clone()))
+    }
+}
+
+priv fn filter_tracked_pairs_for_ignore(
+    ws_root: str,
+    sub_prefix: str,
+    pairs: [(str, str)],
+    explicit_selected_abs: Set<str>,
+    git_root: str,
+    ignore: rp_fs.IgnoreSettings,
+    mut prod_out: Vec<(str, str)>,
+    mut test_out: Vec<(str, str)>,
+    mut excluded_out: Vec<str>,
+    mut policy_excluded_set: Vec<str>,
+) needs { std.sys.Fs } {
+    for i in 0..pairs.len() {
+        let (cur_rel, old_rel) = pairs[i]
+        let cur_ok = is_repo_rel_authorized_for_review(ws_root, sub_prefix, git_root, cur_rel, explicit_selected_abs, ignore)
+        if old_rel.is_empty() || old_rel == cur_rel {
+            if cur_ok {
+                push_authorized_tracked_pair(cur_rel, "", mut prod_out, mut test_out)
+            } else {
+                push_unique_nonempty_str(mut excluded_out, cur_rel)
+                push_unique_nonempty_str(mut policy_excluded_set, cur_rel)
+            }
+            continue
+        }
+        let old_ok = is_repo_rel_authorized_for_review(ws_root, sub_prefix, git_root, old_rel, explicit_selected_abs, ignore)
+        if cur_ok && old_ok {
+            push_authorized_tracked_pair(cur_rel, old_rel, mut prod_out, mut test_out)
+        } else if cur_ok {
+            // Destination is authorized while rename source is ignored: render ONLY `cur_rel`
+            // (so `cur_rel` appears as a pure addition without leaking removed lines OR ignored filenames)!
+            push_unique_nonempty_str(mut excluded_out, old_rel)
+            push_unique_nonempty_str(mut policy_excluded_set, old_rel)
+            push_authorized_tracked_pair(cur_rel, "", mut prod_out, mut test_out)
+        } else if old_ok {
+            // Source is authorized while rename destination is ignored: render ONLY `old_rel`
+            // (deletion of the non-ignored file) and exclude `cur_rel` without disclosing its filename!
+            push_unique_nonempty_str(mut excluded_out, cur_rel)
+            push_unique_nonempty_str(mut policy_excluded_set, cur_rel)
+            push_authorized_tracked_pair(old_rel, "", mut prod_out, mut test_out)
+        } else {
+            push_unique_nonempty_str(mut excluded_out, old_rel)
+            push_unique_nonempty_str(mut excluded_out, cur_rel)
+            push_unique_nonempty_str(mut policy_excluded_set, cur_rel)
+        }
+    }
+}
+
+priv fn filter_plan_tracked_against_ignore(
+    ws_root: str,
+    move plan: rp_vcs.RepoReviewPlan,
+    explicit_selected_abs: [str],
+    ignore: rp_fs.IgnoreSettings,
+) -> rp_vcs.RepoReviewPlan needs { std.sys.Fs } {
+    let sel_set: Set<str> = Set.new()
+    for i in 0..explicit_selected_abs.len() {
+        sel_set.insert(explicit_selected_abs[i].clone())
+    }
+    let new_prod: Vec<(str, str)> = []
+    let new_test: Vec<(str, str)> = []
+    let excluded = plan.excluded_tracked
+    let policy_excl: Vec<str> = []
+    filter_tracked_pairs_for_ignore(
+        ws_root,
+        plan.sub_prefix,
+        plan.prod_tracked.view_of(),
+        sel_set,
+        plan.root,
+        ignore,
+        mut new_prod,
+        mut new_test,
+        mut excluded,
+        mut policy_excl,
+    )
+    filter_tracked_pairs_for_ignore(
+        ws_root,
+        plan.sub_prefix,
+        plan.test_tracked.view_of(),
+        sel_set,
+        plan.root,
+        ignore,
+        mut new_prod,
+        mut new_test,
+        mut excluded,
+        mut policy_excl,
+    )
+    plan.prod_tracked = move new_prod
+    plan.test_tracked = move new_test
+    plan.excluded_tracked = move excluded
+    plan.policy_excluded_count = policy_excl.len()
+    if plan.prod_tracked.is_empty() && plan.test_tracked.is_empty() && plan.prod_untracked.is_empty() && plan.test_untracked.is_empty() {
+        plan.spec_opt = .None
+    }
+    plan
+}
+
+priv fn record_unselected_allowed_untracked(
+    ws_root: str,
+    move plan: rp_vcs.RepoReviewPlan,
+    ignore: rp_fs.IgnoreSettings,
+) -> rp_vcs.RepoReviewPlan needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if !plan.includes_worktree {
+        return plan
+    }
+    let all_allowed_abs = collect_allowed_untracked_for_root(ws_root, ignore)?
+    if all_allowed_abs.is_empty() {
+        return plan
+    }
+    let inc_rels: Set<str> = Set.new()
+    for i in 0..plan.prod_untracked.len() {
+        inc_rels.insert(plan.prod_untracked[i].clone())
+    }
+    for i in 0..plan.test_untracked.len() {
+        inc_rels.insert(plan.test_untracked[i].clone())
+    }
+    let unsel: Vec<str> = []
+    for i in 0..all_allowed_abs.len() {
+        let rel = std.path.relative(plan.root, all_allowed_abs[i])
+        if !rel.is_empty() && !rel.starts_with("..") && !inc_rels.contains(rel) {
+            unsel.push(move rel)
+        }
+    }
+    plan.unselected_untracked = move unsel
+    plan
+}
+
+priv fn plan_has_surviving_changes(plan: rp_vcs.RepoReviewPlan) -> bool {
+    !plan.prod_tracked.is_empty()
+        || !plan.test_tracked.is_empty()
+        || !plan.prod_untracked.is_empty()
+        || !plan.test_untracked.is_empty()
+}
+
+priv fn prepare_filtered_root_review_plan(
+    root_path: str,
+    state_dir: str,
+    eff_untracked: [str],
+    explicit_selected_abs: [str],
+    auto_untracked: bool,
+    ignore: rp_fs.IgnoreSettings,
+    compare_override: Option<str>,
+) -> Option<rp_vcs.RepoReviewPlan> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if compare_override is .Some(cmp_raw) && !cmp_raw.trim().is_empty() {
+        let .Some(raw_plan) = rp_vcs.prepare_repo_review_plan_for_spec(root_path, eff_untracked, cmp_raw, true)? else {
+            return .None
+        }
+        let clean = filter_plan_tracked_against_ignore(root_path, move raw_plan, explicit_selected_abs, ignore)
+        let final_p = if auto_untracked {
+            move clean
+        } else {
+            record_unselected_allowed_untracked(root_path, move clean, ignore)?
+        }
+        return .Some(move final_p)
+    }
+
+    // No explicit compare override: try `"uncommitted"` first. If `"uncommitted"` has no renderable
+    // diffs, fall back to `latest.json` `compare` then `"main"`, while carrying forward any unselected
+    // allowed untracked worktree files from `"uncommitted"` so stray untracked files NEVER suppress
+    // whole-branch review diffs yet are still transparently reported as omitted!
+    let .Some(uncomm_raw) = rp_vcs.prepare_repo_review_plan_for_spec(root_path, eff_untracked, "uncommitted", false)? else {
+        return .None
+    }
+    let uncomm_filtered = filter_plan_tracked_against_ignore(root_path, move uncomm_raw, explicit_selected_abs, ignore)
+    let uncomm_clean = if auto_untracked {
+        move uncomm_filtered
+    } else {
+        record_unselected_allowed_untracked(root_path, move uncomm_filtered, ignore)?
+    }
+    if plan_has_surviving_changes(uncomm_clean) {
+        return .Some(move uncomm_clean)
+    }
+
+    let fallbacks = rp_vcs.fallback_review_compare_candidates(root_path, state_dir)?
+    for fi in 0..fallbacks.len() {
+        let .Some(fb_raw) = rp_vcs.prepare_repo_review_plan_for_spec(root_path, eff_untracked, fallbacks[fi], false)? else {
+            continue
+        }
+        let fb_clean = filter_plan_tracked_against_ignore(root_path, move fb_raw, explicit_selected_abs, ignore)
+        if plan_has_surviving_changes(fb_clean) {
+            fb_clean.unselected_untracked = uncomm_clean.unselected_untracked.clone()
+            return .Some(move fb_clean)
+        }
+    }
+    .Some(move uncomm_clean)
+}
+
+priv fn build_root_review_plan_with_untracked(
+    root_path: str,
+    state_dir: str,
+    scoped_selected: [str],
+    auto_untracked: bool,
+    ignore: rp_fs.IgnoreSettings,
+    compare_override: Option<str>,
+) -> Option<rp_vcs.RepoReviewPlan> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let eff_untracked = if auto_untracked {
+        collect_allowed_untracked_for_root(root_path, ignore)?
+    } else {
+        filter_untracked_against_walked(root_path, scoped_selected, ignore)?
+    }
+    prepare_filtered_root_review_plan(
+        root_path,
+        state_dir,
+        eff_untracked.view_of(),
+        scoped_selected,
+        auto_untracked,
+        ignore,
+        compare_override,
+    )?
+}
+
+/// Collect a whole-workspace, subroot-confined, production-first bounded review diff across `roots`.
+/// - Deduplicates roots sharing the same `(git_top_level, sub_prefix)`.
+/// - Pre-validates `compare_override` across all roots (failing closed on invalid `compare` or ambiguous
+///   unqualified relative paths across multiple roots).
+/// - Filters BOTH tracked and untracked changes against workspace ignore rules (`.repoignore`, `.cursorignore`,
+///   `.gitignore`, global defaults) unless explicitly selected, and drops symlinked replacements when
+///   `pin_canonical_selected` is `true`!
+/// - Pass 1 renders production changes across ALL roots within `rp_vcs.MAX_REVIEW_DIFF_BYTES`.
+/// - Pass 2 renders test changes across ALL roots using the remaining byte budget.
+pub fn collect_review_git_diff_checked_pinned(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    selected_paths: [str],
+    pin_canonical_selected: bool,
+    include_unselected_untracked: bool,
+    ignore: rp_fs.IgnoreSettings,
+    compare_override: Option<str>,
+) -> rp_vcs.ReviewDiffResult needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if roots.len() == 0 {
+        return rp_vcs.ReviewDiffResult { diff: "", truncated: false, omitted_count: 0u64, omitted_paths: [] }
+    }
+    let auto_untracked = include_unselected_untracked && selected_paths.len() == 0
+    if roots.len() == 1 {
+        let scoped_one = scope_selected_untracked_by_root(roots, selected_paths, pin_canonical_selected)?
+        let .Some(final_plan) = build_root_review_plan_with_untracked(
+            roots[0].path,
+            state_dir,
+            scoped_one[0].view_of(),
+            auto_untracked,
+            ignore,
+            compare_override,
+        )? else {
+            return rp_vcs.ReviewDiffResult { diff: "", truncated: false, omitted_count: 0u64, omitted_paths: [] }
+        }
+        return rp_vcs.render_single_repo_review_plan(final_plan, rp_vcs.MAX_REVIEW_DIFF_BYTES)?
+    }
+
+    let scoped_by_root = scope_selected_untracked_by_root(roots, selected_paths, pin_canonical_selected)?
+    let has_override = compare_override is .Some(cr) && !cr.trim().is_empty()
+    let saw_git_root = false
+    let seen_keys: Set<str> = Set.new()
+    let prepared: Vec<PreparedRootReview> = []
+    for i in 0..roots.len() {
+        let r = roots[i]
+        if rp_vcs.git_top_level_opt_checked(r.path)?.is_none() {
+            continue
+        }
+        saw_git_root = true
+        let plan_opt = build_root_review_plan_with_untracked(
+            r.path,
+            state_dir,
+            scoped_by_root[i].view_of(),
+            auto_untracked,
+            ignore,
+            compare_override,
+        )?
+        if plan_opt is .Some(plan) {
+            let dedup_key = "${plan.root}\x00${plan.sub_prefix}"
+            if seen_keys.contains(dedup_key) {
+                continue
+            }
+            seen_keys.insert(move dedup_key)
+            prepared.push(PreparedRootReview {
+                alias: r.alias.clone(),
+                plan: move plan,
+                prod_diff: "",
+                test_diff: "",
+            })
+        }
+    }
+    if has_override && !saw_git_root {
+        fail rp_core.RpError.invalid_params("cannot apply compare spec outside a git repository")
+    }
+
+    if prepared.is_empty() {
+        return rp_vcs.ReviewDiffResult { diff: "", truncated: false, omitted_count: 0u64, omitted_paths: [] }
+    }
+
+    let multi_root = roots.len() > 1
+    let max_bytes = rp_vcs.MAX_REVIEW_DIFF_BYTES
+    let budget = ReviewByteBudget {
+        used_bytes: 0u64,
+        truncated: false,
+        omitted_count: 0u64,
+        omitted_paths: [],
+        policy_excluded_count: 0u64,
+    }
+    // Production changes across ALL roots first, then tests with the remaining budget.
+    render_review_phase_across_roots(mut prepared, false, multi_root, mut budget)?
+    render_review_phase_across_roots(mut prepared, true, multi_root, mut budget)?
+
+    let final_diff = combine_root_review_diffs(prepared.view_of(), multi_root, max_bytes)
+    rp_vcs.ReviewDiffResult {
+        diff: move final_diff,
+        truncated: budget.truncated,
+        omitted_count: budget.omitted_count,
+        omitted_paths: budget.omitted_paths.clone(),
+        policy_excluded_count: budget.policy_excluded_count,
+    }
+}
+
 /// Build the `<git_diff>` XML block or Markdown section.
 pub fn render_git_diff_block(diff_text: str, is_markdown: bool) -> str {
     if diff_text.trim().is_empty() {
@@ -582,37 +1161,185 @@ priv fn estimate_if_emitted(emitted: bool, block: str) -> u64 {
     if emitted { rp_core.estimate_tokens_str(block) } else { 0u64 }
 }
 
+priv fn walk_roots_once(
+    roots: [rp_fs.WorkspaceRoot],
+    ignore: rp_fs.IgnoreSettings,
+) -> Vec<Vec<rp_fs.FileEntry>> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let out: Vec<Vec<rp_fs.FileEntry>> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() {
+        out.push(rp_fs.walk_workspace(roots[i].path, ignore)?)
+    }
+    out
+}
+
+priv fn render_packaging_git_diff(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    sorted_files: [str],
+    git_compare: Option<str>,
+    is_markdown: bool,
+) -> str needs { std.sys.Process, std.sys.Fs } {
+    render_git_diff_block(collect_workspace_git_diff(roots, state_dir, sorted_files, git_compare), is_markdown)
+}
+
+priv fn render_title_block(title: str, is_markdown: bool) -> str {
+    let trimmed = title.trim()
+    if trimmed.is_empty() {
+        ""
+    } else if is_markdown {
+        "# $trimmed\n"
+    } else {
+        "<title>${rp_core.xml_escape(trimmed)}</title>\n"
+    }
+}
+
+priv fn packaging_tree_needs_walk(config: PackagingConfig) -> bool {
+    config.include_file_tree && std.text.ascii_lower_str(config.tree_mode.trim()) != "roots"
+}
+
+priv fn resolve_packaging_auto_codemaps(
+    roots: [rp_fs.WorkspaceRoot],
+    walked_opt: Option<[Vec<rp_fs.FileEntry>]>,
+    precomputed: Option<[str]>,
+    selection: StoredSelection,
+    ignore: rp_fs.IgnoreSettings,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    if precomputed is .Some(ready) {
+        return ready.to_vec()
+    }
+    if walked_opt is .Some(walked) {
+        return compute_auto_codemap_paths_with_walked(roots, walked, selection)
+    }
+    compute_auto_codemap_paths_par(roots, selection, ignore)
+}
+
+priv fn push_unique_paths(mut dst: Vec<str>, src: [str]) {
+    for i in 0..src.len() {
+        if !dst.contains(src[i]) { dst.push(src[i].clone()) }
+    }
+}
+
+priv struct PackagedSectionBlocks {
+    pub title: str
+    pub file_tree: str
+    pub codemaps: str
+    pub file_contents: str
+    pub git_diff: str
+    pub meta_prompts: str
+    pub user_instructions: str
+}
+
+@derive(Copy)
+priv struct EmittedSections {
+    pub file_tree: bool
+    pub codemaps: bool
+    pub file_contents: bool
+    pub git_diff: bool
+    pub meta_prompts: bool
+    pub user_instructions_count: u64
+}
+
+/// Append a non-empty block, newline-separated from earlier blocks. Returns whether it was emitted.
+priv fn push_packaged_block(mut out: std.bytes.Bytes, block: str) -> bool {
+    if block.is_empty() {
+        return false
+    }
+    if !out.is_empty() { out.push_byte('\n') }
+    out.push_str(block)
+    true
+}
+
+priv fn push_ordered_section(
+    mut out: std.bytes.Bytes,
+    section: str,
+    blocks: PackagedSectionBlocks,
+    mut emitted: EmittedSections,
+) {
+    if section == "file_tree" {
+        if push_packaged_block(mut out, blocks.file_tree) { emitted.file_tree = true }
+    } else if section == "codemaps" {
+        if push_packaged_block(mut out, blocks.codemaps) { emitted.codemaps = true }
+    } else if section == "file_contents" {
+        if push_packaged_block(mut out, blocks.file_contents) { emitted.file_contents = true }
+    } else if section == "git_diff" {
+        if push_packaged_block(mut out, blocks.git_diff) { emitted.git_diff = true }
+    } else if section == "system_prompt" {
+        if push_packaged_block(mut out, blocks.meta_prompts) { emitted.meta_prompts = true }
+    } else if section == "user_instructions" {
+        if push_packaged_block(mut out, blocks.user_instructions) { emitted.user_instructions_count += 1 }
+    }
+}
+
+/// Assemble the final output honoring `sections_order` and `duplicate_user_instructions_at_top`.
+priv fn assemble_packaged_sections(
+    mut out: std.bytes.Bytes,
+    config: PackagingConfig,
+    blocks: PackagedSectionBlocks,
+) -> EmittedSections {
+    let emitted = EmittedSections {
+        file_tree: false,
+        codemaps: false,
+        file_contents: false,
+        git_diff: false,
+        meta_prompts: false,
+        user_instructions_count: 0,
+    }
+    let _ = push_packaged_block(mut out, blocks.title)
+    if config.duplicate_user_instructions_at_top && push_packaged_block(mut out, blocks.user_instructions) {
+        emitted.user_instructions_count += 1
+    }
+    for i in 0..config.sections_order.len() {
+        push_ordered_section(mut out, config.sections_order[i], blocks, mut emitted)
+    }
+    // Emit git diff and meta prompts even if a custom `prompt_sections_order` omitted them.
+    if config.include_git_diff && !emitted.git_diff && push_packaged_block(mut out, blocks.git_diff) {
+        emitted.git_diff = true
+    }
+    if !emitted.meta_prompts && push_packaged_block(mut out, blocks.meta_prompts) {
+        emitted.meta_prompts = true
+    }
+    emitted
+}
+
 /// Package a `WorkspaceRecord` + `ComposeTab` into exact RepoPrompt XML or Markdown format
 /// honoring `PackagingConfig` (section order, duplicate instructions at top, path display, sorting, datetime)
-/// and computing the exact `TokenBreakdown`.
-pub fn package_context(
+/// and computing the exact `TokenBreakdown`, reusing optional `prewalked_by_root` and `precomputed_auto_codemaps`
+/// so workspace roots are walked at most ONCE.
+pub fn package_context_with_walked(
     roots_raw: [str],
+    prewalked_by_root: Option<[Vec<rp_fs.FileEntry>]>,
+    precomputed_auto_codemaps: Option<[str]>,
     state_dir: str,
     tab: ComposeTab,
     config: PackagingConfig,
     ignore: rp_fs.IgnoreSettings,
     codemaps_globally_disabled: bool,
-) -> PackagedContext needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+) -> PackagedContext needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     let is_md = std.text.ascii_lower_str(config.format.trim()) == "markdown"
     let roots = build_workspace_roots(roots_raw)
     let now_iso = rp_core.now_rfc3339()
 
-    // Compute auto + manual codemaps
-    let auto_cm = if codemaps_globally_disabled || !config.include_codemaps {
-        []
+    let want_cm = config.include_codemaps && !codemaps_globally_disabled
+    let need_walk_for_cm = want_cm && precomputed_auto_codemaps.is_none() && tab.selection.codemap_auto_enabled && !tab.selection.selected_paths.is_empty()
+    let owned_walked: Vec<Vec<rp_fs.FileEntry>> = if prewalked_by_root.is_none() && (need_walk_for_cm || packaging_tree_needs_walk(config)) {
+        walk_roots_once(roots.view_of(), ignore)?
     } else {
-        compute_auto_codemap_paths_par(roots.view_of(), tab.selection, ignore)
+        []
+    }
+    let eff_walked_opt: Option<[Vec<rp_fs.FileEntry>]> = match prewalked_by_root {
+        .Some(pw) => .Some(pw)
+        .None => if !owned_walked.is_empty() { .Some(owned_walked.view_of()) } else { .None }
+    }
+
+    let auto_cm: Vec<str> = if want_cm {
+        resolve_packaging_auto_codemaps(roots.view_of(), eff_walked_opt, precomputed_auto_codemaps, tab.selection, ignore)
+    } else {
+        []
     }
     let all_codemaps: Vec<str> = []
-    if !codemaps_globally_disabled && config.include_codemaps {
-        for i in 0..tab.selection.manual_codemap_paths.len() {
-            let p = tab.selection.manual_codemap_paths[i]
-            if !all_codemaps.contains(p) { all_codemaps.push(p.clone()) }
-        }
-        for i in 0..auto_cm.len() {
-            let p = auto_cm[i]
-            if !all_codemaps.contains(p) { all_codemaps.push(p.clone()) }
-        }
+    if want_cm {
+        push_unique_paths(mut all_codemaps, tab.selection.manual_codemap_paths.view_of())
+        push_unique_paths(mut all_codemaps, auto_cm.view_of())
     }
 
     let sorted_files = sort_selected_files(
@@ -624,17 +1351,12 @@ pub fn package_context(
     )
 
     // Pre-render each candidate section so token breakdown is exact and section order is respected.
-    let title_block = if tab.title.trim().is_empty() {
-        ""
-    } else if is_md {
-        "# ${tab.title.trim()}\n"
-    } else {
-        "<title>${rp_core.xml_escape(tab.title.trim())}</title>\n"
-    }
+    let title_block = render_title_block(tab.title, is_md)
 
     let file_tree_block = if config.include_file_tree && !roots.is_empty() {
-        let tree_txt = build_file_tree_text(
+        let tree_txt = build_file_tree_text_with_walked(
             roots_raw,
+            eff_walked_opt,
             tab.selection,
             auto_cm.view_of(),
             ignore,
@@ -649,7 +1371,7 @@ pub fn package_context(
         ""
     }
 
-    let codemaps_block = if config.include_codemaps && !codemaps_globally_disabled {
+    let codemaps_block = if want_cm {
         render_codemaps_block(
             roots.view_of(),
             state_dir,
@@ -675,13 +1397,7 @@ pub fn package_context(
     }
 
     let git_diff_block = if config.include_git_diff && !roots.is_empty() {
-        let diff_txt = collect_workspace_git_diff(
-            roots.view_of(),
-            state_dir,
-            sorted_files.view_of(),
-            config.git_compare,
-        )
-        render_git_diff_block(diff_txt, is_md)
+        render_packaging_git_diff(roots.view_of(), state_dir, sorted_files.view_of(), config.git_compare, is_md)
     } else {
         ""
     }
@@ -699,92 +1415,30 @@ pub fn package_context(
         ""
     }
 
-    // Assemble final output honoring `sections_order` and `duplicate_user_instructions_at_top`
     let out = std.bytes.Bytes.with_capacity(2048)
-    let emitted_any = false
-
-    if !title_block.is_empty() {
-        out.push_str(title_block)
-        emitted_any = true
-    }
-
-    let user_inst_occurrences: u64 = 0
-    if config.duplicate_user_instructions_at_top && !user_inst_block.is_empty() {
-        if emitted_any { out.push_byte('\n') }
-        out.push_str(user_inst_block)
-        emitted_any = true
-        user_inst_occurrences += 1
-    }
-
-    let emitted_tree = false
-    let emitted_cm = false
-    let emitted_fc = false
-    let emitted_meta = false
-    let emitted_git_diff = false
-    for i in 0..config.sections_order.len() {
-        let sec = config.sections_order[i]
-        if sec == "file_tree" && !file_tree_block.is_empty() {
-            emitted_tree = true
-            if emitted_any { out.push_byte('\n') }
-            out.push_str(file_tree_block)
-            emitted_any = true
-        } else if sec == "codemaps" && !codemaps_block.is_empty() {
-            emitted_cm = true
-            if emitted_any { out.push_byte('\n') }
-            out.push_str(codemaps_block)
-            emitted_any = true
-        } else if sec == "file_contents" && !file_contents_block.is_empty() {
-            emitted_fc = true
-            if emitted_any { out.push_byte('\n') }
-            out.push_str(file_contents_block)
-            emitted_any = true
-        } else if sec == "git_diff" {
-            if !git_diff_block.is_empty() {
-                emitted_git_diff = true
-                if emitted_any { out.push_byte('\n') }
-                out.push_str(git_diff_block)
-                emitted_any = true
-            }
-        } else if sec == "system_prompt" {
-            if !meta_prompts_block.is_empty() {
-                emitted_meta = true
-                if emitted_any { out.push_byte('\n') }
-                out.push_str(meta_prompts_block)
-                emitted_any = true
-            }
-        } else if sec == "user_instructions" && !user_inst_block.is_empty() {
-            user_inst_occurrences += 1
-            if emitted_any { out.push_byte('\n') }
-            out.push_str(user_inst_block)
-            emitted_any = true
-        }
-    }
-
-    // Emit git diff even if a custom `prompt_sections_order` omitted `"git_diff"`
-    if config.include_git_diff && !emitted_git_diff && !git_diff_block.is_empty() {
-        emitted_git_diff = true
-        if emitted_any { out.push_byte('\n') }
-        out.push_str(git_diff_block)
-        emitted_any = true
-    }
-
-    // Emit meta prompts even if `system_prompt` was omitted from `sections_order`
-    if !emitted_meta && !meta_prompts_block.is_empty() {
-        emitted_meta = true
-        if emitted_any { out.push_byte('\n') }
-        out.push_str(meta_prompts_block)
-        emitted_any = true
-    }
+    let emitted = assemble_packaged_sections(
+        mut out,
+        config,
+        PackagedSectionBlocks {
+            title: title_block.clone(),
+            file_tree: file_tree_block.clone(),
+            codemaps: codemaps_block.clone(),
+            file_contents: file_contents_block.clone(),
+            git_diff: git_diff_block.clone(),
+            meta_prompts: meta_prompts_block.clone(),
+            user_instructions: user_inst_block.clone(),
+        },
+    )
 
     let final_content = out.into_str_lossy()
     let title_toks = rp_core.estimate_tokens_str(title_block)
-    let tree_toks = estimate_if_emitted(emitted_tree, file_tree_block)
-    let cm_toks = estimate_if_emitted(emitted_cm, codemaps_block)
-    let fc_toks = estimate_if_emitted(emitted_fc, file_contents_block)
-    let diff_toks = estimate_if_emitted(emitted_git_diff, git_diff_block)
-    let meta_toks = estimate_if_emitted(emitted_meta, meta_prompts_block)
+    let tree_toks = estimate_if_emitted(emitted.file_tree, file_tree_block)
+    let cm_toks = estimate_if_emitted(emitted.codemaps, codemaps_block)
+    let fc_toks = estimate_if_emitted(emitted.file_contents, file_contents_block)
+    let diff_toks = estimate_if_emitted(emitted.git_diff, git_diff_block)
+    let meta_toks = estimate_if_emitted(emitted.meta_prompts, meta_prompts_block)
     let ui_single = rp_core.estimate_tokens_str(user_inst_block)
-    let ui_toks = ui_single * user_inst_occurrences
+    let ui_toks = ui_single * emitted.user_instructions_count
     let total_toks = rp_core.estimate_tokens_str(final_content)
 
     PackagedContext {
@@ -802,6 +1456,28 @@ pub fn package_context(
         selected_count: sorted_files.len(),
         codemap_count: all_codemaps.len(),
     }
+}
+
+/// Package a `WorkspaceRecord` + `ComposeTab` into exact RepoPrompt XML or Markdown format
+/// honoring `PackagingConfig` (walking each workspace root at most once).
+pub fn package_context(
+    roots_raw: [str],
+    state_dir: str,
+    tab: ComposeTab,
+    config: PackagingConfig,
+    ignore: rp_fs.IgnoreSettings,
+    codemaps_globally_disabled: bool,
+) -> PackagedContext needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+    package_context_with_walked(
+        roots_raw,
+        .None,
+        .None,
+        state_dir,
+        tab,
+        config,
+        ignore,
+        codemaps_globally_disabled,
+    )?
 }
 
 priv fn pkg_arg_raw_str_any(args: std.json.Value, k1: str, k2: str) -> Option<str> {

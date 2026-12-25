@@ -251,10 +251,41 @@ pub fn is_debug_flavor() -> bool needs { std.sys.Env } {
     flavor_is_debug(std.sys.Env.var("REPOPROMPT_BLOOD_FLAVOR"), raw_argv0())
 }
 
-/// Default base state directory (`repoprompt-ce-debug` in debug flavor, `repoprompt-ce` in release flavor),
-/// ignoring profile/state-dir overrides so `--profile` and `state_root_dir()` share one source of truth.
-pub fn default_state_base_dir() -> str needs { std.sys.Env } {
-    let dir_name = if is_debug_flavor() { "repoprompt-ce-debug" } else { "repoprompt-ce" }
+priv fn env_flag_truthy(raw: str) -> bool {
+    let low = std.text.ascii_lower_str(raw.trim())
+    low == "1" || low == "true" || low == "yes" || low == "on"
+}
+
+priv fn env_flag_falsy(raw: str) -> bool {
+    let low = std.text.ascii_lower_str(raw.trim())
+    low == "0" || low == "false" || low == "no" || low == "off"
+}
+
+/// Whether structural `[rpce-debug]` logging is enabled (`REPOPROMPT_DEBUG=0|false` forces off;
+/// otherwise enabled when `is_debug_flavor()`, `REPOPROMPT_DEBUG=1|true`, `MCP_SOCKET_DEBUG=1|true`,
+/// or `REPOPROMPT_DEBUG_LOG` is non-empty).
+pub fn debug_log_enabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("REPOPROMPT_DEBUG") is .Some(rd) && !rd.trim().is_empty() {
+        if env_flag_falsy(rd) {
+            return false
+        }
+        if env_flag_truthy(rd) {
+            return true
+        }
+    }
+    if is_debug_flavor() {
+        return true
+    }
+    if std.sys.Env.var("MCP_SOCKET_DEBUG") is .Some(msd) && env_flag_truthy(msd) {
+        return true
+    }
+    if std.sys.Env.var("REPOPROMPT_DEBUG_LOG") is .Some(dl) && !dl.trim().is_empty() {
+        return true
+    }
+    false
+}
+
+priv fn resolve_state_base_dir_for_name(dir_name: str) -> str needs { std.sys.Env } {
     if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) && !xdg.is_empty() {
         return std.path.normalize(std.path.join(xdg, dir_name))
     }
@@ -275,6 +306,161 @@ pub fn default_state_base_dir() -> str needs { std.sys.Env } {
     }
     let user_slug = slugify(raw_user, 64)
     std.path.normalize(std.path.join(tmp_base, "${dir_name}-state-${user_slug}"))
+}
+
+/// Default base state directory (`repoprompt-ce-debug` in debug flavor, `repoprompt-ce` in release flavor),
+/// ignoring profile/state-dir overrides so `--profile` and `state_root_dir()` share one source of truth.
+pub fn default_state_base_dir() -> str needs { std.sys.Env } {
+    let dir_name = if is_debug_flavor() { "repoprompt-ce-debug" } else { "repoprompt-ce" }
+    resolve_state_base_dir_for_name(dir_name)
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn unlock_and_close_seed_lock(move lock_fd: std.os.Fd) needs { std.sys.Fs } {
+    match (try std.sys.Fs.lock(lock_fd, .Unlock)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    std.sys.Fs.close_quiet(move lock_fd)
+}
+
+priv fn link_no_overwrite_0600(src_path: str, dst_path: str) -> bool needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(src_path)? } catch { std.sys.IoError { .. } => return false }
+    let (pid, nonce) = std.sys.Fs.temp_seed("seed")
+    let tmp_path = "${dst_path}.tmp.${pid}.${nonce}"
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .CreateNew, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let wrote = try { std.sys.Fs.write_all(fd, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !wrote {
+        remove_quiet(tmp_path)
+        return false
+    }
+    // Publish with `link_os` (atomic no-replace on POSIX + MemFs) and unlink the staging entry,
+    // so concurrent writers NEVER clobber an existing `dst_path`!
+    let linked = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(tmp_path), std.path.OsPath.from_str(dst_path))?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => kind == .Exists
+    }
+    remove_quiet(tmp_path)
+    linked
+}
+
+priv fn copy_seed_regular_file(src_path: str, dst_path: str, mode_0600: bool) -> bool needs { std.sys.Fs } {
+    let src_stat = try { std.sys.Fs.lstat(src_path)? } catch { std.sys.IoError { .. } => return true }
+    if src_stat.kind != .File { return true }
+    let dst_exists = try { std.sys.Fs.exists(dst_path)? } catch { std.sys.IoError { .. } => false }
+    if dst_exists { return true }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(dst_path)?) } catch { NotFound { .. } => .None }
+    if parent_opt is .Some(parent_dir) && !parent_dir.is_empty() && parent_dir != "." {
+        let mk_ok = try { std.sys.Fs.make_dir_all(parent_dir)?; true } catch { std.sys.IoError { .. } => false }
+        if !mk_ok { return false }
+    }
+    if mode_0600 {
+        return link_no_overwrite_0600(src_path, dst_path)
+    }
+    let opts = std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve }
+    try {
+        let _ = std.sys.Fs.copy_file_with(src_path, dst_path, opts)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => kind == .Exists
+    }
+}
+
+priv fn copy_seed_dir_tree(src_dir: str, dst_dir: str, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > 8u64 { return true }
+    let src_stat = try { std.sys.Fs.lstat(src_dir)? } catch { std.sys.IoError { .. } => return true }
+    if src_stat.kind != .Dir { return true }
+    let entries = try { std.sys.Fs.list(src_dir)? } catch { std.sys.IoError { .. } => return false }
+    let mk_ok = try { std.sys.Fs.make_dir_all(dst_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !mk_ok { return false }
+    let all_ok = true
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let sp = std.path.join(src_dir, name)
+        let dp = std.path.join(dst_dir, name)
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(sp)?) } catch { std.sys.IoError { .. } => .None }
+        if st_opt is .Some(st) {
+            if st.kind == .File {
+                if !copy_seed_regular_file(sp, dp, false) { all_ok = false }
+            } else if st.kind == .Dir {
+                if !copy_seed_dir_tree(sp, dp, depth + 1u64) { all_ok = false }
+            }
+        }
+    }
+    all_ok
+}
+
+/// Resumably seed `<debug_state_dir>` from `<release_state_dir>` once (matching Swift `DebugStateBootstrap`):
+/// - No-op when paths match or `<debug_state_dir>/.debugSeed` already exists.
+/// - Resumes missing files without overwriting existing debug files if `.debugSeed.in_progress` exists.
+/// - Copies only safe config (`workspaces/store.json`, `settings/direct-settings.json`, `providers.json` at `0600`,
+///   and `workflows/` + `Workflows/` skipping symlinks via `lstat`), then writes `.debugSeed` atomically.
+pub fn bootstrap_debug_state_from_release(debug_state_dir: str, release_state_dir: str) -> bool needs { std.sys.Fs } {
+    let dbg = std.path.normalize(debug_state_dir.trim())
+    let rel = std.path.normalize(release_state_dir.trim())
+    if dbg.is_empty() || rel.is_empty() || dbg == rel { return false }
+    let dbg_lstat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dbg)?) } catch { std.sys.IoError { .. } => .None }
+    if dbg_lstat is .Some(dst_st) && dst_st.kind != .Dir { return false }
+    let seed_marker = std.path.join(dbg, ".debugSeed")
+    if (try std.sys.Fs.exists(seed_marker)).ok() == .Some(true) { return false }
+    let rel_stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(rel)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(rst) = rel_stat else { return false }
+    if rst.kind != .Dir { return false }
+    if (try std.sys.Fs.make_dir_all(dbg)).is_err() { return false }
+    let lock_path = std.path.join(dbg, ".debugSeed.lock")
+    let lock_fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let locked = try {
+        std.sys.Fs.lock(lock_fd, .Exclusive)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !locked {
+        std.sys.Fs.close_quiet(move lock_fd)
+        return false
+    }
+    // Re-check `.debugSeed` after acquiring the exclusive lock!
+    if (try std.sys.Fs.exists(seed_marker)).ok() == .Some(true) {
+        unlock_and_close_seed_lock(move lock_fd)
+        return false
+    }
+    let in_prog = std.path.join(dbg, ".debugSeed.in_progress")
+    if (try std.sys.Fs.write_atomic(in_prog, b"1\n")).is_err() {
+        unlock_and_close_seed_lock(move lock_fd)
+        return false
+    }
+    let ok_store = copy_seed_regular_file(std.path.join(rel, "workspaces/store.json"), std.path.join(dbg, "workspaces/store.json"), false)
+    let ok_set = copy_seed_regular_file(std.path.join(rel, "settings/direct-settings.json"), std.path.join(dbg, "settings/direct-settings.json"), false)
+    let ok_prov = copy_seed_regular_file(std.path.join(rel, "providers.json"), std.path.join(dbg, "providers.json"), true)
+    let ok_wf_lo = copy_seed_dir_tree(std.path.join(rel, "workflows"), std.path.join(dbg, "workflows"), 0u64)
+    let ok_wf_hi = copy_seed_dir_tree(std.path.join(rel, "Workflows"), std.path.join(dbg, "Workflows"), 0u64)
+    if !(ok_store && ok_set && ok_prov && ok_wf_lo && ok_wf_hi) {
+        unlock_and_close_seed_lock(move lock_fd)
+        return false
+    }
+    let committed = (try std.sys.Fs.write_atomic(seed_marker, b"1\n")).is_ok()
+    if committed {
+        remove_quiet(in_prog)
+    }
+    unlock_and_close_seed_lock(move lock_fd)
+    committed
 }
 
 /// Resolve cross-platform XDG/AppSupport state directory (Linux + macOS, zero Apple APIs).
@@ -299,6 +485,20 @@ pub fn state_root_dir() -> str needs { std.sys.Env } {
         }
     }
     base
+}
+
+/// Resolve `state_root_dir()` and, when running in default `debug` flavor (no explicit state-dir or
+/// non-default profile override), resumably seed safe config from the release state directory once.
+pub fn ensure_state_root_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let root = state_root_dir()
+    if is_debug_flavor()
+        && (std.sys.Env.var("REPOPROMPT_MCP_HEADLESS_PROFILE_DIR") ?? "").is_empty()
+        && (std.sys.Env.var("REPOPROMPT_STATE_DIR") ?? "").is_empty()
+        && profile_name() == "default" {
+        let rel_base = resolve_state_base_dir_for_name("repoprompt-ce")
+        let _ = bootstrap_debug_state_from_release(root, rel_base)
+    }
+    root
 }
 
 /// Active profile identifier (`REPOPROMPT_MCP_HEADLESS_PROFILE` or `"default"`).

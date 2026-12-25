@@ -332,128 +332,228 @@ priv fn is_type_decl_prefix_before(raw: [u8], hit: u64) -> bool {
     false
 }
 
-/// Zero-allocation whole-word identifier scan over raw file bytes using SIMD `std.bytes.find_byte`!
-/// When `require_type_decl` is `true` (used when only `needed_defs` is non-empty, e.g. `uses` and auto-codemaps!),
-/// requires the matched identifier to be preceded by a type-declaration keyword (`struct`, `class`, `enum`,
-/// `protocol`, `interface`, `trait`, `actor`, `type`, `typealias`, `typedef`, etc.) — filtering out 99% of
-/// mere usage files in nanoseconds with ZERO allocations!
-priv fn bytes_contain_any_whole_ident(raw: [u8], needles: [str], require_type_decl: bool) -> bool {
+/// Compact bucketed identifier needle set built once before scanning candidate files.
+/// Precomputes a SIMD `std.bytes.ByteSet` over all distinct needle leading bytes plus a 256-entry
+/// bucket index table (`byte_to_bucket: [i32; 256]`) so `ident_needle_set_matches` scans `raw` in a
+/// SINGLE SIMD pass (`ByteSet.find_first`), checks left word boundary + `is_type_decl_prefix_before` ONCE,
+/// and looks up the matching bucket in O(1)!
+@derive(Copy)
+pub struct IdentBucketRange {
+    pub start: u64
+    pub end: u64
+    pub min_len: u64
+}
+
+pub struct IdentNeedleSet {
+    pub first_bytes: std.bytes.ByteSet
+    pub byte_to_bucket: [i32; 256]
+    pub len_min: u64
+    pub sorted_needles: Vec<str>
+    pub buckets: Vec<IdentBucketRange>
+}
+
+pub fn build_ident_needle_set(needles: [str]) -> IdentNeedleSet {
+    let valid: Vec<str> = Vec.with_capacity(needles.len())
+    for i in 0..needles.len() {
+        let s = needles[i]
+        if !s.is_empty() {
+            valid.push(s.clone())
+        }
+    }
+    valid.sort_by { a, b => {
+        let ab = a.byte(0)
+        let bb = b.byte(0)
+        if ab != bb {
+            return if ab < bb { Ordering.Less } else { Ordering.Greater }
+        }
+        std.text.cmp(a, b)
+    } }
+
+    let dedup: Vec<str> = Vec.with_capacity(valid.len())
+    for i in 0..valid.len() {
+        if i == 0 || valid[i] != valid[i - 1] {
+            dedup.push(valid[i].clone())
+        }
+    }
+
+    let mask: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let byte_to_bucket: [i32; 256] = [-1i32; 256]
+    let buckets: Vec<IdentBucketRange> = []
+    let len_min = std.u64.MAX
+
+    let idx: u64 = 0
+    while idx < dedup.len() {
+        let fb = dedup[idx].byte(0)
+        let w = (fb >> 6).to_u64()
+        let b = (fb & 63u8).to_u64()
+        mask[w] = mask[w] | (1u64 << b)
+
+        let start = idx
+        let b_min = std.u64.MAX
+        while idx < dedup.len() && dedup[idx].byte(0) == fb {
+            let nl = dedup[idx].len()
+            if nl < b_min { b_min = nl }
+            if nl < len_min { len_min = nl }
+            idx += 1
+        }
+        let b_idx = buckets.len()
+        byte_to_bucket[fb.to_u64()] = b_idx.to_i32()
+        buckets.push(IdentBucketRange {
+            start: start,
+            end: idx,
+            min_len: b_min,
+        })
+    }
+
+    if dedup.is_empty() {
+        len_min = 0
+    }
+
+    IdentNeedleSet {
+        first_bytes: std.bytes.ByteSet.from_bitmap(mask),
+        byte_to_bucket: byte_to_bucket,
+        len_min: len_min,
+        sorted_needles: move dedup,
+        buckets: move buckets,
+    }
+}
+
+priv fn needle_matches_whole_ident_at(raw: [u8], hit: u64, nb: [u8]) -> bool {
     let n = raw.len()
-    let m = needles.len()
-    if n == 0 || m == 0 {
+    let nl = nb.len()
+    if hit + nl > n {
         return false
     }
-    for k in 0..m {
-        let needle = needles[k]
-        let nb: [u8] = needle
-        let nl = nb.len()
-        if nl == 0 || nl > n {
-            continue
+    if hit + nl < n && is_ident_char(raw[hit + nl]) {
+        return false
+    }
+    let j: u64 = 1
+    while j < nl {
+        if raw[hit + j] != nb[j] {
+            return false
         }
-        let first = nb[0]
-        let limit = n - nl
-        let pos: u64 = 0
-        while pos <= limit {
-            let hit = std.bytes.find_byte(raw, pos, limit + 1, first)
-            if hit > limit {
-                break
-            }
-            let left_ok = hit == 0 || !is_ident_char(raw[hit - 1])
-            if left_ok {
-                let right_ok = (hit + nl == n) || !is_ident_char(raw[hit + nl])
-                if right_ok {
-                    let matched = true
-                    let j: u64 = 1
-                    while j < nl {
-                        if raw[hit + j] != nb[j] {
-                            matched = false
-                            break
-                        }
-                        j += 1
-                    }
-                    if matched {
-                        if !require_type_decl || is_type_decl_prefix_before(raw, hit) {
-                            return true
-                        }
-                    }
-                }
-            }
-            pos = hit + 1
+        j += 1
+    }
+    true
+}
+
+priv fn bucket_matches_any_at(raw: [u8], hit: u64, needles: [str], start: u64, end: u64) -> bool {
+    for k in start..end {
+        let nb: [u8] = needles[k]
+        if needle_matches_whole_ident_at(raw, hit, nb) {
+            return true
         }
     }
     false
 }
 
-/// Read regular file `path` into reusable `buf` (cleared first) with a single `open` + `stat_fd` + 8 KiB binary probe + `read_at`!
-/// Returns `true` if text read within `max_bytes`, or `false` on IO error / binary / non-regular / oversized file.
-priv fn read_candidate_into_buf(path: str, max_bytes: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+pub fn ident_needle_set_matches(raw: [u8], set: IdentNeedleSet, require_type_decl: bool) -> bool {
+    let n = raw.len()
+    if n == 0 || set.buckets.is_empty() || n < set.len_min {
+        return false
+    }
+    let needles = set.sorted_needles.view_of()
+    let limit = n - set.len_min
+    let pos: u64 = 0
+    while pos <= limit {
+        let .Some(hit) = set.first_bytes.find_first(raw, pos) else {
+            break
+        }
+        if hit > limit {
+            break
+        }
+        let left_ok = hit == 0 || !is_ident_char(raw[hit - 1])
+        if left_ok && (!require_type_decl || is_type_decl_prefix_before(raw, hit)) {
+            let b_idx_i32 = set.byte_to_bucket[raw[hit].to_u64()]
+            if b_idx_i32 >= 0i32 {
+                let bkt = set.buckets[b_idx_i32.to_u64()]
+                if hit + bkt.min_len <= n && bucket_matches_any_at(raw, hit, needles, bkt.start, bkt.end) {
+                    return true
+                }
+            }
+        }
+        pos = hit + 1
+    }
+    false
+}
+
+/// Outcome of `read_candidate_into_buf`: only `Text` and `Unparseable` describe the file's content.
+@derive(Copy)
+priv enum CandidateRead {
+    Text
+    /// Binary or larger than `max_bytes`.
+    Unparseable
+    /// IO error or not a regular file.
+    Failed
+}
+
+/// Read regular file `path` into reusable `buf` (cleared first) with a single `open` + `stat_fd` + single `read_at`
+/// syscall for files within `st.len <= max_bytes`, probing `looks_binary` on `buf[0..min(len, 8192)]`!
+priv fn read_candidate_into_buf(path: str, max_bytes: u64, mut buf: std.bytes.Bytes) -> CandidateRead needs { std.sys.Fs } {
     buf.clear()
     try {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
         defer std.sys.Fs.close_quiet(move fd)
         let st = std.sys.Fs.stat_fd(fd)?
-        if st.kind != std.sys.FileKind.File || st.len > max_bytes {
-            return false
+        if st.kind != std.sys.FileKind.File {
+            return .Failed
+        }
+        if st.len > max_bytes {
+            return .Unparseable
         }
         if st.len == 0 {
-            return true
-        }
-        let probe_len: u64 = if st.len < 8192 { st.len } else { 8192 }
-        if buf.cap() < probe_len + 1 {
-            buf.reserve(probe_len + 1)
-        }
-        let first_n = std.sys.Fs.read_at(fd, 0, probe_len, mut buf)?
-        if first_n == 0 {
-            return true
-        }
-        if rp_fs.looks_binary(buf.view_of()) {
-            buf.clear()
-            return false
-        }
-        if first_n >= st.len && st.len < max_bytes {
-            return true
+            return .Text
         }
         if buf.cap() < st.len + 1 {
             buf.reserve(st.len + 1)
         }
+        let first_n = std.sys.Fs.read_at(fd, 0, st.len, mut buf)?
+        if first_n == 0 {
+            return .Text
+        }
+        let probe_end = if buf.len() < 8192 { buf.len() } else { 8192 }
+        if rp_fs.looks_binary(buf.view_range(0, probe_end)) {
+            buf.clear()
+            return .Unparseable
+        }
         let total: u64 = first_n
-        loop {
-            if total >= max_bytes {
-                let probe = std.bytes.Bytes.with_capacity(1)
-                let extra = std.sys.Fs.read_at(fd, total, 1, mut probe)?
-                if extra > 0 {
-                    buf.clear()
-                    return false
-                }
-                break
-            }
+        while total < st.len {
             let rem = max_bytes - total
-            let want = if total < st.len { st.len - total } else if rem < 65_536 { rem + 1 } else { 65_536 }
-            let n = std.sys.Fs.read_at(fd, total, want, mut buf)?
+            let want = st.len - total
+            let ask = if want <= rem { want } else { rem + 1 }
+            let n = std.sys.Fs.read_at(fd, total, ask, mut buf)?
             if n == 0 {
                 break
             }
-            if n > max_bytes - total || buf.len() > max_bytes {
-                buf.clear()
-                return false
-            }
             total += n
+            if total > max_bytes || buf.len() > max_bytes {
+                buf.clear()
+                return .Unparseable
+            }
         }
-        true
+        if total >= max_bytes {
+            let probe = std.bytes.Bytes.with_capacity(1)
+            let extra = std.sys.Fs.read_at(fd, total, 1, mut probe)?
+            if extra > 0 {
+                buf.clear()
+                return .Unparseable
+            }
+        }
+        .Text
     } catch {
         std.sys.IoError { .. } => {
             buf.clear()
-            false
+            .Failed
         }
     }
 }
 
-/// Number of long-lived parallel codemap scan stripes; each stripe reuses a single `Bytes` buffer!
+/// Number of long-lived parallel codemap scan workers; each worker reuses a single `Bytes` buffer!
 priv const CODEMAP_PAR_WORKERS: u64 = 8
 
 priv fn scan_candidate_file_into(
     entry: rp_fs.FileEntry,
-    all_symbols: [str],
+    needle_set: IdentNeedleSet,
     needed_defs: Set<str>,
     needed_refs: Set<str>,
     mut scratch: std.bytes.Bytes,
@@ -461,12 +561,22 @@ priv fn scan_candidate_file_into(
     if !supports_codemap(entry.rel_path) {
         return .None
     }
-    if !read_candidate_into_buf(entry.full_path, MAX_PARSE_UTF8_BYTES, mut scratch) {
+    if !(read_candidate_into_buf(entry.full_path, MAX_PARSE_UTF8_BYTES, mut scratch) is .Text) {
         return .None
     }
-    let view_bytes = scratch.view_of()
+    extract_relevant_candidate(entry, scratch.view_of(), needle_set, needed_defs, needed_refs)
+}
+
+/// Parse already-read `view_bytes` of `entry` and keep it when it defines or references a needed symbol.
+priv fn extract_relevant_candidate(
+    entry: rp_fs.FileEntry,
+    view_bytes: [u8],
+    needle_set: IdentNeedleSet,
+    needed_defs: Set<str>,
+    needed_refs: Set<str>,
+) -> Option<ExtractedFile> {
     let only_defs = needed_defs.len() > 0 && needed_refs.len() == 0
-    if !bytes_contain_any_whole_ident(view_bytes, all_symbols, only_defs) {
+    if !ident_needle_set_matches(view_bytes, needle_set, only_defs) {
         return .None
     }
     // Only allocate/validate UTF-8 `str` for the tiny fraction (<0.5%) of files that passed the whole-ident + type-decl byte filter!
@@ -501,35 +611,128 @@ priv fn scan_candidate_file_into(
     .Some(ExtractedFile { rel_path: entry.rel_path.clone(), artifact: move art })
 }
 
-priv fn scan_candidates_par_striped(
+/// Results of one scan worker.
+priv struct CandidateScanBatch {
+    pub hits: Vec<ExtractedFile>
+    /// New or changed index entries keyed by relative path.
+    pub updates: Vec<(str, CodemapIndexEntry)>
+}
+
+/// `scan_candidate_file_into` behind the persistent negative filter: an unchanged file whose summary
+/// rules out every needle is not opened; a new or changed file is summarized while it is read.
+priv fn scan_candidate_indexed(
+    entry: rp_fs.FileEntry,
+    needle_set: IdentNeedleSet,
+    needle_hashes: CodemapNeedleHashes,
+    needed_defs: Set<str>,
+    needed_refs: Set<str>,
+    known: Map<str, CodemapIndexEntry>,
+    trusted_before_ns: u64,
+    mut scratch: std.bytes.Bytes,
+    mut updates: Vec<(str, CodemapIndexEntry)>,
+) -> Option<ExtractedFile> needs { std.sys.Fs } {
+    if !supports_codemap(entry.rel_path) {
+        return .None
+    }
+    let .Some(key) = codemap_stat_key(entry.full_path) else {
+        return scan_candidate_file_into(entry, needle_set, needed_defs, needed_refs, mut scratch)
+    }
+    if known.lookup(entry.rel_path) is .Some(cached) && cached.key == key {
+        if !codemap_summary_may_match(cached.summary, needle_hashes) {
+            return .None
+        }
+        return scan_candidate_file_into(entry, needle_set, needed_defs, needed_refs, mut scratch)
+    }
+    let outcome = read_candidate_into_buf(entry.full_path, MAX_PARSE_UTF8_BYTES, mut scratch)
+    if outcome is .Failed {
+        return .None
+    }
+    if key.mtime_ns < trusted_before_ns && key.ctime_ns < trusted_before_ns {
+        let summary = if outcome is .Text {
+            summarize_codemap_bytes(scratch.view_of())
+        } else {
+            unparseable_codemap_summary()
+        }
+        updates.push((entry.rel_path.clone(), CodemapIndexEntry { key: key, summary: summary }))
+    }
+    if !(outcome is .Text) {
+        return .None
+    }
+    extract_relevant_candidate(entry, scratch.view_of(), needle_set, needed_defs, needed_refs)
+}
+
+/// Scan `candidates` (relative to `root`) on self-scheduling workers, consulting and then refreshing the
+/// persistent index of `root`. Hit order is unspecified.
+priv fn scan_candidates_par(
+    root: str,
     candidates: [rp_fs.FileEntry],
     all_symbols: [str],
     needed_defs: Set<str>,
     needed_refs: Set<str>,
-) -> Vec<ExtractedFile> needs { std.sys.Fs, std.tasks.Tasks } {
+) -> Vec<ExtractedFile> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
     let total = candidates.len()
-    if total == 0 {
+    if total == 0 || all_symbols.len() == 0 {
         return []
     }
+    let needle_set = build_ident_needle_set(all_symbols)
+    if needle_set.buckets.is_empty() {
+        return []
+    }
+    let needle_hashes = build_codemap_needle_hashes(
+        needle_set.sorted_needles.view_of(),
+        needed_defs.len() > 0 && needed_refs.len() == 0,
+    )
+    let location = open_codemap_index(root)
+    let index_path = ""
+    let trusted_before_ns: u64 = 0
+    let known: Map<str, CodemapIndexEntry> = Map.new()
+    if location is .Some(found) {
+        index_path = found.path.clone()
+        trusted_before_ns = found.trusted_before_ns
+        known = load_codemap_index(index_path)
+    }
+    let use_index = !index_path.is_empty()
     let workers = if total < CODEMAP_PAR_WORKERS { total } else { CODEMAP_PAR_WORKERS }
-    let stripes = std.tasks.run_workers(workers, |w: u64| -> Vec<ExtractedFile> {
-        let lo = (total * w) / workers
-        let hi = (total * (w + 1)) / workers
-        let local_out: Vec<ExtractedFile> = []
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let batches = std.tasks.run_workers(workers, |_w: u64| -> CandidateScanBatch {
+        let hits: Vec<ExtractedFile> = []
+        let updates: Vec<(str, CodemapIndexEntry)> = []
         let scratch = std.bytes.Bytes.with_capacity(65_536)
-        for idx in lo..hi {
-            if scan_candidate_file_into(candidates[idx], all_symbols, needed_defs, needed_refs, mut scratch) is .Some(ex) {
-                local_out.push(move ex)
+        loop {
+            let idx = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if idx >= total {
+                break
+            }
+            let found = if use_index {
+                scan_candidate_indexed(
+                    candidates[idx], needle_set, needle_hashes, needed_defs, needed_refs,
+                    known, trusted_before_ns, mut scratch, mut updates,
+                )
+            } else {
+                scan_candidate_file_into(candidates[idx], needle_set, needed_defs, needed_refs, mut scratch)
+            }
+            if found is .Some(ex) {
+                hits.push(move ex)
             }
         }
-        local_out
+        CandidateScanBatch { hits: hits, updates: updates }
     })
     let out: Vec<ExtractedFile> = []
-    for w in 0..stripes.len() {
-        let s = stripes[w]
-        for k in 0..s.len() {
-            out.push(s[k].clone())
+    let changed = false
+    while !batches.is_empty() {
+        let .Ok(batch) = try batches.pop() else { break }
+        while !batch.hits.is_empty() {
+            let .Ok(hit) = try batch.hits.pop() else { break }
+            out.push(move hit)
         }
+        while !batch.updates.is_empty() {
+            let .Ok((rel, entry)) = try batch.updates.pop() else { break }
+            known.insert(move rel, move entry)
+            changed = true
+        }
+    }
+    if changed {
+        save_codemap_index(index_path, known)
     }
     out
 }
@@ -601,7 +804,7 @@ priv fn build_graph_targeted(
     expand: str,
     depth: u64,
     ignore: rp_fs.IgnoreSettings,
-) -> CodeMapGraph needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+) -> CodeMapGraph needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
     let eff_expand = normalize_expand(expand)
     let eff_depth = if depth < 1 { 1 } else if depth > 4 { 4 } else { depth }
 
@@ -717,7 +920,7 @@ priv fn build_graph_targeted(
         }
 
         let next_frontier: Vec<ExtractedFile> = []
-        let hits = scan_candidates_par_striped(candidates.view_of(), all_symbols.view_of(), needed_defs, needed_refs)
+        let hits = scan_candidates_par(root, candidates.view_of(), all_symbols.view_of(), needed_defs, needed_refs)
         for k in 0..hits.len() {
             let ex = hits[k]
             if !kept_map.contains(ex.rel_path) {
@@ -773,7 +976,7 @@ priv fn build_graph_targeted(
                 extra_candidates.push(supported[i].clone())
             }
         }
-        let hits = scan_candidates_par_striped(extra_candidates.view_of(), extra_syms.view_of(), intra_defs_needed, empty_refs)
+        let hits = scan_candidates_par(root, extra_candidates.view_of(), extra_syms.view_of(), intra_defs_needed, empty_refs)
         for k in 0..hits.len() {
             let ex = hits[k]
             if !kept_map.contains(ex.rel_path) {
@@ -793,18 +996,7 @@ priv fn build_graph_targeted(
     build_graph_from_extracted(root, all_kept.view_of())
 }
 
-/// Demand-driven 1-hop auto-codemap target resolution (parallel, chunked 64 files).
-/// Extracts ONLY `selected_rel_paths` first, collects their `referenced_types`, and scans candidate files
-/// with a zero-allocation whole-word byte prefilter before parsing.
-/// Returns unique sorted relative paths (excluding already-selected paths), 100% identical to full-graph resolution.
-pub fn resolve_auto_codemap_targets_targeted(
-    root: str,
-    selected_rel_paths: [str],
-    ignore: rp_fs.IgnoreSettings,
-) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
-    if selected_rel_paths.len() == 0 {
-        return []
-    }
+priv fn collect_selected_needed_defs(root: str, selected_rel_paths: [str]) -> (Set<str>, Set<str>) needs { std.sys.Fs } {
     let selected_set: Set<str> = Set.new()
     let needed_defs: Set<str> = Set.new()
     for i in 0..selected_rel_paths.len() {
@@ -818,15 +1010,25 @@ pub fn resolve_auto_codemap_targets_targeted(
             needed_defs.insert(art.referenced_types[r].clone())
         }
     }
+    (move selected_set, move needed_defs)
+}
+
+/// Demand-driven 1-hop auto-codemap target resolution over pre-walked `FileEntry` items (skipping filesystem re-walk).
+/// Extracts ONLY `selected_rel_paths` first, collects their `referenced_types`, and scans candidate entries
+/// in parallel using bucketed whole-word + type-decl byte prefiltering before parsing.
+pub fn resolve_auto_codemap_targets_from_entries(
+    root: str,
+    walked: [rp_fs.FileEntry],
+    selected_rel_paths: [str],
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    if selected_rel_paths.len() == 0 || walked.len() == 0 {
+        return []
+    }
+    let (selected_set, needed_defs) = collect_selected_needed_defs(root, selected_rel_paths)
     if needed_defs.len() == 0 {
         return []
     }
 
-    let walked = try {
-        rp_fs.walk_files(root, ignore)?
-    } catch {
-        rp_core.RpError { .. } => return []
-    }
     let candidates: Vec<rp_fs.FileEntry> = []
     for i in 0..walked.len() {
         let e = walked[i]
@@ -844,7 +1046,7 @@ pub fn resolve_auto_codemap_targets_targeted(
     let empty_refs: Set<str> = Set.new()
 
     let targets_set: Set<str> = Set.new()
-    let hits = scan_candidates_par_striped(candidates.view_of(), all_symbols.view_of(), needed_defs, empty_refs)
+    let hits = scan_candidates_par(root, candidates.view_of(), all_symbols.view_of(), needed_defs, empty_refs)
     for k in 0..hits.len() {
         targets_set.insert(hits[k].rel_path.clone())
     }
@@ -856,6 +1058,30 @@ pub fn resolve_auto_codemap_targets_targeted(
     out
 }
 
+/// Demand-driven 1-hop auto-codemap target resolution (parallel, striped workers).
+/// Extracts ONLY `selected_rel_paths` first, collects their `referenced_types`, and scans candidate files
+/// with a zero-allocation whole-word byte prefilter before parsing.
+/// Returns unique sorted relative paths (excluding already-selected paths), 100% identical to full-graph resolution.
+pub fn resolve_auto_codemap_targets_targeted(
+    root: str,
+    selected_rel_paths: [str],
+    ignore: rp_fs.IgnoreSettings,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    if selected_rel_paths.len() == 0 {
+        return []
+    }
+    let (_, probe_defs) = collect_selected_needed_defs(root, selected_rel_paths)
+    if probe_defs.len() == 0 {
+        return []
+    }
+    let walked = try {
+        rp_fs.walk_files(root, ignore)?
+    } catch {
+        rp_core.RpError { .. } => return []
+    }
+    resolve_auto_codemap_targets_from_entries(root, walked.view_of(), selected_rel_paths)
+}
+
 /// Sequential demand-driven 1-hop auto-codemap target resolution (needs only `std.sys.Fs`).
 priv fn resolve_auto_codemap_targets_targeted_seq(
     root: str,
@@ -865,19 +1091,7 @@ priv fn resolve_auto_codemap_targets_targeted_seq(
     if selected_rel_paths.len() == 0 {
         return []
     }
-    let selected_set: Set<str> = Set.new()
-    let needed_defs: Set<str> = Set.new()
-    for i in 0..selected_rel_paths.len() {
-        let rel = normalize_rel_path(selected_rel_paths[i])
-        if rel.is_empty() { continue }
-        selected_set.insert(rel.clone())
-        if !supports_codemap(rel) { continue }
-        let full = std.path.join(root, rel)
-        let art = extract_codemap_from_disk(full)
-        for r in 0..art.referenced_types.len() {
-            needed_defs.insert(art.referenced_types[r].clone())
-        }
-    }
+    let (selected_set, needed_defs) = collect_selected_needed_defs(root, selected_rel_paths)
     if needed_defs.len() == 0 {
         return []
     }
@@ -891,6 +1105,7 @@ priv fn resolve_auto_codemap_targets_targeted_seq(
     let all_symbols: Vec<str> = Vec.with_capacity(needed_defs.len())
     let d_items = needed_defs.items_view()
     for i in 0..d_items.len() { all_symbols.push(d_items[i].clone()) }
+    let needle_set = build_ident_needle_set(all_symbols.view_of())
     let empty_refs: Set<str> = Set.new()
 
     let targets_set: Set<str> = Set.new()
@@ -900,7 +1115,7 @@ priv fn resolve_auto_codemap_targets_targeted_seq(
         if e.is_dir || !supports_codemap(e.rel_path) || selected_set.contains(e.rel_path) {
             continue
         }
-        if scan_candidate_file_into(e, all_symbols.view_of(), needed_defs, empty_refs, mut scratch) is .Some(ex) {
+        if scan_candidate_file_into(e, needle_set, needed_defs, empty_refs, mut scratch) is .Some(ex) {
             targets_set.insert(ex.rel_path.clone())
         }
     }
@@ -1423,7 +1638,7 @@ pub fn handle_get_code_structure(
     ignore: rp_fs.IgnoreSettings,
     globally_disabled: bool,
     args: std.json.Value,
-) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
     if globally_disabled {
         fail rp_core.RpError.denied("code maps are disabled by workspace configuration")
     }
@@ -1490,17 +1705,15 @@ pub fn handle_get_code_structure(
         }
     }
 
-    // Build WorkspaceRoot wrappers for multi-root resolution
-    let ws_roots: Vec<rp_fs.WorkspaceRoot> = Vec.with_capacity(roots.len())
+    // Build WorkspaceRoot wrappers with collision-free aliases for multi-root resolution
     for i in 0..roots.len() {
-        let canon = try {
+        let _ = try {
             std.sys.Fs.resolve(roots[i])?
         } catch {
             std.sys.IoError { .. } => fail rp_core.RpError.not_found("workspace root not found: ${roots[i]}")
         }
-        let alias = (try std.path.file_name(canon)).ok() ?? canon.clone()
-        ws_roots.push(rp_fs.WorkspaceRoot { alias: alias, path: canon })
     }
+    let ws_roots = rp_fs.build_workspace_roots_unique(roots)
 
     // Determine effective requested seed strings
     let input_seeds: Vec<str> = []

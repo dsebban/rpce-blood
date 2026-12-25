@@ -539,3 +539,274 @@ test "git_tool: artifacts=true writes latest.json and get_review_git_diff_with_s
         assert changed.contains("src/new_module.go")
     }
 }
+
+test "runner: run_git_bounded aborts early on huge stdout before sleep and drains >256 KiB stderr without deadlock" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-bounded")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo_dir = std.path.join(base, "bounded-repo")
+        init_test_repo(repo_dir)?
+
+        // 1. Alias that writes ~64 KiB to stdout AND then sleeps 8s: `run_git_bounded(..., 10, 4096)`
+        //    must abort the process group immediately once stdout >= 8192 bytes (well under 2.5s)!
+        let t0 = std.sys.Clock.now()
+        let out_abort = run_git_bounded_opts(
+            repo_dir,
+            ["-c", "alias.hugeout=!sh -c 'i=0; while [ $$i -lt 1024 ]; do printf \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n\"; i=$$((i+1)); done; sleep 8'", "hugeout"],
+            10,
+            4096,
+            false,
+        )?
+        let elapsed_abort_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert !out_abort.timed_out
+        assert out_abort.stdout.len() == 4096u64
+        assert elapsed_abort_ms < 4_000u64
+
+        // 2. Alias that writes >300 KiB to stderr BEFORE writing stdout: non-blocking stderr draining
+        //    must never deadlock on full OS pipe buffers, capping retained stderr at 64 KiB!
+        let out_stderr = run_git_bounded_opts(
+            repo_dir,
+            ["-c", "alias.bigerr=!sh -c 'i=0; while [ $$i -lt 5000 ]; do printf \"ERR_LINE_0123456789abcdef0123456789abcdef0123456789abcdef0123456789\\n\" >&2; i=$$((i+1)); done; printf \"STDOUT_AFTER_BIG_STDERR\\n\"'", "bigerr"],
+            10,
+            16_384,
+            false,
+        )?
+        assert out_stderr.ok()
+        assert out_stderr.stdout.contains("STDOUT_AFTER_BIG_STDERR")
+        assert out_stderr.stderr.len() == 65_536u64
+
+        // 3. Alias that continuously streams stderr past a 1s timeout: monotonic deadline MUST abort cleanly!
+        //    (Before the monotonic deadline fix, reading 1 line every 0.02s reset `slices` forever without timing out!)
+        let t_flood0 = std.sys.Clock.now()
+        let out_flood = run_git_bounded_opts(
+            repo_dir,
+            ["-c", "alias.flooderr=!sh -c 'while true; do printf \"FLOOD_STDERR_LINE_0123456789\\n\" >&2; sleep 0.02 || break; done'", "flooderr"],
+            1,
+            16_384,
+            false,
+        )?
+        let elapsed_flood_ms = (std.sys.Clock.now() - t_flood0) / 1_000_000u64
+        assert out_flood.timed_out
+        assert elapsed_flood_ms < 4_000u64
+    }
+}
+
+priv fn prepare_test_repo_review_plan(
+    repo_dir: str,
+    state_dir: str,
+    selected_untracked_abs: [str],
+    compare_override: Option<str>,
+) -> Option<RepoReviewPlan> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if compare_override is .Some(cmp_raw) && !cmp_raw.trim().is_empty() {
+        return prepare_repo_review_plan_for_spec(repo_dir, selected_untracked_abs, cmp_raw, true)?
+    }
+    let .Some(uncomm) = prepare_repo_review_plan_for_spec(repo_dir, selected_untracked_abs, "uncommitted", false)? else {
+        return .None
+    }
+    if uncomm.spec_opt.is_some() {
+        return .Some(move uncomm)
+    }
+    let fallbacks = fallback_review_compare_candidates(repo_dir, state_dir)?
+    for i in 0..fallbacks.len() {
+        let .Some(fb) = prepare_repo_review_plan_for_spec(repo_dir, selected_untracked_abs, fallbacks[i], false)? else {
+            continue
+        }
+        if fb.spec_opt.is_some() {
+            return .Some(move fb)
+        }
+    }
+    .Some(move uncomm)
+}
+
+priv fn collect_single_repo_review_diff(
+    repo_dir: str,
+    state_dir: str,
+    selected_untracked_abs: [str],
+    compare_override: Option<str>,
+    byte_cap: u64,
+) -> ReviewDiffResult needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let .Some(plan) = prepare_test_repo_review_plan(repo_dir, state_dir, selected_untracked_abs, compare_override)? else {
+        return ReviewDiffResult { diff: "", truncated: false, omitted_count: 0u64, omitted_paths: [] }
+    }
+    render_single_repo_review_plan(plan, byte_cap)?
+}
+
+test "review plan: renames, diff.noprefix immunity, monorepo subroot confinement, prod-before-test truncation (>55 omitted), and leading-dash rejection" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-review-plan")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo_dir = std.path.join(base, "mono")
+        let state_dir = std.path.join(base, "state")
+        init_test_repo(repo_dir)?
+
+        // Enable `diff.noprefix=true` in repo config to verify `--src-prefix=a/ --dst-prefix=b/` immunity!
+        let _ = run_git_checked(repo_dir, ["config", "diff.noprefix", "true"], 5)?
+
+        // Seed monorepo subroots `apps/api` and `apps/web` on `main`.
+        write_text_atomic(std.path.join(repo_dir, "apps/api/pure_move.txt"), "same line 1\nsame line 2\nsame line 3\nsame line 4\n")?
+        write_text_atomic(std.path.join(repo_dir, "apps/api/mod_move.txt"), "header\nkeep a\nkeep b\nkeep c\nkeep d\n")?
+        write_text_atomic(std.path.join(repo_dir, "apps/web/leak.txt"), "web initial\n")?
+        let _ = run_git_checked(repo_dir, ["add", "."], 10)?
+        let _ = run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "seed monorepo"], 10)?
+
+        // Branch with pure rename, modified rename, sibling `apps/web` edit, prod edit, and 58 test files!
+        let _ = run_git_checked(repo_dir, ["checkout", "-b", "feat/review-plan"], 10)?
+        let _ = run_git_checked(repo_dir, ["mv", "apps/api/pure_move.txt", "apps/api/pure_renamed.txt"], 10)?
+        let _ = run_git_checked(repo_dir, ["mv", "apps/api/mod_move.txt", "apps/api/mod_renamed.txt"], 10)?
+        write_text_atomic(std.path.join(repo_dir, "apps/api/mod_renamed.txt"), "header\nkeep a\nkeep b\nkeep c\nmodified d\n")?
+        write_text_atomic(std.path.join(repo_dir, "apps/api/core.blood"), "namespace api\npub fn serve_prod() -> u64 { 200 }\n")?
+        write_text_atomic(std.path.join(repo_dir, "apps/web/leak.txt"), "SECRET_SIBLING_SUBROOT_CHANGE\n")?
+        for idx in 0..58u64 {
+            write_text_atomic(
+                std.path.join(repo_dir, "apps/api/case_${idx}_tests.blood"),
+                "test \"case_${idx}\" { assert 1 == 1 }\n",
+            )?
+        }
+        let _ = run_git_checked(repo_dir, ["add", "."], 10)?
+        let _ = run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "renames and 58 tests"], 10)?
+
+        // 1. Leading `-` compare spec MUST fail closed with `invalid_params`!
+        let api_dir = std.path.join(repo_dir, "apps/api")
+        let dash_res = try prepare_test_repo_review_plan(api_dir, state_dir, [], .Some("--output=/tmp/pwn"))
+        match dash_res {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "invalid_params",
+        }
+
+        // 2. Full budget on `apps/api` subroot: preserves `rename from` / `rename to` + `a/`/`b/` prefixes
+        //    despite `diff.noprefix=true`, and NEVER leaks `apps/web/leak.txt`!
+        let full_res = collect_single_repo_review_diff(api_dir, state_dir, [], .Some("main"), 524_288u64)?
+        assert !full_res.truncated
+        assert full_res.omitted_count == 0u64
+        assert full_res.diff.contains("rename from apps/api/pure_move.txt")
+        assert full_res.diff.contains("rename to apps/api/pure_renamed.txt")
+        assert full_res.diff.contains("rename from apps/api/mod_move.txt")
+        assert full_res.diff.contains("rename to apps/api/mod_renamed.txt")
+        assert full_res.diff.contains("--- a/apps/api/mod_move.txt")
+        assert full_res.diff.contains("+++ b/apps/api/mod_renamed.txt")
+        assert full_res.diff.contains("serve_prod")
+        assert !full_res.diff.contains("SECRET_SIBLING_SUBROOT_CHANGE")
+        assert !full_res.diff.contains("apps/web/")
+
+        // 3. Tight budget (1_200 bytes): production files (`core.blood` + renames) render FIRST in Pass 1,
+        //    while >55 test files are omitted in Pass 2 (`omitted_count > 50`, `omitted_paths.len() == 50`,
+        //    and omitted paths are stripped relative to `apps/api`!).
+        let tight = collect_single_repo_review_diff(api_dir, state_dir, [], .Some("main"), 1_200u64)?
+        assert tight.truncated
+        assert tight.diff.contains("serve_prod")
+        assert !tight.diff.contains("SECRET_SIBLING_SUBROOT_CHANGE")
+        assert tight.omitted_count > 50u64
+        assert tight.omitted_paths.len() == 50u64
+        assert !tight.omitted_paths[0].starts_with("apps/api/")
+    }
+}
+
+test "review plan: selected untracked files on ahead branch stay uncommitted, multi-byte UTF-8 boundary marks truncated, and separate-git-dir fails closed" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-p1-guards")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo_dir = std.path.join(base, "repo")
+        let state_dir = std.path.join(base, "state")
+        init_test_repo(repo_dir)?
+
+        // 1. Feature branch ahead of `main` with NO tracked working-tree edits, PLUS a selected new untracked file:
+        //    default review MUST keep `uncommitted` and render `brand_new.blood` instead of silently falling back to `main`!
+        let _ = run_git_checked(repo_dir, ["checkout", "-b", "feat/ahead-untracked"], 10)?
+        write_text_atomic(std.path.join(repo_dir, "committed_on_branch.txt"), "branch commit\n")?
+        let _ = run_git_checked(repo_dir, ["add", "."], 10)?
+        let _ = run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "ahead of main"], 10)?
+
+        let new_untracked = std.path.join(repo_dir, "brand_new.blood")
+        write_text_atomic(new_untracked, "namespace fresh\npub fn brand_new_symbol() -> u64 { 42 }\n")?
+        let uncomm_res = collect_single_repo_review_diff(repo_dir, state_dir, [new_untracked], .None, 65_536u64)?
+        assert !uncomm_res.truncated
+        assert uncomm_res.diff.contains("brand_new_symbol")
+
+        let unlisted = list_untracked_abs_confined(repo_dir)?
+        assert unlisted.len() == 1
+        assert unlisted[0].ends_with("/brand_new.blood")
+        let empty_sel_res = collect_single_repo_review_diff(repo_dir, state_dir, unlisted.view_of(), .None, 65_536u64)?
+        assert !empty_sel_res.truncated
+        assert empty_sel_res.diff.contains("brand_new_symbol")
+        assert !empty_sel_res.diff.contains("committed_on_branch.txt")
+
+        // 2. Multi-byte UTF-8 boundary truncation: 2-byte `é` (`0xC3 0xA9`) diff exceeding `byte_cap`
+        //    where `byte_cap` splits a multi-byte character MUST still report `truncated: true` and omit `z_last.txt`!
+        std.sys.Fs.remove(std.path.join(repo_dir, "brand_new.blood"))?
+        let utf8_body = std.bytes.Bytes.with_capacity(4_096)
+        for _ in 0..800u64 {
+            utf8_body.push_str("éééé\n")
+        }
+        write_text_atomic(std.path.join(repo_dir, "a_utf8.txt"), utf8_body.into_str_lossy())?
+        write_text_atomic(std.path.join(repo_dir, "z_last.txt"), "tail file\n")?
+        let _ = run_git_checked(repo_dir, ["add", "."], 10)?
+        let _ = run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "utf8 batch"], 10)?
+
+        for cap in [1_000u64, 1_001u64, 1_002u64, 1_003u64] {
+            let u_res = collect_single_repo_review_diff(repo_dir, state_dir, [], .Some("HEAD~1"), cap)?
+            assert u_res.truncated
+            assert u_res.omitted_count >= 1u64
+            assert u_res.omitted_paths.contains("z_last.txt")
+        }
+
+        // 3. Separate git metadata directory outside worktree: must NOT widen `sub_prefix` to `""`!
+        let sep_work = std.path.join(base, "sep-work")
+        let sep_git = std.path.join(base, "sep-meta.git")
+        std.sys.Fs.make_dir_all(sep_work)?
+        let _ = run_git_checked(sep_work, ["init", "-b", "main", "--separate-git-dir", sep_git.clone()], 10)?
+        let _ = run_git_checked(sep_work, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = run_git_checked(sep_work, ["config", "user.name", "RP Test"], 10)?
+        write_text_atomic(std.path.join(sep_work, "secret_worktree.txt"), "TOP_SECRET_WORKTREE_LINE\n")?
+        let _ = run_git_checked(sep_work, ["add", "."], 10)?
+        let _ = run_git_checked(sep_work, ["commit", "--no-gpg-sign", "-m", "init sep"], 10)?
+        write_text_atomic(std.path.join(sep_work, "secret_worktree.txt"), "MODIFIED_WORKTREE_SECRET\n")?
+
+        // Implicit review plan on `sep_git` (outside `sep_work`) returns `.None` (0 leaked lines);
+        // explicit compare on `sep_git` fails closed with `invalid_params`!
+        assert prepare_test_repo_review_plan(sep_git, state_dir, [], .None)?.is_none()
+        assert list_git_changed_rel_paths(sep_git, state_dir, .None).is_empty()
+        match (try prepare_test_repo_review_plan(sep_git, state_dir, [], .Some("HEAD"))) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "invalid_params",
+        }
+        match (try list_git_changed_rel_paths_checked(sep_git, state_dir, .Some("HEAD"))) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "invalid_params",
+        }
+
+        // 4. POSIX literal backslash in directory name (`a\b` vs sibling `a/b`):
+        //    `repo_subroot_prefix` MUST preserve literal `\` on POSIX and NEVER leak `/repo/a/b/leak.txt`!
+        if std.path.host_flavor() == std.path.PathFlavor.Posix {
+            let bs_dir = std.path.join(repo_dir, "a\\b")
+            let slash_dir = std.path.join(repo_dir, "a/b")
+            write_text_atomic(std.path.join(bs_dir, "own.txt"), "bs v1\n")?
+            write_text_atomic(std.path.join(slash_dir, "leak.txt"), "slash v1\n")?
+            let _ = run_git_checked(repo_dir, ["add", "."], 10)?
+            let _ = run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "backslash vs slash"], 10)?
+            write_text_atomic(std.path.join(bs_dir, "own.txt"), "bs v2\n")?
+            write_text_atomic(std.path.join(slash_dir, "leak.txt"), "SLASH_SIBLING_LEAK\n")?
+            let bs_diff = collect_single_repo_review_diff(bs_dir, state_dir, [], .None, 65_536u64)?
+            assert bs_diff.diff.contains("+bs v2")
+            assert !bs_diff.diff.contains("SLASH_SIBLING_LEAK")
+        }
+
+        // 5. Corrupt `.git/index` MUST propagate an error from `list_untracked_abs_confined` / `prepare_repo_review_plan`
+        //    rather than silently returning an empty untracked list!
+        let corrupt_repo = std.path.join(base, "corrupt-index-repo")
+        std.sys.Fs.make_dir_all(corrupt_repo)?
+        let _ = run_git_checked(corrupt_repo, ["init", "-b", "main"], 10)?
+        let _ = run_git_checked(corrupt_repo, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = run_git_checked(corrupt_repo, ["config", "user.name", "RP Test"], 10)?
+        write_text_atomic(std.path.join(corrupt_repo, "tracked.txt"), "v1\n")?
+        let _ = run_git_checked(corrupt_repo, ["add", "."], 10)?
+        let _ = run_git_checked(corrupt_repo, ["commit", "--no-gpg-sign", "-m", "init"], 10)?
+        let untracked_victim = std.path.join(corrupt_repo, "new_untracked.txt")
+        write_text_atomic(untracked_victim, "must not silently vanish\n")?
+        write_text_atomic(std.path.join(corrupt_repo, ".git/index"), "CORRUPT_GIT_INDEX_HEADER")?
+        assert (try list_untracked_abs_confined(corrupt_repo)).is_err()
+        assert (try prepare_test_repo_review_plan(corrupt_repo, state_dir, [untracked_victim], .None)).is_err()
+    }
+}

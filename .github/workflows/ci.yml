@@ -153,9 +153,9 @@ jobs:
           printf '%s\n' "$out" | jq -e '.result.resultType == "complete"' >/dev/null
 
   review:
-    name: rpce-blood review (Claude Opus 5.5)
+    name: rpce-blood live E2E & review
     needs: ci
-    # Fork PRs get no secrets, so they skip the review.
+    # Fork PRs get no secrets, so they skip this job.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -170,10 +170,33 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Cache Blood toolchains and packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-linux-x86_64-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-linux-x86_64-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        env:
+          BLOOD_VERSION: ${{ env.BLOOD_VERSION }}
+          BLOOD_SHA256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+        run: ./tools/ci/install-blood.sh
+
+      - name: Fetch workspace packages
+        run: blood pkg fetch
+
       - name: Download release binary
         uses: actions/download-artifact@v4
         with:
           name: rpce-blood-linux-x86_64
+
+      - name: Prepare the debug-flavor binary
+        run: |
+          set -euo pipefail
+          cp ./rpce-blood ./rpce-blood-debug
+          chmod +x ./rpce-blood ./rpce-blood-debug
 
       - name: Pick the diff base
         id: base
@@ -198,22 +221,79 @@ jobs:
       - name: Install Claude Code
         run: npm install -g @anthropic-ai/claude-code@2.1.358
 
-      - name: Review the diff
+      - name: Give Claude Code the Blood skill
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.claude/skills"
+          cp -R "$HOME/.blood/toolchains/v${BLOOD_VERSION}/share/skill" "$HOME/.claude/skills/blood"
+          cat > "$HOME/.claude/settings.json" <<'EOF'
+          {
+            "permissions": {
+              "allow": ["Skill(blood)", "Bash(blood guide:*)", "Bash(blood show:*)", "Bash(blood map:*)"]
+            }
+          }
+          EOF
+          cat > "$HOME/.claude/CLAUDE.md" <<'EOF'
+          This repository is written in Blood. Load the `blood` skill before judging `.blood` code, and confirm
+          language or stdlib behavior with `blood guide`, `blood show` or `blood map` instead of guessing.
+          EOF
+
+      - name: Run the multi-workflow live E2E
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: ./tools/ci/dogfood-e2e.sh ./rpce-blood-debug
+
+      - name: Review the diff
+        id: review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          COMPARE: ${{ steps.base.outputs.compare }}
         run: |
           set -euo pipefail
           if [ -z "$ANTHROPIC_API_KEY" ]; then
             echo "::notice::ANTHROPIC_API_KEY is not set; skipping the review"
+            echo "generated=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          chmod +x ./rpce-blood
-          ./tools/ci/review.sh ./rpce-blood "${{ steps.base.outputs.compare }}" review.md
-          cat review.md >> "$GITHUB_STEP_SUMMARY"
+          rm -f "$RUNNER_TEMP/review-comment.md" "$RUNNER_TEMP/review.md" "$RUNNER_TEMP/review-debug.log"
+          RPCE_REVIEW_PR_COMMENT_OUT="$RUNNER_TEMP/review-comment.md" \
+            ./tools/ci/review.sh ./rpce-blood-debug "$COMPARE" "$RUNNER_TEMP/review.md" "$RUNNER_TEMP/review-debug.log"
+          echo "generated=true" >> "$GITHUB_OUTPUT"
+
+      - name: Write the job summary
+        if: always()
+        env:
+          REVIEW_GENERATED: ${{ steps.review.outputs.generated }}
+        run: |
+          set -euo pipefail
+          if [ "$REVIEW_GENERATED" = "true" ] && [ -f "$RUNNER_TEMP/review.md" ]; then
+            cat "$RUNNER_TEMP/review.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -s "$RUNNER_TEMP/review-debug.log" ]; then
+            {
+              printf '\n<details><summary>rpce-debug (redacted)</summary>\n\n```text\n'
+              grep '^\[rpce-debug' "$RUNNER_TEMP/review-debug.log" | tail -n 100 || true
+              printf '```\n\n</details>\n'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the review debug log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: review-debug-log
+          path: ${{ runner.temp }}/review-debug.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Post the review on the PR
-        if: github.event_name == 'pull_request' && hashFiles('review.md') != ''
+        if: github.event_name == 'pull_request' && steps.review.outputs.generated == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
-        run: gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body-file review.md --edit-last --create-if-none
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/review-comment.md"
+          gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/review-comment.md" --edit-last --create-if-none

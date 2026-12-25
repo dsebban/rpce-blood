@@ -65,6 +65,54 @@ priv fn seed_workspace_in_mem(
     (ws_id, tab_id)
 }
 
+/// Execute autonomous file discovery across `roots`, returning top-scored files within
+/// `budget_tokens` plus 1-hop auto-codemap dependencies.
+priv fn run_autonomous_discovery(
+    roots_raw: [str],
+    raw_instructions: str,
+    sanitized_instructions: str,
+    response_type: ContextBuilderResponseType,
+    ignore: rp_fs.IgnoreSettings,
+) -> ContextDiscoveryResult needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+    run_autonomous_discovery_with_git(
+        roots_raw,
+        raw_instructions,
+        sanitized_instructions,
+        response_type,
+        ignore,
+        [],
+    )?
+}
+
+priv fn extract_discovery_hints(instructions: str) -> DiscoveryHints {
+    extract_discovery_hints_for_mode(instructions, false)
+}
+
+/// Test-only heuristic discovery helper (`bandage` enforces internal-only library visibility in `bandage.toml`;
+/// production callers invoke `rp_oracle.handle_context_builder_at`).
+priv fn run_autonomous_discovery_with_git(
+    roots_raw: [str],
+    raw_instructions: str,
+    sanitized_instructions: str,
+    response_type: ContextBuilderResponseType,
+    ignore: rp_fs.IgnoreSettings,
+    git_changed_rel_paths: [str],
+) -> ContextDiscoveryResult needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+    let ws_roots = rp_context.build_workspace_roots(roots_raw)
+    let walked_by_root = walk_builder_roots(ws_roots.view_of(), ignore)?
+    let candidates = rank_builder_candidates(walked_by_root.view_of(), raw_instructions, response_type, git_changed_rel_paths)
+    let picks = pick_heuristic_candidates(candidates.view_of(), context_builder_effective_budget(response_type))
+    finalize_discovery(
+        roots_raw,
+        walked_by_root.view_of(),
+        move picks,
+        sanitized_instructions,
+        response_type,
+        ignore,
+        candidates.len(),
+    )?
+}
+
 // ---------------------------------------------------------------------------
 // 1. Strict mode validation & guideline stripping
 // ---------------------------------------------------------------------------
@@ -786,7 +834,7 @@ test "validate_chat_id rejects path traversal and invalid characters in session 
 }
 
 test "builder discovery ranks core implementation files above metadata and test files" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
         let root = "/repo"
         // Metadata files that all mention `dispatch_router` heavily
         write_text_atomic(
@@ -881,7 +929,7 @@ test "M5: extract_discovery_hints skips XML closing tags and trims trailing punc
 }
 
 test "L9: score_candidate_file reads first 64 KiB of files larger than 64 KiB instead of failing" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
         let root = "/repo"
         let big = std.bytes.Bytes.with_capacity(80_000)
         big.push_str("namespace core\npub fn unique_large_file_symbol_xyz() -> u64 { 1 }\n")
@@ -2009,8 +2057,8 @@ test "multi-turn KV cache anchoring: Turn 1 mentioning <workspace_context> prese
         let revert_sess = OracleSession {
             id: "33333333-2222-4333-8444-555555555555",
             short_id: "33333333",
-            workspace_id: "",
-            context_id: "",
+            workspace_id: persisted_after_t6.workspace_id.clone(),
+            context_id: persisted_after_t6.context_id.clone(),
             name: "RevertAfterMissingUpdate",
             mode: "chat",
             status: "completed",
@@ -2050,3 +2098,889 @@ test "multi-turn KV cache anchoring: Turn 1 mentioning <workspace_context> prese
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Context Builder: CLI discovery agent, follow-up model, and whole-repo review diff
+// ---------------------------------------------------------------------------
+
+test "context_builder CLI discovery agent confines picks to workspace files and falls back to heuristic" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } { provide { std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-oracle-agent-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let base_dir = tmp.path()
+        let root = std.path.join(base_dir, "repo")
+        let state_dir = std.path.join(base_dir, "state")
+        let store_path = std.path.join(state_dir, "workspaces/store.json")
+        let settings_path = std.path.join(state_dir, "settings.json")
+        let oracle_dir = std.path.join(state_dir, "oracle")
+        let _ = seed_workspace_in_mem(root, store_path, settings_path)?
+        write_text_atomic(std.path.join(base_dir, "outside.blood"), "namespace outside\n")?
+        let ext_dir = std.path.join(base_dir, "ext_dir")
+        write_text_atomic(std.path.join(ext_dir, "ext_mod.blood"), "namespace ext\n")?
+        // In-workspace file + dir symlinks pointing OUTSIDE `root` (`skip_symlinks: false`)
+        std.sys.Fs.symlink(std.path.join(base_dir, "outside.blood"), std.path.join(root, "src/sym_outside.blood"))?
+        std.sys.Fs.symlink(ext_dir, std.path.join(root, "src/sym_ext_dir"))?
+
+        let settings = rp_settings.load_settings_at(settings_path)?
+        let _ = settings.set_value("file_system.skip_symlinks", std.json.Value.Bool { value: false })?
+        let _ = settings.set_value("context_builder.model", std.json.Value.Str { value: "claudeCode:claude-sonnet-5-6:low" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+        let agent_bin = std.path.join(base_dir, "agent.sh")
+        write_text_atomic(agent_bin, "#!/bin/sh\ncat >/dev/null\necho '{\"type\":\"result\",\"session_id\":\"s\",\"result\":\"<selected_files>\\n../outside.blood\\nsrc/sym_outside.blood\\nsrc/sym_ext_dir/ext_mod.blood\\n- src/billing/invoice.blood\\nmissing.blood\\n</selected_files>\"}'\n")?
+        let chmod = std.sys.Process.run(std.sys.Command {
+            program: "/bin/chmod",
+            args: ["+x", agent_bin.clone()],
+            cwd: base_dir.clone(),
+            env: .None,
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        assert chmod.status == .Code(0)
+        std.sys.Env.Test.set("REPOPROMPT_CLAUDE_COMMAND", agent_bin)
+
+        let args = "{\"instructions\":\"Fix verify_jwt_token\"}"
+        let agent_j = parse_json_t(handle_context_builder_at(parse_json_t(args)?, store_path, settings_path, oracle_dir)?)?
+        assert agent_j.get_view("discovery_mode") is .Some(mode) && mode.as_str() == .Some("agent")
+        let picked = agent_j.get_view("selected_paths") ?? std.json.Value.Null
+        let picked_json = picked.encode()
+        assert picked_json.contains("src/billing/invoice.blood")
+        assert !picked_json.contains("outside.blood")
+        assert !picked_json.contains("sym_outside.blood")
+        assert !picked_json.contains("ext_mod.blood")
+        assert !picked_json.contains("jwt.blood")
+
+        // A failing agent falls back to the keyword-ranked picks.
+        std.sys.Env.Test.set("REPOPROMPT_CLAUDE_COMMAND", std.path.join(base_dir, "no-such-agent"))
+        let fallback_j = parse_json_t(handle_context_builder_at(parse_json_t(args)?, store_path, settings_path, oracle_dir)?)?
+        assert fallback_j.get_view("discovery_mode") is .Some(fmode) && fmode.as_str() == .Some("heuristic")
+        let fallback_picked = fallback_j.get_view("selected_paths") ?? std.json.Value.Null
+        assert fallback_picked.encode().contains("src/auth/jwt.blood")
+
+        // ACP models (`openCode:*`, `cursor:*`, etc.) lack CLI read-only sandbox flags and MUST fall back to heuristic!
+        let s_acp = rp_settings.load_settings_at(settings_path)?
+        let _ = s_acp.set_value("context_builder.model", std.json.Value.Str { value: "openCode:gpt-5.3" })?
+        assert resolve_discovery_agent_target(s_acp).is_none()
+    } }
+}
+
+test "resolve_builder_followup_model prefers explicit, then planning/compose, then effort-stripped context_builder.model" {
+    let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+    assert resolve_builder_followup_model(.None, settings) is .None
+    let _ = settings.set_value("context_builder.model", std.json.Value.Str { value: "claudeCode:claude-sonnet-5-6:low" })?
+    assert resolve_builder_followup_model(.None, settings) == .Some("claudeCode:claude-sonnet-5-6")
+    let _ = settings.set_value("context_builder.model", std.json.Value.Str { value: "codexExec:gpt-5.3-codex:high" })?
+    assert resolve_builder_followup_model(.None, settings) == .Some("codexExec:gpt-5.3-codex:high")
+    assert resolve_builder_followup_model(.Some("openai/o3"), settings) == .Some("openai/o3")
+    let _ = settings.set_value("models.preferred_compose_model", std.json.Value.Str { value: "openai/gpt-5.2" })?
+    assert resolve_builder_followup_model(.None, settings) is .None
+}
+
+test "context_builder review sends the whole-repo diff and reports omitted files when truncated" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-oracle-wholediff-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let base_dir = tmp.path()
+        let repo_dir = std.path.join(base_dir, "repo")
+        let state_dir = std.path.join(base_dir, "state")
+        let store_path = std.path.join(state_dir, "workspaces/store.json")
+        let settings_path = std.path.join(state_dir, "settings.json")
+        let oracle_dir = std.path.join(state_dir, "oracle")
+        std.sys.Fs.make_dir_all(repo_dir)?
+
+        let _ = rp_vcs.run_git_checked(repo_dir, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.name", "RP Test"], 10)?
+        // The selected file mentions the diff tag, which must not suppress the real diff.
+        let tagged = std.path.join(repo_dir, "tagged.blood")
+        write_text_atomic(tagged, "namespace app\n// wraps output in\n<git_diff>\n")?
+        let other = std.path.join(repo_dir, "other.blood")
+        write_text_atomic(other, "namespace app\npub fn other() -> u64 { 1 }\n")?
+        let trailing = std.path.join(repo_dir, "trailing.blood")
+        write_text_atomic(trailing, "namespace app\npub fn trailing() -> u64 { 1 }\n")?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "init"], 10)?
+        write_text_atomic(other, "namespace app\npub fn other() -> u64 { 77 }\n")?
+
+        let ws = rp_context.create_workspace_record("WholeDiff", [repo_dir])
+        let ws_id = ws.id.clone()
+        let store = rp_context.WorkspaceStore {
+            version: rp_context.WORKSPACE_STORE_VERSION,
+            workspaces: [ws],
+            active_workspace_id: .Some(ws_id),
+            custom_presets: [],
+        }
+        rp_context.save_workspace_store_at(store_path, store)?
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"LGTM\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        let args = "{\"instructions\":\"Review tagged.blood\",\"response_type\":\"review\"}"
+        let small = parse_json_t(handle_context_builder_at(parse_json_t(args)?, store_path, settings_path, oracle_dir)?)?
+        assert small.get_view("diff_truncated") is .Some(st) && st.as_bool() == .Some(false)
+        assert small.get_view("included_git_diff") is .Some(inc) && inc.as_bool() == .Some(true)
+        let small_reqs = http.ClientStubCtrl.requests()
+        assert small_reqs.len() == 1
+        assert request_body_str(small_reqs[0])?.contains("+pub fn other() -> u64 { 77 }")
+
+        // A change larger than the review diff budget truncates it, omitting later files.
+        write_text_atomic(trailing, "namespace app\npub fn trailing() -> u64 { 2 }\n")?
+        let huge = std.bytes.Bytes.new()
+        huge.push_str("namespace app\n")
+        while huge.len() <= rp_vcs.MAX_REVIEW_DIFF_BYTES {
+            huge.push_str("// generated filler line for the review diff budget\n")
+        }
+        write_text_atomic(other, huge.into_str_lossy())?
+        let big = parse_json_t(handle_context_builder_at(parse_json_t(args)?, store_path, settings_path, oracle_dir)?)?
+        assert big.get_view("diff_truncated") is .Some(bt) && bt.as_bool() == .Some(true)
+        let omitted = big.get_view("omitted_diff_count") ?? std.json.Value.Null
+        assert (rp_core.json_value_as_u64(omitted.clone()) ?? 0) == 1
+        let omitted_paths = big.get_view("omitted_diff_paths") ?? std.json.Value.Null
+        assert omitted_paths.encode().contains("trailing.blood")
+    }
+}
+
+test "context_builder frozen pack pins provenance across workspace switches and deleted target workspace fails closed" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-oracle-prov-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let base_dir = tmp.path()
+        // Identical folder basename ("app") AND identical committed files so packaged body is byte-identical!
+        let repo_a = std.path.join(base_dir, "wt-a/app")
+        let repo_b = std.path.join(base_dir, "wt-b/app")
+        let state_dir = std.path.join(base_dir, "state")
+        let store_path = std.path.join(state_dir, "workspaces/store.json")
+        let settings_path = std.path.join(state_dir, "settings.json")
+        let oracle_dir = std.path.join(state_dir, "oracle")
+        std.sys.Fs.make_dir_all(repo_a)?
+        std.sys.Fs.make_dir_all(repo_b)?
+
+        for rdir in [repo_a.clone(), repo_b.clone()] {
+            let _ = rp_vcs.run_git_checked(rdir, ["init", "-b", "main"], 10)?
+            let _ = rp_vcs.run_git_checked(rdir, ["config", "user.email", "test@repoprompt.dev"], 10)?
+            let _ = rp_vcs.run_git_checked(rdir, ["config", "user.name", "RP Test"], 10)?
+            // Include a standalone `## Git Diff` Markdown heading inside selected source!
+            write_text_atomic(std.path.join(rdir, "alpha.md"), "# Notes\n\n## Git Diff\n\nalpha v1\n")?
+            let _ = rp_vcs.run_git_checked(rdir, ["add", "."], 10)?
+            let _ = rp_vcs.run_git_checked(rdir, ["commit", "--no-gpg-sign", "-m", "init identical"], 10)?
+        }
+
+        let ws_a = rp_context.create_workspace_record("RepoA", [repo_a.clone()])
+        let ws_b = rp_context.create_workspace_record("RepoB", [repo_b.clone()])
+        ws_a.tabs[0].preset_id = "md_custom"
+        ws_b.tabs[0].preset_id = "md_custom"
+        let ws_a_id = ws_a.id.clone()
+        let ws_b_id = ws_b.id.clone()
+        let md_preset = rp_context.CopyPreset {
+            id: "md_custom",
+            name: "Markdown Custom",
+            description: "Markdown export",
+            format: "markdown",
+            include_file_tree: true,
+            tree_mode: "auto",
+            include_codemaps: true,
+            include_file_contents: true,
+            include_git_diff: false,
+            include_user_instructions: true,
+            is_builtin: false,
+        }
+        let store = rp_context.WorkspaceStore {
+            version: rp_context.WORKSPACE_STORE_VERSION,
+            workspaces: [ws_a, ws_b],
+            active_workspace_id: .Some(ws_a_id.clone()),
+            custom_presets: [md_preset],
+        }
+        rp_context.save_workspace_store_at(store_path, store)?
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+        let _ = settings.set_value("models.additional_oracle_models", parse_json_t("[\"openai/gpt-5.4-mini\"]")?)?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Reviewed A\"},\"finish_reason\":\"stop\"}]}",
+        )
+        // Secondary HTTP lane returns 500 containing a raw credential that MUST be redacted in lane_results!
+        http.ClientStubCtrl.on_post(
+            "/v1/responses",
+            500u16,
+            "{\"error\":{\"message\":\"upstream failed Authorization: Bearer sk-live-supersecret99999999\"}}",
+        )
+
+        // 1. Build frozen pack on RepoA, switch to identical RepoB and build there too:
+        //    RepoB MUST get a distinct `context_pack_ref` and NEVER overwrite RepoA's provenance!
+        let clarify_a = parse_json_t(handle_context_builder_at(
+            parse_json_t("{\"instructions\":\"Inspect alpha.md\",\"response_type\":\"clarify\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?)?
+        let pack_ref_a = match clarify_a.get_view("context_pack_ref") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert pack_ref_a.starts_with("oracle-pack:sha256:")
+
+        let switched = rp_context.load_workspace_store_at(store_path, true)?
+        switched.active_workspace_id = .Some(ws_b_id)
+        rp_context.save_workspace_store_at(store_path, switched)?
+
+        let clarify_b = parse_json_t(handle_context_builder_at(
+            parse_json_t("{\"instructions\":\"Inspect alpha.md\",\"response_type\":\"clarify\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?)?
+        let pack_ref_b = match clarify_b.get_view("context_pack_ref") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert pack_ref_b.starts_with("oracle-pack:sha256:")
+        assert pack_ref_a != pack_ref_b
+
+        // Mutate both worktrees differently; reviewing `pack_ref_a` while RepoB is active MUST send
+        // RepoA's diff (`+alpha v2_from_repo_a`) despite Markdown `## Git Diff` in source, and redact secondary HTTP errors!
+        write_text_atomic(std.path.join(repo_a, "alpha.md"), "# Notes\n\n## Git Diff\n\nalpha v2_from_repo_a\n")?
+        write_text_atomic(std.path.join(repo_b, "alpha.md"), "# Notes\n\n## Git Diff\n\nUNRELATED_REPO_B_DIFF\n")?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai-stub")
+            let rev_args = "{\"context_pack_ref\":\"${pack_ref_a}\",\"instructions\":\"Review frozen RepoA\",\"response_type\":\"review\"}"
+            let rev_raw = handle_context_builder_at(parse_json_t(rev_args)?, store_path, settings_path, oracle_dir)?
+            assert !rev_raw.contains("sk-live-supersecret99999999")
+            assert rev_raw.contains("[REDACTED]")
+        }
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() >= 1
+        let sent_body = request_body_str(reqs[0])?
+        assert sent_body.contains("+alpha v2_from_repo_a")
+        assert !sent_body.contains("UNRELATED_REPO_B_DIFF")
+
+        // 2. `persist_builder_selection` pins exact `target_tab_id` (even if active tab switches)
+        //    and fails closed with `conflict` if target workspace or target tab was deleted!
+        let st_tabs = rp_context.load_workspace_store_at(store_path, true)?
+        let .Some(wa_idx) = st_tabs.find_workspace_index(ws_a_id) else { assert false; return }
+        let orig_tab_id = st_tabs.workspaces[wa_idx].tabs[0].id.clone()
+        let other_tab = rp_context.ComposeTab.new("tab-other", "Other", "2026-01-01T00:00:00Z")
+        other_tab.prompt_text = "KEEP_OTHER_TAB_PROMPT"
+        st_tabs.workspaces[wa_idx].tabs.push(other_tab)
+        st_tabs.workspaces[wa_idx].active_tab_id = "tab-other"
+        rp_context.save_workspace_store_at(store_path, st_tabs)?
+
+        let dummy_disc = ContextDiscoveryResult {
+            clarified_prompt: "UPDATED_ORIG_TAB",
+            selected_paths: [],
+            auto_codemap_paths: [],
+            file_tree_preview: "",
+            selected_tokens: 0,
+            budget_tokens: 1000,
+            scanned_files: 0,
+        }
+        let _ = persist_builder_selection(store_path, ws_a_id, orig_tab_id, [repo_a.clone()], dummy_disc, .Clarify, "test", false)?
+        let after_tabs = rp_context.load_workspace_store_at(store_path, true)?
+        let .Some(wa_idx2) = after_tabs.find_workspace_index(ws_a_id) else { assert false; return }
+        assert after_tabs.workspaces[wa_idx2].tabs[0].prompt_text == "UPDATED_ORIG_TAB"
+        assert after_tabs.workspaces[wa_idx2].tabs[1].prompt_text == "KEEP_OTHER_TAB_PROMPT"
+
+        match (try persist_builder_selection(store_path, ws_a_id, "deleted-tab-id", [repo_a.clone()], dummy_disc, .Clarify, "test", false)) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "conflict",
+        }
+        match (try persist_builder_selection(store_path, "deleted-ws-id", "t", [], dummy_disc, .Clarify, "test", false)) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "conflict",
+        }
+
+        // 3. Legacy raw `save_context_pack_at` pack MUST ignore any unauthenticated `.meta.json` sidecar!
+        let legacy_ref = save_context_pack_at(oracle_dir, "legacy raw context")?
+        let leg_digest = parse_context_pack_ref(legacy_ref)?
+        write_text_atomic(
+            std.path.join(oracle_artifacts_dir_at(oracle_dir), "${leg_digest}.meta.json"),
+            "{\"workspace_id\":\"forged\",\"context_id\":\"forged\",\"roots\":[\"${repo_b}\"],\"selected_paths\":[],\"contains_git_diff\":false}",
+        )?
+        let (leg_body, leg_prov) = load_context_pack_verified_at(oracle_dir, legacy_ref)?
+        assert leg_body == "legacy raw context"
+        assert leg_prov.is_none()
+
+        // 4. Replacing RepoA with a symlink to RepoB MUST fail closed with `conflict` when reviewing `pack_ref_a`!
+        let repo_a_moved = std.path.join(base_dir, "repo_a_moved")
+        std.sys.Fs.rename(repo_a, repo_a_moved)?
+        std.sys.Fs.symlink(repo_b, repo_a)?
+        match (try handle_context_builder_at(
+            parse_json_t("{\"context_pack_ref\":\"${pack_ref_a}\",\"instructions\":\"Review replaced root\",\"response_type\":\"review\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "conflict",
+        }
+        std.sys.Fs.remove(repo_a)?
+        std.sys.Fs.rename(repo_a_moved, repo_a)?
+
+        // 4b. Replacing RepoA with a BRAND NEW real directory + fresh git repository AT THE EXACT SAME PATH
+        //     changes `(dev, inode)` of both `repo_a` and `repo_a/.git`, and MUST fail closed with `conflict`!
+        let repo_a_backup = std.path.join(base_dir, "repo_a_backup")
+        std.sys.Fs.rename(repo_a, repo_a_backup)?
+        std.sys.Fs.make_dir_all(repo_a)?
+        let _ = rp_vcs.run_git_checked(repo_a, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_a, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_a, ["config", "user.name", "RP Test"], 10)?
+        write_text_atomic(std.path.join(repo_a, "alpha.md"), "brand new replacement repo\n")?
+        let _ = rp_vcs.run_git_checked(repo_a, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_a, ["commit", "--no-gpg-sign", "-m", "replacement init"], 10)?
+        write_text_atomic(std.path.join(repo_a, "alpha.md"), "REPLACEMENT_REPO_DIFF_LEAK\n")?
+        match (try handle_context_builder_at(
+            parse_json_t("{\"context_pack_ref\":\"${pack_ref_a}\",\"instructions\":\"Review same-path replacement\",\"response_type\":\"review\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "conflict",
+        }
+        let repo_a_replaced_junk = std.path.join(base_dir, "repo_a_replaced_junk")
+        std.sys.Fs.rename(repo_a, repo_a_replaced_junk)?
+        std.sys.Fs.rename(repo_a_backup, repo_a)?
+
+        // 4c. Non-Git frozen pack -> `git init` in place MUST ALSO fail closed with `conflict`!
+        let nongit_dir = std.path.join(base_dir, "nongit_root")
+        std.sys.Fs.make_dir_all(nongit_dir)?
+        write_text_atomic(std.path.join(nongit_dir, "doc.md"), "plain folder\n")?
+        let st_ng = rp_context.load_workspace_store_at(store_path, true)?
+        let ws_ng = rp_context.create_workspace_record("NonGit", [nongit_dir.clone()])
+        let ws_ng_id = ws_ng.id.clone()
+        st_ng.workspaces.push(ws_ng)
+        st_ng.active_workspace_id = .Some(ws_ng_id)
+        rp_context.save_workspace_store_at(store_path, st_ng)?
+
+        let clarify_ng = parse_json_t(handle_context_builder_at(
+            parse_json_t("{\"instructions\":\"Inspect doc.md\",\"response_type\":\"clarify\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?)?
+        let pack_ref_ng = match clarify_ng.get_view("context_pack_ref") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert pack_ref_ng.starts_with("oracle-pack:sha256:")
+
+        let _ = rp_vcs.run_git_checked(nongit_dir, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(nongit_dir, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = rp_vcs.run_git_checked(nongit_dir, ["config", "user.name", "RP Test"], 10)?
+        write_text_atomic(std.path.join(nongit_dir, "doc.md"), "plain folder\n")?
+        let _ = rp_vcs.run_git_checked(nongit_dir, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(nongit_dir, ["commit", "--no-gpg-sign", "-m", "late init"], 10)?
+        write_text_atomic(std.path.join(nongit_dir, "doc.md"), "LATE_GIT_INIT_DIFF\n")?
+        match (try handle_context_builder_at(
+            parse_json_t("{\"context_pack_ref\":\"${pack_ref_ng}\",\"instructions\":\"Review late git init\",\"response_type\":\"review\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "conflict",
+        }
+        // Non-review (`plan`) on `pack_ref_ng` MUST ALSO reject the mutated repository state with `conflict`!
+        match (try handle_context_builder_at(
+            parse_json_t("{\"context_pack_ref\":\"${pack_ref_ng}\",\"instructions\":\"Plan late git init\",\"response_type\":\"plan\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "conflict",
+        }
+
+        // 5. `.repoignore`-excluded untracked files MUST NOT leak into empty-selection OR symlink-swapped review diffs!
+        let repo_ig = std.path.join(base_dir, "repo_ignored_untracked")
+        std.sys.Fs.make_dir_all(repo_ig)?
+        let _ = rp_vcs.run_git_checked(repo_ig, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_ig, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_ig, ["config", "user.name", "RP Test"], 10)?
+        write_text_atomic(std.path.join(repo_ig, ".repoignore"), "excluded_note.txt\n")?
+        write_text_atomic(std.path.join(repo_ig, "base.txt"), "base v1\n")?
+        let _ = rp_vcs.run_git_checked(repo_ig, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_ig, ["commit", "--no-gpg-sign", "-m", "init"], 10)?
+        write_text_atomic(std.path.join(repo_ig, "excluded_note.txt"), "REPOIGNORE_EXCLUDED_CONTENT\n")?
+
+        let ws_ig_roots = rp_context.build_workspace_roots([repo_ig.clone()])
+        let ig_res = rp_context.collect_review_git_diff_checked_pinned(
+            ws_ig_roots.view_of(),
+            base_dir,
+            [],
+            false,
+            true,
+            rp_fs.IgnoreSettings.default(),
+            .None,
+        )?
+        assert !ig_res.diff.contains("REPOIGNORE_EXCLUDED_CONTENT")
+        assert !ig_res.diff.contains("excluded_note.txt")
+
+        // Replacing a previously selected path with a symlink to `excluded_note.txt` MUST NOT leak it!
+        let swapped_sel = std.path.join(repo_ig, "swapped_sel.txt")
+        std.sys.Fs.symlink(std.path.join(repo_ig, "excluded_note.txt"), swapped_sel)?
+        let swap_res = rp_context.collect_review_git_diff_checked_pinned(
+            ws_ig_roots.view_of(),
+            base_dir,
+            [swapped_sel],
+            true,
+            false,
+            rp_fs.IgnoreSettings.default(),
+            .None,
+        )?
+        assert !swap_res.diff.contains("REPOIGNORE_EXCLUDED_CONTENT")
+
+        // Adding an unignored untracked file DOES appear when `include_unselected_untracked == true`,
+        // while `excluded_note.txt` still stays excluded!
+        write_text_atomic(std.path.join(repo_ig, "visible_new.txt"), "VISIBLE_NEW_CONTENT\n")?
+        let vis_res = rp_context.collect_review_git_diff_checked_pinned(
+            ws_ig_roots.view_of(),
+            base_dir,
+            [],
+            false,
+            true,
+            rp_fs.IgnoreSettings.default(),
+            .None,
+        )?
+        assert vis_res.diff.contains("VISIBLE_NEW_CONTENT")
+        assert !vis_res.diff.contains("REPOIGNORE_EXCLUDED_CONTENT")
+
+        // 6. Multi-root workspace containing 1 Git root + 1 plain non-Git folder MUST succeed with `compare`!
+        let plain_docs = std.path.join(base_dir, "plain_docs")
+        std.sys.Fs.make_dir_all(plain_docs)?
+        write_text_atomic(std.path.join(plain_docs, "notes.md"), "# Plain Notes\n")?
+        write_text_atomic(std.path.join(repo_ig, "base.txt"), "base v2_multi_root\n")?
+        let _ = rp_vcs.run_git_checked(repo_ig, ["add", "base.txt"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_ig, ["commit", "--no-gpg-sign", "-m", "v2"], 10)?
+
+        let multi_roots = rp_context.build_workspace_roots([repo_ig.clone(), plain_docs.clone()])
+        let multi_cmp_res = rp_context.collect_review_git_diff_checked_pinned(
+            multi_roots.view_of(),
+            base_dir,
+            [],
+            false,
+            false,
+            rp_fs.IgnoreSettings.default(),
+            .Some("HEAD~1"),
+        )?
+        assert multi_cmp_res.diff.contains("+base v2_multi_root")
+
+        let st_mr = rp_context.load_workspace_store_at(store_path, true)?
+        let ws_mr = rp_context.create_workspace_record("MultiMixed", [repo_ig.clone(), plain_docs.clone()])
+        let ws_mr_id = ws_mr.id.clone()
+        st_mr.workspaces.push(ws_mr)
+        st_mr.active_workspace_id = .Some(ws_mr_id)
+        rp_context.save_workspace_store_at(store_path, st_mr)?
+
+        let clarify_mr = parse_json_t(handle_context_builder_at(
+            parse_json_t("{\"instructions\":\"Review changes\",\"response_type\":\"clarify\",\"compare\":\"HEAD~1\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?)?
+        assert clarify_mr.get_view("ok") is .Some(okv) && okv.as_bool() == .Some(true)
+
+        // All-plain workspace with explicit `compare` STILL fails closed with `invalid_params`!
+        let plain_two = std.path.join(base_dir, "plain_two")
+        std.sys.Fs.make_dir_all(plain_two)?
+        let all_plain_roots = rp_context.build_workspace_roots([plain_docs, plain_two])
+        match (try rp_context.collect_review_git_diff_checked_pinned(
+            all_plain_roots.view_of(),
+            base_dir,
+            [],
+            false,
+            false,
+            rp_fs.IgnoreSettings.default(),
+            .Some("HEAD~1"),
+        )) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "invalid_params",
+        }
+
+        // 7. `build_filtered_git_changed_lists` excludes `.repoignore` untracked paths from `<git_changed_files>`
+        //    and `confine_agent_picks` drops a candidate swapped to an in-root symlink after scanning!
+        let walked_ig = rp_fs.walk_workspace(repo_ig, rp_fs.IgnoreSettings.default())?
+        let raw_git_ig = rp_vcs.list_git_changed_rel_paths(repo_ig, base_dir, .None)
+        assert raw_git_ig.contains("excluded_note.txt")
+        let single_ws_ig = rp_context.build_workspace_roots([repo_ig.clone()])
+        let (filt_rels, filt_disp) = build_filtered_git_changed_lists(
+            single_ws_ig.view_of(),
+            [walked_ig.clone()],
+            [raw_git_ig],
+        )
+        assert !filt_rels.contains("excluded_note.txt")
+        assert !filt_disp.contains("excluded_note.txt")
+        assert filt_disp.contains("visible_new.txt")
+
+        let cand_target = std.path.join(repo_ig, "visible_new.txt")
+        let cands_before = rank_builder_candidates([walked_ig], "visible_new", .Clarify, [])
+        // Replace `visible_new.txt` with an in-root symlink to `excluded_note.txt` AFTER scanning:
+        std.sys.Fs.remove(cand_target)?
+        std.sys.Fs.symlink(std.path.join(repo_ig, "excluded_note.txt"), cand_target)?
+        let picks_after_swap = confine_agent_picks(
+            single_ws_ig.view_of(),
+            cands_before.view_of(),
+            "<selected_files>\nvisible_new.txt\n</selected_files>",
+            100_000u64,
+        )
+        assert picks_after_swap.selected_paths.is_empty()
+
+        // 8. Tracked file excluded by `.repoignore` + trailing-space untracked filename substitution:
+        //    - Modifying a tracked `.repoignore`-excluded file MUST NOT leak into review diffs!
+        //    - Selecting `"notes.txt "` (trailing space) MUST NOT substitute ignored `"notes.txt"`!
+        let repo_tig = std.path.join(base_dir, "repo_tracked_ignored")
+        std.sys.Fs.make_dir_all(repo_tig)?
+        let _ = rp_vcs.run_git_checked(repo_tig, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_tig, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_tig, ["config", "user.name", "RP Test"], 10)?
+        write_text_atomic(std.path.join(repo_tig, "tracked_secret.txt"), "initial tracked\n")?
+        write_text_atomic(std.path.join(repo_tig, "public_code.blood"), "pub fn ok() -> u64 { 1 }\n")?
+        let _ = rp_vcs.run_git_checked(repo_tig, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_tig, ["commit", "--no-gpg-sign", "-m", "init tracked"], 10)?
+        write_text_atomic(std.path.join(repo_tig, ".repoignore"), "tracked_secret.txt\nnotes.txt\n")?
+        write_text_atomic(std.path.join(repo_tig, "tracked_secret.txt"), "TRACKED_REPOIGNORE_DIFF_LEAK\n")?
+        write_text_atomic(std.path.join(repo_tig, "public_code.blood"), "pub fn ok() -> u64 { 2 }\n")?
+        write_text_atomic(std.path.join(repo_tig, "notes.txt"), "IGNORED_NOTES_NO_SPACE\n")?
+        let space_path = std.path.join(repo_tig, "notes.txt ")
+        write_text_atomic(space_path, "ALLOWED_TRAILING_SPACE_NOTES\n")?
+
+        let ws_tig = rp_context.build_workspace_roots([repo_tig.clone()])
+        let tig_res = rp_context.collect_review_git_diff_checked_pinned(
+            ws_tig.view_of(),
+            base_dir,
+            [space_path.clone()],
+            true,
+            false,
+            rp_fs.IgnoreSettings.default(),
+            .None,
+        )?
+        assert tig_res.diff.contains("+pub fn ok() -> u64 { 2 }")
+        assert tig_res.diff.contains("ALLOWED_TRAILING_SPACE_NOTES")
+        assert !tig_res.diff.contains("TRACKED_REPOIGNORE_DIFF_LEAK")
+        assert !tig_res.diff.contains("IGNORED_NOTES_NO_SPACE")
+        // `.repoignore` itself is an unselected allowed untracked file here!
+        assert tig_res.policy_excluded_count == 1u64
+        assert tig_res.omitted_count == 1u64
+        assert tig_res.omitted_paths.contains(".repoignore")
+        assert !tig_res.omitted_paths.contains("tracked_secret.txt")
+        assert !tig_res.omitted_paths.contains("notes.txt")
+
+        // Adding a second unselected allowed untracked file (`package.blood`) in `include_unselected_untracked == false`
+        // builder review reports both `.repoignore` and `package.blood` without leaking ignored filenames!
+        write_text_atomic(std.path.join(repo_tig, "package.blood"), "package demo {}\n")?
+        let bld_res = rp_context.collect_review_git_diff_checked_pinned(
+            ws_tig.view_of(),
+            base_dir,
+            [space_path],
+            true,
+            false,
+            rp_fs.IgnoreSettings.default(),
+            .None,
+        )?
+        assert bld_res.policy_excluded_count == 1u64
+        assert bld_res.omitted_count == 2u64
+        assert bld_res.omitted_paths.contains(".repoignore")
+        assert bld_res.omitted_paths.contains("package.blood")
+        assert !bld_res.omitted_paths.contains("tracked_secret.txt")
+        assert !bld_res.omitted_paths.contains("notes.txt")
+
+        // 9. Rename from ignored source (`secret_cfg.txt`) to selected public destination (`public_cfg.txt`)
+        //    + file-to-directory replacement (`D config` -> `A config/public.txt` + ignored `A config/private.txt`)
+        //    + uncommitted-ignored branch fallback:
+        let repo_ren = std.path.join(base_dir, "repo_rename_and_dir_swap")
+        std.sys.Fs.make_dir_all(repo_ren)?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["config", "user.name", "RP Test"], 10)?
+        write_text_atomic(std.path.join(repo_ren, ".repoignore"), "secret_cfg.txt\nconfig/private.txt\nuncomm_ignored.txt\n")?
+        write_text_atomic(std.path.join(repo_ren, "secret_cfg.txt"), "common 1\ncommon 2\ncommon 3\ncommon 4\nOLD_IGNORED_CREDENTIAL_LINE\n")?
+        write_text_atomic(std.path.join(repo_ren, "config"), "LEGACY_FILE_CONFIG\n")?
+        write_text_atomic(std.path.join(repo_ren, "uncomm_ignored.txt"), "v1\n")?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["add", "-f", ".repoignore", "secret_cfg.txt", "config", "uncomm_ignored.txt"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["commit", "--no-gpg-sign", "-m", "base"], 10)?
+
+        let _ = rp_vcs.run_git_checked(repo_ren, ["checkout", "-b", "feat/safe-move"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["mv", "secret_cfg.txt", "public_cfg.txt"], 10)?
+        write_text_atomic(std.path.join(repo_ren, "public_cfg.txt"), "common 1\ncommon 2\ncommon 3\ncommon 4\nSAFE_PUBLIC_REPLACEMENT\n")?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["rm", "config"], 10)?
+        write_text_atomic(std.path.join(repo_ren, "config/public.txt"), "PUBLIC_SUBFILE_OK\n")?
+        write_text_atomic(std.path.join(repo_ren, "config/private.txt"), "IGNORED_DESCENDANT_SECRET\n")?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["add", "-f", "public_cfg.txt", "config/public.txt", "config/private.txt"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_ren, ["commit", "--no-gpg-sign", "-m", "move and replace"], 10)?
+
+        // Dirty ONLY the ignored tracked file (`uncomm_ignored.txt`) in working tree:
+        // With `compare_override == .None`, `"uncommitted"` has 0 surviving changes after ignore filtering,
+        // so `collect_review_git_diff_checked_pinned` MUST fall back to `"main"` branch diff!
+        write_text_atomic(std.path.join(repo_ren, "uncomm_ignored.txt"), "DIRTY_IGNORED_ONLY\n")?
+
+        let pub_cfg_abs = std.path.join(repo_ren, "public_cfg.txt")
+        let ws_ren = rp_context.build_workspace_roots([repo_ren])
+        let ren_res = rp_context.collect_review_git_diff_checked_pinned(
+            ws_ren.view_of(),
+            base_dir,
+            [pub_cfg_abs],
+            true,
+            false,
+            rp_fs.IgnoreSettings.default(),
+            .None,
+        )?
+        // `public_cfg.txt` renders as a pure addition WITHOUT leaking `OLD_IGNORED_CREDENTIAL_LINE` from `secret_cfg.txt`!
+        assert ren_res.diff.contains("+SAFE_PUBLIC_REPLACEMENT")
+        assert !ren_res.diff.contains("OLD_IGNORED_CREDENTIAL_LINE")
+        assert !ren_res.diff.contains("rename from secret_cfg.txt")
+        // `D config` + `A config/public.txt` both render while `config/private.txt` is strictly excluded!
+        assert ren_res.diff.contains("-LEGACY_FILE_CONFIG")
+        assert ren_res.diff.contains("+PUBLIC_SUBFILE_OK")
+        assert !ren_res.diff.contains("IGNORED_DESCENDANT_SECRET")
+        // Policy-excluded files increment `policy_excluded_count` WITHOUT disclosing ignored filenames in `omitted_paths`!
+        assert ren_res.policy_excluded_count == 2u64
+        assert ren_res.omitted_count == 0u64
+        assert !ren_res.omitted_paths.contains("secret_cfg.txt")
+        assert !ren_res.omitted_paths.contains("config/private.txt")
+        let ren_prompt = compose_user_turn_prompt(UserTurnPromptParts {
+            packaged_context: "",
+            git_diff_text: ren_res.diff,
+            omitted_diff_count: ren_res.omitted_count,
+            omitted_diff_paths: ren_res.omitted_paths,
+            policy_excluded_diff_count: ren_res.policy_excluded_count,
+            mode_directive: "",
+            message: "Review",
+            is_continuation: false,
+        })
+        assert ren_prompt.contains("<git_diff_policy_excluded count=\"2\" />")
+        assert !ren_prompt.contains("secret_cfg.txt")
+        assert !ren_prompt.contains("config/private.txt")
+
+        // 10. Multi-root Git change ranking isolation: changing `frontend/src/config.ts` MUST NOT
+        //     boost unchanged `backend/src/config.ts`!
+        let fe_root = std.path.join(base_dir, "fe_root")
+        let be_root = std.path.join(base_dir, "be_root")
+        let fe_cfg = std.path.join(fe_root, "src/config.ts")
+        let be_cfg = std.path.join(be_root, "src/config.ts")
+        write_text_atomic(fe_cfg, "export const FE = 'modified_large_payload_1234567890';\n")?
+        write_text_atomic(be_cfg, "export const BE = 1;\n")?
+        let mr_two = rp_context.build_workspace_roots([fe_root.clone(), be_root.clone()])
+        let walked_fe = rp_fs.walk_workspace(fe_root, rp_fs.IgnoreSettings.default())?
+        let walked_be = rp_fs.walk_workspace(be_root, rp_fs.IgnoreSettings.default())?
+        let (rank_fulls, _) = build_filtered_git_changed_lists(
+            mr_two.view_of(),
+            [walked_fe.clone(), walked_be.clone()],
+            [["src/config.ts"], []],
+        )
+        let canon_fe_cfg = std.sys.Fs.resolve(fe_cfg)?
+        assert rank_fulls.contains(canon_fe_cfg)
+        let mr_ranked = rank_builder_candidates(
+            [walked_fe, walked_be],
+            "Review uncommitted changes",
+            .Review,
+            rank_fulls.view_of(),
+        )
+        assert mr_ranked.len() == 2u64
+        assert mr_ranked[0].full_path == canon_fe_cfg
+        assert mr_ranked[0].score >= 95u64
+        assert mr_ranked[1].score == 0u64
+
+        // 11. Symlinked `.repoignore` pointing to a shared monorepo ignore file outside workspace root:
+        //     `walk_workspace` MUST honor the exclusion rules instead of silently dropping them!
+        let mono_parent = std.path.join(base_dir, "mono_shared")
+        let sub_pkg = std.path.join(mono_parent, "packages/app")
+        std.sys.Fs.make_dir_all(sub_pkg)?
+        write_text_atomic(std.path.join(mono_parent, "shared.repoignore"), "local_secret.env\n")?
+        std.sys.Fs.symlink(std.path.join(mono_parent, "shared.repoignore"), std.path.join(sub_pkg, ".repoignore"))?
+        write_text_atomic(std.path.join(sub_pkg, "local_secret.env"), "SHARED_IGNORE_SECRET\n")?
+        write_text_atomic(std.path.join(sub_pkg, "main.blood"), "pub fn run() {}\n")?
+        let walked_sub = rp_fs.walk_rel_paths(sub_pkg, rp_fs.IgnoreSettings.default())?
+        assert walked_sub.contains("main.blood")
+        assert !walked_sub.contains("local_secret.env")
+
+        // 12. Unselected untracked-only worktree change on an ahead branch:
+        //     When an unchanged file is selected (`main.blood`) and the ONLY worktree change is an
+        //     unselected new untracked file (`new_helper.blood`), implicit review MUST stay on `"uncommitted"`
+        // 12. Unselected untracked-only worktree file on an ahead branch (plus stale saved `back:99` snapshot):
+        //     - Stale `back:99` in `latest.json` MUST be skipped cleanly (never crashing automatic review)!
+        //     - Implicit review MUST still render the committed branch diff (`+pub fn v() -> u64 { 2 }`)
+        //       while ALSO reporting the unselected worktree untracked file (`new_helper.blood`) in `omitted_paths`!
+        let repo_uonly = std.path.join(base_dir, "repo_untracked_only")
+        std.sys.Fs.make_dir_all(repo_uonly)?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["config", "user.name", "RP Test"], 10)?
+        let uonly_main = std.path.join(repo_uonly, "main.blood")
+        write_text_atomic(uonly_main, "pub fn v() -> u64 { 1 }\n")?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["commit", "--no-gpg-sign", "-m", "init"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["checkout", "-b", "feat/ahead"], 10)?
+        write_text_atomic(uonly_main, "pub fn v() -> u64 { 2 }\n")?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_uonly, ["commit", "--no-gpg-sign", "-m", "committed branch change"], 10)?
+        let canon_uonly = std.sys.Fs.resolve(repo_uonly)?
+        let latest_uonly = rp_vcs.latest_diff_snapshot_path(base_dir, canon_uonly)
+        write_text_atomic(latest_uonly, "{\"compare\":\"back:99\",\"snap_id\":\"s1\",\"patch_path\":\"\"}")?
+        // Now dirty worktree ONLY with an unselected new untracked file:
+        write_text_atomic(std.path.join(repo_uonly, "new_helper.blood"), "pub fn helper() {}\n")?
+        let ws_uonly = rp_context.build_workspace_roots([repo_uonly.clone()])
+        let uonly_res = rp_context.collect_review_git_diff_checked_pinned(
+            ws_uonly.view_of(),
+            base_dir,
+            [uonly_main],
+            true,
+            false,
+            rp_fs.IgnoreSettings.default(),
+            .None,
+        )?
+        assert uonly_res.diff.contains("+pub fn v() -> u64 { 2 }")
+        assert uonly_res.omitted_count == 1u64
+        assert uonly_res.omitted_paths.contains("new_helper.blood")
+
+        // 13. `resolve_builder_followup_model` preserves `:low`/`:minimal` tags for `ollama` and `custom`,
+        //     while stripping `:low`/`:minimal` reasoning effort suffixes on CLI/reasoning models!
+        let sdoc_ollama = rp_settings.load_settings_at(settings_path)?
+        let _ = sdoc_ollama.set_value("models.planning_model", std.json.Value.Null)?
+        let _ = sdoc_ollama.set_value("models.preferred_compose_model", std.json.Value.Null)?
+        let _ = sdoc_ollama.set_value("context_builder.model", std.json.Value.Str { value: "ollama/qwen3:low" })?
+        assert resolve_builder_followup_model(.None, sdoc_ollama) == .Some("ollama/qwen3:low")
+        let _ = sdoc_ollama.set_value("context_builder.model", std.json.Value.Str { value: "codexExec:gpt-5.4:low" })?
+        assert resolve_builder_followup_model(.None, sdoc_ollama) == .Some("codexExec:gpt-5.4")
+
+        // 14. Continuing an `OracleSession` via `chat_id` after switching `active_workspace_id` to an
+        //     unrelated workspace MUST keep the original session's workspace/tab (never leaking the new workspace)!
+        let ws_orig_dir = std.path.join(base_dir, "ws_cont_orig")
+        let ws_other_dir = std.path.join(base_dir, "ws_cont_other")
+        write_text_atomic(std.path.join(ws_orig_dir, "orig.txt"), "ORIG_WS_ONLY_DATA\n")?
+        write_text_atomic(std.path.join(ws_other_dir, "other.txt"), "UNRELATED_ACTIVE_WS_SECRET\n")?
+        let st_cont = rp_context.load_workspace_store_at(store_path, true)?
+        let w_orig = rp_context.create_workspace_record("OrigCont", [ws_orig_dir.clone()])
+        let w_orig_id = w_orig.id.clone()
+        let w_orig_tab_id = w_orig.tabs[0].id.clone()
+        w_orig.tabs[0].selection.selected_paths = [std.path.join(ws_orig_dir, "orig.txt")]
+        let w_other = rp_context.create_workspace_record("OtherCont", [ws_other_dir.clone()])
+        let w_other_id = w_other.id.clone()
+        w_other.tabs[0].selection.selected_paths = [std.path.join(ws_other_dir, "other.txt")]
+        st_cont.workspaces.push(w_orig)
+        st_cont.workspaces.push(w_other)
+        st_cont.active_workspace_id = .Some(w_other_id)
+        rp_context.save_workspace_store_at(store_path, st_cont)?
+
+        let cont_sess = OracleSession {
+            id: "sess-pinned-cont-1",
+            short_id: "sess-pin",
+            workspace_id: w_orig_id,
+            context_id: w_orig_tab_id,
+            name: "Pinned Continuation",
+            mode: "chat",
+            status: "completed",
+            primary_model: "claudeCode:claude-sonnet-4-6",
+            additional_models: [],
+            lane_index: 0,
+            messages: [
+                OracleMessage { role: "user", text: "first", timestamp: "2026-01-01T00:00:00Z", context_pack_ref: "" },
+                OracleMessage { role: "assistant", text: "ack", timestamp: "2026-01-01T00:00:01Z", context_pack_ref: "" },
+            ],
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:01Z",
+        }
+        let resolved_cont_ctx = package_active_workspace_context(
+            store_path,
+            sdoc_ollama,
+            oracle_dir,
+            .Chat,
+            .None,
+            .Some(cont_sess.clone()),
+            .None,
+        )?
+        assert resolved_cont_ctx.packaged_context.contains("ORIG_WS_ONLY_DATA")
+        assert !resolved_cont_ctx.packaged_context.contains("UNRELATED_ACTIVE_WS_SECRET")
+
+        // 15. Continuing a legacy provenance-free frozen-pack session (empty `workspace_id` + `context_id`)
+        //     MUST replay ONLY the legacy pack blob — NEVER adopting `active_workspace_id`!
+        let legacy_pack_ref = save_context_pack_at(oracle_dir, "LEGACY_FROZEN_PACK_ONLY")?
+        let legacy_sess = OracleSession {
+            id: "sess-legacy-pack-1",
+            short_id: "sess-leg",
+            workspace_id: "",
+            context_id: "",
+            name: "Legacy Pack Continuation",
+            mode: "chat",
+            status: "completed",
+            primary_model: "claudeCode:claude-sonnet-4-6",
+            additional_models: [],
+            lane_index: 0,
+            messages: [
+                OracleMessage { role: "user", text: "first", timestamp: "2026-01-01T00:00:00Z", context_pack_ref: legacy_pack_ref },
+                OracleMessage { role: "assistant", text: "ack", timestamp: "2026-01-01T00:00:01Z", context_pack_ref: "" },
+            ],
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:01Z",
+        }
+        let legacy_cont_ctx = package_active_workspace_context(
+            store_path,
+            sdoc_ollama,
+            oracle_dir,
+            .Chat,
+            .None,
+            .Some(legacy_sess),
+            .None,
+        )?
+        assert legacy_cont_ctx.packaged_context == "LEGACY_FROZEN_PACK_ONLY"
+        assert !legacy_cont_ctx.packaged_context.contains("UNRELATED_ACTIVE_WS_SECRET")
+
+        // 16. Continuing a provenance-bound pack session when the workspace's `folders` were mutated
+        //     MUST fail closed with `conflict`!
+        let (orig_c_roots, orig_r_ids) = snapshot_canonical_roots_and_identities([ws_orig_dir.clone()])?
+        let bound_pref = save_context_pack_with_provenance_at(oracle_dir, "BOUND_PACK_BODY", ContextPackProvenance {
+            workspace_id: cont_sess.workspace_id.clone(),
+            context_id: cont_sess.context_id.clone(),
+            roots: orig_c_roots,
+            root_identities: orig_r_ids,
+            selected_paths: [],
+            contains_git_diff: false,
+        })?
+        let st_mut_folders = rp_context.load_workspace_store_at(store_path, true)?
+        for wi in 0..st_mut_folders.workspaces.len() {
+            if st_mut_folders.workspaces[wi].id == cont_sess.workspace_id {
+                st_mut_folders.workspaces[wi].folders = [ws_other_dir.clone()]
+            }
+        }
+        rp_context.save_workspace_store_at(store_path, st_mut_folders)?
+        let bound_sess = OracleSession {
+            id: "sess-bound-mut-1",
+            short_id: "sess-bnd",
+            workspace_id: cont_sess.workspace_id,
+            context_id: cont_sess.context_id,
+            name: "Bound Mutated",
+            mode: "chat",
+            status: "completed",
+            primary_model: "claudeCode:claude-sonnet-4-6",
+            additional_models: [],
+            lane_index: 0,
+            messages: [
+                OracleMessage { role: "user", text: "first", timestamp: "2026-01-01T00:00:00Z", context_pack_ref: bound_pref },
+            ],
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:01Z",
+        }
+        match (try package_active_workspace_context(
+            store_path,
+            sdoc_ollama,
+            oracle_dir,
+            .Chat,
+            .None,
+            .Some(bound_sess),
+            .None,
+        )) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "conflict",
+        }
+    }
+}
