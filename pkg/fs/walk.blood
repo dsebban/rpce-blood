@@ -90,18 +90,22 @@ priv fn build_walk_options(resolved_root: str, settings: IgnoreSettings) -> walk
     }
 }
 
+priv fn workspace_rel_path(canon_workspace_root: str, full_path: str) -> str {
+    let raw = if std.path.host_flavor() == std.path.PathFlavor.Windows {
+        std.path.relative(canon_workspace_root, full_path).replace("\\", "/")
+    } else {
+        std.path.relative(canon_workspace_root, full_path)
+    }
+    normalize_rel_dir(raw)
+}
+
 priv fn is_symlink_target_excluded(
     canon_workspace_root: str,
     target_path: str,
     target_is_dir: bool,
     settings: IgnoreSettings,
 ) -> bool needs { std.sys.Fs } {
-    let target_rel_raw = if std.path.host_flavor() == std.path.PathFlavor.Windows {
-        std.path.relative(canon_workspace_root, target_path).replace("\\", "/")
-    } else {
-        std.path.relative(canon_workspace_root, target_path)
-    }
-    let target_rel = normalize_rel_dir(target_rel_raw)
+    let target_rel = workspace_rel_path(canon_workspace_root, target_path)
     if target_rel.is_empty() {
         return false
     }
@@ -151,23 +155,21 @@ priv fn is_symlink_target_excluded(
     false
 }
 
+/// Initialize the `walk.Ignore` stack for `(canon_workspace_root, resolved_root)`, returning
+/// `(extra_ig, canon_base_prefix)` where `canon_base_prefix == ""` at the workspace root and
+/// equals the canonical workspace-relative path of `resolved_root` inside a symlinked directory
+/// so path-specific rules (`real/private.txt` in root `.repoignore`/`.gitignore`/`.cursorignore`)
+/// match descendants at their true canonical workspace-relative paths!
 priv fn init_ancestor_extra_ignores(
     canon_workspace_root: str,
     resolved_root: str,
     settings: IgnoreSettings,
-) -> walk.Ignore needs { std.sys.Fs } {
+) -> (walk.Ignore, str) needs { std.sys.Fs } {
     let extra_ig = init_extra_ignore_for_root(canon_workspace_root, settings)
     if resolved_root == canon_workspace_root {
-        return extra_ig
+        return (extra_ig, "")
     }
-    // Load ancestor `.gitignore` / `.cursorignore` / `.repoignore` rules down to `resolved_root`
-    // (rebased onto `""` via `BaseKind.Ancestor` or relative to `resolved_root` when inside a symlinked subdir).
-    let target_rel_raw = if std.path.host_flavor() == std.path.PathFlavor.Windows {
-        std.path.relative(canon_workspace_root, resolved_root).replace("\\", "/")
-    } else {
-        std.path.relative(canon_workspace_root, resolved_root)
-    }
-    let target_rel = normalize_rel_dir(target_rel_raw)
+    let target_rel = workspace_rel_path(canon_workspace_root, resolved_root)
     if settings.respect_gitignore {
         probe_and_load_extra_ignore_file(mut extra_ig, canon_workspace_root, "", ".git/info/exclude", walk.Tier.Exclude)
         probe_and_load_extra_ignore_file(mut extra_ig, canon_workspace_root, "", ".gitignore", walk.Tier.Gitignore)
@@ -182,22 +184,16 @@ priv fn init_ancestor_extra_ignores(
             let prefix_str = prefix.to_owned()
             let anc_full = std.path.join(canon_workspace_root, prefix_str)
             if settings.respect_gitignore {
-                probe_and_load_extra_ignore_file(mut extra_ig, anc_full, "", ".gitignore", walk.Tier.Gitignore)
+                probe_and_load_extra_ignore_file(mut extra_ig, anc_full, prefix_str, ".gitignore", walk.Tier.Gitignore)
             }
-            if settings.respect_cursorignore {
-                probe_and_load_extra_ignore_file(mut extra_ig, anc_full, "", ".cursorignore", walk.Tier.Ignore)
-            }
-            if settings.respect_repo_ignore {
-                probe_and_load_extra_ignore_file(mut extra_ig, anc_full, "", ".repoignore", walk.Tier.Rgignore)
-                probe_and_load_extra_ignore_file(mut extra_ig, anc_full, "", ".repo_ignore", walk.Tier.Rgignore)
-            }
+            load_extra_dir_ignores(mut extra_ig, anc_full, prefix_str, settings)
             if is_last {
                 break
             }
             pos = next_pos
         }
     }
-    extra_ig
+    (extra_ig, target_rel)
 }
 
 /// Resolve a symlink target safely within `canon_workspace_root`; returns
@@ -469,7 +465,7 @@ priv fn walk_with_native_walker(
 ) -> Vec<FileEntry> needs { std.sys.Fs } fails { rp_core.RpError } {
     visited.insert(resolved_root.clone())
 
-    let extra_ig = init_ancestor_extra_ignores(canon_workspace_root, resolved_root, settings)
+    let (extra_ig, canon_base_prefix) = init_ancestor_extra_ignores(canon_workspace_root, resolved_root, settings)
     let use_extra_ig = settings.respect_cursorignore || settings.respect_repo_ignore
 
     let out: Vec<FileEntry> = []
@@ -521,10 +517,14 @@ priv fn walk_with_native_walker(
             continue
         }
 
-        // Check `extra_ig` (`.cursorignore`, `.repoignore`, and root-only `.gitignore` if non-hierarchical).
+        let canon_rel = if canon_base_prefix.is_empty() { rel.clone() } else { "${canon_base_prefix}/${rel}" }
+        // Check `extra_ig` against canonical workspace-relative path (and display `full_rel` when symlinked).
+        let full_rel = if rel_prefix.is_empty() { rel.clone() } else { "${rel_prefix}/${rel}" }
         if extra_ig.has_any_rules() {
             let ek = if is_dir { walk.EntryKind.Dir } else { walk.EntryKind.File }
-            if extra_ig.verdict(rel, ek) is .Some(true) {
+            let ig_hit = extra_ig.verdict(canon_rel, ek) is .Some(true)
+                || (full_rel != canon_rel && extra_ig.verdict(full_rel, ek) is .Some(true))
+            if ig_hit {
                 if is_dir {
                     skipped_dir_prefix = "${rel}/"
                 }
@@ -532,12 +532,11 @@ priv fn walk_with_native_walker(
             }
         }
 
-        let full_rel = if rel_prefix.is_empty() { rel.clone() } else { "${rel_prefix}/${rel}" }
-
         if is_dir {
             push_walk_dir_scope(
                 entry.path,
                 rel,
+                canon_rel,
                 sym_target_dir,
                 use_extra_ig,
                 settings,
@@ -695,6 +694,7 @@ priv fn classify_rel_walk_kind(
 priv fn push_walk_dir_scope(
     entry_path: str,
     rel: str,
+    canon_rel: str,
     sym_target_dir: str,
     use_extra_ig: bool,
     settings: IgnoreSettings,
@@ -705,7 +705,7 @@ priv fn push_walk_dir_scope(
     visited.insert(if sym_target_dir.is_empty() { entry_path.clone() } else { sym_target_dir.clone() })
     if use_extra_ig && settings.enable_hierarchical_ignores && sym_target_dir.is_empty() {
         let mark = extra_ig.mark()
-        load_extra_dir_ignores(mut extra_ig, entry_path, rel, settings)
+        load_extra_dir_ignores(mut extra_ig, entry_path, canon_rel, settings)
         let after = extra_ig.mark()
         if after.0 != mark.0 || after.1 != mark.1 {
             extra_scopes.push((rel.clone(), mark))
@@ -715,6 +715,7 @@ priv fn push_walk_dir_scope(
 
 priv fn step_rel_path_entry(
     canon_workspace_root: str,
+    canon_base_prefix: str,
     entry: walk.Entry,
     rel_prefix: str,
     use_extra_ig: bool,
@@ -737,19 +738,22 @@ priv fn step_rel_path_entry(
     let .Some((is_dir, sym_target_dir)) = classify_rel_walk_kind(canon_workspace_root, entry.kind, entry.path, settings, visited) else {
         return
     }
+    let canon_rel = if canon_base_prefix.is_empty() { rel.clone() } else { "${canon_base_prefix}/${rel}" }
+    let full_rel = if rel_prefix.is_empty() { rel.clone() } else { "${rel_prefix}/${rel}" }
     if extra_ig.has_any_rules() {
         let ek = if is_dir { walk.EntryKind.Dir } else { walk.EntryKind.File }
-        if extra_ig.verdict(rel, ek) is .Some(true) {
+        let ig_hit = extra_ig.verdict(canon_rel, ek) is .Some(true)
+            || (full_rel != canon_rel && extra_ig.verdict(full_rel, ek) is .Some(true))
+        if ig_hit {
             if is_dir { skipped_dir_prefix = "${rel}/" }
             return
         }
     }
-    let full_rel = if rel_prefix.is_empty() { rel.clone() } else { "${rel_prefix}/${rel}" }
     if !is_dir {
         out.push(move full_rel)
         return
     }
-    push_walk_dir_scope(entry.path, rel, sym_target_dir, use_extra_ig, settings, mut visited, mut extra_ig, mut extra_scopes)
+    push_walk_dir_scope(entry.path, rel, canon_rel, sym_target_dir, use_extra_ig, settings, mut visited, mut extra_ig, mut extra_scopes)
     if !sym_target_dir.is_empty() {
         sym_queue.push((sym_target_dir, full_rel))
     }
@@ -764,7 +768,7 @@ priv fn walk_rel_paths_inner(
     mut out: Vec<str>,
 ) needs { std.sys.Fs } fails { rp_core.RpError } {
     visited.insert(resolved_root.clone())
-    let extra_ig = init_ancestor_extra_ignores(canon_workspace_root, resolved_root, settings)
+    let (extra_ig, canon_base_prefix) = init_ancestor_extra_ignores(canon_workspace_root, resolved_root, settings)
     let use_extra_ig = settings.respect_cursorignore || settings.respect_repo_ignore
     let walker = walk.Walk.new(build_walk_options(resolved_root, effective_walker_settings(settings)))
     let skipped_dir_prefix = ""
@@ -775,6 +779,7 @@ priv fn walk_rel_paths_inner(
         let .Some(entry) = walker.next() else { break }
         step_rel_path_entry(
             canon_workspace_root,
+            canon_base_prefix,
             entry,
             rel_prefix,
             use_extra_ig,

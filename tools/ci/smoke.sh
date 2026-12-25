@@ -254,6 +254,32 @@ if review -- "$ABS_BIN" HEAD~1 "$MOCK/missing.md" "$MOCK/symlink-debug.log"; the
     fail "review.sh accepted a symlink debug_log path"
 fi
 grep -q '^KEEP_TARGET$' "$MOCK/symlink-target.txt" || fail "review.sh truncated symlink target!"
-pass "review.sh omitted_diff_count warning, missing diff, symlink debug_log, and invalid compare ref fail closed"
+
+# Inherited GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE MUST NOT redirect git diff to an unrelated repo!
+DECOY_REPO="$MOCK/decoy-repo"
+mkdir -p "$DECOY_REPO"
+(
+    cd "$DECOY_REPO"
+    git init -q -b main
+    git config user.email smoke@example.invalid
+    git config user.name Smoke
+    echo decoy_v1 >decoy.txt
+    git add decoy.txt
+    git commit -qm init
+    echo DECOY_ENV_LEAK >decoy.txt
+)
+git_env_out="$(
+    cd "$REVIEW_REPO" && \
+    GIT_DIR="$DECOY_REPO/.git" \
+    GIT_WORK_TREE="$DECOY_REPO" \
+    GIT_INDEX_FILE="$DECOY_REPO/.git/index" \
+    REPOPROMPT_STATE_DIR="$MOCK/git-env-state" \
+    "$ABS_BIN" -c git -j '{"op":"diff","compare":"HEAD~1","detail":"patches"}' --raw-json
+)"
+printf '%s' "$git_env_out" | grep -q '+two' || fail "git diff missed REVIEW_REPO change under inherited GIT_DIR: $git_env_out"
+if printf '%s' "$git_env_out" | grep -q 'DECOY_ENV_LEAK'; then
+    fail "git diff leaked DECOY_REPO under inherited GIT_DIR: $git_env_out"
+fi
+pass "review.sh omitted_diff_count warning, missing diff, symlink debug_log, GIT_DIR scrub, and invalid compare ref fail closed"
 
 printf 'smoke: all checks passed!\n'

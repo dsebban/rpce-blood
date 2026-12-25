@@ -334,6 +334,15 @@ priv fn stat_matches_pinned(st: std.sys.Stat, dev: u64, ino: u64, ino_hi: u64) -
     st.dev == dev && st.inode == ino && st.inode_hi == ino_hi
 }
 
+priv fn query_checked_git_common_dir(
+    root_dir: str,
+) -> Option<str> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if rp_vcs.git_top_level_opt_checked(root_dir)?.is_none() {
+        return .None
+    }
+    .Some(rp_vcs.git_common_dir(root_dir)?)
+}
+
 priv fn verify_pinned_root_identity(
     actual_root: str,
     pin: PinnedRootIdentity,
@@ -348,10 +357,16 @@ priv fn verify_pinned_root_identity(
     if !stat_matches_pinned(root_st, pin.root_dev, pin.root_inode, pin.root_inode_hi) {
         fail rp_core.RpError.conflict("frozen context_pack_ref root directory was replaced at '${actual_root}'")
     }
-    if pin.repo_common_dir.is_empty() {
+    let actual_common_opt = query_checked_git_common_dir(actual_root)?
+    if !pin.repo_present && pin.repo_common_dir.is_empty() {
+        if actual_common_opt.is_some() {
+            fail rp_core.RpError.conflict("frozen context_pack_ref root was not in a git repository when captured: '${actual_root}'")
+        }
         return
     }
-    let actual_common = (try rp_vcs.git_common_dir(actual_root)).ok() ?? ""
+    let .Some(actual_common) = actual_common_opt else {
+        fail rp_core.RpError.conflict("frozen context_pack_ref repository no longer exists for '${actual_root}'")
+    }
     if actual_common != pin.repo_common_dir {
         fail rp_core.RpError.conflict("frozen context_pack_ref repository identity changed for '${actual_root}'")
     }
@@ -394,9 +409,10 @@ pub fn verify_frozen_pack_roots(
 }
 
 /// Canonicalize `roots` via `Fs.resolve` and capture per-root `(dev, inode, inode_hi)` + `git_common_dir` identity.
+/// Propagates operational Git failures instead of silently treating them as non-Git directories!
 pub fn snapshot_canonical_roots_and_identities(
     roots: [str],
-) -> (Vec<str>, Vec<PinnedRootIdentity>) needs { std.sys.Process, std.sys.Fs } {
+) -> (Vec<str>, Vec<PinnedRootIdentity>) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
     let ws_roots = rp_context.build_workspace_roots(roots)
     let canon_roots: Vec<str> = Vec.with_capacity(ws_roots.len())
     let ids: Vec<PinnedRootIdentity> = Vec.with_capacity(ws_roots.len())
@@ -407,20 +423,23 @@ pub fn snapshot_canonical_roots_and_identities(
             .Some(st) => (st.dev, st.inode, st.inode_hi),
             .None => (0u64, 0u64, 0u64),
         }
-        let gcommon = (try rp_vcs.git_common_dir(p)).ok() ?? ""
-        let (g_dev, g_ino, g_hi) = if gcommon.is_empty() {
-            (0u64, 0u64, 0u64)
-        } else {
-            match (try std.sys.Fs.stat(gcommon)).ok() {
-                .Some(gst) => (gst.dev, gst.inode, gst.inode_hi),
-                .None => (0u64, 0u64, 0u64),
-            }
+        let gcommon_opt = query_checked_git_common_dir(p)?
+        let (has_repo, gcommon, g_dev, g_ino, g_hi) = match gcommon_opt {
+            .Some(gc) => {
+                let (d, ino, hi) = match (try std.sys.Fs.stat(gc)).ok() {
+                    .Some(gst) => (gst.dev, gst.inode, gst.inode_hi),
+                    .None => (0u64, 0u64, 0u64),
+                }
+                (true, gc, d, ino, hi)
+            },
+            .None => (false, "", 0u64, 0u64, 0u64),
         }
         canon_roots.push(move p)
         ids.push(PinnedRootIdentity {
             root_dev: r_dev,
             root_inode: r_ino,
             root_inode_hi: r_hi,
+            repo_present: has_repo,
             repo_common_dir: move gcommon,
             repo_dev: g_dev,
             repo_inode: g_ino,
