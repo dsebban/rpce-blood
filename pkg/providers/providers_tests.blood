@@ -1916,23 +1916,39 @@ test "parse_claude_stream_usage, parse_codex_jsonl_usage, redact_secrets_in_text
         }
     }
 
-    // Also verify flock-serialized append on real TempDir filesystem (`SystemFs`).
+    // Also verify flock-serialized append on real TempDir filesystem (`SystemFs`) with strict `0600` mode.
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Null } {
             let td = std.r#test.TempDir.with_prefix("rp-dbg-flock-")?
             defer { std.r#test.TempDir.close_quiet(move td) }
             let real_log = std.path.join(td.path(), "rpce-debug.log")
+            let bad_perm_log = std.path.join(td.path(), "world-readable.log")
+            std.sys.write_text(bad_perm_log, "initial\n")?
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["0644", bad_perm_log.clone()],
+                cwd: td.path(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
             provide { std.sys.Env.Test } {
                 std.sys.Env.Test.set("REPOPROMPT_DEBUG_LOG", real_log)
                 for idx in 0..8u64 {
                     debug_log("host.append", "seq=$idx")
                 }
+                std.sys.Env.Test.set("REPOPROMPT_DEBUG_LOG", bad_perm_log)
+                debug_log("host.refused", "should_not_append=1")
             }
+            let st = std.sys.Fs.stat(real_log)?
+            assert (st.mode & 63u16) == 0u16
             let host_txt = std.sys.Fs.read_text(real_log)?
             let h_lines = host_txt.lines()
             assert h_lines.len() == 8
             assert h_lines[0].contains("seq=0")
             assert h_lines[7].contains("seq=7")
+            assert std.sys.Fs.read_text(bad_perm_log)? == "initial\n"
         }
     }
 }
@@ -2107,5 +2123,41 @@ test "round6: BrokenPipe on exit 0 fails closed and redact_secrets_in_text redac
                 }
             }
         }
+    }
+}
+
+test "round7: split_provider_model_effort and dispatch_completion preserve ollama :medium model tags" {
+    assert split_provider_model_effort("ollama", "phi3:medium") == ("phi3:medium", "")
+    assert split_provider_model_effort("ollama", "llama3:low") == ("llama3:low", "")
+    assert split_provider_model_effort("openai", "gpt-5.2:medium") == ("gpt-5.2", "medium")
+    assert split_provider_model_effort("anthropic", "claude-sonnet-4-6:high") == ("claude-sonnet-4-6", "high")
+
+    let ollama_ok = "{\"id\":\"cmpl-ollama\",\"model\":\"phi3:medium\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hello from phi3:medium\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}"
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Null,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, ollama_ok)
+        std.sys.Env.Test.set("OLLAMA_HOST", "http://127.0.0.1:11434")
+        let req = simple_completion_request("", "ollama/phi3:medium", "ping")
+        let resp = dispatch_completion(req, ".", "read-only")?
+        assert resp.provider == "ollama"
+        assert resp.model == "phi3:medium"
+        assert resp.text == "hello from phi3:medium"
+
+        let recorded = http.ClientStubCtrl.requests()
+        assert recorded.len() == 1
+        let body_str = match recorded[0].body {
+            http.ClientBody.Json { data } => data,
+            http.ClientBody.Text { data } => data,
+            http.ClientBody.Bytes { data } => std.text.from_utf8_lossy(data.view_of()),
+            http.ClientBody.Empty => "",
+        }
+        assert body_str.contains("\"model\":\"phi3:medium\"")
+        assert !body_str.contains("reasoning_effort")
     }
 }

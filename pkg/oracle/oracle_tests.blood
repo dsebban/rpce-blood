@@ -3409,11 +3409,13 @@ test "round6: frozen context_pack_ref binds to originating workspace/tab and leg
             let pack_ref = match clarify_j.get_view("context_pack_ref") { .Some(v) => v.as_str() ?? "", .None => "" }
             assert pack_ref.starts_with(ORACLE_PACK_PREFIX)
 
-            let loaded_meta = load_context_pack_binding_at(oracle_dir, pack_ref)?
-            let .Some(meta) = loaded_meta else { assert false; return }
-            assert meta.workspace_id == ws1_id
-            assert meta.tab_id == ws1_tab_a_id
-            assert meta.roots.len() == 1
+            let loaded_meta = load_context_pack_bindings_at(oracle_dir, pack_ref)?
+            let .Some(entries) = loaded_meta else { assert false; return }
+            assert entries.len() == 1
+            assert entries[0].workspace_id == ws1_id
+            assert entries[0].tab_id == ws1_tab_a_id
+            assert entries[0].has_roots
+            assert entries[0].roots.len() == 1
 
             write_text_atomic(std.path.join(repo1, "ws1_core.blood"), "namespace ws1\npub fn ws1_fn() -> u64 { 101 }\n// WS1_EXPECTED_DIFF_MARKER\n")?
             write_text_atomic(std.path.join(repo2, "ws2_core.blood"), "namespace ws2\npub fn ws2_fn() -> u64 { 202 }\n// WS2_FORBIDDEN_DIFF_LEAK\n")?
@@ -3461,7 +3463,7 @@ test "round6: frozen context_pack_ref binds to originating workspace/tab and leg
             // (b) Legacy pack saved directly via `save_context_pack_at` (no `.meta.json`):
             //     calling `context_builder` (`review`) while WS2 is active without explicit targeting omits live diff!
             let legacy_ref = save_context_pack_at(oracle_dir, "<file_contents>\nlegacy_pack_body\n</file_contents>")?
-            assert load_context_pack_binding_at(oracle_dir, legacy_ref)?.is_none()
+            assert load_context_pack_bindings_at(oracle_dir, legacy_ref)?.is_none()
 
             let leg_raw = handle_context_builder_at(
                 parse_json_t("{\"instructions\":\"Review legacy pack\",\"response_type\":\"review\",\"context_pack_ref\":\"${legacy_ref}\"}")?,
@@ -3633,10 +3635,407 @@ test "round6: invalid compare in context_builder fails before discovery/mutation
             std.sys.Fs.make_dir_all(canon_notes)?
             write_text_atomic(std.path.join(canon_notes, "secret.txt"), "SWAPPED_DIR_UNTRACKED_SECRET_999\n")?
 
-            let ws_roots = rp_context.build_workspace_roots([repo_dir])
+            let ws_roots = rp_context.build_workspace_roots([repo_dir.clone()])
             let swapped_diff = rp_context.collect_review_git_diff_checked(ws_roots.view_of(), state_dir, [canon_notes], .None)?
             assert !swapped_diff.contains("SWAPPED_DIR_UNTRACKED_SECRET_999")
             assert !swapped_diff.contains("secret.txt")
+
+            // 4. Selected `notes.txt` replaced by symlink `notes.txt -> private_untracked.txt`:
+            //    `private_untracked.txt` MUST NOT be included in `collect_review_git_diff_checked`!
+            let priv_untracked = std.path.join(repo_dir, "private_untracked.txt")
+            write_text_atomic(priv_untracked, "SWAPPED_LEAF_SYMLINK_SECRET_777\n")?
+            let notes_file = std.path.join(repo_dir, "notes.txt")
+            write_text_atomic(notes_file, "initial notes\n")?
+            let canon_notes_file = std.sys.Fs.resolve(notes_file)?
+            std.sys.Fs.remove(canon_notes_file)?
+            std.sys.Fs.symlink("private_untracked.txt", canon_notes_file)?
+            let leaf_sym_diff = rp_context.collect_review_git_diff_checked(ws_roots.view_of(), state_dir, [canon_notes_file, "notes.txt"], .None)?
+            assert !leaf_sym_diff.contains("SWAPPED_LEAF_SYMLINK_SECRET_777")
+            assert !leaf_sym_diff.contains("private_untracked.txt")
+
+            // 5. Selected `sub/notes.txt` where `sub` is replaced by symlink `sub -> secret_dir` containing `secret_dir/notes.txt`:
+            //    `secret_dir/notes.txt` MUST NOT be included in `collect_review_git_diff_checked`!
+            let sub_dir = std.path.join(repo_dir, "sub")
+            std.sys.Fs.make_dir_all(sub_dir)?
+            let sub_notes = std.path.join(sub_dir, "notes.txt")
+            write_text_atomic(sub_notes, "initial sub notes\n")?
+            let canon_sub_notes = std.sys.Fs.resolve(sub_notes)?
+            std.sys.Fs.remove(canon_sub_notes)?
+            std.sys.Fs.remove_tree(sub_dir)?
+            let secret_dir = std.path.join(repo_dir, "secret_dir")
+            std.sys.Fs.make_dir_all(secret_dir)?
+            write_text_atomic(std.path.join(secret_dir, "notes.txt"), "SWAPPED_PARENT_SYMLINK_SECRET_888\n")?
+            std.sys.Fs.symlink("secret_dir", sub_dir)?
+            let parent_sym_diff = rp_context.collect_review_git_diff_checked(ws_roots.view_of(), state_dir, [canon_sub_notes], .None)?
+            assert !parent_sym_diff.contains("SWAPPED_PARENT_SYMLINK_SECRET_888")
+            assert !parent_sym_diff.contains("secret_dir/notes.txt")
+        }
+    }
+}
+
+test "round7: new_tab=true with explicit tab_id or context_id succeeds and records session on created tab" {
+    let stub_body = "{\"id\":\"cmpl-r7-newtab\",\"model\":\"phi3:medium\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Reviewed isolated tab.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}"
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, stub_body)
+        provide { std.sys.Stdio.Null } {
+            let tmp = std.r#test.TempDir.with_prefix("rp-r7-newtab-")?
+            defer { std.r#test.TempDir.close_quiet(move tmp) }
+            let base = tmp.path()
+            let repo_dir = std.path.join(base, "repo")
+            let state_dir = std.path.join(base, "state")
+            let store_path = std.path.join(state_dir, "workspaces/store.json")
+            let settings_path = std.path.join(state_dir, "settings.json")
+            let oracle_dir = std.path.join(state_dir, "oracle")
+
+            init_test_git_repo(repo_dir, "app.blood", "namespace app\npub fn run() -> u64 { 1 }\n")?
+            write_text_atomic(std.path.join(repo_dir, "app.blood"), "namespace app\npub fn run() -> u64 { 2 }\n// R7_NEWTAB_DIFF_MARKER\n")?
+
+            let ws = rp_context.create_workspace_record("R7NewTabWS", [repo_dir])
+            let ws_id = ws.id.clone()
+            let existing_tab_a = ws.tabs[0].id.clone()
+            ws.tabs[0].prompt_text = "KEEP_EXISTING_TAB_A"
+            rp_context.save_workspace_store_at(store_path, rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [ws],
+                active_workspace_id: .Some(ws_id.clone()),
+                custom_presets: [],
+            })?
+
+            let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+            let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/phi3:medium" })?
+            let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+            // (a) `new_tab: true` + `tab_id: existing_tab_a`
+            let raw1 = handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Review app.blood\",\"response_type\":\"review\",\"new_tab\":true,\"tab_id\":\"${existing_tab_a}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?
+            let j1 = parse_json_t(raw1)?
+            let created1 = match j1.get_view("tab_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let chat1 = match j1.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+            assert !created1.is_empty() && created1 != existing_tab_a
+            let sess1 = load_oracle_session_at(oracle_dir, chat1)?
+            assert sess1.workspace_id == ws_id
+            assert sess1.context_id == created1
+
+            // (b) `new_tab: true` + `context_id: existing_tab_a`
+            let raw2 = handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Review app.blood again\",\"response_type\":\"review\",\"new_tab\":true,\"context_id\":\"${existing_tab_a}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?
+            let j2 = parse_json_t(raw2)?
+            let created2 = match j2.get_view("tab_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let chat2 = match j2.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+            assert !created2.is_empty() && created2 != existing_tab_a && created2 != created1
+            let sess2 = load_oracle_session_at(oracle_dir, chat2)?
+            assert sess2.workspace_id == ws_id
+            assert sess2.context_id == created2
+
+            // Existing tab A remains untouched, and Ollama `:medium` tag was preserved on the wire!
+            let store_after = rp_context.load_workspace_store_at(store_path, false)?
+            assert store_after.workspaces[0].tabs.len() == 3
+            assert store_after.workspaces[0].tabs[0].prompt_text == "KEEP_EXISTING_TAB_A"
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 2
+            let req_body = request_body_str(reqs[0])?
+            assert req_body.contains("\"model\":\"phi3:medium\"")
+            assert !req_body.contains("reasoning_effort")
+
+            // Also verify `models.additional_oracle_models` (`prepare_lane`) preserves `ollama/llama3:low` tag,
+            // and `resolve_builder_followup_model` does NOT strip `:low`/`:minimal` from `ollama/phi3:low`!
+            let settings_cb = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+            let _ = settings_cb.set_value("context_builder.model", std.json.Value.Str { value: "ollama/phi3:low" })?
+            assert resolve_builder_followup_model(.None, settings_cb) == .Some("ollama/phi3:low")
+
+            let settings_multi = rp_settings.load_settings_at(settings_path)?
+            let _ = settings_multi.set_value("models.additional_oracle_models", parse_json_t("[\"ollama/llama3:low\"]")?)?
+            let _ = rp_settings.save_settings_at(settings_path, mut settings_multi)?
+            let multi_raw = handle_ask_oracle_at(
+                parse_json_t("{\"message\":\"Multi-lane ollama tag check\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?
+            let multi_j = parse_json_t(multi_raw)?
+            assert multi_j.get_view("ok") is .Some(mok) && mok.as_bool() == .Some(true)
+            let reqs_all = http.ClientStubCtrl.requests()
+            assert reqs_all.len() == 4
+            let b_l0 = request_body_str(reqs_all[2])?
+            let b_l1 = request_body_str(reqs_all[3])?
+            assert (b_l0.contains("\"model\":\"phi3:medium\"") && b_l1.contains("\"model\":\"llama3:low\""))
+                || (b_l1.contains("\"model\":\"phi3:medium\"") && b_l0.contains("\"model\":\"llama3:low\""))
+            assert !b_l0.contains("reasoning_effort") && !b_l1.contains("reasoning_effort")
+        }
+    }
+}
+
+test "round7: conflicting tab_id and context_id fail immediately with invalid_params in ask_oracle and context_builder" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        provide { std.sys.Stdio.Null } {
+            let tmp = std.r#test.TempDir.with_prefix("rp-r7-conflict-sel-")?
+            defer { std.r#test.TempDir.close_quiet(move tmp) }
+            let base = tmp.path()
+            let repo1 = std.path.join(base, "repo1")
+            let repo2 = std.path.join(base, "repo2")
+            let state_dir = std.path.join(base, "state")
+            let store_path = std.path.join(state_dir, "workspaces/store.json")
+            let settings_path = std.path.join(state_dir, "settings.json")
+            let oracle_dir = std.path.join(state_dir, "oracle")
+
+            init_test_git_repo(repo1, "a.blood", "namespace a\n")?
+            init_test_git_repo(repo2, "b.blood", "namespace b\n")?
+
+            let ws1 = rp_context.create_workspace_record("WS1", [repo1])
+            let ws1_id = ws1.id.clone()
+            let tab_a_ws1 = ws1.tabs[0].id.clone()
+            let tab_b = rp_context.ComposeTab.new(rp_core.new_uuid(), "TabB", "2026-01-01T00:00:00Z")
+            let tab_b_ws1 = tab_b.id.clone()
+            ws1.tabs.push(move tab_b)
+
+            let ws2 = rp_context.create_workspace_record("WS2", [repo2])
+            let ws2_id = ws2.id.clone()
+
+            rp_context.save_workspace_store_at(store_path, rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [ws1, ws2],
+                active_workspace_id: .Some(ws1_id),
+                custom_presets: [],
+            })?
+
+            let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+            let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/phi3:medium" })?
+            let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+            // ask_oracle: tab_in_ws1 + ws2_id, and tab_a_ws1 + tab_b_ws1
+            let ao1 = try handle_ask_oracle_at(
+                parse_json_t("{\"message\":\"Hi\",\"tab_id\":\"${tab_a_ws1}\",\"context_id\":\"${ws2_id}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match ao1 { .Ok { .. } => assert false, .Err { error } => assert error.code == "invalid_params" }
+
+            let ao2 = try handle_ask_oracle_at(
+                parse_json_t("{\"message\":\"Hi\",\"tab_id\":\"${tab_a_ws1}\",\"context_id\":\"${tab_b_ws1}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match ao2 { .Ok { .. } => assert false, .Err { error } => assert error.code == "invalid_params" }
+
+            // context_builder (with new_tab: true): tab_in_ws1 + ws2_id, and tab_a_ws1 + tab_b_ws1
+            let cb1 = try handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Check a\",\"response_type\":\"review\",\"new_tab\":true,\"tab_id\":\"${tab_a_ws1}\",\"context_id\":\"${ws2_id}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match cb1 { .Ok { .. } => assert false, .Err { error } => assert error.code == "invalid_params" }
+
+            let cb2 = try handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Check a\",\"response_type\":\"review\",\"new_tab\":true,\"tab_id\":\"${tab_a_ws1}\",\"context_id\":\"${tab_b_ws1}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match cb2 { .Ok { .. } => assert false, .Err { error } => assert error.code == "invalid_params" }
+
+            // Zero state mutations or HTTP calls
+            let store_after = rp_context.load_workspace_store_at(store_path, false)?
+            assert store_after.workspaces[0].tabs.len() == 2
+            assert store_after.workspaces[1].tabs.len() == 1
+            assert http.ClientStubCtrl.requests().is_empty()
+            assert list_oracle_sessions_at(oracle_dir, .None, .None, .None)?.is_empty()
+        }
+    }
+}
+
+test "round7: multi-binding frozen context_pack_ref disambiguates across tabs, rejects incomplete meta sidecars, and rejects compare on unbound packs" {
+    let stub_body = "{\"id\":\"cmpl-r7-multibind\",\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Multi-binding ok.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":16}}"
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, stub_body)
+        provide { std.sys.Stdio.Null } {
+            let tmp = std.r#test.TempDir.with_prefix("rp-r7-multibind-")?
+            defer { std.r#test.TempDir.close_quiet(move tmp) }
+            let base = tmp.path()
+            let repo = std.path.join(base, "repo")
+            let state_dir = std.path.join(base, "state")
+            let store_path = std.path.join(state_dir, "workspaces/store.json")
+            let settings_path = std.path.join(state_dir, "settings.json")
+            let oracle_dir = std.path.join(state_dir, "oracle")
+
+            init_test_git_repo(repo, "shared.blood", "namespace shared\npub fn calc() -> u64 { 42 }\n")?
+
+            let ws = rp_context.create_workspace_record("SharedWS", [repo])
+            let ws_id = ws.id.clone()
+            let tab_a = ws.tabs[0].id.clone()
+            let tb = rp_context.ComposeTab.new(rp_core.new_uuid(), "TabB", "2026-01-01T00:00:00Z")
+            let tab_b = tb.id.clone()
+            ws.tabs.push(move tb)
+
+            rp_context.save_workspace_store_at(store_path, rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [ws],
+                active_workspace_id: .Some(ws_id),
+                custom_presets: [],
+            })?
+
+            let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+            let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+            let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+            // (1) Build exact same file selection in Tab A and Tab B -> identical `context_pack_ref`!
+            let c_a = parse_json_t(handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Inspect calc\",\"response_type\":\"clarify\",\"tab_id\":\"${tab_a}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?)?
+            let c_b = parse_json_t(handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Inspect calc\",\"response_type\":\"clarify\",\"tab_id\":\"${tab_b}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?)?
+            let ref_a = match c_a.get_view("context_pack_ref") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let ref_b = match c_b.get_view("context_pack_ref") { .Some(v) => v.as_str() ?? "", .None => "" }
+            assert ref_a == ref_b && ref_a.starts_with(ORACLE_PACK_PREFIX)
+
+            let bindings = load_context_pack_bindings_at(oracle_dir, ref_a)? ?? []
+            assert bindings.len() == 2
+
+            // Reusing without `tab_id` fails with `conflict` asking to disambiguate!
+            let ambig = try handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Ask calc\",\"response_type\":\"question\",\"context_pack_ref\":\"${ref_a}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match ambig { .Ok { .. } => assert false, .Err { error } => assert error.code == "conflict" }
+
+            // Reusing with `tab_id = tab_a` succeeds on Tab A; reusing with `tab_id = tab_b` succeeds on Tab B!
+            let ok_a = parse_json_t(handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Ask calc A\",\"response_type\":\"question\",\"context_pack_ref\":\"${ref_a}\",\"tab_id\":\"${tab_a}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?)?
+            let cid_a = match ok_a.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+            assert load_oracle_session_at(oracle_dir, cid_a)?.context_id == tab_a
+
+            let ok_b = parse_json_t(handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Ask calc B\",\"response_type\":\"question\",\"context_pack_ref\":\"${ref_a}\",\"tab_id\":\"${tab_b}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?)?
+            let cid_b = match ok_b.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+            assert load_oracle_session_at(oracle_dir, cid_b)?.context_id == tab_b
+
+            // (2) Incomplete `{}` or `{"workspace_id":""}` `.meta.json` sidecar fails closed on reuse!
+            let bad_meta_ref = save_context_pack_at(oracle_dir, "<file_contents>\ncorrupt_meta_body\n</file_contents>")?
+            let bad_digest = parse_context_pack_ref(bad_meta_ref)?
+            let bad_meta_path = std.path.join(oracle_artifacts_dir_at(oracle_dir), "${bad_digest}.meta.json")
+
+            write_text_atomic(bad_meta_path, "{}")?
+            let empty_obj_res = try handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Test empty meta\",\"response_type\":\"question\",\"context_pack_ref\":\"${bad_meta_ref}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match empty_obj_res { .Ok { .. } => assert false, .Err { error } => assert error.code == "internal_error" }
+
+            write_text_atomic(bad_meta_path, "{\"workspace_id\":\"\"}")?
+            let empty_ws_res = try handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Test empty ws\",\"response_type\":\"question\",\"context_pack_ref\":\"${bad_meta_ref}\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match empty_ws_res { .Ok { .. } => assert false, .Err { error } => assert error.code == "internal_error" }
+
+            // (3) Explicit `compare` on an unbound legacy `context_pack_ref` without `tab_id`/`context_id` fails `invalid_params`!
+            let unbound_ref = save_context_pack_at(oracle_dir, "<file_contents>\nunbound_legacy_pack\n</file_contents>")?
+            let unbound_cmp_res = try handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Review unbound\",\"response_type\":\"review\",\"context_pack_ref\":\"${unbound_ref}\",\"compare\":\"HEAD~1\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match unbound_cmp_res { .Ok { .. } => assert false, .Err { error } => assert error.code == "invalid_params" }
+        }
+    }
+}
+
+test "round7: fallback git operational errors propagate and >1 MiB review diffs abort bounded without buffering full output" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+    } {
+        provide { std.sys.Stdio.Null } {
+            let tmp = std.r#test.TempDir.with_prefix("rp-r7-bounded-git-")?
+            defer { std.r#test.TempDir.close_quiet(move tmp) }
+            let base = tmp.path()
+            let repo = std.path.join(base, "repo")
+            let state_dir = std.path.join(base, "state")
+
+            init_test_git_repo(repo, "big.txt", "header\n")?
+
+            // 1. Operational git error during `latest.json` fallback (`compare: "-bad-flag"` -> `invalid_params`)
+            //    propagates in BOTH `collect_review_git_diff_checked` AND `list_git_changed_rel_paths_checked`!
+            let canon_repo = std.sys.Fs.resolve(repo)?
+            let latest_path = rp_vcs.latest_diff_snapshot_path(state_dir, canon_repo)
+            write_text_atomic(latest_path, "{\"compare\":\"--bad-option-flag\",\"snap_id\":\"s1\",\"patch_path\":\"p\"}")?
+
+            let ws_roots = rp_context.build_workspace_roots([repo.clone()])
+            let bad_saved_diff = try rp_context.collect_review_git_diff_checked(ws_roots.view_of(), state_dir, [], .None)
+            match bad_saved_diff { .Ok { .. } => assert false, .Err { error } => assert error.code == "invalid_params" }
+
+            let bad_saved_paths = try rp_vcs.list_git_changed_rel_paths_checked(repo, state_dir, .None)
+            match bad_saved_paths { .Ok { .. } => assert false, .Err { error } => assert error.code == "invalid_params" }
+
+            // Deleted branch in `latest.json` (`not_found`) still falls through cleanly!
+            write_text_atomic(latest_path, "{\"compare\":\"deleted-feature-branch\",\"snap_id\":\"s2\",\"patch_path\":\"p\"}")?
+            let clean_paths = rp_vcs.list_git_changed_rel_paths_checked(repo, state_dir, .None)?
+            assert clean_paths.is_empty()
+
+            // 2. > 1.2 MiB tracked diff + > 1.2 MiB untracked diff: `run_git_checked_bounded` / `collect_review_git_diff_checked`
+            //    stops reading early and caps cleanly at `<= MAX_REVIEW_DIFF_BYTES` with truncation marker!
+            let big_buf = std.bytes.Bytes.with_capacity(1_300_000)
+            for idx in 0..20_000u64 {
+                big_buf.push_str("line_${idx}_0123456789abcdef0123456789abcdef0123456789abcdef\n")
+            }
+            let big_text = big_buf.into_str_lossy()
+            write_text_atomic(std.path.join(repo, "big.txt"), big_text)?
+            let untracked_big = std.path.join(repo, "untracked_big.txt")
+            write_text_atomic(untracked_big, big_text)?
+
+            let bounded_out = rp_vcs.run_git_checked_bounded(repo, ["diff", "--no-ext-diff", "HEAD", "--"], 15, rp_vcs.MAX_REVIEW_DIFF_BYTES)?
+            assert bounded_out.stdout.len() <= rp_vcs.MAX_REVIEW_DIFF_BYTES + 4096u64
+
+            let bad_git_args = try rp_vcs.run_git_checked_bounded(repo, ["diff", "--definitely-invalid-git-flag"], 15, rp_vcs.MAX_REVIEW_DIFF_BYTES)
+            assert bad_git_args.is_err()
+
+            let capped_diff = rp_context.collect_review_git_diff_checked(ws_roots.view_of(), state_dir, [untracked_big], .None)?
+            assert capped_diff.len() <= rp_vcs.MAX_REVIEW_DIFF_BYTES
+            assert capped_diff.contains("[git diff truncated at 512 KiB")
         }
     }
 }

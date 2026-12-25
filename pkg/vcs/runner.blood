@@ -112,13 +112,7 @@ pub fn run_git(
     execute_git_command(cmd, eff_timeout)?
 }
 
-/// Run git and fail with `RpError` if exit code != 0 or timed out.
-pub fn run_git_checked(
-    repo_dir: str,
-    args: [str],
-    timeout_sec: u64,
-) -> GitOutput needs { std.sys.Process } fails { rp_core.RpError } {
-    let out = run_git(repo_dir, args, timeout_sec)?
+priv fn ensure_git_exit_zero(move out: GitOutput) -> GitOutput fails { rp_core.RpError } {
     if out.timed_out {
         fail rp_core.RpError.io("git timed out: ${out.stderr}")
     }
@@ -128,6 +122,219 @@ pub fn run_git_checked(
         fail rp_core.RpError.internal("git exited with ${out.exit_code}: ${msg}")
     }
     out
+}
+
+/// Run git and fail with `RpError` if exit code != 0 or timed out.
+pub fn run_git_checked(
+    repo_dir: str,
+    args: [str],
+    timeout_sec: u64,
+) -> GitOutput needs { std.sys.Process } fails { rp_core.RpError } {
+    ensure_git_exit_zero(run_git(repo_dir, args, timeout_sec)?)?
+}
+
+priv fn exit_status_to_code(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -(number.to_i32())
+        .Unknown => -1
+    }
+}
+
+priv fn truncate_bytes_utf8_prefix(move buf: std.bytes.Bytes, max_len: u64) -> str {
+    if buf.len() <= max_len {
+        return buf.into_str_lossy()
+    }
+    let end = max_len
+    let back: u64 = 0u64
+    while end > 0u64 && back < 4u64 && (buf.byte(end) & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+        back += 1u64
+    }
+    buf.truncate(end)
+    buf.into_str_lossy()
+}
+
+priv fn drain_bounded_stderr_nonblocking(mut child: std.sys.IoChild, mut stderr_buf: std.bytes.Bytes) {
+    loop (steps: u64 = 0u64) {
+        if steps >= 32u64 || stderr_buf.len() >= 65_536u64 {
+            break
+        }
+        let n = try {
+            child.read_stderr_some(mut stderr_buf)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0u64 {
+            break
+        }
+        continue(steps + 1u64)
+    }
+}
+
+priv fn finish_bounded_git_eof(
+    move child: std.sys.IoChild,
+    move out_buf: std.bytes.Bytes,
+    move stderr_buf: std.bytes.Bytes,
+    eff_timeout: u64,
+    elapsed_ms: u64,
+) -> GitOutput needs { std.sys.Process } fails { rp_core.RpError } {
+    drain_bounded_stderr_nonblocking(mut child, mut stderr_buf)
+    let exit_res: Result<std.sys.Exit, (std.sys.IoKind, str)> = try {
+        .Ok(child.close_exit()?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err((kind, path))
+    }
+    match exit_res {
+        .Ok(status) => GitOutput {
+            exit_code: exit_status_to_code(status),
+            stdout: out_buf.into_str_lossy(),
+            stderr: stderr_buf.into_str_lossy(),
+            timed_out: false,
+            elapsed_ms: elapsed_ms,
+        },
+        .Err((kind, path)) => {
+            if kind is std.sys.IoKind.TimedOut {
+                return GitOutput {
+                    exit_code: -1,
+                    stdout: "",
+                    stderr: "git command timed out after ${eff_timeout}s",
+                    timed_out: true,
+                    elapsed_ms: eff_timeout * 1000u64,
+                }
+            }
+            fail rp_core.RpError.io("failed waiting for git (${path}): ${std.text.show(kind)}")
+        },
+    }
+}
+
+priv fn find_git_executable() -> str needs { std.sys.Process, std.sys.Fs } {
+    let which_cmd = std.sys.Command {
+        program: "which",
+        args: ["git"],
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 2_000_000_000u64,
+    }
+    if (try std.sys.Process.run_status(which_cmd)).ok() is .Some(out) {
+        if out.status is .Code { code } && code == 0u8 {
+            let p = out.stdout.trim()
+            if !p.is_empty() && (try std.sys.Fs.stat(p)).ok() is .Some(st) && st.kind == std.sys.FileKind.File {
+                return p
+            }
+        }
+    }
+    let candidates: [str; 4] = [
+        "/usr/bin/git",
+        "/opt/homebrew/bin/git",
+        "/usr/local/bin/git",
+        "/bin/git",
+    ]
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        if (try std.sys.Fs.stat(c)).ok() is .Some(st) && st.kind == std.sys.FileKind.File {
+            return c.clone()
+        }
+    }
+    "git"
+}
+
+/// Run `git` while capping captured `stdout` in memory: once `stdout` reaches
+/// `max_stdout_bytes + 4096` bytes, aborts `git` early so huge diffs never buffer unbounded RAM.
+pub fn run_git_bounded(
+    repo_dir: str,
+    args: [str],
+    timeout_sec: u64,
+    max_stdout_bytes: u64,
+) -> GitOutput needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { rp_core.RpError } {
+    if max_stdout_bytes == 0u64 {
+        return run_git(repo_dir, args, timeout_sec)?
+    }
+    let (cmd, eff_timeout) = build_git_command(repo_dir, args, timeout_sec, .None)
+    cmd.program = find_git_executable()
+    let timeout_ns = cmd.timeout_ns
+    let timer = std.time.Timer.start()
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            fail rp_core.RpError.io("failed to execute git (${path}): ${std.text.show(kind)}")
+        }
+    }
+
+    let limit = max_stdout_bytes + 4096u64
+    let out_buf = std.bytes.Bytes.with_capacity(if limit < 65_536u64 { limit } else { 65_536u64 })
+    let stderr_buf = std.bytes.Bytes.new()
+
+    loop {
+        let elapsed_ns = timer.elapsed_ms() * 1_000_000u64
+        if elapsed_ns >= timeout_ns {
+            child.abort()
+            return GitOutput {
+                exit_code: -1,
+                stdout: "",
+                stderr: "git command timed out after ${eff_timeout}s",
+                timed_out: true,
+                elapsed_ms: eff_timeout * 1000u64,
+            }
+        }
+        let rem_ns = timeout_ns - elapsed_ns
+        let read_res: Result<u64, (std.sys.IoKind, str)> = try {
+            .Ok(child.read_stdout_within(mut out_buf, rem_ns)?)
+        } catch {
+            std.sys.IoError { kind, path } => .Err((kind, path))
+        }
+        match read_res {
+            .Ok(n) => {
+                drain_bounded_stderr_nonblocking(mut child, mut stderr_buf)
+                if out_buf.len() >= limit {
+                    child.abort()
+                    return GitOutput {
+                        exit_code: 0,
+                        stdout: truncate_bytes_utf8_prefix(move out_buf, limit),
+                        stderr: "",
+                        timed_out: false,
+                        elapsed_ms: timer.elapsed_ms(),
+                    }
+                }
+                if n == 0u64 {
+                    return finish_bounded_git_eof(move child, move out_buf, move stderr_buf, eff_timeout, timer.elapsed_ms())?
+                }
+            },
+            .Err((kind, path)) => {
+                child.abort()
+                if kind is std.sys.IoKind.TimedOut {
+                    return GitOutput {
+                        exit_code: -1,
+                        stdout: "",
+                        stderr: "git command timed out after ${eff_timeout}s",
+                        timed_out: true,
+                        elapsed_ms: eff_timeout * 1000u64,
+                    }
+                }
+                fail rp_core.RpError.io("failed reading git output (${path}): ${std.text.show(kind)}")
+            },
+        }
+    }
+}
+
+/// Checked variant of `run_git_bounded` failing on timeout or non-zero exit code.
+pub fn run_git_checked_bounded(
+    repo_dir: str,
+    args: [str],
+    timeout_sec: u64,
+    max_stdout_bytes: u64,
+) -> GitOutput needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { rp_core.RpError } {
+    ensure_git_exit_zero(run_git_bounded(repo_dir, args, timeout_sec, max_stdout_bytes)?)?
 }
 
 priv fn read_small_git_text(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -398,55 +605,85 @@ pub fn git_ref_exists(repo_dir: str, ref_name: str) -> bool needs { std.sys.Proc
     out.ok()
 }
 
-/// Detect the repository's primary/main branch (checking `origin/HEAD`, then `main`, `master`,
-/// `trunk`, `develop`, `origin/main`, `origin/master`, and finally current branch / `HEAD`).
-pub fn detect_main_branch(repo_dir: str) -> str needs { std.sys.Process } {
-    // 1. origin/HEAD symbolic ref
-    let sym = try {
-        run_git(repo_dir, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], 5)?
-    } catch {
-        rp_core.RpError { .. } => GitOutput { exit_code: 1, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 }
+/// Checked variant of `git_ref_exists` that propagates timeouts and operational Git execution errors.
+pub fn git_ref_exists_checked(repo_dir: str, ref_name: str) -> bool needs { std.sys.Process } fails { rp_core.RpError } {
+    let out = run_git(repo_dir, ["rev-parse", "--verify", "--quiet", "${ref_name}^{commit}"], 5)?
+    if out.timed_out {
+        fail rp_core.RpError.io("git rev-parse timed out checking ref '${ref_name}'")
     }
-    if sym.ok() {
-        let name = sym.stdout.trim()
-        if !name.is_empty() {
-            // Prefer matching local branch if present (e.g. origin/main -> main)
-            let stripped: Option<str> = try {
-                .Some(std.text.strip_prefix(name, "origin/")?)
-            } catch {
-                NotFound => .None
-            }
-            if stripped is .Some(s) && !s.is_empty() && git_ref_exists(repo_dir, s) {
-                return s
-            }
-            if git_ref_exists(repo_dir, name) {
-                return name
-            }
-        }
+    if out.exit_code == 0 {
+        return true
     }
+    if out.exit_code == 1 && out.stderr.trim().is_empty() {
+        return false
+    }
+    if out.exit_code == 128 && out.stderr.contains("Needed a single revision") {
+        return false
+    }
+    fail rp_core.RpError.internal("git rev-parse failed checking ref '${ref_name}': ${out.stderr.trim()}")
+}
 
-    // 2. Common local / remote defaults
-    let candidates: [str; 6] = ["main", "master", "trunk", "develop", "origin/main", "origin/master"]
-    for i in 0..candidates.len() {
-        let c = candidates[i]
-        if git_ref_exists(repo_dir, c) {
-            return c.clone()
-        }
+priv fn resolve_origin_head_branch_checked(repo_dir: str) -> Option<str> needs { std.sys.Process } fails { rp_core.RpError } {
+    let sym = run_git(repo_dir, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], 5)?
+    if sym.timed_out {
+        fail rp_core.RpError.io("git symbolic-ref timed out")
     }
-
-    // 3. Fallback to current branch name or HEAD
-    let cur = try {
-        run_git(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"], 5)?
+    if !sym.ok() {
+        if sym.exit_code == 1 {
+            return .None
+        }
+        fail rp_core.RpError.internal("git symbolic-ref failed: ${sym.stderr.trim()}")
+    }
+    let name = sym.stdout.trim()
+    if name.is_empty() {
+        return .None
+    }
+    let stripped: Option<str> = try {
+        .Some(std.text.strip_prefix(name, "origin/")?)
     } catch {
-        rp_core.RpError { .. } => GitOutput { exit_code: 1, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0 }
+        NotFound => .None
+    }
+    if stripped is .Some(s) && !s.is_empty() && git_ref_exists_checked(repo_dir, s)? {
+        return .Some(s)
+    }
+    if git_ref_exists_checked(repo_dir, name)? {
+        return .Some(name)
+    }
+    .None
+}
+
+priv fn resolve_head_abbrev_branch_checked(repo_dir: str) -> str needs { std.sys.Process } fails { rp_core.RpError } {
+    let cur = run_git(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"], 5)?
+    if cur.timed_out {
+        fail rp_core.RpError.io("git rev-parse --abbrev-ref HEAD timed out")
     }
     if cur.ok() {
         let b = cur.stdout.trim()
         if !b.is_empty() && b != "HEAD" {
             return b
         }
+        return "HEAD"
     }
-    "HEAD"
+    if cur.exit_code == 128 && (cur.stderr.contains("ambiguous argument 'HEAD'") || cur.stderr.contains("unknown revision")) {
+        return "HEAD"
+    }
+    fail rp_core.RpError.internal("git rev-parse --abbrev-ref HEAD failed: ${cur.stderr.trim()}")
+}
+
+/// Detect the repository's primary/main branch (`origin/HEAD` -> `main`/`master`/`trunk`/`develop` -> current branch / `HEAD`),
+/// propagating operational Git execution/timeout errors.
+priv fn detect_main_branch(repo_dir: str) -> str needs { std.sys.Process } fails { rp_core.RpError } {
+    if resolve_origin_head_branch_checked(repo_dir)? is .Some(origin_br) {
+        return origin_br
+    }
+    let candidates: [str; 6] = ["main", "master", "trunk", "develop", "origin/main", "origin/master"]
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        if git_ref_exists_checked(repo_dir, c)? {
+            return c.clone()
+        }
+    }
+    resolve_head_abbrev_branch_checked(repo_dir)?
 }
 
 /// Resolve the checkout root for `dir`, accepting both normal work trees and a declared

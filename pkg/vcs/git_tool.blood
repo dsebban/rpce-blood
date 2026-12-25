@@ -149,14 +149,14 @@ priv fn trim_git_spec(raw: str) -> str {
 }
 
 /// Resolve a prefixed target ref (`mergebase:<ref>`, `uncommitted:<ref>`, `staged:<ref>`),
-/// defaulting empty / `main` / `trunk` to `detect_main_branch(repo_dir)`.
+/// defaulting empty / `main` / `trunk` to `detect_main_branch(repo_dir)?`.
 priv fn resolve_prefixed_merge_base(
     repo_dir: str,
     raw_target: str,
 ) -> (str, str) needs { std.sys.Process } fails { rp_core.RpError } {
     let target_in = trim_git_spec(raw_target)
     let target = if target_in.is_empty() || target_in == "main" || target_in == "trunk" {
-        detect_main_branch(repo_dir)
+        detect_main_branch(repo_dir)?
     } else {
         target_in
     }
@@ -249,7 +249,7 @@ pub fn resolve_compare_spec(
     let trimmed = trim_git_spec(compare_raw)
     let spec = if trimmed.is_empty() { "uncommitted" } else { trimmed }
     let lower = std.text.ascii_lower_str(spec)
-    let has_head = git_ref_exists(repo_dir, "HEAD")
+    let has_head = git_ref_exists_checked(repo_dir, "HEAD")?
 
     if lower == "uncommitted" {
         return resolve_uncommitted_spec(has_head)
@@ -268,7 +268,7 @@ pub fn resolve_compare_spec(
         return resolve_mergebase_prefixed(repo_dir, rest.to_owned(), PrefixedMergeBaseKind { label_prefix: "mergebase", mode_name: "mergebase", cached: false })?
     }
     if lower == "main" || lower == "trunk" {
-        let main_ref = detect_main_branch(repo_dir)
+        let main_ref = detect_main_branch(repo_dir)?
         let mb = resolve_merge_base_or_ref(repo_dir, main_ref)?
         let args: Vec<str> = ["${mb}..HEAD"]
         return CompareSpec { label: lower, mode: "main", base_ref: move mb, args: move args }
@@ -316,11 +316,14 @@ priv fn resolve_merge_base_or_ref(repo_dir: str, target: str) -> str needs { std
         fail rp_core.RpError.invalid_params("invalid git ref '${ref}'")
     }
     let out = run_git(repo_dir, ["merge-base", ref.clone(), "HEAD"], 10)?
+    if out.timed_out {
+        fail rp_core.RpError.io("git merge-base timed out for '${ref}'")
+    }
     if out.ok() {
         let mb = out.stdout.trim()
         if !mb.is_empty() { return mb }
     }
-    if git_ref_exists(repo_dir, ref) {
+    if git_ref_exists_checked(repo_dir, ref)? {
         return ref.clone()
     }
     fail rp_core.RpError.not_found("could not resolve base ref or merge-base for: ${target}")
@@ -815,6 +818,117 @@ priv fn filter_rel_paths_for_subroot(move paths: Vec<str>, sub_prefix: str) -> V
     out
 }
 
+priv fn strip_norm_trailing_slashes(p: str) -> str {
+    if p.is_empty() || p == "/" {
+        return p.clone()
+    }
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let v: view str = p[0..end]
+    v.to_owned()
+}
+
+priv fn is_strictly_within_dir(root: str, cand: str) -> bool {
+    let nr = strip_norm_trailing_slashes(std.path.normalize(root))
+    let nc = strip_norm_trailing_slashes(std.path.normalize(cand))
+    if nr == "/" {
+        return nc.starts_with("/") && nc.len() > 1u64
+    }
+    if nc.starts_with(nr) && nc.len() > nr.len() {
+        return nc.byte(nr.len()) == '/'
+    }
+    false
+}
+
+priv struct StrictUntrackedRoots {
+    pub norm_git: str
+    pub norm_ws: str
+    pub raw_ws: str
+}
+
+priv fn resolve_strict_selected_untracked_rel(
+    roots: StrictUntrackedRoots,
+    p: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if p.is_empty() {
+        return .None
+    }
+    let lexical_abs = if std.path.is_abs_in(std.path.host_flavor(), p) {
+        let norm_p = std.path.normalize(p)
+        if is_strictly_within_dir(roots.norm_ws, norm_p) {
+            norm_p
+        } else if roots.raw_ws != roots.norm_ws && is_strictly_within_dir(roots.raw_ws, norm_p) {
+            let rel_raw = std.path.relative(roots.raw_ws, norm_p)
+            if is_parent_traversal_rel(rel_raw) || rel_raw.is_empty() || rel_raw == "." {
+                return .None
+            }
+            std.path.normalize(std.path.join(roots.norm_ws, rel_raw))
+        } else {
+            return .None
+        }
+    } else {
+        let joined = std.path.normalize(std.path.join(roots.norm_ws, p))
+        if !is_strictly_within_dir(roots.norm_ws, joined) {
+            return .None
+        }
+        joined
+    }
+    let .Some(fname) = (try std.path.file_name(lexical_abs)).ok() else {
+        return .None
+    }
+    if fname.is_empty() || fname == "." || fname == ".." {
+        return .None
+    }
+    let .Some(parent_view) = std.path.parent_view_in(std.path.host_flavor(), lexical_abs) else {
+        return .None
+    }
+    let lexical_parent = strip_norm_trailing_slashes(parent_view.to_owned())
+    let .Some(canon_parent_raw) = (try std.sys.Fs.resolve(lexical_parent)).ok() else {
+        return .None
+    }
+    let canon_parent = strip_norm_trailing_slashes(canon_parent_raw)
+    if canon_parent != lexical_parent {
+        return .None
+    }
+    let leaf_full = std.path.join(canon_parent, fname)
+    let .Some(st) = (try std.sys.Fs.lstat(leaf_full)).ok() else {
+        return .None
+    }
+    if st.kind != std.sys.FileKind.File {
+        return .None
+    }
+    let rel_git = std.path.relative(roots.norm_git, leaf_full)
+    if is_parent_traversal_rel(rel_git) || rel_git.is_empty() || rel_git == "." {
+        return .None
+    }
+    .Some(rel_git)
+}
+
+/// Normalize selected file paths for untracked review inclusion WITHOUT following leaf or
+/// intra-workspace intermediate directory symlinks, requiring a real regular file (`FileKind.File`).
+priv fn normalize_selected_untracked_filter_paths(
+    git_root: str,
+    workspace_root: str,
+    filter_paths: [str],
+) -> Vec<str> needs { std.sys.Fs } {
+    let roots = StrictUntrackedRoots {
+        norm_git: strip_norm_trailing_slashes((try std.sys.Fs.resolve(git_root)).ok() ?? std.path.normalize(git_root)),
+        norm_ws: strip_norm_trailing_slashes((try std.sys.Fs.resolve(workspace_root)).ok() ?? std.path.normalize(workspace_root)),
+        raw_ws: strip_norm_trailing_slashes(std.path.normalize(workspace_root)),
+    }
+    let rel_paths: Vec<str> = []
+    for i in 0..filter_paths.len() {
+        if resolve_strict_selected_untracked_rel(roots, filter_paths[i]) is .Some(rel_git) {
+            if !rel_paths.contains(rel_git) {
+                rel_paths.push(move rel_git)
+            }
+        }
+    }
+    rel_paths
+}
+
 /// Normalize any absolute or `workspace_root`-relative selected paths to `git_root`-relative paths
 /// strictly confined within `workspace_root` (preserving significant leading/trailing filename spaces)!
 priv fn normalize_workspace_filter_paths(
@@ -903,6 +1017,43 @@ priv fn is_untracked_binary_file(root: str, rel_up: str) -> bool needs { std.sys
     std.bytes.find_byte(slice, 0u64, limit, 0u8) < limit
 }
 
+priv fn should_skip_untracked_diff_file(root: str, up: str, skip_binary: bool) -> bool needs { std.sys.Fs } {
+    if !skip_binary {
+        return false
+    }
+    let .Some(lst) = (try std.sys.Fs.lstat(std.path.join(root, up))).ok() else {
+        return true
+    }
+    if lst.kind != std.sys.FileKind.File {
+        return true
+    }
+    is_untracked_binary_file(root, up)
+}
+
+priv fn render_single_untracked_file_diff(
+    root: str,
+    up: str,
+    skip_binary: bool,
+    rem_cap: u64,
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { rp_core.RpError } {
+    // Ask Git itself for each new-file patch so quoted paths, binary files, and
+    // missing-final-newline markers match `git apply` byte-for-byte.
+    let uargs: Vec<str> = if skip_binary {
+        ["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--", "/dev/null", up.clone()]
+    } else {
+        ["diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--", "/dev/null", up.clone()]
+    }
+    let uout = run_git_bounded(root, uargs.view_of(), 20, rem_cap)?
+    if uout.timed_out {
+        fail rp_core.RpError.io("git diff --no-index timed out for ${up}")
+    }
+    if uout.exit_code != 0 && uout.exit_code != 1 {
+        let detail = uout.stderr.trim()
+        fail rp_core.RpError.internal("git diff --no-index failed for ${up}: ${detail}")
+    }
+    uout.stdout
+}
+
 /// Append untracked file diffs (`git diff --no-index`) for `untracked` onto `patch`, optionally
 /// skipping binary files (`skip_binary`) and stopping once `byte_cap` (`> 0`) is reached.
 priv fn append_untracked_diffs(
@@ -911,7 +1062,7 @@ priv fn append_untracked_diffs(
     untracked: [str],
     skip_binary: bool,
     byte_cap: u64,
-) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
     if untracked.is_empty() {
         return patch.clone()
     }
@@ -923,33 +1074,24 @@ priv fn append_untracked_diffs(
             break
         }
         let up = untracked[i]
-        if skip_binary && is_untracked_binary_file(root, up) {
+        if should_skip_untracked_diff_file(root, up, skip_binary) {
             continue
         }
-        // Ask Git itself for each new-file patch so quoted paths, binary files, and
-        // missing-final-newline markers match `git apply` byte-for-byte.
-        let uargs: Vec<str> = if skip_binary {
-            ["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--", "/dev/null", up.clone()]
+        let rem_cap = if byte_cap > 0 {
+            if byte_cap > buf.len() { (byte_cap - buf.len()) + 256u64 } else { 256u64 }
         } else {
-            ["diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--", "/dev/null", up.clone()]
+            0u64
         }
-        let uout = run_git(root, uargs.view_of(), 20)?
-        if uout.timed_out {
-            fail rp_core.RpError.io("git diff --no-index timed out for ${up}")
-        }
-        if uout.exit_code != 0 && uout.exit_code != 1 {
-            let detail = uout.stderr.trim()
-            fail rp_core.RpError.internal("git diff --no-index failed for ${up}: ${detail}")
-        }
-        if uout.stdout.is_empty() {
+        let chunk = render_single_untracked_file_diff(root, up, skip_binary, rem_cap)?
+        if chunk.is_empty() {
             continue
         }
         if need_sep {
             buf.push_byte('\n')
             need_sep = false
         }
-        buf.push_str(uout.stdout)
-        if !uout.stdout.ends_with("\n") {
+        buf.push_str(chunk)
+        if !chunk.ends_with("\n") {
             buf.push_byte('\n')
         }
     }
@@ -961,7 +1103,7 @@ priv fn render_tracked_diff_for_spec(
     spec: CompareSpec,
     tracked_paths: [str],
     byte_cap: u64,
-) -> str needs { std.sys.Process } fails { rp_core.RpError } {
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { rp_core.RpError } {
     let args: Vec<str> = []
     if tracked_paths.len() > 0 {
         args.push("--literal-pathspecs")
@@ -977,7 +1119,7 @@ priv fn render_tracked_diff_for_spec(
     for i in 0..spec.args.len() { args.push(spec.args[i].clone()) }
     args.push("--")
     for i in 0..tracked_paths.len() { args.push(tracked_paths[i].clone()) }
-    let out = run_git_checked(root, args.view_of(), 20)?
+    let out = run_git_checked_bounded(root, args.view_of(), 20, byte_cap)?
     out.stdout
 }
 
@@ -1003,7 +1145,7 @@ priv fn render_review_diff_for_spec(
     tracked_paths: [str],
     untracked_paths: Option<[str]>,
     byte_cap: u64,
-) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
     let patch = render_tracked_diff_for_spec(root, spec, tracked_paths, byte_cap)?
     let include_untracked = spec.mode == "uncommitted" || spec.mode == "unstaged" || spec.mode == "uncommitted_ref"
     if !include_untracked {
@@ -1015,26 +1157,45 @@ priv fn render_review_diff_for_spec(
     cap_review_diff_bytes(combined, byte_cap)
 }
 
-priv fn render_saved_snapshot_tracked_diff(
+priv fn resolve_fallback_compare_spec_checked(
     root: str,
-    state_dir: str,
-    tracked_rel: [str],
-    byte_cap: u64,
-) -> Option<(str, bool)> needs { std.sys.Process, std.sys.Fs } {
+    cmp: str,
+) -> Option<CompareSpec> needs { std.sys.Process } fails { rp_core.RpError } {
+    match (try resolve_compare_spec(root, cmp)) {
+        .Ok(spec) => .Some(spec),
+        .Err(err) => {
+            if err.code == "not_found" {
+                return .None
+            }
+            fail err
+        },
+    }
+}
+
+priv fn non_uncommitted_saved_compare(state_dir: str, root: str) -> Option<str> needs { std.sys.Fs } {
     let .Some(latest) = load_latest_diff_snapshot(state_dir, root) else { return .None }
     let saved_cmp = latest.compare.trim()
     if saved_cmp.is_empty() || std.text.ascii_lower_str(saved_cmp) == "uncommitted" {
         return .None
     }
-    let .Ok(saved_spec) = (try resolve_compare_spec(root, saved_cmp)) else { return .None }
-    let .Ok(spatch) = (try render_tracked_diff_for_spec(root, saved_spec, tracked_rel, byte_cap)) else {
+    .Some(saved_cmp)
+}
+
+priv fn render_saved_snapshot_tracked_diff_checked(
+    root: str,
+    state_dir: str,
+    tracked_rel: [str],
+    byte_cap: u64,
+) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let .Some(saved_cmp) = non_uncommitted_saved_compare(state_dir, root) else { return .None }
+    let .Some(saved_spec) = resolve_fallback_compare_spec_checked(root, saved_cmp)? else {
         return .None
     }
+    let spatch = render_tracked_diff_for_spec(root, saved_spec, tracked_rel, byte_cap)?
     if spatch.trim().is_empty() {
         return .None
     }
-    let already_untracked = saved_spec.mode == "uncommitted" || saved_spec.mode == "unstaged" || saved_spec.mode == "uncommitted_ref"
-    .Some((spatch, already_untracked))
+    .Some(spatch)
 }
 
 priv fn resolve_review_diff_with_fallback(
@@ -1045,7 +1206,7 @@ priv fn resolve_review_diff_with_fallback(
     compare_override: Option<str>,
     byte_cap: u64,
     fallback_to_main: bool,
-) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
     let root = git_top_level(repo_dir)?
     let .Some(sub_prefix) = repo_subroot_prefix(root, repo_dir) else {
         return ""
@@ -1061,7 +1222,7 @@ priv fn resolve_review_diff_with_fallback(
         return ""
     }
     let untracked_rel_vec: Vec<str> = match untracked_filter {
-        .Some(uf) => normalize_workspace_filter_paths(root, repo_dir, uf),
+        .Some(uf) => normalize_selected_untracked_filter_paths(root, repo_dir, uf),
         .None => [],
     }
     let eff_untracked: Option<[str]> = match untracked_filter {
@@ -1080,10 +1241,10 @@ priv fn resolve_review_diff_with_fallback(
 
     let base_tracked = if !uncomm_tracked.trim().is_empty() {
         uncomm_tracked
-    } else if render_saved_snapshot_tracked_diff(root, state_dir, tracked_rel.view_of(), byte_cap) is .Some((saved_patch, _)) {
+    } else if render_saved_snapshot_tracked_diff_checked(root, state_dir, tracked_rel.view_of(), byte_cap)? is .Some(saved_patch) {
         saved_patch
     } else if fallback_to_main {
-        if (try resolve_compare_spec(root, "main")).ok() is .Some(main_spec) {
+        if resolve_fallback_compare_spec_checked(root, "main")? is .Some(main_spec) {
             render_tracked_diff_for_spec(root, main_spec, tracked_rel.view_of(), byte_cap)?
         } else {
             ""
@@ -1103,7 +1264,7 @@ pub fn get_review_git_diff_with_state(
     state_dir: str,
     filter_paths: [str],
     compare_override: Option<str>,
-) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
     resolve_review_diff_with_fallback(repo_dir, state_dir, filter_paths, .None, compare_override, 0u64, false)?
 }
 
@@ -1114,14 +1275,26 @@ pub fn get_full_tracked_review_diff_with_state(
     state_dir: str,
     untracked_filter_paths: [str],
     compare_override: Option<str>,
-) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    get_full_tracked_review_diff_bounded(repo_dir, state_dir, untracked_filter_paths, compare_override, MAX_REVIEW_DIFF_BYTES)?
+}
+
+/// Bounded variant of `get_full_tracked_review_diff_with_state` accepting an explicit `byte_cap`.
+pub fn get_full_tracked_review_diff_bounded(
+    repo_dir: str,
+    state_dir: str,
+    untracked_filter_paths: [str],
+    compare_override: Option<str>,
+    byte_cap: u64,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let eff_cap = if byte_cap > 0u64 { byte_cap } else { MAX_REVIEW_DIFF_BYTES }
     resolve_review_diff_with_fallback(
         repo_dir,
         state_dir,
         [],
         .Some(untracked_filter_paths),
         compare_override,
-        MAX_REVIEW_DIFF_BYTES,
+        eff_cap,
         true,
     )?
 }
@@ -1171,13 +1344,22 @@ priv fn saved_snapshot_tracked_rel_paths(
     state_dir: str,
     sub_prefix: str,
 ) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
-    let .Some(latest) = load_latest_diff_snapshot(state_dir, root) else { return [] }
-    let saved_cmp = latest.compare.trim()
-    if saved_cmp.is_empty() || std.text.ascii_lower_str(saved_cmp) == "uncommitted" {
+    match (try saved_snapshot_tracked_rel_paths_checked(root, state_dir, sub_prefix)) {
+        .Ok(paths) => paths,
+        .Err(_) => [],
+    }
+}
+
+priv fn saved_snapshot_tracked_rel_paths_checked(
+    root: str,
+    state_dir: str,
+    sub_prefix: str,
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let .Some(saved_cmp) = non_uncommitted_saved_compare(state_dir, root) else { return [] }
+    let .Some(saved_spec) = resolve_fallback_compare_spec_checked(root, saved_cmp)? else {
         return []
     }
-    let .Some(saved_spec) = (try resolve_compare_spec(root, saved_cmp)).ok() else { return [] }
-    filter_rel_paths_for_subroot(changed_tracked_rel_paths_for_spec(root, saved_spec), sub_prefix)
+    filter_rel_paths_for_subroot(changed_tracked_rel_paths_for_spec_checked(root, saved_spec)?, sub_prefix)
 }
 
 priv fn changed_tracked_rel_paths_for_spec_checked(
@@ -1226,10 +1408,10 @@ pub fn list_git_changed_rel_paths_checked(
     let tracked_base: Vec<str> = if !tracked_uncomm.is_empty() {
         tracked_uncomm
     } else {
-        let saved = saved_snapshot_tracked_rel_paths(root, state_dir, sub_prefix)
+        let saved = saved_snapshot_tracked_rel_paths_checked(root, state_dir, sub_prefix)?
         if !saved.is_empty() {
             saved
-        } else if (try resolve_compare_spec(root, "main")).ok() is .Some(main_spec) {
+        } else if resolve_fallback_compare_spec_checked(root, "main")? is .Some(main_spec) {
             filter_rel_paths_for_subroot(changed_tracked_rel_paths_for_spec_checked(root, main_spec)?, sub_prefix)
         } else {
             []
@@ -1294,7 +1476,7 @@ pub fn list_git_changed_rel_paths(
 priv fn get_review_git_diff(
     repo_dir: str,
     selected_paths: [str],
-) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
     get_review_git_diff_with_state(repo_dir, "", selected_paths, .None)?
 }
 

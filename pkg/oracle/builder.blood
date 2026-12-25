@@ -1222,6 +1222,33 @@ pub fn select_agent_candidates_for_roots(
     (paths, rels, used, unknown)
 }
 
+priv fn strip_builder_discovery_effort(cbm: str) -> str {
+    if (try rp_providers.parse_model_selection_id(cbm)).ok() is .Some(sel) && rp_providers.is_canonical_agent_kind(sel.agent) {
+        let (base_m, eff) = rp_providers.split_model_effort(sel.model)
+        if eff == "low" || eff == "minimal" {
+            return "${sel.agent}:${base_m}"
+        }
+        return cbm.clone()
+    }
+    let .Some(sidx) = (try cbm.find("/")).ok() else { return cbm.clone() }
+    if sidx == 0 {
+        return cbm.clone()
+    }
+    let p_view: view str = cbm[0..sidx]
+    let p_raw = p_view.trim()
+    let m_view: view str = cbm[(sidx + 1)..]
+    let m_raw = m_view.trim()
+    if p_raw.is_empty() || m_raw.is_empty() || !rp_providers.is_canonical_http_provider(p_raw) {
+        return cbm.clone()
+    }
+    let norm_p = rp_providers.normalize_provider_id(p_raw)
+    let (base_m, eff) = rp_providers.split_provider_model_effort(norm_p, m_raw)
+    if eff == "low" || eff == "minimal" {
+        return "${norm_p}/${base_m}"
+    }
+    cbm.clone()
+}
+
 /// Follow-up model: explicit `model` arg, else `.None` when `models.planning_model` or
 /// `models.preferred_compose_model` is configured (so `resolve_primary_oracle_model` selects it),
 /// else `context_builder.model` (stripping `:low`/`:minimal` discovery effort regardless of `context_builder.agent`).
@@ -1240,27 +1267,7 @@ pub fn resolve_builder_followup_model(model_override: Option<str>, settings: rp_
     if cbm.is_empty() {
         return .None
     }
-    if (try rp_providers.parse_model_selection_id(cbm)).ok() is .Some(sel) && rp_providers.is_canonical_agent_kind(sel.agent) {
-        let (base_m, eff) = rp_providers.split_model_effort(sel.model)
-        if eff == "low" || eff == "minimal" {
-            return .Some("${sel.agent}:${base_m}")
-        }
-    } else if cbm.contains("/") {
-        if (try cbm.find("/")).ok() is .Some(sidx) && sidx > 0 {
-            let p_view: view str = cbm[0..sidx]
-            let p_raw = p_view.trim()
-            let m_view: view str = cbm[(sidx + 1)..]
-            let m_raw = m_view.trim()
-            if !p_raw.is_empty() && !m_raw.is_empty() && rp_providers.is_canonical_http_provider(p_raw) {
-                let (base_m, eff) = rp_providers.split_model_effort(m_raw)
-                if eff == "low" || eff == "minimal" {
-                    let norm_p = rp_providers.normalize_provider_id(p_raw)
-                    return .Some("${norm_p}/${base_m}")
-                }
-            }
-        }
-    }
-    .Some(cbm)
+    .Some(strip_builder_discovery_effort(cbm))
 }
 
 /// Discovery for `context_builder`: the keyword heuristic, then the `context_builder.model` agent
@@ -1343,6 +1350,7 @@ priv fn build_followup_oracle_turn_args(
     export_response: bool,
     effective_model_override: Option<str>,
     compare_override: Option<str>,
+    forward_target_selectors: bool,
 ) -> std.json.Value {
     let turn_obj = std.json.object()
     turn_obj.push("op", std.json.Value.Str { value: "send" })
@@ -1360,8 +1368,10 @@ priv fn build_followup_oracle_turn_args(
     if args.get_view("timeout_sec") is .Some(tv) { turn_obj.push("timeout_sec", tv.clone()) }
     if args.get_view("timeout") is .Some(tv) { turn_obj.push("timeout", tv.clone()) }
     if args.get_view("additional_oracles") is .Some(ao) { turn_obj.push("additional_oracles", ao.clone()) }
-    if args.get_view("tab_id") is .Some(tid) { turn_obj.push("tab_id", tid.clone()) }
-    if args.get_view("context_id") is .Some(cid) { turn_obj.push("context_id", cid.clone()) }
+    if forward_target_selectors {
+        if args.get_view("tab_id") is .Some(tid) { turn_obj.push("tab_id", tid.clone()) }
+        if args.get_view("context_id") is .Some(cid) { turn_obj.push("context_id", cid.clone()) }
+    }
     turn_obj.finish()
 }
 
@@ -1615,14 +1625,16 @@ priv fn resolve_builder_target_workspace(
     store: rp_context.WorkspaceStore,
     args: std.json.Value,
 ) -> (u64, Option<str>) fails { rp_core.RpError } {
+    let explicit_ctx_opt = rp_core.arg_opt_str(args, "context_id")
     if rp_core.arg_opt_str(args, "tab_id") is .Some(tid_raw) && !tid_raw.trim().is_empty() {
         let tid = tid_raw.trim()
         if find_builder_tab_across_store(store, tid) is .Some(found) {
+            validate_tab_matches_explicit_context_arg(store.workspaces[found.0].id, tid, explicit_ctx_opt)?
             return found
         }
         fail rp_core.RpError.not_found("unknown tab_id '$tid'")
     }
-    if rp_core.arg_opt_str(args, "context_id") is .Some(cid_raw) && !cid_raw.trim().is_empty() {
+    if explicit_ctx_opt is .Some(cid_raw) && !cid_raw.trim().is_empty() {
         let cid = cid_raw.trim()
         if find_builder_tab_across_store(store, cid) is .Some(found) {
             return found
@@ -1801,30 +1813,79 @@ priv fn persist_builder_pack_ref(
     save_context_pack_at(oracle_dir, pack_body)?
 }
 
+priv fn select_frozen_pack_binding(
+    entries: [ContextPackBindingEntry],
+    pack_ref: str,
+    store: rp_context.WorkspaceStore,
+    args: std.json.Value,
+) -> ContextPackBindingEntry fails { rp_core.RpError } {
+    let tid_opt = rp_core.arg_opt_str(args, "tab_id")
+    let cid_opt = rp_core.arg_opt_str(args, "context_id")
+    let has_tid = tid_opt is .Some(t) && !t.trim().is_empty()
+    let has_cid = cid_opt is .Some(c) && !c.trim().is_empty()
+    if has_tid {
+        let tid = (tid_opt ?? "").trim()
+        if find_builder_tab_across_store(store, tid) is .Some(found) {
+            validate_tab_matches_explicit_context_arg(store.workspaces[found.0].id, tid, cid_opt)?
+        }
+    }
+    let matching: Vec<ContextPackBindingEntry> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let ok_tid = match tid_opt {
+            .Some(t) => t.trim().is_empty() || e.tab_id == t.trim(),
+            .None => true,
+        }
+        let ok_cid = match cid_opt {
+            .Some(c) => c.trim().is_empty() || e.tab_id == c.trim() || e.workspace_id == c.trim(),
+            .None => true,
+        }
+        if ok_tid && ok_cid {
+            matching.push(e.clone())
+        }
+    }
+    if matching.is_empty() {
+        fail rp_core.RpError.invalid_params("context_pack_ref '$pack_ref' is not bound to the requested tab_id/context_id")
+    }
+    if matching.len() > 1 {
+        fail rp_core.RpError.conflict("context_pack_ref '$pack_ref' is bound to multiple tabs; pass explicit 'tab_id' to disambiguate")
+    }
+    if has_tid || has_cid {
+        validate_tab_matches_explicit_context_arg(matching[0].workspace_id, matching[0].tab_id, cid_opt)?
+    }
+    matching[0].clone()
+}
+
 priv fn build_frozen_pack_turn_context(
     oracle_dir: str,
     pack_ref_arg: Option<str>,
     move pack_txt: str,
+    store: rp_context.WorkspaceStore,
     args: std.json.Value,
+    compare_override: Option<str>,
 ) -> BuilderTurnContext needs { std.sys.Fs } fails { rp_core.RpError } {
-    let binding_opt: Option<ContextPackBindingMeta> = match pack_ref_arg {
-        .Some(pref) => load_context_pack_binding_at(oracle_dir, pref)?,
-        .None => .None,
-    }
-    if binding_opt is .Some(meta) {
-        return BuilderTurnContext {
-            packaged_context: pack_txt,
-            workspace_id: meta.workspace_id,
-            tab_id: meta.tab_id,
-            selected_paths: meta.selected_paths,
-            has_explicit_selected: true,
-            expected_roots: meta.roots.clone(),
-            has_expected_roots: !meta.roots.is_empty(),
-            allow_live_review_diff: true,
+    if pack_ref_arg is .Some(pref) {
+        if load_context_pack_bindings_at(oracle_dir, pref)? is .Some(entries) {
+            let meta = select_frozen_pack_binding(entries.view_of(), pref, store, args)?
+            return BuilderTurnContext {
+                packaged_context: pack_txt,
+                workspace_id: meta.workspace_id,
+                tab_id: meta.tab_id,
+                selected_paths: meta.selected_paths,
+                has_explicit_selected: true,
+                expected_roots: meta.roots.clone(),
+                has_expected_roots: true,
+                allow_live_review_diff: true,
+            }
         }
     }
-    let has_explicit_target = rp_core.arg_opt_str(args, "tab_id").is_some()
-        || rp_core.arg_opt_str(args, "context_id").is_some()
+    let has_explicit_target = (rp_core.arg_opt_str(args, "tab_id") is .Some(t) && !t.trim().is_empty())
+        || (rp_core.arg_opt_str(args, "context_id") is .Some(c) && !c.trim().is_empty())
+    if !has_explicit_target {
+        if compare_override is .Some(cmp) && !cmp.trim().is_empty() {
+            fail rp_core.RpError.invalid_params("explicit 'compare' with an unbound context_pack_ref requires 'tab_id' or 'context_id' to identify the target repository")
+        }
+    }
     BuilderTurnContext {
         packaged_context: pack_txt,
         allow_live_review_diff: has_explicit_target,
@@ -1916,13 +1977,14 @@ pub fn handle_context_builder_at(
         sanitized_instructions,
     )?
     if built_snap_opt is .Some(bs) {
-        save_context_pack_binding_at(
+        record_context_pack_binding_at(
             oracle_dir,
             saved_pack_ref,
-            ContextPackBindingMeta {
+            ContextPackBindingEntry {
                 workspace_id: bs.pinned_ws_id.clone(),
                 tab_id: bs.effective_tab_id.clone(),
                 roots: bs.committed_pack_roots.clone(),
+                has_roots: true,
                 selected_paths: bs.discovery.selected_paths.clone(),
             },
         )?
@@ -1959,6 +2021,7 @@ pub fn handle_context_builder_at(
         export_response,
         resolve_builder_followup_model(model_override, settings),
         compare_override,
+        built_snap_opt.is_none(),
     )
 
     let turn_context_override: Option<str> = match frozen_pack_opt {
@@ -1977,7 +2040,14 @@ pub fn handle_context_builder_at(
                 has_expected_roots: true,
                 allow_live_review_diff: true,
             }),
-            .None => .Some(build_frozen_pack_turn_context(oracle_dir, pack_ref_arg, move pack_txt, args)?),
+            .None => .Some(build_frozen_pack_turn_context(
+                oracle_dir,
+                pack_ref_arg,
+                move pack_txt,
+                store,
+                args,
+                compare_override,
+            )?),
         },
         .None => .None,
     }

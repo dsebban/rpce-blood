@@ -534,14 +534,22 @@ pub fn parse_context_pack_ref(pack_ref: str) -> str fails { rp_core.RpError } {
     digest
 }
 
-/// Sidecar workspace/tab binding metadata persisted alongside frozen Context Builder packs
-/// at `<oracle_dir>/artifacts/<sha256>.meta.json`.
+/// Single workspace/tab binding recorded for a content-addressed frozen Context Builder pack.
 @derive(std.Eq, std.Show, std.Json)
-pub struct ContextPackBindingMeta {
+pub struct ContextPackBindingEntry {
     pub workspace_id: str = ""
     pub tab_id: str = ""
     pub roots: Vec<str> = []
+    pub has_roots: bool = false
     pub selected_paths: Vec<str> = []
+}
+
+/// Multi-binding sidecar envelope persisted alongside frozen Context Builder packs
+/// at `<oracle_dir>/artifacts/<sha256>.meta.json`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ContextPackBindingsFile {
+    pub version: u64 = 2
+    pub bindings: Vec<ContextPackBindingEntry> = []
 }
 
 /// Format a 64-char lowercase hex SHA-256 digest as a canonical `context_pack_ref`.
@@ -549,26 +557,79 @@ pub fn format_context_pack_ref(sha256_hex: str) -> str {
     "${ORACLE_PACK_PREFIX}${sha256_hex}"
 }
 
-/// Store binding metadata for `pack_ref` at `<oracle_dir>/artifacts/<sha256>.meta.json`.
-pub fn save_context_pack_binding_at(
-    oracle_dir: str,
+priv fn validate_context_pack_binding_entry(
+    entry: ContextPackBindingEntry,
     pack_ref: str,
-    meta: ContextPackBindingMeta,
-) needs { std.sys.Fs } fails { rp_core.RpError } {
-    let digest = parse_context_pack_ref(pack_ref)?
-    let meta_path = std.path.join(oracle_artifacts_dir_at(oracle_dir), "${digest}.meta.json")
-    let encoded = std.json.encode_pretty<ContextPackBindingMeta>(meta)
-    write_text_atomic(meta_path, encoded)?
+) -> ContextPackBindingEntry fails { rp_core.RpError } {
+    let ws = entry.workspace_id.trim()
+    let tab = entry.tab_id.trim()
+    if ws.is_empty() || tab.is_empty() || !entry.has_roots {
+        fail rp_core.RpError.internal("corrupt or incomplete context pack binding metadata for '$pack_ref'")
+    }
+    ContextPackBindingEntry {
+        workspace_id: move ws,
+        tab_id: move tab,
+        roots: entry.roots.clone(),
+        has_roots: true,
+        selected_paths: entry.selected_paths.clone(),
+    }
 }
 
-/// Load binding metadata for `pack_ref` from `<oracle_dir>/artifacts/<sha256>.meta.json`.
-/// Returns `.None` only when the sidecar file does not exist; fails closed on read or JSON errors.
-pub fn load_context_pack_binding_at(
-    oracle_dir: str,
+priv fn parse_context_pack_bindings_json(
+    raw: str,
     pack_ref: str,
-) -> Option<ContextPackBindingMeta> needs { std.sys.Fs } fails { rp_core.RpError } {
-    let digest = parse_context_pack_ref(pack_ref)?
-    let meta_path = std.path.join(oracle_artifacts_dir_at(oracle_dir), "${digest}.meta.json")
+) -> Vec<ContextPackBindingEntry> fails { rp_core.RpError } {
+    let val = try {
+        rp_core.parse_json_repaired(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail rp_core.RpError.internal("corrupt or incomplete context pack binding metadata for '$pack_ref'")
+        }
+    }
+    if !val.is_object() {
+        fail rp_core.RpError.internal("corrupt or incomplete context pack binding metadata for '$pack_ref'")
+    }
+    if val.get_view("version") is .Some(vv) {
+        let ver = rp_core.json_value_as_u64(vv.clone()) ?? 0u64
+        if ver == 0u64 || ver > 2u64 {
+            fail rp_core.RpError.internal("corrupt or incomplete context pack binding metadata for '$pack_ref'")
+        }
+    }
+    if val.get_view("bindings").is_some() {
+        let decoded = try {
+            std.json.decode<ContextPackBindingsFile>(raw)?
+        } catch {
+            std.json.Bad { .. } => {
+                fail rp_core.RpError.internal("corrupt or incomplete context pack binding metadata for '$pack_ref'")
+            }
+        }
+        if decoded.bindings.is_empty() {
+            fail rp_core.RpError.internal("corrupt or incomplete context pack binding metadata for '$pack_ref'")
+        }
+        let validated: Vec<ContextPackBindingEntry> = Vec.with_capacity(decoded.bindings.len())
+        for i in 0..decoded.bindings.len() {
+            validated.push(validate_context_pack_binding_entry(decoded.bindings[i], pack_ref)?)
+        }
+        return validated
+    }
+    if val.get_view("roots") is .Some(rv) && rv.is_array() {
+        let legacy = try {
+            std.json.decode<ContextPackBindingEntry>(raw)?
+        } catch {
+            std.json.Bad { .. } => {
+                fail rp_core.RpError.internal("corrupt or incomplete context pack binding metadata for '$pack_ref'")
+            }
+        }
+        legacy.has_roots = true
+        return [validate_context_pack_binding_entry(legacy, pack_ref)?]
+    }
+    fail rp_core.RpError.internal("corrupt or incomplete context pack binding metadata for '$pack_ref'")
+}
+
+priv fn read_context_pack_bindings_unlocked(
+    meta_path: str,
+    pack_ref: str,
+) -> Option<Vec<ContextPackBindingEntry>> needs { std.sys.Fs } fails { rp_core.RpError } {
     let exists = try {
         std.sys.Fs.exists(meta_path)?
     } catch {
@@ -589,13 +650,56 @@ pub fn load_context_pack_binding_at(
             fail rp_core.RpError.io("context pack binding '$pack_ref' is not valid UTF-8")
         },
     }
-    try {
-        .Some(std.json.decode<ContextPackBindingMeta>(raw)?)
-    } catch {
-        std.json.Bad { .. } => {
-            fail rp_core.RpError.internal("corrupt context pack binding JSON at '$meta_path'")
-        }
+    .Some(parse_context_pack_bindings_json(raw, pack_ref)?)
+}
+
+/// Record or update a workspace/tab binding entry for `pack_ref` at `<oracle_dir>/artifacts/<sha256>.meta.json`
+/// under an exclusive advisory lock (`<oracle_dir>/artifacts/.pack-meta.lock`).
+pub fn record_context_pack_binding_at(
+    oracle_dir: str,
+    pack_ref: str,
+    entry: ContextPackBindingEntry,
+) needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let digest = parse_context_pack_ref(pack_ref)?
+    let valid_entry = validate_context_pack_binding_entry(entry, pack_ref)?
+    let artifacts_dir = oracle_artifacts_dir_at(oracle_dir)
+    let lock_path = std.path.join(artifacts_dir, ".pack-meta.lock")
+    let lock = acquire_file_lock(lock_path)?
+    defer { release_file_lock(move lock) }
+
+    let meta_path = std.path.join(artifacts_dir, "${digest}.meta.json")
+    let entries: Vec<ContextPackBindingEntry> = match read_context_pack_bindings_unlocked(meta_path, pack_ref)? {
+        .Some(existing) => existing,
+        .None => [],
     }
+    let updated = for i in 0..entries.len() {
+        if entries[i].workspace_id == valid_entry.workspace_id && entries[i].tab_id == valid_entry.tab_id {
+            entries[i] = valid_entry.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        entries.push(move valid_entry)
+    }
+    let file_doc = ContextPackBindingsFile {
+        version: 2,
+        bindings: move entries,
+    }
+    let encoded = std.json.encode_pretty<ContextPackBindingsFile>(file_doc)
+    write_text_atomic(meta_path, encoded)?
+}
+
+/// Load validated binding metadata entries for `pack_ref` from `<oracle_dir>/artifacts/<sha256>.meta.json`.
+/// Returns `.None` only when the sidecar file does not exist; fails closed on read, JSON, or semantic errors.
+pub fn load_context_pack_bindings_at(
+    oracle_dir: str,
+    pack_ref: str,
+) -> Option<Vec<ContextPackBindingEntry>> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let digest = parse_context_pack_ref(pack_ref)?
+    let meta_path = std.path.join(oracle_artifacts_dir_at(oracle_dir), "${digest}.meta.json")
+    read_context_pack_bindings_unlocked(meta_path, pack_ref)?
 }
 
 /// Store a content-addressed context pack blob at `<oracle_dir>/artifacts/<sha256>.blob`,
