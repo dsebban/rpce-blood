@@ -589,6 +589,32 @@ priv fn is_symlink_on_disk(full_path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn resolve_abs_scoped_untracked(
+    roots: [rp_fs.WorkspaceRoot],
+    raw: str,
+    pin_canonical_selected: bool,
+) -> Option<Option<(str, str)>> needs { std.sys.Fs } {
+    for r in 0..roots.len() {
+        if rp_fs.is_path_within_root(roots[r].path, raw) {
+            let norm_raw = std.path.normalize(raw)
+            if is_symlink_on_disk(norm_raw) {
+                return .Some(.None)
+            }
+            let .Some(resolved_abs) = (try std.sys.Fs.resolve(norm_raw)).ok() else {
+                return .Some(.None)
+            }
+            if pin_canonical_selected && resolved_abs != norm_raw {
+                return .Some(.None)
+            }
+            if !rp_fs.is_path_within_root(roots[r].path, resolved_abs) {
+                return .Some(.None)
+            }
+            return .Some(.Some((roots[r].path.clone(), move resolved_abs)))
+        }
+    }
+    .None
+}
+
 priv fn resolve_scoped_untracked_entry(
     roots: [rp_fs.WorkspaceRoot],
     raw: str,
@@ -598,8 +624,10 @@ priv fn resolve_scoped_untracked_entry(
         return .None
     }
     let is_abs_raw = std.path.is_abs_in(std.path.host_flavor(), raw)
-    if pin_canonical_selected && is_abs_raw && is_symlink_on_disk(raw) {
-        return .None
+    if is_abs_raw {
+        if resolve_abs_scoped_untracked(roots, raw, pin_canonical_selected) is .Some(direct) {
+            return direct
+        }
     }
     let resolved = match (try rp_fs.resolve_in_roots(roots, raw)) {
         .Ok(rp) => rp
@@ -630,7 +658,7 @@ priv fn scope_selected_untracked_by_root(
         by_root.push([])
     }
     for i in 0..selected_paths.len() {
-        let .Some((root_p, full_p)) = resolve_scoped_untracked_entry(roots, selected_paths[i].trim(), pin_canonical_selected)? else {
+        let .Some((root_p, full_p)) = resolve_scoped_untracked_entry(roots, selected_paths[i], pin_canonical_selected)? else {
             continue
         }
         for r in 0..roots.len() {
@@ -755,12 +783,70 @@ priv fn collect_allowed_untracked_for_root(
     filter_untracked_against_walked(root_path, git_untracked.view_of(), ignore)?
 }
 
+priv fn filter_tracked_pairs_for_ignore(
+    ws_root: str,
+    sub_prefix: str,
+    pairs: [(str, str)],
+    explicit_selected_abs: Set<str>,
+    git_root: str,
+    ignore: rp_fs.IgnoreSettings,
+) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for i in 0..pairs.len() {
+        let (cur_rel, old_rel) = pairs[i]
+        let cur_abs = std.path.join(git_root, cur_rel)
+        if explicit_selected_abs.contains(cur_abs) {
+            out.push((cur_rel.clone(), old_rel.clone()))
+            continue
+        }
+        let cur_ignored = match rp_vcs.strip_subroot_prefix(cur_rel, sub_prefix) {
+            .Some(wrel) => rp_fs.is_workspace_rel_path_ignored(ws_root, wrel, ignore)
+            .None => true
+        }
+        if cur_ignored {
+            continue
+        }
+        if !old_rel.is_empty() {
+            let old_abs = std.path.join(git_root, old_rel)
+            if !explicit_selected_abs.contains(old_abs) {
+                let old_ignored = match rp_vcs.strip_subroot_prefix(old_rel, sub_prefix) {
+                    .Some(orel) => rp_fs.is_workspace_rel_path_ignored(ws_root, orel, ignore)
+                    .None => true
+                }
+                if old_ignored {
+                    continue
+                }
+            }
+        }
+        out.push((cur_rel.clone(), old_rel.clone()))
+    }
+    out
+}
+
+priv fn filter_plan_tracked_against_ignore(
+    ws_root: str,
+    move plan: rp_vcs.RepoReviewPlan,
+    explicit_selected_abs: [str],
+    ignore: rp_fs.IgnoreSettings,
+) -> rp_vcs.RepoReviewPlan needs { std.sys.Fs } {
+    let sel_set: Set<str> = Set.new()
+    for i in 0..explicit_selected_abs.len() {
+        sel_set.insert(explicit_selected_abs[i].clone())
+    }
+    plan.prod_tracked = filter_tracked_pairs_for_ignore(ws_root, plan.sub_prefix, plan.prod_tracked.view_of(), sel_set, plan.root, ignore)
+    plan.test_tracked = filter_tracked_pairs_for_ignore(ws_root, plan.sub_prefix, plan.test_tracked.view_of(), sel_set, plan.root, ignore)
+    if plan.prod_tracked.is_empty() && plan.test_tracked.is_empty() && plan.prod_untracked.is_empty() && plan.test_untracked.is_empty() {
+        plan.spec_opt = .None
+    }
+    plan
+}
+
 /// Collect a whole-workspace, subroot-confined, production-first bounded review diff across `roots`.
 /// - Deduplicates roots sharing the same `(git_top_level, sub_prefix)`.
 /// - Pre-validates `compare_override` across all roots (failing closed on invalid `compare` or ambiguous
 ///   unqualified relative paths across multiple roots).
-/// - Intersects untracked candidates with `rp_fs.walk_rel_paths(root.path, ignore)` so `.repoignore` / `.cursorignore`
-///   exclusions hold for both auto-discovered and selected untracked files, and drops symlinked replacements when
+/// - Filters BOTH tracked and untracked changes against workspace ignore rules (`.repoignore`, `.cursorignore`,
+///   `.gitignore`, global defaults) unless explicitly selected, and drops symlinked replacements when
 ///   `pin_canonical_selected` is `true`!
 /// - Pass 1 renders production changes across ALL roots within `rp_vcs.MAX_REVIEW_DIFF_BYTES`.
 /// - Pass 2 renders test changes across ALL roots using the remaining byte budget.
@@ -777,21 +863,23 @@ pub fn collect_review_git_diff_checked_pinned(
         return rp_vcs.ReviewDiffResult { diff: "", truncated: false, omitted_count: 0u64, omitted_paths: [] }
     }
     let auto_untracked = include_unselected_untracked && selected_paths.len() == 0
-    // Single-root fast path delegates directly to `rp_vcs.collect_single_repo_review_diff`.
     if roots.len() == 1 {
+        let scoped_one = scope_selected_untracked_by_root(roots, selected_paths, pin_canonical_selected)?
         let eff_untracked = if auto_untracked {
             collect_allowed_untracked_for_root(roots[0].path, ignore)?
         } else {
-            let scoped_one = scope_selected_untracked_by_root(roots, selected_paths, pin_canonical_selected)?
             filter_untracked_against_walked(roots[0].path, scoped_one[0].view_of(), ignore)?
         }
-        return rp_vcs.collect_single_repo_review_diff(
+        let .Some(raw_plan) = rp_vcs.prepare_repo_review_plan(
             roots[0].path,
             state_dir,
             eff_untracked.view_of(),
             compare_override,
-            rp_vcs.MAX_REVIEW_DIFF_BYTES,
-        )?
+        )? else {
+            return rp_vcs.ReviewDiffResult { diff: "", truncated: false, omitted_count: 0u64, omitted_paths: [] }
+        }
+        let clean_plan = filter_plan_tracked_against_ignore(roots[0].path, move raw_plan, scoped_one[0].view_of(), ignore)
+        return rp_vcs.render_single_repo_review_plan(clean_plan, rp_vcs.MAX_REVIEW_DIFF_BYTES)?
     }
 
     let scoped_by_root = scope_selected_untracked_by_root(roots, selected_paths, pin_canonical_selected)?
@@ -816,7 +904,8 @@ pub fn collect_review_git_diff_checked_pinned(
             eff_untracked.view_of(),
             compare_override,
         )?
-        if plan_opt is .Some(plan) {
+        if plan_opt is .Some(raw_plan) {
+            let plan = filter_plan_tracked_against_ignore(r.path, move raw_plan, scoped_by_root[i].view_of(), ignore)
             let dedup_key = "${plan.root}\x00${plan.sub_prefix}"
             if seen_keys.contains(dedup_key) {
                 continue

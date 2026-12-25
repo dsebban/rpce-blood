@@ -322,6 +322,41 @@ priv fn remove_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
+priv fn unlock_and_close_seed_lock(move lock_fd: std.os.Fd) needs { std.sys.Fs } {
+    match (try std.sys.Fs.lock(lock_fd, .Unlock)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    std.sys.Fs.close_quiet(move lock_fd)
+}
+
+priv fn link_no_overwrite_0600(src_path: str, dst_path: str) -> bool needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(src_path)? } catch { std.sys.IoError { .. } => return false }
+    let (pid, nonce) = std.sys.Fs.temp_seed("seed")
+    let tmp_path = "${dst_path}.tmp.${pid}.${nonce}"
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .CreateNew, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let wrote = try { std.sys.Fs.write_all(fd, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !wrote {
+        remove_quiet(tmp_path)
+        return false
+    }
+    // Publish with `link_os` (atomic no-replace on POSIX + MemFs) and unlink the staging entry,
+    // so concurrent writers NEVER clobber an existing `dst_path`!
+    let linked = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(tmp_path), std.path.OsPath.from_str(dst_path))?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => kind == .Exists
+    }
+    remove_quiet(tmp_path)
+    linked
+}
+
 priv fn copy_seed_regular_file(src_path: str, dst_path: str, mode_0600: bool) -> bool needs { std.sys.Fs } {
     let src_stat = try { std.sys.Fs.lstat(src_path)? } catch { std.sys.IoError { .. } => return true }
     if src_stat.kind != .File { return true }
@@ -333,25 +368,7 @@ priv fn copy_seed_regular_file(src_path: str, dst_path: str, mode_0600: bool) ->
         if !mk_ok { return false }
     }
     if mode_0600 {
-        let bytes = try { std.sys.Fs.read(src_path)? } catch { std.sys.IoError { .. } => return false }
-        let (pid, nonce) = std.sys.Fs.temp_seed("seed")
-        let tmp_path = "${dst_path}.tmp.${pid}.${nonce}"
-        let fd = try {
-            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .CreateNew, 384u32)?
-        } catch {
-            std.sys.IoError { .. } => return false
-        }
-        let wrote = try { std.sys.Fs.write_all(fd, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
-        std.sys.Fs.close_quiet(move fd)
-        if !wrote {
-            remove_quiet(tmp_path)
-            return false
-        }
-        let renamed = try { std.sys.Fs.rename(tmp_path, dst_path)?; true } catch { std.sys.IoError { .. } => false }
-        if !renamed {
-            remove_quiet(tmp_path)
-        }
-        return renamed
+        return link_no_overwrite_0600(src_path, dst_path)
     }
     let opts = std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve }
     try {
@@ -403,19 +420,47 @@ pub fn bootstrap_debug_state_from_release(debug_state_dir: str, release_state_di
     let .Some(rst) = rel_stat else { return false }
     if rst.kind != .Dir { return false }
     if (try std.sys.Fs.make_dir_all(dbg)).is_err() { return false }
+    let lock_path = std.path.join(dbg, ".debugSeed.lock")
+    let lock_fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let locked = try {
+        std.sys.Fs.lock(lock_fd, .Exclusive)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !locked {
+        std.sys.Fs.close_quiet(move lock_fd)
+        return false
+    }
+    // Re-check `.debugSeed` after acquiring the exclusive lock!
+    if (try std.sys.Fs.exists(seed_marker)).ok() == .Some(true) {
+        unlock_and_close_seed_lock(move lock_fd)
+        return false
+    }
     let in_prog = std.path.join(dbg, ".debugSeed.in_progress")
-    if (try std.sys.Fs.write_atomic(in_prog, b"1\n")).is_err() { return false }
+    if (try std.sys.Fs.write_atomic(in_prog, b"1\n")).is_err() {
+        unlock_and_close_seed_lock(move lock_fd)
+        return false
+    }
     let ok_store = copy_seed_regular_file(std.path.join(rel, "workspaces/store.json"), std.path.join(dbg, "workspaces/store.json"), false)
     let ok_set = copy_seed_regular_file(std.path.join(rel, "settings/direct-settings.json"), std.path.join(dbg, "settings/direct-settings.json"), false)
     let ok_prov = copy_seed_regular_file(std.path.join(rel, "providers.json"), std.path.join(dbg, "providers.json"), true)
     let ok_wf_lo = copy_seed_dir_tree(std.path.join(rel, "workflows"), std.path.join(dbg, "workflows"), 0u64)
     let ok_wf_hi = copy_seed_dir_tree(std.path.join(rel, "Workflows"), std.path.join(dbg, "Workflows"), 0u64)
     if !(ok_store && ok_set && ok_prov && ok_wf_lo && ok_wf_hi) {
+        unlock_and_close_seed_lock(move lock_fd)
         return false
     }
-    if (try std.sys.Fs.write_atomic(seed_marker, b"1\n")).is_err() { return false }
-    remove_quiet(in_prog)
-    true
+    let committed = (try std.sys.Fs.write_atomic(seed_marker, b"1\n")).is_ok()
+    if committed {
+        remove_quiet(in_prog)
+    }
+    unlock_and_close_seed_lock(move lock_fd)
+    committed
 }
 
 /// Resolve cross-platform XDG/AppSupport state directory (Linux + macOS, zero Apple APIs).
