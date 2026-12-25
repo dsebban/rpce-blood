@@ -4,7 +4,7 @@
 #
 # Run it as `rpce-blood-debug` to get `[rpce-debug ...]` timing lines on stderr (also saved to <debug.log>).
 # Needs ANTHROPIC_API_KEY and the `claude` CLI. When a second oracle's provider key is set, it runs in parallel.
-# Override models with RPCE_REVIEW_DISCOVERY_MODEL, RPCE_REVIEW_ORACLE_MODEL and RPCE_REVIEW_SECOND_ORACLE.
+# Override models with RPCE_REVIEW_DISCOVERY_MODEL, RPCE_REVIEW_ORACLE_MODEL (or legacy RPCE_REVIEW_MODEL fallback), and RPCE_REVIEW_SECOND_ORACLE.
 set -euo pipefail
 
 bin="$1"
@@ -12,7 +12,7 @@ compare="$2"
 out="$3"
 debug_log="${4:-/dev/null}"
 discovery_model="${RPCE_REVIEW_DISCOVERY_MODEL:-claudeCode:claude-sonnet-5-6:low}"
-oracle_model="${RPCE_REVIEW_ORACLE_MODEL:-claudeCode:claude-sonnet-5-6:high}"
+oracle_model="${RPCE_REVIEW_ORACLE_MODEL:-${RPCE_REVIEW_MODEL:-claudeCode:claude-sonnet-5-6:high}}"
 second_oracle="${RPCE_REVIEW_SECOND_ORACLE:-openai/gpt-6.3-astra:medium}"
 
 # Clear `second_oracle` only when its specific required provider API key is missing.
@@ -82,7 +82,7 @@ if [ "$debug_log" != "/dev/null" ] && [ -n "$debug_log" ]; then
   debug_sink_env=(REPOPROMPT_DEBUG_LOG="$debug_log")
 fi
 
-if ! json="$(env "${debug_sink_env[@]}" "$bin" --state-dir "$REPOPROMPT_STATE_DIR" -c context_builder -j "$args" --raw-json)"; then
+if ! json="$(env ${debug_sink_env[@]+"${debug_sink_env[@]}"} "$bin" --state-dir "$REPOPROMPT_STATE_DIR" -c context_builder -j "$args" --raw-json)"; then
   printf '%s\n' "$json" >&2
   exit 1
 fi
@@ -91,11 +91,19 @@ if ! printf '%s\n' "$json" | jq -e '.ok and (.response // "" | length > 0)' >/de
   echo "::error::context_builder returned no review" >&2
   exit 1
 fi
+if [ "$(printf '%s\n' "$json" | jq -r '.included_git_diff // false')" != "true" ]; then
+  if "$bin" --state-dir "$REPOPROMPT_STATE_DIR" -c git -j "$(jq -nc --arg c "$compare" '{op:"diff", compare:$c, detail:"summary"}')" --raw-json 2>/dev/null \
+    | jq -e '((.files_changed // 0) + (.untracked_count // 0)) > 0' >/dev/null 2>&1; then
+    printf '%s\n' "$json" >&2
+    echo "::error::context_builder review omitted non-empty git diff for compare '$compare'" >&2
+    exit 1
+  fi
+fi
 
 # Claude Code's allowlisted tool telemetry comes from this run's structured `[rpce-debug ...]` file sink.
 if [ -f "$debug_log" ]; then
-  skill_uses="$(grep -c '^\[rpce-debug .*claude\.tool name=Skill .*skill=blood' "$debug_log" || true)"
-  blood_cmds="$(grep -c '^\[rpce-debug .*claude\.tool name=Bash .*blood_doc=true' "$debug_log" || true)"
+  skill_uses="$(grep -c '^\[rpce-debug .*claude\.tool name=Skill .*ok=true .*skill=blood' "$debug_log" || true)"
+  blood_cmds="$(grep -c '^\[rpce-debug .*claude\.tool name=Bash .*ok=true .*blood_doc=true' "$debug_log" || true)"
 else
   skill_uses=0
   blood_cmds=0

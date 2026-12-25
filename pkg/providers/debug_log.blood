@@ -172,10 +172,14 @@ priv fn match_icase_prefix_at(b: [u8], pos: u64, pfx_low: str) -> bool {
 }
 
 /// Check if `b[pos..]` starts with a known API key / credential prefix (`sk-`, `rk-`, `AIza`, `xai-`,
-/// `ghp_`, `gho_`, `ghs_`, `github_pat_`) at a non-identifier boundary, returning `(prefix_label, end_pos)`.
+/// `ghp_`, `gho_`, `ghs_`, `github_pat_`) at a non-alphanumeric boundary, returning `(prefix_label, end_pos)`.
 priv fn detect_prefixed_secret_at(b: [u8], pos: u64) -> Option<(str, u64)> {
-    if pos > 0 && is_token_body_byte(b[pos - 1]) {
-        return .None
+    if pos > 0 {
+        let prev = b[pos - 1]
+        let prev_alnum = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9')
+        if prev_alnum {
+            return .None
+        }
     }
     let prefixes: [str; 8] = ["github_pat_", "sk-", "rk-", "AIza", "xai-", "ghp_", "gho_", "ghs_"]
     for p in 0..prefixes.len() {
@@ -224,40 +228,59 @@ priv fn consume_quoted_secret_token(b: [u8], quote_pos: u64) -> Option<(u64, u8)
     .Some((after, q))
 }
 
-priv fn consume_kv_secret_value(b: [u8], val_start: u64) -> Option<(u64, u8, bool)> {
+priv fn consume_auth_scheme_value(b: [u8], pos: u64, scheme_low: str, scheme_label: str) -> Option<(u64, str)> {
+    if !match_icase_prefix_at(b, pos, scheme_low) {
+        return .None
+    }
+    let k = skip_inline_ws(b, pos + scheme_low.len())
+    if consume_unquoted_secret_token(b, k) is .Some(end) {
+        return .Some((end, scheme_label.clone()))
+    }
+    .None
+}
+
+priv fn consume_kv_secret_value(b: [u8], val_start: u64) -> Option<(u64, u8, str)> {
     let j = skip_inline_ws(b, val_start)
     if j >= b.len() { return .None }
     if b[j] == '"' || b[j] == '\'' {
         if consume_quoted_secret_token(b, j) is .Some((end, q)) {
-            return .Some((end, q, false))
+            return .Some((end, q, ""))
         }
         return .None
     }
-    if match_icase_prefix_at(b, j, "bearer ") {
-        let k = skip_inline_ws(b, j + 7)
-        if consume_unquoted_secret_token(b, k) is .Some(end) {
-            return .Some((end, 0u8, true))
-        }
-        return .None
+    if consume_auth_scheme_value(b, j, "bearer ", "Bearer") is .Some((end, label)) {
+        return .Some((end, 0u8, label))
+    }
+    if consume_auth_scheme_value(b, j, "basic ", "Basic") is .Some((end, label)) {
+        return .Some((end, 0u8, label))
+    }
+    if consume_auth_scheme_value(b, j, "token ", "Token") is .Some((end, label)) {
+        return .Some((end, 0u8, label))
     }
     match consume_unquoted_secret_token(b, j) {
-        .Some(end) => .Some((end, 0u8, false)),
+        .Some(end) => .Some((end, 0u8, "")),
         .None => .None,
     }
 }
 
-priv fn format_redacted_kv(kname: str, key_quote: u8, sep_byte: u8, val_quote: u8, is_bearer: bool) -> str {
+priv fn format_redacted_kv(kname: str, key_quote: u8, sep_byte: u8, val_quote: u8, auth_scheme: str) -> str {
     let sep_ch = if sep_byte == ':' { ":" } else { "=" }
-    let core_redacted = if is_bearer { "Bearer [REDACTED]" } else { "[REDACTED]" }
+    let core_redacted = if !auth_scheme.is_empty() { "${auth_scheme} [REDACTED]" } else { "[REDACTED]" }
+    let v_str = if val_quote == '"' {
+        "\"${core_redacted}\""
+    } else if val_quote == '\'' {
+        "'${core_redacted}'"
+    } else {
+        core_redacted
+    }
     if key_quote != 0u8 {
         let q_str = if key_quote == '"' { "\"" } else { "'" }
-        let v_str = if val_quote == '"' { "\"[REDACTED]\"" } else if val_quote == '\'' { "'[REDACTED]'" } else { core_redacted }
         return "${q_str}${kname}${q_str}${sep_ch}${v_str}"
     }
-    if sep_byte == ':' { "${kname}: ${core_redacted}" } else { "${kname}=${core_redacted}" }
+    if sep_byte == ':' { "${kname}: ${v_str}" } else { "${kname}=${v_str}" }
 }
 
-priv fn try_match_single_kv_key(b: [u8], pos: u64, key_quote: u8, kname: str) -> Option<(str, u64)> {
+priv fn try_match_single_kv_key(text: str, b: [u8], pos: u64, key_quote: u8, kname: str) -> Option<(str, u64)> {
     let key_pos = if key_quote != 0u8 { pos + 1 } else { pos }
     if !match_icase_prefix_at(b, key_pos, kname) {
         return .None
@@ -273,54 +296,78 @@ priv fn try_match_single_kv_key(b: [u8], pos: u64, key_quote: u8, kname: str) ->
     if sep_pos >= b.len() || (b[sep_pos] != ':' && b[sep_pos] != '=') {
         return .None
     }
-    let .Some((end_pos, val_quote, is_bearer)) = consume_kv_secret_value(b, sep_pos + 1) else {
+    let .Some((end_pos, val_quote, auth_scheme)) = consume_kv_secret_value(b, sep_pos + 1) else {
         return .None
     }
-    .Some((format_redacted_kv(kname, key_quote, b[sep_pos], val_quote, is_bearer), end_pos))
+    let orig_key_view: view str = text[key_pos..after_key]
+    .Some((format_redacted_kv(orig_key_view.to_owned(), key_quote, b[sep_pos], val_quote, auth_scheme), end_pos))
+}
+
+priv fn is_env_key_left_boundary_ok(b: [u8], pos: u64, kname: str) -> bool {
+    if pos == 0 || !is_token_body_byte(b[pos - 1]) {
+        return true
+    }
+    if kname == "authorization" {
+        return false
+    }
+    let prev = b[pos - 1]
+    prev == '_' || prev == '-'
 }
 
 /// Detect header / key-value secret patterns (`Authorization:`, `x-api-key:`, `api-key:`,
-/// `api_key=`, `"api_key":"..."`) starting at `pos`, returning `(replacement_str, next_pos)`.
-priv fn detect_kv_secret_at(b: [u8], pos: u64) -> Option<(str, u64)> {
+/// `api_key=`, `*_API_KEY=`, `"api_key":"..."`) starting at `pos`, returning `(replacement_str, next_pos)`.
+priv fn detect_kv_secret_at(text: str, b: [u8], pos: u64) -> Option<(str, u64)> {
     let key_quote = if b[pos] == '"' || b[pos] == '\'' { b[pos] } else { 0u8 }
-    if key_quote == 0u8 && pos > 0 && is_token_body_byte(b[pos - 1]) {
-        return .None
-    }
-    let key_names: [str; 4] = ["authorization", "x-api-key", "api-key", "api_key"]
+    let key_names: [str; 8] = [
+        "authorization",
+        "x-api-key",
+        "api-key",
+        "api_key",
+        "access_token",
+        "access-token",
+        "secret_key",
+        "auth_token",
+    ]
     for idx in 0..key_names.len() {
-        if try_match_single_kv_key(b, pos, key_quote, key_names[idx]) is .Some(hit) {
+        let kname = key_names[idx]
+        if key_quote == 0u8 && !is_env_key_left_boundary_ok(b, pos, kname) {
+            continue
+        }
+        if try_match_single_kv_key(text, b, pos, key_quote, kname) is .Some(hit) {
             return .Some(hit)
         }
     }
     .None
 }
 
-/// Redact `Bearer <token>`, header/key-value secrets (`Authorization:`, `x-api-key:`, `api-key:`,
-/// `api_key=`, `"api_key":"..."`), and common API key / PAT prefixes (`sk-...`, `rk-...`, `AIza...`,
-/// `xai-...`, `ghp_...`, `github_pat_...`) from diagnostic strings before logging or surfacing errors.
+priv fn detect_standalone_bearer_at(b: [u8], pos: u64) -> Option<(str, u64)> {
+    if pos > 0 && is_token_body_byte(b[pos - 1]) {
+        return .None
+    }
+    if consume_auth_scheme_value(b, pos, "bearer ", "Bearer") is .Some((end, label)) {
+        return .Some(("${label} [REDACTED]", end))
+    }
+    .None
+}
+
+/// Redact `Bearer <token>`, header/key-value secrets (`Authorization: Bearer|Basic|Token ...`,
+/// `x-api-key:`, `api-key:`, `api_key=`, `*_API_KEY=`, `"api_key":"..."`), and common API key / PAT
+/// prefixes (`sk-...`, `rk-...`, `AIza...`, `xai-...`, `ghp_...`, `github_pat_...`) from diagnostic strings.
 pub fn redact_secrets_in_text(text: str) -> str {
     let b: [u8] = text
     let n = b.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     while i < n {
-        if detect_kv_secret_at(b, i) is .Some((rep, end_pos)) {
+        if detect_kv_secret_at(text, b, i) is .Some((rep, end_pos)) {
             out.push_str(rep)
             i = end_pos
             continue
         }
-        if (i == 0 || !is_token_body_byte(b[i - 1])) && match_icase_prefix_at(b, i, "bearer ") {
-            let j = i + 7
-            while j < n && b[j] == ' ' { j += 1 }
-            let k = j
-            while k < n && !is_secret_delim_byte(b[k]) {
-                k += 1
-            }
-            if k > j {
-                out.push_str("Bearer [REDACTED]")
-                i = k
-                continue
-            }
+        if detect_standalone_bearer_at(b, i) is .Some((rep, end_pos)) {
+            out.push_str(rep)
+            i = end_pos
+            continue
         }
         if detect_prefixed_secret_at(b, i) is .Some((pfx, end_pos)) {
             out.push_str(pfx)

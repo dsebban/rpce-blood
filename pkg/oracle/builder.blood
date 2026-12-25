@@ -850,7 +850,7 @@ priv fn scan_discovery_candidates(
     let is_review = response_type == .Review
     let git_changed_low: Set<str> = Set.new()
     for gi in 0..git_changed_rel_paths.len() {
-        let gp = std.text.ascii_lower_str(git_changed_rel_paths[gi].trim())
+        let gp = std.text.ascii_lower_str(git_changed_rel_paths[gi])
         if !gp.is_empty() {
             git_changed_low.insert(move gp)
         }
@@ -1082,13 +1082,41 @@ pub fn parse_agent_selected_files(text: str) -> Vec<str> {
 }
 
 priv fn clean_selected_file_line(raw: str) -> str {
-    let t = raw.replace("`", "").trim()
-    let start: u64 = if t.starts_with("- ") || t.starts_with("* ") { 2 } else { 0 }
-    let rest = t[start..t.len()].trim()
-    if rest.starts_with("./") {
-        return rest[2..rest.len()].clone()
+    let end = raw.len()
+    let rb: [u8] = raw
+    if end > 0 && rb[end - 1] == '\r' {
+        end -= 1
     }
-    rest.clone()
+    if end == 0 {
+        return ""
+    }
+    let line_v: view str = raw[0..end]
+    let trimmed_left = line_v.trim_start()
+    if trimmed_left.is_empty() {
+        return ""
+    }
+    let after_bullet = if trimmed_left.starts_with("- ") || trimmed_left.starts_with("* ") {
+        let bv: view str = trimmed_left[2..]
+        bv.trim_start()
+    } else {
+        trimmed_left
+    }
+    let unquoted = if after_bullet.starts_with("`") {
+        let trimmed_right = after_bullet.trim_end()
+        if trimmed_right.len() >= 2 && trimmed_right.ends_with("`") {
+            let inner: view str = trimmed_right[1..(trimmed_right.len() - 1)]
+            inner.to_owned()
+        } else {
+            after_bullet.replace("`", "").trim()
+        }
+    } else {
+        after_bullet
+    }
+    if unquoted.starts_with("./") {
+        let rest_v: view str = unquoted[2..]
+        return rest_v.to_owned()
+    }
+    unquoted
 }
 
 /// Find a unique `<alias>/${unqualified}` match among eligible candidates (`0` or `>= 2` -> `.None`).
@@ -1131,6 +1159,28 @@ priv fn match_unique_unqualified_candidate(
     found
 }
 
+priv fn lookup_agent_pick_index(
+    pick: str,
+    by_rel: Map<str, u64>,
+    candidates: [ScoredCandidate],
+    root_aliases: [str],
+) -> Option<u64> {
+    if by_rel.lookup(pick) is .Some(idx) {
+        return .Some(idx)
+    }
+    if match_unique_unqualified_candidate(pick, candidates, root_aliases) is .Some(idx) {
+        return .Some(idx)
+    }
+    let p_trim = pick.trim()
+    if p_trim.len() == pick.len() || p_trim.is_empty() {
+        return .None
+    }
+    match by_rel.lookup(p_trim) {
+        .Some(idx) => .Some(idx),
+        .None => match_unique_unqualified_candidate(p_trim, candidates, root_aliases),
+    }
+}
+
 /// Map the agent's picks onto eligible scanned candidates, in the agent's order, at most
 /// `MAX_DISCOVERY_FULL_FILES` files within `budget`. Unqualified paths in multi-root workspaces
 /// (`root_aliases.len() > 1`) match only when `<alias>` is a real workspace root alias and unambiguous across roots.
@@ -1149,11 +1199,7 @@ pub fn select_agent_candidates_for_roots(
     let wanted_idx: Vec<u64> = []
     let unknown: Vec<str> = []
     for p in picks {
-        let resolved_idx: Option<u64> = match by_rel.lookup(p) {
-            .Some(idx) => .Some(idx),
-            .None => match_unique_unqualified_candidate(p, candidates, root_aliases),
-        }
-        match resolved_idx {
+        match lookup_agent_pick_index(p, by_rel, candidates, root_aliases) {
             .Some(idx) => {
                 if !wanted_idx.contains(idx) {
                     wanted_idx.push(idx)
@@ -1354,7 +1400,161 @@ priv fn resolve_builder_instructions_arg(args: std.json.Value) -> str {
     ""
 }
 
-/// Full `context_builder` handler with explicit store/settings/oracle directories.
+priv fn str_slices_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv struct BuilderStoreCommitInput {
+    pub store_path: str
+    pub target_ws_id: str
+    pub initial_folders: Vec<str>
+    pub initial_tab_id_opt: Option<str>
+    pub new_tab: bool
+    pub response_type: ContextBuilderResponseType
+    pub sanitized_instructions: str
+    pub selected_paths: Vec<str>
+    pub clarified_prompt: str
+}
+
+priv struct BuilderStoreCommitOutput {
+    pub pinned_ws_id: str
+    pub effective_tab_id: str
+    pub created_tab_id_opt: Option<str>
+    pub pack_roots: Vec<str>
+    pub pack_tab: rp_context.ComposeTab
+    pub pack_custom_presets: Vec<rp_context.CopyPreset>
+}
+
+priv fn commit_builder_selection_locked(
+    inp: BuilderStoreCommitInput,
+) -> BuilderStoreCommitOutput needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let store_lock = rp_context.acquire_store_lock(inp.store_path)?
+    let mut_res = try {
+        let fresh_store = rp_context.load_workspace_store_at(inp.store_path, true)?
+        let .Some(f_ws_idx) = fresh_store.find_workspace_index(inp.target_ws_id) else {
+            fail rp_core.RpError.not_found("target workspace '${inp.target_ws_id}' was deleted during context discovery")
+        }
+        if !str_slices_equal(fresh_store.workspaces[f_ws_idx].folders.view_of(), inp.initial_folders.view_of()) {
+            fail rp_core.RpError.conflict("workspace '${inp.target_ws_id}' folders changed during context discovery; retry context_builder")
+        }
+        let pack_custom_presets = fresh_store.custom_presets.clone()
+        let pinned_ws_id = fresh_store.workspaces[f_ws_idx].id.clone()
+        let pack_roots = fresh_store.workspaces[f_ws_idx].folders.clone()
+        let now = rp_core.now_rfc3339()
+        let new_sel = rp_context.StoredSelection {
+            selected_paths: inp.selected_paths.clone(),
+            manual_codemap_paths: [],
+            slices: Map.new(),
+            codemap_auto_enabled: true,
+        }
+        if inp.new_tab {
+            let tab_id = rp_core.new_uuid()
+            let tab_label = derive_session_name(
+                match inp.response_type {
+                    .Plan => .Plan
+                    .Review => .Review
+                    _ => .Chat
+                },
+                inp.sanitized_instructions,
+            )
+            let isolated_tab = rp_context.ComposeTab.new(tab_id, tab_label, now)
+            isolated_tab.selection = move new_sel
+            isolated_tab.prompt_text = inp.clarified_prompt.clone()
+            let saved_tab = isolated_tab.clone()
+            fresh_store.workspaces[f_ws_idx].tabs.push(move isolated_tab)
+            fresh_store.workspaces[f_ws_idx].updated_at = now
+            rp_context.save_workspace_store_at(inp.store_path, fresh_store)?
+            BuilderStoreCommitOutput {
+                pinned_ws_id: pinned_ws_id,
+                effective_tab_id: tab_id.clone(),
+                created_tab_id_opt: .Some(tab_id),
+                pack_roots: pack_roots,
+                pack_tab: saved_tab,
+                pack_custom_presets: pack_custom_presets,
+            }
+        } else if inp.initial_tab_id_opt is .Some(orig_tid) {
+            let .Some(t_idx) = fresh_store.workspaces[f_ws_idx].find_tab_index(orig_tid) else {
+                fail rp_core.RpError.not_found("target tab '$orig_tid' was deleted during context discovery")
+            }
+            fresh_store.workspaces[f_ws_idx].tabs[t_idx].selection = move new_sel
+            fresh_store.workspaces[f_ws_idx].tabs[t_idx].prompt_text = inp.clarified_prompt.clone()
+            fresh_store.workspaces[f_ws_idx].tabs[t_idx].updated_at = now.clone()
+            fresh_store.workspaces[f_ws_idx].updated_at = now
+            let updated_tab = fresh_store.workspaces[f_ws_idx].tabs[t_idx].clone()
+            let eff_tid = updated_tab.id.clone()
+            rp_context.save_workspace_store_at(inp.store_path, fresh_store)?
+            BuilderStoreCommitOutput {
+                pinned_ws_id: pinned_ws_id,
+                effective_tab_id: eff_tid,
+                created_tab_id_opt: .None,
+                pack_roots: pack_roots,
+                pack_tab: updated_tab,
+                pack_custom_presets: pack_custom_presets,
+            }
+        } else {
+            let tab_id = rp_core.new_uuid()
+            let created_tab = rp_context.ComposeTab.new(tab_id, "Main", now)
+            created_tab.selection = move new_sel
+            created_tab.prompt_text = inp.clarified_prompt.clone()
+            let saved_tab = created_tab.clone()
+            fresh_store.workspaces[f_ws_idx].tabs.push(move created_tab)
+            fresh_store.workspaces[f_ws_idx].active_tab_id = tab_id.clone()
+            fresh_store.workspaces[f_ws_idx].updated_at = now
+            rp_context.save_workspace_store_at(inp.store_path, fresh_store)?
+            BuilderStoreCommitOutput {
+                pinned_ws_id: pinned_ws_id,
+                effective_tab_id: tab_id,
+                created_tab_id_opt: .None,
+                pack_roots: pack_roots,
+                pack_tab: saved_tab,
+                pack_custom_presets: pack_custom_presets,
+            }
+        }
+    }
+    rp_context.release_store_lock(move store_lock)
+    mut_res?
+}
+
+priv fn collect_builder_git_changed_paths(
+    roots: [str],
+    state_dir: str,
+    response_type: ContextBuilderResponseType,
+    compare_override: Option<str>,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let git_timer = std.time.Timer.start()
+    let git_changed: Vec<str> = if response_type == .Review || compare_override.is_some() {
+        let ws_roots_git = rp_context.build_workspace_roots(roots)
+        let acc: Vec<str> = []
+        for ri in 0..ws_roots_git.len() {
+            let paths = rp_vcs.list_git_changed_rel_paths(ws_roots_git[ri].path, state_dir, compare_override)
+            for pi in 0..paths.len() {
+                let qual = if ws_roots_git.len() > 1 {
+                    "${ws_roots_git[ri].alias}/${paths[pi]}"
+                } else {
+                    paths[pi].clone()
+                }
+                if !acc.contains(qual) {
+                    acc.push(move qual)
+                }
+            }
+        }
+        acc
+    } else {
+        []
+    }
+    if rp_providers.debug_log_enabled() {
+        rp_providers.debug_log("builder.git_changed", "ms=${git_timer.elapsed_ms()} compare_set=${compare_override.is_some()} files=${git_changed.len()}")
+    }
+    git_changed
+}
 ///
 /// Parameters:
 /// - `instructions` (aliases: `task`, `prompt`, `query`): task description (may include `<task>`, `<context>`, `<discovery_agent-guidelines>`)
@@ -1430,33 +1630,23 @@ pub fn handle_context_builder_at(
         }
         let target_ws_id = store.workspaces[ws_idx].id.clone()
         pinned_ws_id = target_ws_id.clone()
-        let roots = store.workspaces[ws_idx].folders.clone()
-        let git_timer = std.time.Timer.start()
-        let git_changed: Vec<str> = if response_type == .Review || compare_override.is_some() {
-            let ws_roots_git = rp_context.build_workspace_roots(roots.view_of())
-            let acc: Vec<str> = []
-            for ri in 0..ws_roots_git.len() {
-                let paths = rp_vcs.list_git_changed_rel_paths(ws_roots_git[ri].path, state_dir, compare_override)
-                for pi in 0..paths.len() {
-                    let qual = if ws_roots_git.len() > 1 {
-                        "${ws_roots_git[ri].alias}/${paths[pi]}"
-                    } else {
-                        paths[pi].clone()
-                    }
-                    if !acc.contains(qual) {
-                        acc.push(move qual)
-                    }
-                }
+        let initial_folders = store.workspaces[ws_idx].folders.clone()
+        let initial_tab_id_opt: Option<str> = if !new_tab {
+            match store.workspaces[ws_idx].active_tab() {
+                .Some(t) => .Some(t.id.clone()),
+                .None => .None,
             }
-            acc
         } else {
-            []
+            .None
         }
-        if rp_providers.debug_log_enabled() {
-            rp_providers.debug_log("builder.git_changed", "ms=${git_timer.elapsed_ms()} compare_set=${compare_override.is_some()} files=${git_changed.len()}")
-        }
+        let git_changed = collect_builder_git_changed_paths(
+            initial_folders.view_of(),
+            state_dir,
+            response_type,
+            compare_override,
+        )
         let (disc, mode_used) = discover_builder_context(
-            roots.view_of(),
+            initial_folders.view_of(),
             raw_instructions,
             sanitized_instructions,
             response_type,
@@ -1466,86 +1656,24 @@ pub fn handle_context_builder_at(
         )?
         discovery_mode = mode_used
 
-        let pack_roots = roots.clone()
-        let pack_tab_opt: Option<rp_context.ComposeTab> = .None
-        let pack_custom_presets: Vec<rp_context.CopyPreset> = []
+        let committed = commit_builder_selection_locked(BuilderStoreCommitInput {
+            store_path: store_path.clone(),
+            target_ws_id: target_ws_id,
+            initial_folders: initial_folders,
+            initial_tab_id_opt: initial_tab_id_opt,
+            new_tab: new_tab,
+            response_type: response_type,
+            sanitized_instructions: sanitized_instructions.clone(),
+            selected_paths: disc.selected_paths.clone(),
+            clarified_prompt: disc.clarified_prompt.clone(),
+        })?
+        pinned_ws_id = committed.pinned_ws_id
+        effective_tab_id = committed.effective_tab_id
+        created_tab_id_opt = committed.created_tab_id_opt
+        let pack_roots = committed.pack_roots
+        let pack_tab = committed.pack_tab
+        let pack_custom_presets = committed.pack_custom_presets
 
-        // Guard workspace-store read-modify-write with the shared OS-level exclusive advisory lock
-        // (`rp_context.acquire_store_lock`) so concurrent `context_builder` processes never lose updates.
-        let store_lock = rp_context.acquire_store_lock(store_path)?
-        let mut_res = try {
-            let fresh_store = rp_context.load_workspace_store_at(store_path, true)?
-            let fresh_ws_idx_opt = fresh_store.find_workspace_index(target_ws_id)
-            let effective_ws_idx_opt: Option<u64> = match fresh_ws_idx_opt {
-                .Some(idx) => .Some(idx),
-                .None => fresh_store.active_workspace_index(),
-            }
-            pack_custom_presets = fresh_store.custom_presets.clone()
-
-            if effective_ws_idx_opt is .Some(f_ws_idx) {
-                pinned_ws_id = fresh_store.workspaces[f_ws_idx].id.clone()
-                pack_roots = fresh_store.workspaces[f_ws_idx].folders.clone()
-                let now = rp_core.now_rfc3339()
-                let new_sel = rp_context.StoredSelection {
-                    selected_paths: disc.selected_paths.clone(),
-                    manual_codemap_paths: [],
-                    slices: Map.new(),
-                    codemap_auto_enabled: true,
-                }
-                if new_tab {
-                    let tab_id = rp_core.new_uuid()
-                    let tab_label = derive_session_name(
-                        match response_type {
-                            .Plan => .Plan
-                            .Review => .Review
-                            _ => .Chat
-                        },
-                        sanitized_instructions,
-                    )
-                    let isolated_tab = rp_context.ComposeTab.new(tab_id, tab_label, now)
-                    isolated_tab.selection = move new_sel
-                    isolated_tab.prompt_text = disc.clarified_prompt.clone()
-                    let saved_tab = isolated_tab.clone()
-                    fresh_store.workspaces[f_ws_idx].tabs.push(move isolated_tab)
-                    fresh_store.workspaces[f_ws_idx].updated_at = now
-                    rp_context.save_workspace_store_at(store_path, fresh_store)?
-                    created_tab_id_opt = .Some(tab_id.clone())
-                    effective_tab_id = tab_id
-                    pack_tab_opt = .Some(saved_tab)
-                } else {
-                    let tab_idx_opt = fresh_store.workspaces[f_ws_idx].active_tab_index()
-                    if tab_idx_opt is .Some(t_idx) {
-                        fresh_store.workspaces[f_ws_idx].tabs[t_idx].selection = move new_sel
-                        fresh_store.workspaces[f_ws_idx].tabs[t_idx].prompt_text = disc.clarified_prompt.clone()
-                        fresh_store.workspaces[f_ws_idx].tabs[t_idx].updated_at = now.clone()
-                        fresh_store.workspaces[f_ws_idx].updated_at = now
-                        let updated_tab = fresh_store.workspaces[f_ws_idx].tabs[t_idx].clone()
-                        effective_tab_id = updated_tab.id.clone()
-                        rp_context.save_workspace_store_at(store_path, fresh_store)?
-                        pack_tab_opt = .Some(updated_tab)
-                    }
-                }
-            }
-        }
-        rp_context.release_store_lock(move store_lock)
-        mut_res?
-
-        // Package full workspace context (file tree, sorted codemaps, sorted file contents, git diff for review)
-        // in prefix-first order (shared repository context BEFORE per-task user instructions) for maximum KV cache hits.
-        let pack_tab = match pack_tab_opt {
-            .Some(t) => t,
-            .None => {
-                let fallback_tab = rp_context.ComposeTab.new("context-builder", "Context Builder", rp_core.now_rfc3339())
-                fallback_tab.selection = rp_context.StoredSelection {
-                    selected_paths: disc.selected_paths.clone(),
-                    manual_codemap_paths: [],
-                    slices: Map.new(),
-                    codemap_auto_enabled: true,
-                }
-                fallback_tab.prompt_text = disc.clarified_prompt.clone()
-                fallback_tab
-            },
-        }
         let preset = rp_context.find_copy_preset(pack_tab.preset_id, pack_custom_presets.view_of())
             ?? rp_context.default_copy_preset()
         let cfg = rp_context.packaging_config_from_settings(settings, preset)

@@ -764,8 +764,24 @@ pub fn resolve_confined_path(root: str, input: str) -> ResolvedPath needs { std.
         NotFound { .. } => canon_root.clone()
     }
 
-    let trimmed = input.trim()
-    if trimmed.is_empty() || trimmed == "." {
+    if input.is_empty() || input.trim().is_empty() || input == "." {
+        return ResolvedPath {
+            root_path: canon_root.clone(),
+            root_alias: alias,
+            full_path: canon_root,
+            rel_path: "",
+        }
+    }
+
+    // Preserve literal whitespace when `input` already names an existing path on disk; otherwise trim accidental outer spaces.
+    let raw_joined = if std.path.is_abs(input) {
+        std.path.normalize(input)
+    } else {
+        std.path.normalize(std.path.join(canon_root, input))
+    }
+    let raw_exists = (try std.sys.Fs.lstat(raw_joined)).is_ok()
+    let eff_input = if raw_exists { input } else { input.trim() }
+    if eff_input.is_empty() || eff_input == "." {
         return ResolvedPath {
             root_path: canon_root.clone(),
             root_alias: alias,
@@ -775,23 +791,23 @@ pub fn resolve_confined_path(root: str, input: str) -> ResolvedPath needs { std.
     }
 
     // Reject NUL bytes
-    let raw: [u8] = trimmed
+    let raw: [u8] = eff_input
     for i in 0..raw.len() {
         if raw[i] == 0u8 {
             fail rp_core.RpError.invalid_params("path contains NUL byte")
         }
     }
 
-    let joined = if std.path.is_abs(trimmed) {
-        std.path.normalize(trimmed)
+    let joined = if std.path.is_abs(eff_input) {
+        std.path.normalize(eff_input)
     } else {
-        std.path.normalize(std.path.join(canon_root, trimmed))
+        std.path.normalize(std.path.join(canon_root, eff_input))
     }
 
     // For relative paths, check lexical confinement before touching disk.
     // For absolute paths, resolve OS top-level aliases (e.g. /tmp -> /private/tmp) first,
     // then strictly verify canonical confinement under `canon_root`.
-    if !std.path.is_abs(trimmed) && !is_path_within_root(canon_root, joined) {
+    if !std.path.is_abs(eff_input) && !is_path_within_root(canon_root, joined) {
         fail rp_core.RpError.denied("path escapes workspace root: $input")
     }
 
@@ -853,6 +869,107 @@ priv fn try_resolve_in_root(r: WorkspaceRoot, candidate: str) -> Option<Resolved
     }
 }
 
+priv fn resolve_exact_outer_ws_in_roots(
+    roots: [WorkspaceRoot],
+    input: str,
+) -> Option<ResolvedPath> needs { std.sys.Fs } {
+    if std.path.is_abs(input) {
+        for i in 0..roots.len() {
+            if try_resolve_in_root(roots[i], input) is .Some(found) {
+                if (try std.sys.Fs.lstat(found.full_path)).is_ok() {
+                    return .Some(found)
+                }
+            }
+        }
+        return .None
+    }
+    let exact_matches: Vec<ResolvedPath> = []
+    for i in 0..roots.len() {
+        if try_resolve_in_root(roots[i], input) is .Some(cand) {
+            if (try std.sys.Fs.lstat(cand.full_path)).is_ok() {
+                exact_matches.push(move cand)
+            }
+        }
+    }
+    if exact_matches.len() == 1 {
+        return .Some(exact_matches[0].clone())
+    }
+    .None
+}
+
+priv fn resolve_with_root_alias(r: WorkspaceRoot, candidate: str) -> ResolvedPath needs { std.sys.Fs } fails { rp_core.RpError } {
+    let res = resolve_confined_path(r.path, candidate)?
+    ResolvedPath {
+        root_path: res.root_path,
+        root_alias: if r.alias.is_empty() { res.root_alias } else { r.alias.clone() },
+        full_path: res.full_path,
+        rel_path: res.rel_path,
+    }
+}
+
+priv fn resolve_alias_double_slash_in_roots(
+    roots: [WorkspaceRoot],
+    alias: str,
+    rel_part: str,
+) -> ResolvedPath needs { std.sys.Fs } fails { rp_core.RpError } {
+    for i in 0..roots.len() {
+        let r = roots[i]
+        let r_base = try {
+            std.path.file_name(strip_trailing_slashes(r.path))?
+        } catch {
+            NotFound { .. } => r.path.clone()
+        }
+        if r.alias == alias || r_base == alias {
+            return resolve_with_root_alias(r, rel_part)?
+        }
+    }
+    fail rp_core.RpError.not_found("unknown workspace root alias: $alias")
+}
+
+priv fn try_resolve_alias_slash_prefix(
+    roots: [WorkspaceRoot],
+    trimmed: str,
+) -> Option<Result<ResolvedPath, rp_core.RpError>> needs { std.sys.Fs } {
+    for i in 0..roots.len() {
+        let r = roots[i]
+        let prefix = if r.alias.is_empty() {
+            (try std.path.file_name(strip_trailing_slashes(r.path))).ok() ?? ""
+        } else {
+            r.alias.clone()
+        }
+        if prefix.is_empty() {
+            continue
+        }
+        if trimmed == prefix {
+            let root_r = try {
+                let res = resolve_confined_path(r.path, "")?
+                ResolvedPath {
+                    root_path: res.root_path,
+                    root_alias: prefix,
+                    full_path: res.full_path,
+                    rel_path: res.rel_path,
+                }
+            }
+            return .Some(root_r)
+        }
+        let slash_prefix = "${prefix}/"
+        if trimmed.starts_with(slash_prefix) {
+            let rest_v: view str = trimmed[slash_prefix.len()..trimmed.len()]
+            let res_r = try {
+                let res = resolve_confined_path(r.path, rest_v.to_owned())?
+                ResolvedPath {
+                    root_path: res.root_path,
+                    root_alias: prefix,
+                    full_path: res.full_path,
+                    rel_path: res.rel_path,
+                }
+            }
+            return .Some(res_r)
+        }
+    }
+    .None
+}
+
 /// Resolve `input` across multiple workspace `roots`, supporting:
 /// 1. Explicit `<root-alias>//<rel-path>` addressing (matched against root alias or root basename).
 /// 2. Absolute paths falling inside one of `roots`.
@@ -863,30 +980,14 @@ pub fn resolve_in_roots(roots: [WorkspaceRoot], input: str) -> ResolvedPath need
         fail rp_core.RpError.invalid_params("no workspace roots configured")
     }
     let trimmed = input.trim()
-
-    // 1. `<root-alias>//<rel-path>` syntax
-    if split_root_alias_prefix(trimmed) is .Some((alias, rel_part)) {
-        for i in 0..roots.len() {
-            let r = roots[i]
-            let r_base = try {
-                std.path.file_name(strip_trailing_slashes(r.path))?
-            } catch {
-                NotFound { .. } => r.path.clone()
-            }
-            if r.alias == alias || r_base == alias {
-                let res = resolve_confined_path(r.path, rel_part)?
-                return ResolvedPath {
-                    root_path: res.root_path,
-                    root_alias: if r.alias.is_empty() { res.root_alias } else { r.alias.clone() },
-                    full_path: res.full_path,
-                    rel_path: res.rel_path,
-                }
-            }
+    if trimmed.len() != input.len() && !trimmed.is_empty() {
+        if resolve_exact_outer_ws_in_roots(roots, input) is .Some(exact_hit) {
+            return exact_hit
         }
-        fail rp_core.RpError.not_found("unknown workspace root alias: $alias")
     }
-
-    // 2. Absolute path: match the root that contains it
+    if split_root_alias_prefix(trimmed) is .Some((alias, rel_part)) {
+        return resolve_alias_double_slash_in_roots(roots, alias, rel_part)?
+    }
     if std.path.is_abs(trimmed) {
         for i in 0..roots.len() {
             if try_resolve_in_root(roots[i], trimmed) is .Some(found) {
@@ -895,79 +996,26 @@ pub fn resolve_in_roots(roots: [WorkspaceRoot], input: str) -> ResolvedPath need
         }
         fail rp_core.RpError.denied("absolute path is outside all configured workspace roots: $input")
     }
-
-    // 3. Single root fast path
     if roots.len() == 1 {
-        let r = roots[0]
-        let res = resolve_confined_path(r.path, trimmed)?
-        return ResolvedPath {
-            root_path: res.root_path,
-            root_alias: if r.alias.is_empty() { res.root_alias } else { r.alias.clone() },
-            full_path: res.full_path,
-            rel_path: res.rel_path,
-        }
+        return resolve_with_root_alias(roots[0], trimmed)?
     }
-
-    // 4. Multi-root relative path: check for `<alias>/<rel>` prefix first, then existing file matches
-    for i in 0..roots.len() {
-        let r = roots[i]
-        let prefix = if r.alias.is_empty() {
-            (try std.path.file_name(strip_trailing_slashes(r.path))).ok() ?? ""
-        } else {
-            r.alias.clone()
-        }
-        if !prefix.is_empty() {
-            if trimmed == prefix {
-                let res = resolve_confined_path(r.path, "")?
-                return ResolvedPath {
-                    root_path: res.root_path,
-                    root_alias: prefix,
-                    full_path: res.full_path,
-                    rel_path: res.rel_path,
-                }
-            }
-            let slash_prefix = "${prefix}/"
-            if trimmed.starts_with(slash_prefix) {
-                let rest_v: view str = trimmed[slash_prefix.len()..trimmed.len()]
-                let res = resolve_confined_path(r.path, rest_v.to_owned())?
-                return ResolvedPath {
-                    root_path: res.root_path,
-                    root_alias: prefix,
-                    full_path: res.full_path,
-                    rel_path: res.rel_path,
-                }
-            }
-        }
+    if try_resolve_alias_slash_prefix(roots, trimmed) is .Some(pref_res) {
+        return pref_res?
     }
 
     let matches: Vec<ResolvedPath> = []
     for i in 0..roots.len() {
         if try_resolve_in_root(roots[i], trimmed) is .Some(cand) {
-            let exists = try {
-                std.sys.Fs.exists(cand.full_path)?
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-            if exists {
+            if (try std.sys.Fs.exists(cand.full_path)).ok() == .Some(true) {
                 matches.push(move cand)
             }
         }
     }
-
     if matches.len() == 1 {
         return matches[0].clone()
     }
     if matches.len() > 1 {
         fail rp_core.RpError.conflict("ambiguous relative path across multiple roots (use <root-alias>//<path>): $input")
     }
-
-    // No existing match across roots -> resolve against primary root (first entry)
-    let primary = roots[0]
-    let res = resolve_confined_path(primary.path, trimmed)?
-    ResolvedPath {
-        root_path: res.root_path,
-        root_alias: if primary.alias.is_empty() { res.root_alias } else { primary.alias.clone() },
-        full_path: res.full_path,
-        rel_path: res.rel_path,
-    }
+    resolve_with_root_alias(roots[0], trimmed)?
 }

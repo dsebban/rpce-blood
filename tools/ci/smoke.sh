@@ -196,6 +196,35 @@ mkdir -p "$REVIEW_REPO"
     REPOPROMPT_CODEX_COMMAND="$MOCK_CODEX" \
     OPENAI_API_KEY="sk-openai-smoke-dummy" \
     "$OLDPWD/tools/ci/review.sh" "$OLDPWD/$BIN" "HEAD~1" "$TMPSTATE/review-codex.md" "$TMPSTATE/review-codex-debug.log" >/dev/null 2>&1
+
+    # 3-arg invocation (omitting 4th `<debug.log>`) under Bash 3.2 `set -u` + legacy `RPCE_REVIEW_MODEL` fallback!
+    RPCE_REVIEW_DISCOVERY_MODEL="builtin" \
+    RPCE_REVIEW_MODEL="codexExec:gpt-5.3-codex" \
+    RPCE_REVIEW_SECOND_ORACLE="none" \
+    REPOPROMPT_CODEX_COMMAND="$MOCK_CODEX" \
+    OPENAI_API_KEY="sk-openai-smoke-dummy" \
+    "$OLDPWD/tools/ci/review.sh" "$OLDPWD/$BIN" "HEAD~1" "$TMPSTATE/review-legacy-3arg.md" >/dev/null 2>&1
+
+    # `RPCE_REVIEW_ORACLE_MODEL` takes precedence over `RPCE_REVIEW_MODEL` when both are set!
+    RPCE_REVIEW_DISCOVERY_MODEL="builtin" \
+    RPCE_REVIEW_ORACLE_MODEL="claudeCode:claude-sonnet-5-6:high" \
+    RPCE_REVIEW_MODEL="codexExec:gpt-5.3-codex" \
+    RPCE_REVIEW_SECOND_ORACLE="none" \
+    REPOPROMPT_CLAUDE_COMMAND="$MOCK_CLAUDE" \
+    ANTHROPIC_API_KEY="sk-ant-smoke-dummy" \
+    "$OLDPWD/tools/ci/review.sh" "$OLDPWD/$BIN" "HEAD~1" "$TMPSTATE/review-precedence.md" >/dev/null 2>&1
+
+    # Invalid compare ref MUST fail closed with non-zero exit code!
+    set +e
+    RPCE_REVIEW_DISCOVERY_MODEL="builtin" \
+    RPCE_REVIEW_ORACLE_MODEL="claudeCode:claude-sonnet-5-6:high" \
+    RPCE_REVIEW_SECOND_ORACLE="none" \
+    REPOPROMPT_CLAUDE_COMMAND="$MOCK_CLAUDE" \
+    ANTHROPIC_API_KEY="sk-ant-smoke-dummy" \
+    "$OLDPWD/tools/ci/review.sh" "$OLDPWD/$BIN" "nonexistent-ref-deadbeef" "$TMPSTATE/review-badref.md" >/dev/null 2>&1
+    bad_ref_rc=$?
+    set -e
+    [ "$bad_ref_rc" -ne 0 ] || exit 42
 )
 [ -z "$(ls -A "$CALLER_PROF")" ] || { rm -rf "$CALLER_PROF"; fail "review.sh mutated caller REPOPROMPT_MCP_HEADLESS_PROFILE_DIR!"; }
 rm -rf "$CALLER_PROF"
@@ -208,6 +237,10 @@ if grep -v '^\[rpce-debug ' "$TMPSTATE/review-debug.log" | grep -q .; then
 fi
 grep -q '1000 in (800 cached) / 50 out tokens' "$TMPSTATE/review-codex.md" \
     || fail "review.sh double-counted single-lane OpenAI/Codex cached tokens: $(cat "$TMPSTATE/review-codex.md")"
-pass "review.sh state isolation, [rpce-debug]-only log sink, and single-lane OpenAI token accounting"
+grep -q 'codex single lane' "$TMPSTATE/review-legacy-3arg.md" \
+    || fail "review.sh 3-arg or RPCE_REVIEW_MODEL fallback failed: $(cat "$TMPSTATE/review-legacy-3arg.md")"
+grep -q 'clean smoke test' "$TMPSTATE/review-precedence.md" \
+    || fail "review.sh RPCE_REVIEW_ORACLE_MODEL precedence failed: $(cat "$TMPSTATE/review-precedence.md")"
+pass "review.sh state isolation, 3-arg Bash 3.2 safety, RPCE_REVIEW_MODEL fallback, invalid ref fail-closed, and token accounting"
 
 printf 'smoke: all checks passed!\n'

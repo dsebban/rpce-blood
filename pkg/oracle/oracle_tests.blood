@@ -2656,6 +2656,407 @@ test "round3: _untracked_paths spoofing blocked, strict tab_id/context_id lookup
     }
 }
 
+test "round4: explicit tab/workspace targeting isolates oracle_send and rejects cross-tab/cross-workspace chat_id" {
+    provide {
+        std.sys.Stdio.Null,
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let store_path = "/state/workspaces/store.json"
+        let settings_path = "/state/settings.json"
+        let oracle_dir = "/state/oracle"
+
+        std.sys.Fs.make_dir_all("/repo1")?
+        std.sys.Fs.make_dir_all("/repo2")?
+        write_text_atomic("/repo1/a.blood", "namespace r1\npub fn tab_a_fn() -> u64 { 1 }\n")?
+        write_text_atomic("/repo1/b.blood", "namespace r1\npub fn tab_b_fn() -> u64 { 2 }\n")?
+        write_text_atomic("/repo2/c.blood", "namespace r2\npub fn ws2_fn() -> u64 { 3 }\n")?
+
+        let ws1 = rp_context.create_workspace_record("WS1", ["/repo1"])
+        let ws1_id = ws1.id.clone()
+        let tab_a_id = ws1.tabs[0].id.clone()
+        ws1.tabs[0].selection.selected_paths = ["/repo1/a.blood"]
+        let tab_b = rp_context.ComposeTab.new("tab-b-fresh-uuid", "TabB", "2026-01-01T00:00:00Z")
+        tab_b.selection.selected_paths = ["/repo1/b.blood"]
+        let tab_b_id = tab_b.id.clone()
+        ws1.tabs.push(move tab_b)
+
+        let ws2 = rp_context.create_workspace_record("WS2", ["/repo2"])
+        let ws2_id = ws2.id.clone()
+        ws2.tabs[0].selection.selected_paths = ["/repo2/c.blood"]
+
+        let store = rp_context.WorkspaceStore {
+            version: rp_context.WORKSPACE_STORE_VERSION,
+            workspaces: [ws1, ws2],
+            active_workspace_id: .Some(ws1_id.clone()),
+            custom_presets: [],
+        }
+        rp_context.save_workspace_store_at(store_path, store)?
+
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"reply-ok\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        // Start a conversation on Tab A (active tab of WS1).
+        let a_raw = handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"chat\",\"message\":\"TAB_A_SECRET_HISTORY_MSG\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let a_j = parse_json_t(a_raw)?
+        let chat_a = match a_j.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert !chat_a.is_empty()
+
+        // (a) `oracle_send` with explicit `tab_id` = `tab_b_id` (fresh tab with no session) MUST start a new session
+        // on Tab B instead of hijacking Tab A's conversation!
+        let b_raw = handle_oracle_send_at(
+            parse_json_t("{\"message\":\"Fresh question on Tab B\",\"tab_id\":\"${tab_b_id}\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let b_j = parse_json_t(b_raw)?
+        assert b_j.get_view("continued") is .Some(cv) && cv.as_bool() == .Some(false)
+        let chat_b = match b_j.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert !chat_b.is_empty() && chat_b != chat_a
+        let sess_b = load_oracle_session_at(oracle_dir, chat_b)?
+        assert sess_b.workspace_id == ws1_id
+        assert sess_b.context_id == tab_b_id
+        let reqs_after_b = http.ClientStubCtrl.requests()
+        assert reqs_after_b.len() == 2
+        let body_b = request_body_str(reqs_after_b[1])?
+        assert body_b.contains("tab_b_fn")
+        assert !body_b.contains("TAB_A_SECRET_HISTORY_MSG")
+
+        // (b1) Passing `chat_id` belonging to Tab A while targeting `tab_id` = `tab_b_id` MUST fail cleanly!
+        let cross_tab_res = try handle_oracle_send_at(
+            parse_json_t("{\"chat_id\":\"${chat_a}\",\"tab_id\":\"${tab_b_id}\",\"message\":\"Cross-tab mix\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )
+        match cross_tab_res {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.code == "invalid_params",
+        }
+
+        // (b2) Passing `chat_id` belonging to WS1 while targeting `context_id` = `ws2_id` MUST fail cleanly!
+        let cross_ws_res = try handle_ask_oracle_at(
+            parse_json_t("{\"chat_id\":\"${chat_a}\",\"context_id\":\"${ws2_id}\",\"message\":\"Cross-ws mix\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )
+        match cross_ws_res {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.code == "invalid_params",
+        }
+
+        // Verify Tab A's session was NOT mutated by either rejected call!
+        let sess_a_check = load_oracle_session_at(oracle_dir, chat_a)?
+        assert sess_a_check.context_id == tab_a_id
+        assert sess_a_check.messages.len() == 2
+
+        // (c) Switching active workspace to WS2 and continuing `chat_a` by explicit `chat_id` (no `tab_id`/`context_id`)
+        // MUST rebind packaging to `chat_a`'s recorded WS1 + Tab A rather than leaking WS2's context into `chat_a`!
+        let store_ws2_active = rp_context.load_workspace_store_at(store_path, false)?
+        store_ws2_active.active_workspace_id = .Some(ws2_id.clone())
+        rp_context.save_workspace_store_at(store_path, store_ws2_active)?
+        write_text_atomic("/repo1/a.blood", "namespace r1\npub fn tab_a_fn() -> u64 { 101 }\n")?
+
+        let cont_a_raw = handle_oracle_send_at(
+            parse_json_t("{\"chat_id\":\"${chat_a}\",\"message\":\"Continue Tab A while WS2 is active\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let cont_a_j = parse_json_t(cont_a_raw)?
+        assert cont_a_j.get_view("continued") is .Some(cv2) && cv2.as_bool() == .Some(true)
+        let reqs_after_cont = http.ClientStubCtrl.requests()
+        assert reqs_after_cont.len() == 3
+        let body_cont_a = request_body_str(reqs_after_cont[2])?
+        assert body_cont_a.contains("101")
+        assert !body_cont_a.contains("ws2_fn")
+        assert !body_cont_a.contains("tab_b_fn")
+    }
+}
+
+test "round4: context_builder fails closed on concurrent workspace deletion, folder mutation, or tab deletion without overwriting unrelated state" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        provide { std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-r4-cb-concurrent-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let base = tmp.path()
+        let repo1 = std.path.join(base, "repo1")
+        let repo2 = std.path.join(base, "repo2")
+        let state_dir = std.path.join(base, "state")
+        let store_path = std.path.join(state_dir, "workspaces/store.json")
+        let settings_path = std.path.join(state_dir, "settings.json")
+        let oracle_dir = std.path.join(state_dir, "oracle")
+        std.sys.Fs.make_dir_all(repo1)?
+        std.sys.Fs.make_dir_all(repo2)?
+        write_text_atomic(std.path.join(repo1, "alpha.blood"), "namespace a\npub fn alpha() -> u64 { 1 }\n")?
+        write_text_atomic(std.path.join(repo2, "beta.blood"), "namespace b\npub fn beta() -> u64 { 2 }\n")?
+
+        let mutator_payload_path = std.path.join(base, "next_store.json")
+        let mock_codex = std.path.join(base, "mock_codex_mutator.sh")
+        let script = "#!/bin/sh\ncp \"${mutator_payload_path}\" \"${store_path}\"\necho '{\"type\":\"thread.started\",\"thread_id\":\"t1\"}'\necho '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"<selected_files>\\nalpha.blood\\n</selected_files>\"}}'\n"
+        write_text_atomic(mock_codex, script)?
+        let _ = std.sys.Process.run_status(std.sys.Command {
+            program: "/bin/chmod",
+            args: ["+x", mock_codex.clone()],
+            cwd: base.clone(),
+            env: .None,
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 5_000_000_000u64,
+        })?
+
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = settings.set_value("context_builder.model", std.json.Value.Str { value: "codexExec:gpt-5.3-codex" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("REPOPROMPT_CODEX_COMMAND", mock_codex)
+
+            // Case 1: Target workspace `ws1` is deleted mid-discovery while `ws2` becomes active -> fails `not_found` and NEVER overwrites `ws2`!
+            let ws1 = rp_context.create_workspace_record("WS1", [repo1.clone()])
+            let ws2 = rp_context.create_workspace_record("WS2", [repo2.clone()])
+            ws2.tabs[0].prompt_text = "UNTOUCHED_WS2_PROMPT"
+            let ws2_id = ws2.id.clone()
+            let store_initial = rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [ws1.clone(), ws2.clone()],
+                active_workspace_id: .Some(ws1.id.clone()),
+                custom_presets: [],
+            }
+            rp_context.save_workspace_store_at(store_path, store_initial)?
+
+            let store_ws1_deleted = rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [ws2.clone()],
+                active_workspace_id: .Some(ws2_id),
+                custom_presets: [],
+            }
+            write_text_atomic(mutator_payload_path, rp_context.serialize_workspace_store(store_ws1_deleted))?
+
+            let res_del_ws = try handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Inspect alpha\",\"response_type\":\"clarify\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match res_del_ws {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.code == "not_found",
+            }
+            let after_del_ws = rp_context.load_workspace_store_at(store_path, false)?
+            assert after_del_ws.workspaces.len() == 1
+            assert after_del_ws.workspaces[0].tabs[0].prompt_text == "UNTOUCHED_WS2_PROMPT"
+
+            // Case 2: Target workspace folders change mid-discovery -> fails `conflict`!
+            let store_f_init = rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [ws1.clone()],
+                active_workspace_id: .Some(ws1.id.clone()),
+                custom_presets: [],
+            }
+            rp_context.save_workspace_store_at(store_path, store_f_init)?
+            let ws1_retargeted = ws1.clone()
+            ws1_retargeted.folders = [repo2]
+            ws1_retargeted.tabs[0].prompt_text = "UNTOUCHED_RETARGETED"
+            let store_f_mut = rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [ws1_retargeted],
+                active_workspace_id: .Some(ws1.id.clone()),
+                custom_presets: [],
+            }
+            write_text_atomic(mutator_payload_path, rp_context.serialize_workspace_store(store_f_mut))?
+
+            let res_folders = try handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Inspect alpha\",\"response_type\":\"clarify\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match res_folders {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.code == "conflict",
+            }
+            let after_folders = rp_context.load_workspace_store_at(store_path, false)?
+            assert after_folders.workspaces[0].tabs[0].prompt_text == "UNTOUCHED_RETARGETED"
+
+            // Case 3: Original active tab is deleted mid-discovery while another tab becomes active -> fails `not_found` and NEVER overwrites Tab 2!
+            let ws1_two_tabs = ws1.clone()
+            let other_tab = rp_context.ComposeTab.new("other-tab-id", "OtherTab", "2026-01-01T00:00:00Z")
+            other_tab.prompt_text = "UNTOUCHED_OTHER_TAB"
+            ws1_two_tabs.tabs.push(other_tab.clone())
+            let store_t_init = rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [ws1_two_tabs],
+                active_workspace_id: .Some(ws1.id.clone()),
+                custom_presets: [],
+            }
+            rp_context.save_workspace_store_at(store_path, store_t_init)?
+
+            let ws1_tab_deleted = ws1.clone()
+            ws1_tab_deleted.tabs = [other_tab]
+            ws1_tab_deleted.active_tab_id = "other-tab-id"
+            let store_t_mut = rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [ws1_tab_deleted],
+                active_workspace_id: .Some(ws1.id.clone()),
+                custom_presets: [],
+            }
+            write_text_atomic(mutator_payload_path, rp_context.serialize_workspace_store(store_t_mut))?
+
+            let res_del_tab = try handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Inspect alpha\",\"response_type\":\"clarify\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )
+            match res_del_tab {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.code == "not_found",
+            }
+            let after_del_tab = rp_context.load_workspace_store_at(store_path, false)?
+            assert after_del_tab.workspaces[0].tabs[0].prompt_text == "UNTOUCHED_OTHER_TAB"
+
+            // Case 4: Workspace originally has 0 tabs -> creates and persists a new active tab cleanly!
+            let ws_zero_tabs = ws1.clone()
+            ws_zero_tabs.tabs = []
+            ws_zero_tabs.active_tab_id = ""
+            let store_zero = rp_context.WorkspaceStore {
+                version: rp_context.WORKSPACE_STORE_VERSION,
+                workspaces: [ws_zero_tabs],
+                active_workspace_id: .Some(ws1.id.clone()),
+                custom_presets: [],
+            }
+            rp_context.save_workspace_store_at(store_path, store_zero)?
+            let builtin_settings = rp_settings.load_settings_at(settings_path)?
+            let _ = builtin_settings.set_value("context_builder.agent", std.json.Value.Str { value: "builtin" })?
+            let _ = rp_settings.save_settings_at(settings_path, mut builtin_settings)?
+            let zero_raw = handle_context_builder_at(
+                parse_json_t("{\"instructions\":\"Inspect alpha\",\"response_type\":\"clarify\"}")?,
+                store_path,
+                settings_path,
+                oracle_dir,
+            )?
+            let zero_j = parse_json_t(zero_raw)?
+            assert zero_j.get_view("ok") is .Some(zv) && zv.as_bool() == .Some(true)
+            let persisted_zero = rp_context.load_workspace_store_at(store_path, false)?
+            assert persisted_zero.workspaces[0].tabs.len() == 1
+            assert !persisted_zero.workspaces[0].active_tab_id.is_empty()
+        }
+        }
+    }
+}
+
+test "round4: trailing-space filenames preserved in review diff filtering, clean feature branch fallback, and invalid compare fail-closed" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        provide { std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-r4-git-review-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let base = tmp.path()
+        let repo_dir = std.path.join(base, "repo")
+        let non_git_dir = std.path.join(base, "plain_no_git")
+        let state_dir = std.path.join(base, "state")
+        let store_path = std.path.join(state_dir, "workspaces/store.json")
+        let settings_path = std.path.join(state_dir, "settings.json")
+        let oracle_dir = std.path.join(state_dir, "oracle")
+        std.sys.Fs.make_dir_all(non_git_dir)?
+
+        init_test_git_repo(repo_dir, "base.txt", "main_v1\n")?
+
+        // 1. Clean feature branch (`feat/test`) with committed changes relative to `main`, clean working tree,
+        //    and NO `latest.json` snapshot: BOTH `list_git_changed_rel_paths` AND `collect_review_git_diff` find the diff!
+        let _ = rp_vcs.run_git_checked(repo_dir, ["checkout", "-b", "feat/test"], 10)?
+        let branch_spaced_rel = "branch_note.txt "
+        write_text_atomic(std.path.join(repo_dir, "feat.blood"), "namespace feat\npub fn clean_branch_feature() -> u64 { 42 }\n")?
+        write_text_atomic(std.path.join(repo_dir, branch_spaced_rel), "COMMITTED_TRAILING_SPACE_FILE\n")?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["add", "--all"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "feature commit"], 10)?
+
+        let changed_clean = rp_vcs.list_git_changed_rel_paths(repo_dir, state_dir, .None)
+        assert changed_clean.contains("feat.blood")
+        assert changed_clean.contains(branch_spaced_rel)
+
+        let ws_roots = rp_context.build_workspace_roots([repo_dir.clone()])
+        let clean_branch_diff = rp_context.collect_review_git_diff_checked(ws_roots.view_of(), state_dir, [], .None)?
+        assert clean_branch_diff.contains("+pub fn clean_branch_feature() -> u64 { 42 }")
+        assert clean_branch_diff.contains("+COMMITTED_TRAILING_SPACE_FILE")
+
+        // 2. Untracked `"report.txt"` AND `"report.txt "` with distinct contents, selecting ONLY `"report.txt "`:
+        //    `collect_review_git_diff` MUST include `"report.txt "` and MUST NOT include `"report.txt"`!
+        let plain_report = std.path.join(repo_dir, "report.txt")
+        let spaced_report = std.path.join(repo_dir, "report.txt ")
+        write_text_atomic(plain_report, "UNSELECTED_PLAIN_REPORT_SECRET\n")?
+        write_text_atomic(spaced_report, "SELECTED_TRAILING_SPACE_REPORT_OK\n")?
+
+        let spaced_diff = rp_context.collect_review_git_diff_checked(ws_roots.view_of(), state_dir, [spaced_report.clone()], .None)?
+        assert spaced_diff.contains("+SELECTED_TRAILING_SPACE_REPORT_OK")
+        assert !spaced_diff.contains("UNSELECTED_PLAIN_REPORT_SECRET")
+
+        // Also verify `parse_agent_selected_files` + `package_context` preserve `"report.txt "` when wrapped in backticks!
+        let parsed_picks = parse_agent_selected_files("<selected_files>\n- `report.txt `\n</selected_files>")
+        assert parsed_picks == ["report.txt "]
+
+        // 3. Invalid `compare` ref or non-git workspace with explicit `compare` fails closed BEFORE calling the Oracle!
+        let ws = rp_context.create_workspace_record("ReviewWS", [repo_dir])
+        let ws_id = ws.id.clone()
+        ws.tabs[0].selection.selected_paths = [spaced_report]
+        let store = rp_context.WorkspaceStore {
+            version: rp_context.WORKSPACE_STORE_VERSION,
+            workspaces: [ws],
+            active_workspace_id: .Some(ws_id),
+            custom_presets: [],
+        }
+        rp_context.save_workspace_store_at(store_path, store)?
+
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+        let bad_cmp_res = try handle_ask_oracle_at(
+            parse_json_t("{\"mode\":\"review\",\"message\":\"Review bad ref\",\"compare\":\"nonexistent-ref-deadbeef\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )
+        assert bad_cmp_res.is_err()
+        assert http.ClientStubCtrl.requests().is_empty()
+
+        let non_git_roots = rp_context.build_workspace_roots([non_git_dir])
+        let non_git_cmp = try rp_context.collect_review_git_diff_checked(non_git_roots.view_of(), state_dir, [], .Some("main"))
+        match non_git_cmp {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.code == "invalid_params",
+        }
+        }
+    }
+}
+
 /// Execute autonomous file discovery across `roots`, returning top-scored files within
 /// `budget_tokens` plus 1-hop auto-codemap dependencies (parallelized via `std.tasks.par_map`).
 priv fn run_autonomous_discovery(

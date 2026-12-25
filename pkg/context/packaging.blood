@@ -324,20 +324,19 @@ priv fn render_file_map_block(
 }
 
 /// Verify a stored selection path is either a `_git_data/` artifact under `state_dir`
-/// or confined within one of the active workspace `roots`.
+/// or confined within one of the active workspace `roots` (preserving significant filename whitespace).
 priv fn is_allowed_selected_path(
     roots: [rp_fs.WorkspaceRoot],
     state_dir: str,
     stored_path: str,
 ) -> Option<str> needs { std.sys.Fs } {
-    let trimmed = stored_path.trim()
-    if trimmed.is_empty() {
+    if stored_path.trim().is_empty() {
         return .None
     }
     if !state_dir.is_empty() {
         let git_base = std.path.join(state_dir, "_git_data")
         let gd_ok: Option<str> = try {
-            let res = rp_fs.resolve_confined_path(git_base, trimmed)?
+            let res = rp_fs.resolve_confined_path(git_base, stored_path)?
             .Some(res.full_path)
         } catch {
             rp_core.RpError { .. } => .None
@@ -350,7 +349,7 @@ priv fn is_allowed_selected_path(
         return .None
     }
     try {
-        let res = rp_fs.resolve_in_roots(roots, trimmed)?
+        let res = rp_fs.resolve_in_roots(roots, stored_path)?
         .Some(res.full_path)
     } catch {
         rp_core.RpError { .. } => .None
@@ -525,6 +524,54 @@ pub fn collect_workspace_git_diff(
     collect_roots_git_diff_inner(roots, state_dir, selected_paths, compare_override, false)
 }
 
+priv fn append_repo_diff_chunk(
+    mut out: std.bytes.Bytes,
+    mut emitted: u64,
+    multi_roots: bool,
+    alias: str,
+    diff_chunk: str,
+) {
+    if diff_chunk.trim().is_empty() {
+        return
+    }
+    if emitted > 0 {
+        out.push_byte('\n')
+    }
+    if multi_roots {
+        out.push_str("# Repo: ${alias}\n")
+    }
+    out.push_str(diff_chunk)
+    if !diff_chunk.ends_with("\n") {
+        out.push_byte('\n')
+    }
+    emitted += 1
+}
+
+/// Collect whole-repo tracked git diff plus ONLY selected untracked files (`untracked_filter_paths`),
+/// capped at `rp_vcs.MAX_REVIEW_DIFF_BYTES` (`512 KiB`) across workspace roots, failing closed on
+/// invalid explicit `compare_override` or git execution errors.
+pub fn collect_review_git_diff_checked(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    untracked_filter_paths: [str],
+    compare_override: Option<str>,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let unique_roots = deduplicate_git_roots(roots)
+    if compare_override is .Some(c) && !c.trim().is_empty() && unique_roots.is_empty() {
+        fail rp_core.RpError.invalid_params("explicit git compare '${c.trim()}' requires at least one Git repository root")
+    }
+    let out = std.bytes.Bytes.new()
+    let emitted: u64 = 0
+    let multi = roots.len() > 1
+    for i in 0..unique_roots.len() {
+        let (r, _norm_r) = unique_roots[i].clone()
+        let scoped = scope_filter_paths_for_root(r, untracked_filter_paths)
+        let d = rp_vcs.get_full_tracked_review_diff_with_state(r.path, state_dir, scoped.view_of(), compare_override)?
+        append_repo_diff_chunk(mut out, mut emitted, multi, r.alias, d)
+    }
+    rp_vcs.cap_review_diff_bytes(out.into_str_lossy(), rp_vcs.MAX_REVIEW_DIFF_BYTES)
+}
+
 /// Collect whole-repo tracked git diff plus ONLY selected untracked files (`untracked_filter_paths`),
 /// capped at `rp_vcs.MAX_REVIEW_DIFF_BYTES` (`512 KiB`) across workspace roots.
 pub fn collect_review_git_diff(
@@ -636,20 +683,13 @@ priv fn collect_roots_git_diff_inner(
     let unique_roots = deduplicate_git_roots(roots)
     let out = std.bytes.Bytes.new()
     let emitted: u64 = 0
+    let multi = roots.len() > 1
     for i in 0..unique_roots.len() {
         let (r, _norm_r) = unique_roots[i].clone()
         let scoped = scope_filter_paths_for_root(r, filter_paths)
         if !full_tracked_review && filter_paths.len() > 0 && scoped.is_empty() { continue }
         if fetch_one_root_git_diff(r.path, state_dir, scoped.view_of(), compare_override, full_tracked_review) is .Some(d) {
-            if !d.trim().is_empty() {
-                if emitted > 0 { out.push_byte('\n') }
-                if roots.len() > 1 {
-                    out.push_str("# Repo: ${r.alias}\n")
-                }
-                out.push_str(d)
-                if !d.ends_with("\n") { out.push_byte('\n') }
-                emitted += 1
-            }
+            append_repo_diff_chunk(mut out, mut emitted, multi, r.alias, d)
         }
     }
     out.into_str_lossy()
