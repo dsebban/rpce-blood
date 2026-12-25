@@ -3,6 +3,27 @@ namespace rp_vcs
 pub const DEFAULT_PATCH_LINE_CAP: u64 = 300
 pub const DEFAULT_CONTEXT_LINES: u64 = 3
 pub const DEFAULT_LOG_COUNT: u64 = 20
+pub const MAX_REVIEW_DIFF_BYTES: u64 = 524_288
+priv const MAX_OMITTED_PATHS_SAMPLE: u64 = 50
+
+@derive(std.Eq, std.Show)
+pub struct ReviewDiffResult {
+    pub diff: str
+    pub truncated: bool = false
+    pub omitted_count: u64 = 0
+    pub omitted_paths: Vec<str> = []
+}
+
+@derive(std.Eq, std.Show)
+pub struct RepoReviewPlan {
+    pub root: str
+    pub sub_prefix: str
+    pub spec_opt: Option<CompareSpec>
+    pub prod_tracked: Vec<(str, str)>
+    pub test_tracked: Vec<(str, str)>
+    pub prod_untracked: Vec<str>
+    pub test_untracked: Vec<str>
+}
 
 /// Parsed diff file stat row from `--numstat` + `--name-status`.
 @derive(std.Eq, std.Show)
@@ -207,6 +228,41 @@ priv fn resolve_back_spec(spec: str) -> CompareSpec fails { rp_core.RpError } {
     }
 }
 
+priv fn validate_git_revspec(repo_dir: str, spec: str) needs { std.sys.Process } fails { rp_core.RpError } {
+    if spec.starts_with("-") {
+        fail rp_core.RpError.invalid_params("invalid compare spec '${spec}'")
+    }
+    let ver = run_git(repo_dir, ["rev-parse", "--verify", "--quiet", "${spec}^{commit}"], 5)?
+    if ver.timed_out {
+        fail rp_core.RpError.io("git timed out: ${ver.stderr}")
+    }
+    if ver.ok() {
+        return
+    }
+    let out = run_git(repo_dir, ["rev-parse", spec.clone(), "--"], 5)?
+    if out.timed_out {
+        fail rp_core.RpError.io("git timed out: ${out.stderr}")
+    }
+    if !out.ok() {
+        fail rp_core.RpError.not_found("could not resolve compare spec '${spec}'")
+    }
+    let lines = out.stdout.lines()
+    let saw_rev = false
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln == "--" {
+            continue
+        }
+        if ln.starts_with("-") {
+            fail rp_core.RpError.invalid_params("invalid compare spec '${spec}'")
+        }
+        saw_rev = true
+    }
+    if !saw_rev {
+        fail rp_core.RpError.invalid_params("invalid compare spec '${spec}'")
+    }
+}
+
 priv struct PrefixedMergeBaseKind {
     pub label_prefix: str
     pub mode_name: str
@@ -283,9 +339,7 @@ pub fn resolve_compare_spec(
         }
         return resolve_mergebase_prefixed(repo_dir, target_in, PrefixedMergeBaseKind { label_prefix: "staged", mode_name: "staged_ref", cached: true })?
     }
-    if spec.starts_with("-") {
-        fail rp_core.RpError.invalid_params("invalid compare spec '${spec}'")
-    }
+    validate_git_revspec(repo_dir, spec)?
     let args: Vec<str> = [spec.clone()]
     CompareSpec {
         label: spec.clone(),
@@ -314,86 +368,76 @@ priv fn resolve_merge_base_or_ref(repo_dir: str, target: str) -> str needs { std
     fail rp_core.RpError.not_found("could not resolve base ref or merge-base for: ${target}")
 }
 
-/// Parse `git diff --numstat` and `git diff --name-status` outputs into structured file stats.
-pub fn collect_diff_file_stats(
-    repo_dir: str,
-    spec: CompareSpec,
-    detect_renames: bool,
-    paths: [str],
-) -> Vec<DiffFileStat> needs { std.sys.Process } fails { rp_core.RpError } {
-    // 1. --name-status
-    let ns_args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--name-status"]
-    if detect_renames { ns_args.push("-M") } else { ns_args.push("--no-renames") }
-    for i in 0..spec.args.len() { ns_args.push(spec.args[i].clone()) }
-    if paths.len() > 0 {
-        ns_args.push("--")
-        for i in 0..paths.len() { ns_args.push(paths[i].clone()) }
-    }
-    let ns_out = run_git_checked(repo_dir, ns_args.view_of(), 15)?
-
-    // 2. --numstat
-    let num_args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--numstat"]
-    if detect_renames { num_args.push("-M") } else { num_args.push("--no-renames") }
-    for i in 0..spec.args.len() { num_args.push(spec.args[i].clone()) }
-    if paths.len() > 0 {
-        num_args.push("--")
-        for i in 0..paths.len() { num_args.push(paths[i].clone()) }
-    }
-    let num_out = run_git_checked(repo_dir, num_args.view_of(), 15)?
-
-    let ns_lines = ns_out.stdout.lines()
-    let num_lines = num_out.stdout.lines()
-
-    // Map path -> (add, del, binary)
-    let add_map: Map<str, u64> = Map.new()
-    let del_map: Map<str, u64> = Map.new()
-    let bin_map: Map<str, bool> = Map.new()
-
-    for i in 0..num_lines.len() {
-        let line = num_lines[i]
-        if line.is_empty() { continue }
-        let parts = line.split("\t")
-        if parts.len() < 3 { continue }
+priv fn parse_numstat_z(
+    raw: str,
+    mut add_map: Map<str, u64>,
+    mut del_map: Map<str, u64>,
+    mut bin_map: Map<str, bool>,
+) {
+    let recs = raw.split("\x00")
+    let i: u64 = 0u64
+    while i < recs.len() {
+        let rec = recs[i]
+        if rec.is_empty() {
+            i += 1u64
+            continue
+        }
+        let parts = std.text.splitn(rec, "\t", 3)
+        if parts.len() < 3 {
+            i += 1u64
+            continue
+        }
         let a_str = parts[0]
         let d_str = parts[1]
-        let raw_path = parts[2]
-        let eff_path = normalize_rename_path(raw_path)
+        let p_in = parts[2]
+        let eff_path = if p_in.is_empty() && i + 2u64 < recs.len() {
+            let new_p = recs[i + 2u64].clone()
+            i += 3u64
+            new_p
+        } else {
+            i += 1u64
+            p_in.clone()
+        }
         if a_str == "-" || d_str == "-" {
             add_map.insert(eff_path.clone(), 0u64)
             del_map.insert(eff_path.clone(), 0u64)
-            bin_map.insert(eff_path.clone(), true)
+            bin_map.insert(eff_path, true)
         } else {
-            let add_n = parse_u64_or(a_str, 0u64)
-            let del_n = parse_u64_or(d_str, 0u64)
-            add_map.insert(eff_path.clone(), add_n)
-            del_map.insert(eff_path.clone(), del_n)
-            bin_map.insert(eff_path.clone(), false)
+            add_map.insert(eff_path.clone(), parse_u64_or(a_str, 0u64))
+            del_map.insert(eff_path.clone(), parse_u64_or(d_str, 0u64))
+            bin_map.insert(eff_path, false)
         }
     }
+}
 
+priv fn parse_name_status_z(
+    raw: str,
+    add_map: Map<str, u64>,
+    del_map: Map<str, u64>,
+    bin_map: Map<str, bool>,
+) -> Vec<DiffFileStat> {
+    let recs = raw.split("\x00")
     let stats: Vec<DiffFileStat> = []
-    for i in 0..ns_lines.len() {
-        let line = ns_lines[i]
-        if line.is_empty() { continue }
-        let parts = line.split("\t")
-        if parts.len() < 2 { continue }
-        let raw_status = parts[0]
-        let status_char = if raw_status.len() > 0 {
-            let v: view str = raw_status[0..1]
-            v.to_owned()
-        } else {
-            "M"
+    let i: u64 = 0u64
+    while i < recs.len() {
+        let raw_status = recs[i]
+        if raw_status.is_empty() || i + 1u64 >= recs.len() {
+            i += 1u64
+            continue
         }
-        let old_p = if parts.len() >= 3 && (status_char == "R" || status_char == "C") {
-            parts[1].clone()
+        let sc = raw_status.byte(0)
+        let is_rc = sc == 'R' || sc == 'C'
+        let old_p = if is_rc && i + 2u64 < recs.len() { recs[i + 1u64].clone() } else { "" }
+        let new_p = if is_rc && i + 2u64 < recs.len() {
+            let np = recs[i + 2u64].clone()
+            i += 3u64
+            np
         } else {
-            ""
+            let np = recs[i + 1u64].clone()
+            i += 2u64
+            np
         }
-        let new_p = if parts.len() >= 3 && (status_char == "R" || status_char == "C") {
-            parts[2].clone()
-        } else {
-            parts[1].clone()
-        }
+        if new_p.is_empty() { continue }
         let adds = add_map.lookup(new_p) ?? 0u64
         let dels = del_map.lookup(new_p) ?? 0u64
         let is_bin = bin_map.lookup(new_p) ?? false
@@ -406,38 +450,47 @@ pub fn collect_diff_file_stats(
             binary: is_bin,
         })
     }
-
     stats
 }
 
-/// Normalize git numstat rename syntax like `dir/{old.rs => new.rs}` or `old.rs => new.rs` to new path.
-priv fn normalize_rename_path(raw: str) -> str {
-    let arrow = try {
-        raw.find(" => ")?
-    } catch {
-        NotFound => return raw.clone()
-    }
-    let brace_open = try {
-        raw.find("{")?
-    } catch {
-        NotFound => {
-            let after: view str = raw[arrow + 4..]
-            return after.to_owned()
+/// Parse `git diff --numstat -z` and `git diff --name-status -z` outputs into structured file stats.
+pub fn collect_diff_file_stats(
+    repo_dir: str,
+    spec: CompareSpec,
+    detect_renames: bool,
+    paths: [str],
+) -> Vec<DiffFileStat> needs { std.sys.Process } fails { rp_core.RpError } {
+    let ns_args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z"]
+    if detect_renames { ns_args.push("-M") } else { ns_args.push("--no-renames") }
+    for i in 0..spec.args.len() { ns_args.push(spec.args[i].clone()) }
+    ns_args.push("--")
+    for i in 0..paths.len() { ns_args.push(paths[i].clone()) }
+    let ns_out = run_git_checked(repo_dir, ns_args.view_of(), 15)?
+
+    let num_args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z"]
+    if detect_renames { num_args.push("-M") } else { num_args.push("--no-renames") }
+    for i in 0..spec.args.len() { num_args.push(spec.args[i].clone()) }
+    num_args.push("--")
+    for i in 0..paths.len() { num_args.push(paths[i].clone()) }
+    let num_out = run_git_checked(repo_dir, num_args.view_of(), 15)?
+
+    let add_map: Map<str, u64> = Map.new()
+    let del_map: Map<str, u64> = Map.new()
+    let bin_map: Map<str, bool> = Map.new()
+    parse_numstat_z(num_out.stdout, mut add_map, mut del_map, mut bin_map)
+    parse_name_status_z(ns_out.stdout, add_map, del_map, bin_map)
+}
+
+/// Split NUL-delimited Git stdout into non-empty strings.
+priv fn split_nul_non_empty(raw: str) -> Vec<str> {
+    let records = raw.split("\x00")
+    let res: Vec<str> = Vec.with_capacity(records.len())
+    for i in 0..records.len() {
+        if !records[i].is_empty() {
+            res.push(records[i].clone())
         }
     }
-    let brace_close = try {
-        raw.find_from("}", arrow + 4)?
-    } catch {
-        NotFound => {
-            let after: view str = raw[arrow + 4..]
-            return after.to_owned()
-        }
-    }
-    let prefix: view str = raw[0..brace_open]
-    let new_mid: view str = raw[arrow + 4..brace_close]
-    let suffix: view str = raw[brace_close + 1..]
-    let combined = "${prefix}${new_mid}${suffix}"
-    combined.replace("//", "/")
+    res
 }
 
 /// Collect untracked files when diffing uncommitted/unstaged changes (restricted by `paths` if given).
@@ -457,14 +510,7 @@ priv fn collect_untracked_files(
         rp_core.RpError { .. } => return []
     }
     if !out.ok() { return [] }
-    let records = out.stdout.split("\x00")
-    let res: Vec<str> = Vec.with_capacity(records.len())
-    for i in 0..records.len() {
-        if !records[i].is_empty() {
-            res.push(records[i].clone())
-        }
-    }
-    res
+    split_nul_non_empty(out.stdout)
 }
 
 /// Truncate patch text to at most `max_lines` lines, returning `(text, truncated, total_lines)`.
@@ -482,6 +528,37 @@ pub fn cap_patch_lines(patch: str, max_lines: u64) -> (str, bool, u64) {
     let omitted = total - max_lines
     out.push_str("... [truncated ${omitted} more lines; use detail=\"full\" or artifacts=true to inspect everything]\n")
     (out.into_str_lossy(), true, total)
+}
+
+/// Escape `\`, `\t`, `\n`, and `\r` so fields never break TSV columns or single-line MAP entries.
+priv fn escape_tsv_field(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes on a valid char boundary.
+pub fn cap_utf8_bytes(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = s.floor_char_boundary(max_bytes)
+    let v: view str = s[0..end]
+    v.to_owned()
 }
 
 /// Write `_git_data/repos/<repo_key>/<snapshot_id>/{MAP.txt,files.tsv,diff.patch,manifest.json}`
@@ -519,7 +596,7 @@ pub fn write_diff_artifacts(
         let s = stats[i]
         total_add += s.additions
         total_del += s.deletions
-        tsv.push_str(s.status)
+        tsv.push_str(escape_tsv_field(s.status))
         tsv.push_byte('\t')
         tsv.push_u64(s.additions)
         tsv.push_byte('\t')
@@ -527,23 +604,23 @@ pub fn write_diff_artifacts(
         tsv.push_byte('\t')
         tsv.push_str(if s.binary { "true" } else { "false" })
         tsv.push_byte('\t')
-        tsv.push_str(s.path)
+        tsv.push_str(escape_tsv_field(s.path))
         tsv.push_byte('\t')
-        tsv.push_str(s.old_path)
+        tsv.push_str(escape_tsv_field(s.old_path))
         tsv.push_byte('\n')
     }
     for i in 0..untracked.len() {
         tsv.push_str("?\t0\t0\tfalse\t")
-        tsv.push_str(untracked[i])
+        tsv.push_str(escape_tsv_field(untracked[i]))
         tsv.push_str("\t\n")
     }
     let tsv_str = tsv.into_str_lossy()
 
     // Build MAP.txt
     let map_b = std.bytes.Bytes.new()
-    map_b.push_str("Repo: ${repo_root}\n")
-    map_b.push_str("Compare: ${compare_label}\n")
-    map_b.push_str("HEAD: ${head_sha}\n")
+    map_b.push_str("Repo: ${escape_tsv_field(repo_root)}\n")
+    map_b.push_str("Compare: ${escape_tsv_field(compare_label)}\n")
+    map_b.push_str("HEAD: ${escape_tsv_field(head_sha)}\n")
     map_b.push_str("Files: ${stats.len()} changed, ${untracked.len()} untracked (+${total_add} -${total_del})\n")
     map_b.push_str("Artifacts:\n")
     map_b.push_str("  MAP.txt       - Snapshot overview and file map\n")
@@ -553,16 +630,19 @@ pub fn write_diff_artifacts(
     map_b.push_str("Changed files:\n")
     for i in 0..stats.len() {
         let s = stats[i]
+        let esc_st = escape_tsv_field(s.status)
+        let esc_p = escape_tsv_field(s.path)
         if !s.old_path.is_empty() {
-            map_b.push_str("  [${s.status}] ${s.old_path} -> ${s.path} (+${s.additions}/-${s.deletions})\n")
+            let esc_old = escape_tsv_field(s.old_path)
+            map_b.push_str("  [${esc_st}] ${esc_old} -> ${esc_p} (+${s.additions}/-${s.deletions})\n")
         } else {
-            map_b.push_str("  [${s.status}] ${s.path} (+${s.additions}/-${s.deletions})\n")
+            map_b.push_str("  [${esc_st}] ${esc_p} (+${s.additions}/-${s.deletions})\n")
         }
     }
     if untracked.len() > 0 {
         map_b.push_str("\nUntracked files:\n")
         for i in 0..untracked.len() {
-            map_b.push_str("  [?] ${untracked[i]}\n")
+            map_b.push_str("  [?] ${escape_tsv_field(untracked[i])}\n")
         }
     }
     let map_str = map_b.into_str_lossy()
@@ -634,7 +714,617 @@ pub fn write_diff_artifacts(
     }
 }
 
-/// Normalize any absolute selected paths to repo-relative paths confined within `root`.
+/// Resolve the canonical subroot prefix (`""` when `repo_dir == git_root`, `"sub/dir"` when
+/// `repo_dir` is strictly inside `git_root`, or `.None` when `repo_dir` is outside `git_root`,
+/// e.g. a `--separate-git-dir` metadata directory).
+priv fn repo_subroot_prefix(git_root: str, repo_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let canon_root = try {
+        std.sys.Fs.resolve(git_root)?
+    } catch {
+        std.sys.IoError { .. } => std.path.normalize(git_root)
+    }
+    let canon_dir = try {
+        std.sys.Fs.resolve(repo_dir)?
+    } catch {
+        std.sys.IoError { .. } => std.path.normalize(repo_dir)
+    }
+    repo_subroot_prefix_pure(canon_root, canon_dir)
+}
+
+priv fn repo_subroot_prefix_pure(canon_root: str, canon_dir: str) -> Option<str> {
+    let nr = std.path.normalize(canon_root)
+    let nd = std.path.normalize(canon_dir)
+    if nd == nr {
+        return .Some("")
+    }
+    if !std.path.is_under_in(std.path.host_flavor(), nd, nr) {
+        return .None
+    }
+    let rel = std.path.relative(nr, nd).replace("\\", "/")
+    let trimmed = rel.trim_matches("/")
+    if trimmed.is_empty() || trimmed == "." {
+        return .Some("")
+    }
+    if trimmed == ".." || trimmed.starts_with("../") || trimmed.contains("/../") || trimmed.ends_with("/..") {
+        return .None
+    }
+    .Some(move trimmed)
+}
+
+priv fn strip_subroot_prefix(repo_rel: str, sub_prefix: str) -> Option<str> {
+    if repo_rel.is_empty() {
+        return .None
+    }
+    if sub_prefix.is_empty() {
+        return .Some(repo_rel.clone())
+    }
+    if repo_rel == sub_prefix {
+        return .None
+    }
+    let need = "${sub_prefix}/"
+    if repo_rel.starts_with(need) {
+        let rest: view str = repo_rel[need.len()..]
+        let owned = rest.to_owned()
+        if !owned.is_empty() {
+            return .Some(move owned)
+        }
+    }
+    .None
+}
+
+priv fn is_in_subroot(repo_rel: str, sub_prefix: str) -> bool {
+    !repo_rel.is_empty() && (sub_prefix.is_empty() || repo_rel.starts_with("${sub_prefix}/"))
+}
+
+priv fn is_review_test_path(repo_rel: str) -> bool {
+    let norm = std.text.ascii_lower_str(repo_rel.replace("\\", "/"))
+    let leaf = match std.path.file_name_view_in(std.path.host_flavor(), norm) {
+        .Some(lv) => lv.to_owned()
+        .None => norm.clone()
+    }
+    if leaf.contains("_tests.")
+        || leaf.contains("_test.")
+        || leaf.contains(".test.")
+        || leaf.contains(".spec.")
+        || leaf.starts_with("test_") {
+        return true
+    }
+    norm.starts_with("tests/")
+        || norm.starts_with("__tests__/")
+        || norm.contains("/tests/")
+        || norm.contains("/__tests__/")
+}
+
+priv fn collect_untracked_files_literal(
+    repo_dir: str,
+    paths: [str],
+) -> Vec<str> needs { std.sys.Process } fails { rp_core.RpError } {
+    if paths.len() == 0 {
+        return []
+    }
+    let args: Vec<str> = ["ls-files", "--others", "--exclude-standard", "-z", "--"]
+    for i in 0..paths.len() { args.push(paths[i].clone()) }
+    let out = run_git_opts(repo_dir, args.view_of(), 10, true)?
+    if out.timed_out {
+        fail rp_core.RpError.io("git ls-files timed out: ${out.stderr}")
+    }
+    if !out.ok() { return [] }
+    split_nul_non_empty(out.stdout)
+}
+
+priv fn is_regular_non_binary_file(full_path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.lstat(full_path)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if st.kind != std.sys.FileKind.File {
+        return false
+    }
+    let fd = try {
+        std.sys.Fs.open(full_path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let probe = std.bytes.Bytes.with_capacity(8192u64)
+    let read_ok = try {
+        let _ = std.sys.Fs.read_at(fd, 0u64, 8192u64, mut probe)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !read_ok {
+        return false
+    }
+    std.bytes.find_byte_opt(probe.view_of(), 0u8).is_none()
+}
+
+priv fn normalize_selected_untracked_candidates(
+    root: str,
+    sub_prefix: str,
+    selected_abs: [str],
+) -> Vec<str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = []
+    let rel_base = if sub_prefix.is_empty() { "" } else { std.path.join(root, sub_prefix) }
+    for i in 0..selected_abs.len() {
+        let raw = selected_abs[i].trim()
+        if raw.is_empty() { continue }
+        let abs_in = if std.path.is_abs_in(std.path.host_flavor(), raw) {
+            std.path.normalize(raw)
+        } else {
+            let base = if rel_base.is_empty() { root } else { rel_base }
+            std.path.normalize(std.path.join(base, raw))
+        }
+        let parent = match std.path.parent_view_in(std.path.host_flavor(), abs_in) {
+            .Some(pv) => pv.to_owned()
+            .None => continue
+        }
+        let leaf = match std.path.file_name_view_in(std.path.host_flavor(), abs_in) {
+            .Some(lv) => lv.to_owned()
+            .None => continue
+        }
+        let canon_parent = try {
+            std.sys.Fs.resolve(parent)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        let full_nofollow = std.path.join(canon_parent, leaf)
+        if !std.path.is_under_in(std.path.host_flavor(), full_nofollow, root) {
+            continue
+        }
+        let rel = std.path.relative(root, full_nofollow).replace("\\", "/")
+        if rel.is_empty() || rel == "." || rel.starts_with("..") || !is_in_subroot(rel, sub_prefix) {
+            continue
+        }
+        if !is_regular_non_binary_file(full_nofollow) {
+            continue
+        }
+        if !candidates.contains(rel) {
+            candidates.push(move rel)
+        }
+    }
+    candidates
+}
+
+priv fn spec_tracked_stats_confined(
+    root: str,
+    spec: CompareSpec,
+    sub_prefix: str,
+) -> Vec<DiffFileStat> needs { std.sys.Process } fails { rp_core.RpError } {
+    let all = collect_diff_file_stats(root, spec, true, [])?
+    if sub_prefix.is_empty() {
+        return all
+    }
+    let out: Vec<DiffFileStat> = []
+    for i in 0..all.len() {
+        let s = all[i]
+        if is_in_subroot(s.path, sub_prefix) || (!s.old_path.is_empty() && is_in_subroot(s.old_path, sub_prefix)) {
+            out.push(DiffFileStat {
+                status: s.status.clone(),
+                path: s.path.clone(),
+                old_path: s.old_path.clone(),
+                additions: s.additions,
+                deletions: s.deletions,
+                binary: s.binary,
+            })
+        }
+    }
+    out
+}
+
+priv fn resolve_effective_review_spec(
+    root: str,
+    sub_prefix: str,
+    state_dir: str,
+    compare_override: Option<str>,
+) -> (Option<CompareSpec>, Vec<DiffFileStat>) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if compare_override is .Some(cmp_raw) && !cmp_raw.trim().is_empty() {
+        let spec = resolve_compare_spec(root, cmp_raw)?
+        let stats = spec_tracked_stats_confined(root, spec, sub_prefix)?
+        return (.Some(move spec), move stats)
+    }
+
+    let uncomm_spec = resolve_compare_spec(root, "uncommitted")?
+    let uncomm_stats = spec_tracked_stats_confined(root, uncomm_spec, sub_prefix)?
+    if !uncomm_stats.is_empty() {
+        return (.Some(move uncomm_spec), move uncomm_stats)
+    }
+
+    if load_latest_diff_snapshot(state_dir, root) is .Some(latest) {
+        let saved_cmp = latest.compare.trim()
+        if !saved_cmp.is_empty() && std.text.ascii_lower_str(saved_cmp) != "uncommitted" {
+            let saved_spec_opt = (try resolve_compare_spec(root, saved_cmp)).ok()
+            if saved_spec_opt is .Some(saved_spec) {
+                let saved_stats = spec_tracked_stats_confined(root, saved_spec, sub_prefix)?
+                if !saved_stats.is_empty() {
+                    return (.Some(move saved_spec), move saved_stats)
+                }
+            }
+        }
+    }
+
+    let main_res = try resolve_compare_spec(root, "main")
+    match main_res {
+        .Ok(main_spec) => {
+            let main_stats = spec_tracked_stats_confined(root, main_spec, sub_prefix)?
+            if !main_stats.is_empty() {
+                return (.Some(move main_spec), move main_stats)
+            }
+        }
+        .Err(err) => {
+            if err.code != "not_found" {
+                fail err
+            }
+        }
+    }
+
+    (.Some(move uncomm_spec), [])
+}
+
+priv fn partition_review_tracked(
+    stats: [DiffFileStat],
+    sub_prefix: str,
+    mut prod_tracked: Vec<(str, str)>,
+    mut test_tracked: Vec<(str, str)>,
+) {
+    for i in 0..stats.len() {
+        let s = stats[i]
+        let p_in = is_in_subroot(s.path, sub_prefix)
+        let o_in = !s.old_path.is_empty() && is_in_subroot(s.old_path, sub_prefix)
+        let (eff_p, eff_old) = if p_in && o_in {
+            (s.path.clone(), s.old_path.clone())
+        } else if p_in {
+            (s.path.clone(), "")
+        } else if o_in {
+            (s.old_path.clone(), "")
+        } else {
+            continue
+        }
+        if is_review_test_path(eff_p) {
+            test_tracked.push((move eff_p, move eff_old))
+        } else {
+            prod_tracked.push((move eff_p, move eff_old))
+        }
+    }
+}
+
+/// Prepare a subroot-confined, production-vs-test two-phase review diff plan for `repo_dir`.
+pub fn prepare_repo_review_plan(
+    repo_dir: str,
+    state_dir: str,
+    selected_untracked_abs: [str],
+    compare_override: Option<str>,
+) -> Option<RepoReviewPlan> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let has_override = compare_override is .Some(cr) && !cr.trim().is_empty()
+    let root = match git_top_level_opt_checked(repo_dir)? {
+        .Some(r) => r
+        .None => {
+            if has_override {
+                fail rp_core.RpError.invalid_params("cannot apply compare spec outside a git repository: ${repo_dir}")
+            }
+            return .None
+        }
+    }
+    let sub_prefix = repo_subroot_prefix(root, repo_dir) ?? ""
+    let (spec_opt, stats) = resolve_effective_review_spec(root, sub_prefix, state_dir, compare_override)?
+    let prod_tracked: Vec<(str, str)> = []
+    let test_tracked: Vec<(str, str)> = []
+    partition_review_tracked(stats.view_of(), sub_prefix, mut prod_tracked, mut test_tracked)
+
+    let include_untracked = match spec_opt {
+        .Some(sp) => sp.mode == "uncommitted" || sp.mode == "unstaged" || sp.mode == "uncommitted_ref"
+        .None => false
+    }
+    let prod_untracked: Vec<str> = []
+    let test_untracked: Vec<str> = []
+    if include_untracked && selected_untracked_abs.len() > 0 {
+        let cands = normalize_selected_untracked_candidates(root, sub_prefix, selected_untracked_abs)
+        let verified = collect_untracked_files_literal(root, cands.view_of())?
+        for i in 0..verified.len() {
+            let up = verified[i]
+            if is_in_subroot(up, sub_prefix) {
+                if is_review_test_path(up) {
+                    test_untracked.push(up.clone())
+                } else {
+                    prod_untracked.push(up.clone())
+                }
+            }
+        }
+    }
+
+    if prod_tracked.is_empty() && test_tracked.is_empty() && prod_untracked.is_empty() && test_untracked.is_empty() {
+        return .Some(RepoReviewPlan {
+            root,
+            sub_prefix,
+            spec_opt: .None,
+            prod_tracked: [],
+            test_tracked: [],
+            prod_untracked: [],
+            test_untracked: [],
+        })
+    }
+
+    .Some(RepoReviewPlan {
+        root,
+        sub_prefix,
+        spec_opt,
+        prod_tracked,
+        test_tracked,
+        prod_untracked,
+        test_untracked,
+    })
+}
+
+priv fn display_path_for_subroot(repo_rel: str, sub_prefix: str) -> str {
+    strip_subroot_prefix(repo_rel, sub_prefix) ?? repo_rel.clone()
+}
+
+priv fn push_omitted_sample(mut omitted_paths: Vec<str>, mut omitted_count: u64, move disp: str) {
+    omitted_count += 1u64
+    if omitted_paths.len() < MAX_OMITTED_PATHS_SAMPLE {
+        omitted_paths.push(move disp)
+    }
+}
+
+priv fn build_base_tracked_diff_args(spec: CompareSpec) -> Vec<str> {
+    let args: Vec<str> = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--unified=3",
+        "-M",
+    ]
+    for i in 0..spec.args.len() { args.push(spec.args[i].clone()) }
+    args.push("--")
+    args
+}
+
+priv fn render_tracked_entry_bounded(
+    root: str,
+    spec: CompareSpec,
+    pair: (str, str),
+    max_bytes: u64,
+) -> str needs { std.sys.Process } fails { rp_core.RpError } {
+    let args = build_base_tracked_diff_args(spec)
+    if !pair.1.is_empty() && pair.1 != pair.0 {
+        args.push(pair.1.clone())
+    }
+    args.push(pair.0.clone())
+    let out = run_git_checked_bounded_literal(root, args.view_of(), 20, max_bytes)?
+    out.stdout
+}
+
+priv fn render_untracked_entry_bounded(
+    root: str,
+    rel_path: str,
+    max_bytes: u64,
+) -> str needs { std.sys.Process } fails { rp_core.RpError } {
+    let args: Vec<str> = [
+        "diff",
+        "--no-index",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--unified=3",
+        "--",
+        "/dev/null",
+        rel_path.clone(),
+    ]
+    let out = run_git_bounded_opts(root, args.view_of(), 20, max_bytes, true)?
+    if out.timed_out {
+        fail rp_core.RpError.io("git diff --no-index timed out for ${rel_path}")
+    }
+    if out.exit_code != 0 && out.exit_code != 1 {
+        fail rp_core.RpError.internal("git diff --no-index failed for ${rel_path}: ${out.stderr.trim()}")
+    }
+    out.stdout
+}
+
+priv fn append_capped_patch_piece(
+    mut buf: std.bytes.Bytes,
+    piece: str,
+    avail_bytes: u64,
+) -> bool {
+    if piece.is_empty() {
+        return false
+    }
+    let sep_len = if !buf.is_empty() && buf.byte(buf.len() - 1u64) != '\n' { 1u64 } else { 0u64 }
+    if buf.len() + sep_len >= avail_bytes {
+        return true
+    }
+    if sep_len > 0u64 {
+        buf.push_byte('\n')
+    }
+    let rem = avail_bytes - buf.len()
+    if piece.len() <= rem {
+        buf.push_str(piece)
+        if !piece.ends_with("\n") && buf.len() < avail_bytes {
+            buf.push_byte('\n')
+        }
+        return false
+    }
+    let capped = cap_utf8_bytes(piece, rem)
+    buf.push_str(capped)
+    true
+}
+
+priv fn try_render_batch_tracked(
+    root: str,
+    spec: CompareSpec,
+    tracked: [(str, str)],
+    probe_cap: u64,
+) -> Option<str> needs { std.sys.Process } fails { rp_core.RpError } {
+    if tracked.len() == 0 {
+        return .Some("")
+    }
+    let args = build_base_tracked_diff_args(spec)
+    for i in 0..tracked.len() {
+        if !tracked[i].1.is_empty() && tracked[i].1 != tracked[i].0 {
+            args.push(tracked[i].1.clone())
+        }
+        args.push(tracked[i].0.clone())
+    }
+    let out = run_git_checked_bounded_literal(root, args.view_of(), 20, probe_cap)?
+    if out.stdout.len() < probe_cap {
+        return .Some(out.stdout)
+    }
+    .None
+}
+
+priv fn render_tracked_phase_into(
+    root: str,
+    sub_prefix: str,
+    spec: CompareSpec,
+    tracked: [(str, str)],
+    avail_bytes: u64,
+    mut buf: std.bytes.Bytes,
+    mut omitted_paths: Vec<str>,
+    mut omitted_count: u64,
+) -> bool needs { std.sys.Process } fails { rp_core.RpError } {
+    if tracked.len() == 0 {
+        return false
+    }
+    if try_render_batch_tracked(root, spec, tracked, avail_bytes + 1u64)? is .Some(batch_txt) {
+        buf.push_str(batch_txt)
+        return false
+    }
+    let truncated = false
+    for i in 0..tracked.len() {
+        if truncated || buf.len() >= avail_bytes {
+            truncated = true
+            push_omitted_sample(mut omitted_paths, mut omitted_count, display_path_for_subroot(tracked[i].0, sub_prefix))
+            continue
+        }
+        let rem = avail_bytes - buf.len()
+        let piece = render_tracked_entry_bounded(root, spec, tracked[i], rem + 64u64)?
+        if append_capped_patch_piece(mut buf, piece, avail_bytes) {
+            truncated = true
+        }
+    }
+    truncated
+}
+
+priv fn render_untracked_phase_into(
+    root: str,
+    sub_prefix: str,
+    untracked: [str],
+    avail_bytes: u64,
+    mut buf: std.bytes.Bytes,
+    mut truncated: bool,
+    mut omitted_paths: Vec<str>,
+    mut omitted_count: u64,
+) needs { std.sys.Process } fails { rp_core.RpError } {
+    for i in 0..untracked.len() {
+        if truncated || buf.len() >= avail_bytes {
+            truncated = true
+            push_omitted_sample(mut omitted_paths, mut omitted_count, display_path_for_subroot(untracked[i], sub_prefix))
+            continue
+        }
+        let rem = avail_bytes - buf.len()
+        let piece = render_untracked_entry_bounded(root, untracked[i], rem + 64u64)?
+        if append_capped_patch_piece(mut buf, piece, avail_bytes) {
+            truncated = true
+        }
+    }
+}
+
+/// Render either the production (`test_phase == false`) or test (`test_phase == true`) phase
+/// of `plan` within `avail_bytes`, returning `(diff, truncated, omitted_count, omitted_paths_sample)`.
+pub fn render_repo_review_phase(
+    plan: RepoReviewPlan,
+    test_phase: bool,
+    avail_bytes: u64,
+) -> (str, bool, u64, Vec<str>) needs { std.sys.Process } fails { rp_core.RpError } {
+    let tracked = if test_phase { plan.test_tracked.view_of() } else { plan.prod_tracked.view_of() }
+    let untracked = if test_phase { plan.test_untracked.view_of() } else { plan.prod_untracked.view_of() }
+    if tracked.len() == 0 && untracked.len() == 0 {
+        return ("", false, 0u64, [])
+    }
+    let omitted_paths: Vec<str> = []
+    let omitted_count: u64 = 0u64
+    if avail_bytes == 0u64 {
+        for i in 0..tracked.len() {
+            push_omitted_sample(mut omitted_paths, mut omitted_count, display_path_for_subroot(tracked[i].0, plan.sub_prefix))
+        }
+        for i in 0..untracked.len() {
+            push_omitted_sample(mut omitted_paths, mut omitted_count, display_path_for_subroot(untracked[i], plan.sub_prefix))
+        }
+        return ("", true, omitted_count, move omitted_paths)
+    }
+
+    let buf = std.bytes.Bytes.new()
+    let truncated = if plan.spec_opt is .Some(spec) {
+        render_tracked_phase_into(
+            plan.root,
+            plan.sub_prefix,
+            spec,
+            tracked,
+            avail_bytes,
+            mut buf,
+            mut omitted_paths,
+            mut omitted_count,
+        )?
+    } else {
+        false
+    }
+    render_untracked_phase_into(
+        plan.root,
+        plan.sub_prefix,
+        untracked,
+        avail_bytes,
+        mut buf,
+        mut truncated,
+        mut omitted_paths,
+        mut omitted_count,
+    )?
+    (buf.into_str_lossy(), truncated, omitted_count, move omitted_paths)
+}
+
+/// Collect a bounded, subroot-confined, production-first review diff for a single repository.
+pub fn collect_single_repo_review_diff(
+    repo_dir: str,
+    state_dir: str,
+    selected_untracked_abs: [str],
+    compare_override: Option<str>,
+    byte_cap: u64,
+) -> ReviewDiffResult needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let eff_cap = if byte_cap == 0u64 { MAX_REVIEW_DIFF_BYTES } else { byte_cap }
+    let .Some(plan) = prepare_repo_review_plan(repo_dir, state_dir, selected_untracked_abs, compare_override)? else {
+        return ReviewDiffResult { diff: "", truncated: false, omitted_count: 0u64, omitted_paths: [] }
+    }
+    let (prod_diff, prod_trunc, prod_omit_n, prod_omit_p) = render_repo_review_phase(plan, false, eff_cap)?
+    let used = prod_diff.len()
+    let rem_for_tests = if !prod_trunc && used < eff_cap { eff_cap - used } else { 0u64 }
+    let (test_diff, test_trunc, test_omit_n, test_omit_p) = render_repo_review_phase(plan, true, rem_for_tests)?
+
+    let combined = std.bytes.Bytes.with_capacity(prod_diff.len() + test_diff.len() + 2u64)
+    combined.push_str(prod_diff)
+    if !test_diff.is_empty() {
+        if !combined.is_empty() && combined.byte(combined.len() - 1u64) != '\n' {
+            combined.push_byte('\n')
+        }
+        combined.push_str(test_diff)
+    }
+    let final_diff = cap_utf8_bytes(combined.into_str_lossy(), eff_cap)
+    let omitted_paths = prod_omit_p
+    for i in 0..test_omit_p.len() {
+        if omitted_paths.len() >= MAX_OMITTED_PATHS_SAMPLE {
+            break
+        }
+        omitted_paths.push(test_omit_p[i].clone())
+    }
+    ReviewDiffResult {
+        diff: final_diff,
+        truncated: prod_trunc || test_trunc,
+        omitted_count: prod_omit_n + test_omit_n,
+        omitted_paths: move omitted_paths,
+    }
+}
+
 priv fn normalize_repo_filter_paths(root: str, filter_paths: [str]) -> Vec<str> {
     let rel_paths: Vec<str> = []
     for i in 0..filter_paths.len() {
@@ -658,12 +1348,19 @@ priv fn render_review_diff_for_spec(
     spec: CompareSpec,
     rel_paths: [str],
 ) -> str needs { std.sys.Process } fails { rp_core.RpError } {
-    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--unified=3", "-M"]
+    let args: Vec<str> = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--binary",
+        "--unified=3",
+        "-M",
+    ]
     for i in 0..spec.args.len() { args.push(spec.args[i].clone()) }
-    if rel_paths.len() > 0 {
-        args.push("--")
-        for i in 0..rel_paths.len() { args.push(rel_paths[i].clone()) }
-    }
+    args.push("--")
+    for i in 0..rel_paths.len() { args.push(rel_paths[i].clone()) }
     let out = run_git_checked(root, args.view_of(), 20)?
     let patch = out.stdout
 
@@ -683,8 +1380,19 @@ priv fn render_review_diff_for_spec(
         let up = untracked[i]
         // Ask Git itself for each new-file patch so quoted paths, binary files, and
         // missing-final-newline markers match `git apply` byte-for-byte.
-        let uargs: Vec<str> = ["diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--", "/dev/null", up.clone()]
-        let uout = run_git(root, uargs.view_of(), 20)?
+        let uargs: Vec<str> = [
+            "diff",
+            "--no-index",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--",
+            "/dev/null",
+            up.clone(),
+        ]
+        let uout = run_git_opts(root, uargs.view_of(), 20, true)?
         if uout.timed_out {
             fail rp_core.RpError.io("git diff --no-index timed out for ${up}")
         }
@@ -755,71 +1463,74 @@ pub fn get_review_git_diff_with_state(
     uncomm_diff
 }
 
-priv fn changed_rel_paths_for_spec(root: str, spec: CompareSpec) -> Vec<str> needs { std.sys.Process } {
+priv fn changed_rel_paths_for_spec(
+    root: str,
+    sub_prefix: str,
+    spec: CompareSpec,
+) -> Vec<str> needs { std.sys.Process } fails { rp_core.RpError } {
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
-    let stats_opt: Option<Vec<DiffFileStat>> = try {
-        .Some(collect_diff_file_stats(root, spec, true, [])?)
-    } catch {
-        rp_core.RpError { .. } => .None
-    }
-    if stats_opt is .Some(stats) {
-        for i in 0..stats.len() {
-            let p = stats[i].path.trim()
-            if !p.is_empty() && !seen.contains(p) {
-                seen.insert(p.clone())
-                out.push(move p)
+    let stats = collect_diff_file_stats(root, spec, true, [])?
+    for i in 0..stats.len() {
+        let p = stats[i].path
+        if strip_subroot_prefix(p, sub_prefix) is .Some(rel) {
+            if !seen.contains(rel) {
+                seen.insert(rel.clone())
+                out.push(move rel)
             }
         }
     }
     let include_untracked = spec.mode == "uncommitted" || spec.mode == "unstaged" || spec.mode == "uncommitted_ref"
     if include_untracked {
-        let untracked = collect_untracked_files(root, [])
+        let filter: Vec<str> = if sub_prefix.is_empty() { [] } else { [sub_prefix.clone()] }
+        let untracked = collect_untracked_files(root, filter.view_of())
         for i in 0..untracked.len() {
-            let u = untracked[i].clone()
-            if !u.is_empty() && !seen.contains(u) {
-                seen.insert(u.clone())
-                out.push(move u)
+            if strip_subroot_prefix(untracked[i], sub_prefix) is .Some(rel) {
+                if !seen.contains(rel) {
+                    seen.insert(rel.clone())
+                    out.push(move rel)
+                }
             }
         }
     }
     out
 }
 
-/// List repo-relative changed file paths for `repo_dir` using the same compare resolution
-/// as `get_review_git_diff_with_state` (`compare_override` -> `"uncommitted"` -> `latest.json` `compare` -> `"main"` fallback).
-pub fn list_git_changed_rel_paths(
+/// Checked variant of `list_git_changed_rel_paths`: propagates operational Git errors,
+/// confines changed paths to `repo_dir`'s subroot prefix, and returns paths relative to `repo_dir`.
+pub fn list_git_changed_rel_paths_checked(
     repo_dir: str,
     state_dir: str,
     compare_override: Option<str>,
-) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
-    if !is_git_repo(repo_dir) {
-        return []
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let has_override = compare_override is .Some(cr) && !cr.trim().is_empty()
+    let root = match git_top_level_opt_checked(repo_dir)? {
+        .Some(r) => r
+        .None => {
+            if has_override {
+                fail rp_core.RpError.invalid_params("cannot apply compare spec outside a git repository: ${repo_dir}")
+            }
+            return []
+        }
     }
-    let root = match (try git_top_level(repo_dir)) {
-        .Ok(r) => r
-        .Err(_) => return []
-    }
+    let sub_prefix = repo_subroot_prefix(root, repo_dir) ?? ""
 
     if compare_override is .Some(cmp_raw) && !cmp_raw.trim().is_empty() {
-        if (try resolve_compare_spec(root, cmp_raw)).ok() is .Some(spec) {
-            return changed_rel_paths_for_spec(root, spec)
-        }
-        return []
+        let spec = resolve_compare_spec(root, cmp_raw)?
+        return changed_rel_paths_for_spec(root, sub_prefix, spec)?
     }
 
-    if (try resolve_compare_spec(root, "uncommitted")).ok() is .Some(uncomm_spec) {
-        let uncomm_paths = changed_rel_paths_for_spec(root, uncomm_spec)
-        if !uncomm_paths.is_empty() {
-            return uncomm_paths
-        }
+    let uncomm_spec = resolve_compare_spec(root, "uncommitted")?
+    let uncomm_paths = changed_rel_paths_for_spec(root, sub_prefix, uncomm_spec)?
+    if !uncomm_paths.is_empty() {
+        return uncomm_paths
     }
 
     if load_latest_diff_snapshot(state_dir, root) is .Some(latest) {
         let saved_cmp = latest.compare.trim()
         if !saved_cmp.is_empty() && std.text.ascii_lower_str(saved_cmp) != "uncommitted" {
             if (try resolve_compare_spec(root, saved_cmp)).ok() is .Some(saved_spec) {
-                let saved_paths = changed_rel_paths_for_spec(root, saved_spec)
+                let saved_paths = changed_rel_paths_for_spec(root, sub_prefix, saved_spec)?
                 if !saved_paths.is_empty() {
                     return saved_paths
                 }
@@ -827,15 +1538,32 @@ pub fn list_git_changed_rel_paths(
         }
     }
 
-    // Fallback when working tree is clean and no snapshot exists: check branch diff vs `main`.
-    if (try resolve_compare_spec(root, "main")).ok() is .Some(main_spec) {
-        let main_paths = changed_rel_paths_for_spec(root, main_spec)
-        if !main_paths.is_empty() {
-            return main_paths
+    let main_res = try resolve_compare_spec(root, "main")
+    match main_res {
+        .Ok(main_spec) => {
+            let main_paths = changed_rel_paths_for_spec(root, sub_prefix, main_spec)?
+            if !main_paths.is_empty() {
+                return main_paths
+            }
+        }
+        .Err(err) => {
+            if err.code != "not_found" {
+                fail err
+            }
         }
     }
 
     []
+}
+
+/// List `repo_dir`-relative changed file paths using the same compare resolution
+/// as `get_review_git_diff_with_state` (`compare_override` -> `"uncommitted"` -> `latest.json` `compare` -> `"main"` fallback).
+pub fn list_git_changed_rel_paths(
+    repo_dir: str,
+    state_dir: str,
+    compare_override: Option<str>,
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
+    (try list_git_changed_rel_paths_checked(repo_dir, state_dir, compare_override)).ok() ?? []
 }
 
 /// Generate a focused git diff for Oracle review and `<git_diff>` context injection.
@@ -1036,13 +1764,19 @@ priv fn handle_git_diff(
     let need_patch = detail_in == "patches" || detail_in == "full" || emit_artifacts
     let full_patch = ""
     if need_patch {
-        let pargs: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--unified=${context_lines}"]
+        let pargs: Vec<str> = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--binary",
+            "--unified=${context_lines}",
+        ]
         if detect_renames { pargs.push("-M") } else { pargs.push("--no-renames") }
         for i in 0..spec.args.len() { pargs.push(spec.args[i].clone()) }
-        if paths.len() > 0 {
-            pargs.push("--")
-            for i in 0..paths.len() { pargs.push(paths[i].clone()) }
-        }
+        pargs.push("--")
+        for i in 0..paths.len() { pargs.push(paths[i].clone()) }
         let pout = run_git_checked(repo_root, pargs.view_of(), 20)?
         full_patch = pout.stdout
     }
@@ -1173,10 +1907,8 @@ priv fn handle_git_log(repo_root: str, args: std.json.Value) -> str needs { std.
     if ref_opt is .Some(r) {
         gargs.push(r)
     }
-    if paths.len() > 0 {
-        gargs.push("--")
-        for i in 0..paths.len() { gargs.push(paths[i].clone()) }
-    }
+    gargs.push("--")
+    for i in 0..paths.len() { gargs.push(paths[i].clone()) }
     let out = run_git_checked(repo_root, gargs.view_of(), 15)?
 
     let jb = std.bytes.Bytes.new()
@@ -1221,7 +1953,7 @@ priv fn handle_git_show(repo_root: str, args: std.json.Value) -> str needs { std
     // Metadata
     let meta_out = run_git_checked(
         repo_root,
-        ["show", "--no-patch", "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%B", ref_name.clone()],
+        ["show", "--no-patch", "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%B", ref_name.clone(), "--"],
         10,
     )?
     let fields = meta_out.stdout.split("\x1f")
@@ -1234,11 +1966,8 @@ priv fn handle_git_show(repo_root: str, args: std.json.Value) -> str needs { std
     let message = if fields.len() > 6 { fields[6].trim() } else { "" }
 
     // Stat summary
-    let stat_args: Vec<str> = ["show", "--stat", "--no-ext-diff", "--no-textconv", "--format=", ref_name.clone()]
-    if paths.len() > 0 {
-        stat_args.push("--")
-        for i in 0..paths.len() { stat_args.push(paths[i].clone()) }
-    }
+    let stat_args: Vec<str> = ["show", "--stat", "--no-ext-diff", "--no-textconv", "--format=", ref_name.clone(), "--"]
+    for i in 0..paths.len() { stat_args.push(paths[i].clone()) }
     let stat_out = run_git_checked(repo_root, stat_args.view_of(), 15)?
 
     // Patch
@@ -1247,11 +1976,19 @@ priv fn handle_git_show(repo_root: str, args: std.json.Value) -> str needs { std
     let total_lines: u64 = 0
     let include_patch = detail_in == "patches" || detail_in == "full"
     if include_patch {
-        let pargs: Vec<str> = ["show", "--no-ext-diff", "--no-textconv", "--binary", "--format=", "--unified=${context_lines}", ref_name.clone()]
-        if paths.len() > 0 {
-            pargs.push("--")
-            for i in 0..paths.len() { pargs.push(paths[i].clone()) }
-        }
+        let pargs: Vec<str> = [
+            "show",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--binary",
+            "--format=",
+            "--unified=${context_lines}",
+            ref_name.clone(),
+            "--",
+        ]
+        for i in 0..paths.len() { pargs.push(paths[i].clone()) }
         let pout = run_git_checked(repo_root, pargs.view_of(), 15)?
         if detail_in == "full" {
             patch_text = pout.stdout

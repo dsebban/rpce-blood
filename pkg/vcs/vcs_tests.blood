@@ -539,3 +539,112 @@ test "git_tool: artifacts=true writes latest.json and get_review_git_diff_with_s
         assert changed.contains("src/new_module.go")
     }
 }
+
+test "runner: run_git_bounded aborts early on huge stdout before sleep and drains >256 KiB stderr without deadlock" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-bounded")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo_dir = std.path.join(base, "bounded-repo")
+        init_test_repo(repo_dir)?
+
+        // 1. Alias that writes ~64 KiB to stdout AND then sleeps 8s: `run_git_bounded(..., 10, 4096)`
+        //    must abort the process group immediately once stdout >= 8192 bytes (well under 2.5s)!
+        let t0 = std.sys.Clock.now()
+        let out_abort = run_git_bounded_opts(
+            repo_dir,
+            ["-c", "alias.hugeout=!sh -c 'i=0; while [ $$i -lt 1024 ]; do printf \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n\"; i=$$((i+1)); done; sleep 8'", "hugeout"],
+            10,
+            4096,
+            false,
+        )?
+        let elapsed_abort_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert !out_abort.timed_out
+        assert out_abort.stdout.len() == 4096u64
+        assert elapsed_abort_ms < 4_000u64
+
+        // 2. Alias that writes >300 KiB to stderr BEFORE writing stdout: non-blocking stderr draining
+        //    must never deadlock on full OS pipe buffers, capping retained stderr at 64 KiB!
+        let out_stderr = run_git_bounded_opts(
+            repo_dir,
+            ["-c", "alias.bigerr=!sh -c 'i=0; while [ $$i -lt 5000 ]; do printf \"ERR_LINE_0123456789abcdef0123456789abcdef0123456789abcdef0123456789\\n\" >&2; i=$$((i+1)); done; printf \"STDOUT_AFTER_BIG_STDERR\\n\"'", "bigerr"],
+            10,
+            16_384,
+            false,
+        )?
+        assert out_stderr.ok()
+        assert out_stderr.stdout.contains("STDOUT_AFTER_BIG_STDERR")
+        assert out_stderr.stderr.len() == 65_536u64
+    }
+}
+
+test "review plan: renames, diff.noprefix immunity, monorepo subroot confinement, prod-before-test truncation (>55 omitted), and leading-dash rejection" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rp-vcs-review-plan")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo_dir = std.path.join(base, "mono")
+        let state_dir = std.path.join(base, "state")
+        init_test_repo(repo_dir)?
+
+        // Enable `diff.noprefix=true` in repo config to verify `--src-prefix=a/ --dst-prefix=b/` immunity!
+        let _ = run_git_checked(repo_dir, ["config", "diff.noprefix", "true"], 5)?
+
+        // Seed monorepo subroots `apps/api` and `apps/web` on `main`.
+        write_text_atomic(std.path.join(repo_dir, "apps/api/pure_move.txt"), "same line 1\nsame line 2\nsame line 3\nsame line 4\n")?
+        write_text_atomic(std.path.join(repo_dir, "apps/api/mod_move.txt"), "header\nkeep a\nkeep b\nkeep c\nkeep d\n")?
+        write_text_atomic(std.path.join(repo_dir, "apps/web/leak.txt"), "web initial\n")?
+        let _ = run_git_checked(repo_dir, ["add", "."], 10)?
+        let _ = run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "seed monorepo"], 10)?
+
+        // Branch with pure rename, modified rename, sibling `apps/web` edit, prod edit, and 58 test files!
+        let _ = run_git_checked(repo_dir, ["checkout", "-b", "feat/review-plan"], 10)?
+        let _ = run_git_checked(repo_dir, ["mv", "apps/api/pure_move.txt", "apps/api/pure_renamed.txt"], 10)?
+        let _ = run_git_checked(repo_dir, ["mv", "apps/api/mod_move.txt", "apps/api/mod_renamed.txt"], 10)?
+        write_text_atomic(std.path.join(repo_dir, "apps/api/mod_renamed.txt"), "header\nkeep a\nkeep b\nkeep c\nmodified d\n")?
+        write_text_atomic(std.path.join(repo_dir, "apps/api/core.blood"), "namespace api\npub fn serve_prod() -> u64 { 200 }\n")?
+        write_text_atomic(std.path.join(repo_dir, "apps/web/leak.txt"), "SECRET_SIBLING_SUBROOT_CHANGE\n")?
+        for idx in 0..58u64 {
+            write_text_atomic(
+                std.path.join(repo_dir, "apps/api/case_${idx}_tests.blood"),
+                "test \"case_${idx}\" { assert 1 == 1 }\n",
+            )?
+        }
+        let _ = run_git_checked(repo_dir, ["add", "."], 10)?
+        let _ = run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "renames and 58 tests"], 10)?
+
+        // 1. Leading `-` compare spec MUST fail closed with `invalid_params`!
+        let api_dir = std.path.join(repo_dir, "apps/api")
+        let dash_res = try prepare_repo_review_plan(api_dir, state_dir, [], .Some("--output=/tmp/pwn"))
+        match dash_res {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == "invalid_params",
+        }
+
+        // 2. Full budget on `apps/api` subroot: preserves `rename from` / `rename to` + `a/`/`b/` prefixes
+        //    despite `diff.noprefix=true`, and NEVER leaks `apps/web/leak.txt`!
+        let full_res = collect_single_repo_review_diff(api_dir, state_dir, [], .Some("main"), 524_288u64)?
+        assert !full_res.truncated
+        assert full_res.omitted_count == 0u64
+        assert full_res.diff.contains("rename from apps/api/pure_move.txt")
+        assert full_res.diff.contains("rename to apps/api/pure_renamed.txt")
+        assert full_res.diff.contains("rename from apps/api/mod_move.txt")
+        assert full_res.diff.contains("rename to apps/api/mod_renamed.txt")
+        assert full_res.diff.contains("--- a/apps/api/mod_move.txt")
+        assert full_res.diff.contains("+++ b/apps/api/mod_renamed.txt")
+        assert full_res.diff.contains("serve_prod")
+        assert !full_res.diff.contains("SECRET_SIBLING_SUBROOT_CHANGE")
+        assert !full_res.diff.contains("apps/web/")
+
+        // 3. Tight budget (1_200 bytes): production files (`core.blood` + renames) render FIRST in Pass 1,
+        //    while >55 test files are omitted in Pass 2 (`omitted_count > 50`, `omitted_paths.len() == 50`,
+        //    and omitted paths are stripped relative to `apps/api`!).
+        let tight = collect_single_repo_review_diff(api_dir, state_dir, [], .Some("main"), 1_200u64)?
+        assert tight.truncated
+        assert tight.diff.contains("serve_prod")
+        assert !tight.diff.contains("SECRET_SIBLING_SUBROOT_CHANGE")
+        assert tight.omitted_count > 50u64
+        assert tight.omitted_paths.len() == 50u64
+        assert !tight.omitted_paths[0].starts_with("apps/api/")
+    }
+}

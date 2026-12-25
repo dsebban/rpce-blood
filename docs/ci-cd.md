@@ -5,10 +5,22 @@
 | Workflow | Trigger | Does |
 | :--- | :--- | :--- |
 | `.github/workflows/ci.yml` | Push to `main`, pull requests | Check, lint, test, bandage (+ PR `bandage audit --fail-on warn`), release build, smoke test, 32-tool standalone `verify_parity.py`, Tear suites (`bun run test:all` + `--plant-bug`), and container smoke test on Linux x86_64 and arm64 |
-| `ci.yml` job `review` | After `ci` passes | `tools/ci/review.sh` runs `context_builder` in review mode with `claudeCode:claude-opus-5-5` on the diff (PR base, the pushed range, or `origin/main`). It writes the review to the job summary and keeps one PR comment updated. It needs the `ANTHROPIC_API_KEY` repo secret, skips when the secret is missing, and does not run on fork PRs |
-| `.github/workflows/release.yml` | A `v*` tag, or by hand | Checks out exact tag ref, runs test, build, smoke test, archives, verified `SHA256SUMS.txt` (cross-checked against existing tag assets), GitHub release, multi-architecture image |
+| `ci.yml` job `review` (`rpce-blood live E2E & review`) | After `ci` passes | `tools/ci/dogfood-e2e.sh`, then the dual-Oracle `tools/ci/review.sh` on the diff (PR base, the pushed range, or `origin/main`). See below. Does not run on fork PRs |
+| `.github/workflows/release.yml` | A `v*` tag, or by hand | Checks out exact tag ref, runs test, `--lto full` build, smoke test, archives, verified `SHA256SUMS.txt` (cross-checked against existing tag assets), GitHub release, multi-architecture image |
 
 CI passed on both architectures for `50cdf7d` in under 3 minutes.
+
+## Live E2E and review
+
+The `review` job installs Blood, Claude Code and the toolchain's `blood` skill, then runs the release binary under the name `rpce-blood-debug`, which turns on debug logging.
+
+- `tools/ci/dogfood-e2e.sh <bin>` runs workflows in parallel on a 3-file Blood repo. The overseer/worker and edit/patch workflows need no model. With `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, a third runs `context_builder` clarify, a plan from the frozen `context_pack_ref`, and an `oracle_send` continuation. `RPCE_DOGFOOD_FAST_MODEL` overrides its model.
+- `tools/ci/review.sh <bin> <compare-ref> <out.md> [<debug.log>]` asks for concrete P0/P1 defects only. The primary Oracle is `claudeCode:claude-sonnet-5-6:high` (`RPCE_REVIEW_ORACLE_MODEL`, or `RPCE_REVIEW_MODEL`). The second is `openai/gpt-6.3-astra:medium` (`RPCE_REVIEW_SECOND_ORACLE`, empty to disable), skipped when its provider key is unset. `RPCE_REVIEW_DISCOVERY_MODEL` sets `context_builder.model`; headless file discovery itself is heuristic and calls no model.
+- The review fails on a bad compare ref, or when files changed but the diff did not reach the Oracle. A failed second lane is a `::warning::`.
+- The job summary gets the full review and the redacted debug lines. The PR comment gets a copy cut to 60,000 characters, because GitHub rejects comments over 65,536.
+- The job needs the `ANTHROPIC_API_KEY` repo secret for the review and skips it when the secret is missing. `OPENAI_API_KEY` is optional.
+
+The truncated-diff warning reads `diff_truncated` from `context_builder`, which does not return that field yet (see `pkg/oracle/builder.blood`), so it does not fire today.
 
 ## What made it fast
 
@@ -37,9 +49,9 @@ To upgrade Blood, change `toolchain: "0.0.22"` in `workspace.blood` and the vers
 
 ## Smoke tests
 
-`tools/ci/smoke.sh` runs the release binary with a temporary state directory. It checks one example of each promise: version, path confinement, stable ids, search filters, both MCP eras, protocol errors, the tool count and the skill installer. Run it on the exact file that you ship, on each architecture.
+`tools/ci/smoke.sh` runs the release binary with a temporary state directory. It checks one example of each promise: version, path confinement, stable ids, search filters, both MCP eras, protocol errors, the tool count and the skill installer. It also runs `dogfood-e2e.sh` and `review.sh` offline against a mock `claude`. Run it on the exact file that you ship, on each architecture.
 
-Keep it to a few seconds. When a check fails, print the output that caused it.
+Keep it short (about 20 seconds). When a check fails, print the output that caused it.
 
 ## Before you trust a workflow
 

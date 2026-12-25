@@ -23,6 +23,18 @@ pub struct CliRunResult {
     pub exit_code: i32
     pub stderr: str
     pub events_count: u64
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    pub cache_read_tokens: u64 = 0
+    pub cache_creation_tokens: u64 = 0
+}
+
+@derive(Copy)
+priv struct CliTokenUsage {
+    input_tokens: u64
+    output_tokens: u64
+    cache_read_tokens: u64
+    cache_creation_tokens: u64
 }
 
 /// Return true if `agent` uses the ACP JSON-RPC 2.0 stdio transport.
@@ -62,19 +74,52 @@ pub fn is_valid_reasoning_effort(effort: str) -> bool {
         || low == "max"
 }
 
+/// Split a trailing `:<effort>` suffix (`minimal|low|medium|high|xhigh|max`) from `model`,
+/// returning `(clean_model, canonical_effort_or_empty)`.
+pub fn split_model_effort(model: str) -> (str, str) {
+    let trimmed = model.trim()
+    let b: [u8] = trimmed
+    let last_colon: u64 = b.len()
+    for i in 0..b.len() {
+        if b[i] == ':' { last_colon = i }
+    }
+    if last_colon > 0 && last_colon + 1 < b.len() {
+        let m_view: view str = trimmed[0..last_colon]
+        let e_view: view str = trimmed[(last_colon + 1)..b.len()]
+        let clean_m = m_view.trim()
+        let low_e = std.text.ascii_lower_str(e_view.trim())
+        if !clean_m.is_empty() && is_valid_reasoning_effort(low_e) {
+            return (move clean_m, move low_e)
+        }
+    }
+    (move trimmed, "")
+}
+
+/// Provider-aware `<model>:<effort>` splitter: preserves `:tag` suffixes untouched on `ollama`
+/// and `custom` HTTP providers (where colons denote model tags like `qwen2.5-coder:32b`).
+pub fn split_provider_model_effort(provider: str, model: str) -> (str, str) {
+    let norm = normalize_provider_id(provider)
+    if norm == "ollama" || norm == "custom" {
+        return (model.trim(), "")
+    }
+    split_model_effort(model)
+}
+
 /// Build argv for `codex` CLI execution.
 pub fn build_codex_args(req: CliRunRequest) -> Vec<str> {
+    let (clean_model, split_eff) = split_model_effort(req.model)
+    let raw_eff = if !req.reasoning_effort.trim().is_empty() { req.reasoning_effort.trim() } else { move split_eff }
     let args: Vec<str> = []
-    if !req.model.trim().is_empty() && req.model != "default" {
+    if !clean_model.is_empty() && req.model != "default" {
         args.push("--model")
-        args.push(req.model.trim())
+        args.push(move clean_model)
     }
     args.push("exec")
     args.push("--skip-git-repo-check")
     args.push("--sandbox")
     args.push(normalize_codex_sandbox(req.sandbox))
     args.push("--json")
-    let effort = std.text.ascii_lower_str(req.reasoning_effort.trim())
+    let effort = std.text.ascii_lower_str(raw_eff)
     if is_valid_reasoning_effort(effort) {
         args.push("-c")
         args.push("model_reasoning_effort=\"${effort}\"")
@@ -89,6 +134,7 @@ pub fn build_codex_args(req: CliRunRequest) -> Vec<str> {
 
 /// Build argv for `claude` CLI execution (`claude -p --output-format stream-json ...`).
 pub fn build_claude_args(req: CliRunRequest) -> Vec<str> {
+    let (clean_model, _) = split_model_effort(req.model)
     let args: Vec<str> = [
         "-p",
         "--output-format",
@@ -99,9 +145,9 @@ pub fn build_claude_args(req: CliRunRequest) -> Vec<str> {
         args.push("--permission-mode")
         args.push("plan")
     }
-    if !req.model.trim().is_empty() && req.model != "default" {
+    if !clean_model.is_empty() && req.model != "default" {
         args.push("--model")
-        args.push(req.model.trim())
+        args.push(move clean_model)
     }
     if !req.system_prompt.trim().is_empty() {
         args.push("--system-prompt")
@@ -394,6 +440,183 @@ pub fn build_child_env(
     .Some(entries)
 }
 
+priv fn parse_codex_usage(raw: str) -> CliTokenUsage {
+    let lines = raw.lines()
+    let usage = CliTokenUsage { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 }
+    for i in 0..lines.len() {
+        let .Some(ev) = parse_ndjson_object_line(lines[i]) else { continue }
+        let .Some(u) = ev.get_view("usage") else { continue }
+        if u.is_null() { continue }
+        if u.get_view("input_tokens") is .Some(v) {
+            usage.input_tokens = rp_core.json_value_as_u64(v.clone()) ?? usage.input_tokens
+        }
+        if u.get_view("output_tokens") is .Some(v) {
+            usage.output_tokens = rp_core.json_value_as_u64(v.clone()) ?? usage.output_tokens
+        }
+        if u.get_view("cached_input_tokens") is .Some(v) {
+            usage.cache_read_tokens = rp_core.json_value_as_u64(v.clone()) ?? usage.cache_read_tokens
+        } else if u.get_view("input_tokens_details") is .Some(det) {
+            if det.get_view("cached_tokens") is .Some(v) {
+                usage.cache_read_tokens = rp_core.json_value_as_u64(v.clone()) ?? usage.cache_read_tokens
+            }
+        }
+    }
+    usage
+}
+
+priv fn parse_claude_usage(raw: str) -> CliTokenUsage {
+    let lines = raw.lines()
+    let usage = CliTokenUsage { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 }
+    for i in 0..lines.len() {
+        let .Some(ev) = parse_ndjson_object_line(lines[i]) else { continue }
+        let ev_type = match ev.get_view("type") {
+            .Some(tv) => tv.as_str() ?? "",
+            .None => "",
+        }
+        if ev_type != "result" { continue }
+        let .Some(u) = ev.get_view("usage") else { continue }
+        if u.is_null() { continue }
+        let (in_t, out_t, cr_t, cc_t) = update_usage_counters(
+            u.clone(),
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_creation_tokens,
+        )
+        usage.input_tokens = in_t
+        usage.output_tokens = out_t
+        usage.cache_read_tokens = cr_t
+        usage.cache_creation_tokens = cc_t
+    }
+    usage
+}
+
+priv struct ClaudePendingTool {
+    id: str
+    name: str
+    detail: str
+    blood_doc: bool
+}
+
+priv fn is_blood_doc_command(cmd: str) -> bool {
+    let low = std.text.ascii_lower_str(cmd)
+    low.contains("blood guide") || low.contains("blood show") || low.contains("blood map")
+}
+
+priv fn collect_claude_tool_uses(msg: std.json.Value, mut pending: Vec<ClaudePendingTool>) {
+    let .Some(content) = msg.get_view("content") else { return }
+    if !content.is_array() { return }
+    for j in 0..content.len() {
+        let .Some(part) = content.at_view(j) else { continue }
+        let ptype = match part.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if ptype != "tool_use" { continue }
+        let tid = match part.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let tname = match part.get_view("name") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if tid.is_empty() || (tname != "Skill" && tname != "Bash") { continue }
+        let detail = ""
+        let bdoc = false
+        if part.get_view("input") is .Some(inp) {
+            if tname == "Skill" {
+                if inp.get_view("skill") is .Some(sv) { detail = sanitize_debug_token(sv.as_str() ?? "", 64) }
+            } else if inp.get_view("command") is .Some(cv) {
+                bdoc = is_blood_doc_command(cv.as_str() ?? "")
+            }
+        }
+        pending.push(ClaudePendingTool { id: move tid, name: move tname, detail: move detail, blood_doc: bdoc })
+    }
+}
+
+priv fn format_claude_tool_line(tool: ClaudePendingTool, is_err: bool) -> str {
+    let ok_str = if is_err { "false" } else { "true" }
+    if tool.name == "Skill" {
+        return "name=Skill ok=${ok_str} skill=${tool.detail}"
+    }
+    let b_str = if tool.blood_doc { "true" } else { "false" }
+    "name=Bash ok=${ok_str} blood_doc=${b_str}"
+}
+
+priv fn match_claude_tool_results(
+    msg: std.json.Value,
+    pending: [ClaudePendingTool],
+    mut lines_out: Vec<str>,
+) {
+    let .Some(content) = msg.get_view("content") else { return }
+    if !content.is_array() { return }
+    for j in 0..content.len() {
+        let .Some(part) = content.at_view(j) else { continue }
+        let ptype = match part.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if ptype != "tool_result" { continue }
+        let ref_id = match part.get_view("tool_use_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let is_err = match part.get_view("is_error") { .Some(v) => v.as_bool() ?? false, .None => false }
+        for k in 0..pending.len() {
+            if pending[k].id == ref_id {
+                lines_out.push(format_claude_tool_line(pending[k].clone(), is_err))
+                break
+            }
+        }
+    }
+}
+
+/// Extract structural allowlisted Claude tool telemetry fields from NDJSON (`stream-json` or session `.jsonl`).
+pub fn extract_claude_tool_telemetry(raw_ndjson: str) -> Vec<str> {
+    let lines = raw_ndjson.lines()
+    let pending: Vec<ClaudePendingTool> = []
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        let .Some(ev) = parse_ndjson_object_line(lines[i]) else { continue }
+        let ev_type = match ev.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let msg: std.json.Value = if ev.get_view("message") is .Some(mv) { mv.to_owned() } else { move ev }
+        if ev_type == "assistant" {
+            collect_claude_tool_uses(msg, mut pending)
+        } else if ev_type == "user" {
+            match_claude_tool_results(msg, pending.view_of(), mut out)
+        }
+    }
+    out
+}
+
+priv fn read_claude_session_jsonl_fallback(session_id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let sid = session_id.trim()
+    if sid.is_empty() || sid.contains("/") || sid.contains("\\") || sid.contains("..") {
+        return .None
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if home.trim().is_empty() { return .None }
+    let projects_dir = std.path.join(home, ".claude/projects")
+    let entries = match (try std.sys.Fs.list(projects_dir)) {
+        .Ok(es) => es,
+        .Err(_) => return .None,
+    }
+    let leaf = "${sid}.jsonl"
+    for i in 0..entries.len() {
+        if entries[i].kind != .Dir { continue }
+        let cand = std.path.join(std.path.join(projects_dir, entries[i].name), leaf)
+        if (try std.sys.Fs.lstat(cand)) is .Ok(st) && st.kind == .File {
+            let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(cand)?) } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            if txt_opt is .Some(txt) {
+                return .Some(txt)
+            }
+        }
+    }
+    .None
+}
+
+priv fn emit_claude_tool_debug(stdout: str, session_id: str) needs { std.sys.Env, std.sys.Fs } {
+    if !rp_core.debug_log_enabled() { return }
+    let items = extract_claude_tool_telemetry(stdout)
+    if items.is_empty() {
+        if read_claude_session_jsonl_fallback(session_id) is .Some(fallback_raw) {
+            items = extract_claude_tool_telemetry(fallback_raw)
+        }
+    }
+    for i in 0..items.len() {
+        emit_provider_debug("claude.tool", items[i])
+    }
+}
+
 /// Inspect Claude CLI stream-json NDJSON for a `result` event with `"is_error": true`.
 /// Returns `Some(error_message)` when an error result event is present.
 pub fn claude_stream_error(raw: str) -> Option<str> {
@@ -427,7 +650,11 @@ pub fn claude_env_overrides(
     req: CliRunRequest,
 ) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
     let ov: Vec<(str, str)> = []
-    if !req.reasoning_effort.trim().is_empty() {
+    let (_, split_eff) = split_model_effort(req.model)
+    let raw_eff = if !req.reasoning_effort.trim().is_empty() { req.reasoning_effort.trim() } else { move split_eff }
+    if is_valid_reasoning_effort(raw_eff) {
+        ov.push(("CLAUDE_CODE_EFFORT_LEVEL", std.text.ascii_lower_str(raw_eff)))
+    } else if !req.reasoning_effort.trim().is_empty() {
         ov.push(("CLAUDE_CODE_EFFORT_LEVEL", req.reasoning_effort.trim()))
     }
     if req.agent == "claudeCodeGLM" {
@@ -496,10 +723,14 @@ priv fn format_cli_failure_detail(stderr: str, parsed_text: str, raw_stdout: str
 }
 
 /// Run a child command with stdin prompt piped via `std.sys.spawn_stdin`, returning captured `Output`.
+/// Ignores `SIGPIPE` before spawning and reaps the child even on `BrokenPipe` so real CLI exit codes
+/// and stderr diagnostics surface instead of killing the host process or hiding the error; fails closed
+/// if the child closed `stdin` early (`BrokenPipe`) yet still exited `0`.
 priv fn run_with_stdin(
     cmd: std.sys.Command,
     stdin_text: str,
 ) -> std.sys.Output needs { std.sys.Process } fails { rp_core.RpError } {
+    std.sys.Process.ignore_sigpipe()
     let child = try {
         std.sys.spawn_stdin(cmd)?
     } catch {
@@ -508,25 +739,37 @@ priv fn run_with_stdin(
         }
     }
     let stdin_bytes: [u8] = stdin_text
-    let write_res: Option<str> = try {
+    let saw_broken_pipe = false
+    let fatal_write_err: Option<str> = try {
         if !stdin_bytes.is_empty() {
             child.write_all(stdin_bytes)?
         }
         .None
     } catch {
-        std.sys.IoError { .. } => .Some("failed to write prompt to stdin of '${cmd.program}'")
+        std.sys.IoError { kind, .. } => {
+            if kind == .BrokenPipe {
+                saw_broken_pipe = true
+                .None
+            } else {
+                .Some("failed to write prompt to stdin of '${cmd.program}'")
+            }
+        }
     }
-    if write_res is .Some(err_msg) {
+    if fatal_write_err is .Some(err_msg) {
         child.abort()
         fail rp_core.RpError.io(err_msg)
     }
-    try {
+    let out = try {
         child.close()?
     } catch {
         std.sys.IoError { .. } => {
             fail rp_core.RpError.io("CLI process '${cmd.program}' failed or timed out while closing")
         }
     }
+    if saw_broken_pipe && exit_to_i32(out.status) == 0 {
+        fail rp_core.RpError.io("CLI process closed stdin early despite exit code 0")
+    }
+    out
 }
 
 /// Execute `codex` CLI (`codex exec ... --json -`) with stdin prompt and parse NDJSON output.
@@ -536,6 +779,11 @@ pub fn run_codex_cli(
     let .Some(bin) = detect_cli_binary("codex", "REPOPROMPT_CODEX_COMMAND") else {
         fail rp_core.RpError.not_found("codex CLI binary not found (install codex or set REPOPROMPT_CODEX_COMMAND)")
     }
+    let (clean_model, split_eff) = split_model_effort(req.model)
+    let eff = if !req.reasoning_effort.trim().is_empty() { req.reasoning_effort.trim() } else { move split_eff }
+    let dbg_model = sanitize_model_id_for_debug(clean_model)
+    emit_provider_debug("codex.spawn", "model=${dbg_model} effort=${sanitize_debug_token(eff, 16)} sandbox=${normalize_codex_sandbox(req.sandbox)}")
+    let t0 = std.perf.now_ns()
     let prompt_buf = std.bytes.Bytes.with_capacity(req.system_prompt.len() + req.prompt.len() + 8)
     if !req.system_prompt.trim().is_empty() {
         prompt_buf.push_str(req.system_prompt)
@@ -552,14 +800,25 @@ pub fn run_codex_cli(
         stderr: .Capture,
         timeout_ns,
     }
-    let out = run_with_stdin(cmd, prompt_buf.into_str_lossy())?
+    let out = match (try run_with_stdin(cmd, prompt_buf.into_str_lossy())) {
+        .Ok(o) => o,
+        .Err(err) => {
+            let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            emit_provider_debug("codex.exit", "ok=false elapsed_ms=${ms} err=${err.message}")
+            fail err
+        },
+    }
     let code = exit_to_i32(out.status)
+    let ms = (std.perf.now_ns() - t0) / 1_000_000u64
     let (parsed_text, sid, ev_count) = parse_codex_jsonl_detailed(out.stdout)
+    let usage = parse_codex_usage(out.stdout)
     if code != 0 {
-        let detail = format_cli_failure_detail(out.stderr, parsed_text, out.stdout)
+        let detail = redact_secrets_in_text(format_cli_failure_detail(out.stderr, parsed_text, out.stdout))
+        emit_provider_debug("codex.exit", "ok=false code=${code} elapsed_ms=${ms} err=${detail}")
         fail rp_core.RpError.internal("codex CLI exited with code $code: $detail")
     }
-    finalize_cli_run_result(parsed_text, out.stdout, out.stderr, sid, code, ev_count)
+    emit_provider_debug("codex.exit", "ok=true code=0 elapsed_ms=${ms} events=${ev_count} in_tok=${usage.input_tokens} out_tok=${usage.output_tokens}")
+    finalize_cli_run_result(parsed_text, out.stdout, out.stderr, sid, code, ev_count, usage)
 }
 
 priv fn finalize_cli_run_result(
@@ -569,6 +828,7 @@ priv fn finalize_cli_run_result(
     session_id: str,
     exit_code: i32,
     events_count: u64,
+    usage: CliTokenUsage,
 ) -> CliRunResult {
     let final_text = if !parsed_text.is_empty() {
         parsed_text.clone()
@@ -583,6 +843,25 @@ priv fn finalize_cli_run_result(
         exit_code: exit_code,
         stderr: stderr.clone(),
         events_count: events_count,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_creation_tokens: usage.cache_creation_tokens,
+    }
+}
+
+priv fn preflight_claude_variant(agent: str) needs { std.sys.Env, std.sys.Fs } fails { rp_core.RpError } {
+    if agent == "claudeCodeGLM" && resolve_api_key("zai").is_none() {
+        fail rp_core.RpError.denied("missing ZAI_API_KEY (or stored 'zai' credential) for claudeCodeGLM")
+    }
+    if agent == "kimiCode" && resolve_api_key("kimi").is_none() {
+        fail rp_core.RpError.denied("missing KIMI_API_KEY (or stored 'kimi' credential) for kimiCode")
+    }
+    if agent == "customClaudeCompatible" {
+        let cfg = load_provider_config()
+        if resolve_base_url("custom", "", cfg).is_empty() {
+            fail rp_core.RpError.invalid_params("missing REPOPROMPT_CUSTOM_BASE_URL (or providers.json base_urls.custom) for customClaudeCompatible")
+        }
     }
 }
 
@@ -590,23 +869,15 @@ priv fn finalize_cli_run_result(
 pub fn run_claude_cli(
     req: CliRunRequest,
 ) -> CliRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { rp_core.RpError } {
-    // Fail before spawning when a 3rd-party Claude-compatible mode is missing its required config/API key.
-    if req.agent == "claudeCodeGLM" && resolve_api_key("zai").is_none() {
-        fail rp_core.RpError.denied("missing ZAI_API_KEY (or stored 'zai' credential) for claudeCodeGLM")
-    }
-    if req.agent == "kimiCode" && resolve_api_key("kimi").is_none() {
-        fail rp_core.RpError.denied("missing KIMI_API_KEY (or stored 'kimi' credential) for kimiCode")
-    }
-    if req.agent == "customClaudeCompatible" {
-        let cfg = load_provider_config()
-        let custom_base = resolve_base_url("custom", "", cfg)
-        if custom_base.is_empty() {
-            fail rp_core.RpError.invalid_params("missing REPOPROMPT_CUSTOM_BASE_URL (or providers.json base_urls.custom) for customClaudeCompatible")
-        }
-    }
+    preflight_claude_variant(req.agent)?
     let .Some(bin) = detect_cli_binary("claude", "REPOPROMPT_CLAUDE_COMMAND") else {
         fail rp_core.RpError.not_found("claude CLI binary not found (install claude or set REPOPROMPT_CLAUDE_COMMAND)")
     }
+    let (clean_model, split_eff) = split_model_effort(req.model)
+    let eff = if !req.reasoning_effort.trim().is_empty() { req.reasoning_effort.trim() } else { move split_eff }
+    let dbg_model = sanitize_model_id_for_debug(clean_model)
+    emit_provider_debug("claude.spawn", "agent=${sanitize_debug_token(req.agent, 32)} model=${dbg_model} effort=${sanitize_debug_token(eff, 16)}")
+    let t0 = std.perf.now_ns()
     let overrides = claude_env_overrides(req)
     let child_env = build_child_env(overrides.view_of())
     let timeout_ns = if req.timeout_sec > 0 { req.timeout_sec * 1_000_000_000u64 } else { 120_000_000_000u64 }
@@ -619,21 +890,35 @@ pub fn run_claude_cli(
         stderr: .Capture,
         timeout_ns,
     }
-    let out = run_with_stdin(cmd, req.prompt)?
+    let out = match (try run_with_stdin(cmd, req.prompt)) {
+        .Ok(o) => o,
+        .Err(err) => {
+            let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            emit_provider_debug("claude.exit", "ok=false elapsed_ms=${ms} err=${err.message}")
+            fail err
+        },
+    }
     let code = exit_to_i32(out.status)
+    let ms = (std.perf.now_ns() - t0) / 1_000_000u64
     let (parsed_text, sid, ev_count) = parse_claude_stream_json_detailed(out.stdout)
+    let usage = parse_claude_usage(out.stdout)
+    emit_claude_tool_debug(out.stdout, sid)
     let stream_err = claude_stream_error(out.stdout)
     if code != 0 {
-        let detail = match stream_err {
+        let detail = redact_secrets_in_text(match stream_err {
             .Some(se) => se,
             .None => format_cli_failure_detail(out.stderr, parsed_text, out.stdout),
-        }
+        })
+        emit_provider_debug("claude.exit", "ok=false code=${code} elapsed_ms=${ms} err=${detail}")
         fail rp_core.RpError.internal("claude CLI exited with code $code: $detail")
     }
     if stream_err is .Some(err_msg) {
-        fail rp_core.RpError.internal("claude CLI returned error: $err_msg")
+        let clean_err = redact_secrets_in_text(err_msg)
+        emit_provider_debug("claude.exit", "ok=false code=0 elapsed_ms=${ms} err=${clean_err}")
+        fail rp_core.RpError.internal("claude CLI returned error: $clean_err")
     }
-    finalize_cli_run_result(parsed_text, out.stdout, out.stderr, sid, code, ev_count)
+    emit_provider_debug("claude.exit", "ok=true code=0 elapsed_ms=${ms} events=${ev_count} in_tok=${usage.input_tokens} out_tok=${usage.output_tokens}")
+    finalize_cli_run_result(parsed_text, out.stdout, out.stderr, sid, code, ev_count, usage)
 }
 
 // ---------------------------------------------------------------------------
@@ -1235,6 +1520,86 @@ priv fn flatten_messages_for_cli(messages: [ChatMessage]) -> str {
     buf.into_str_lossy()
 }
 
+priv fn unpack_provider_and_model(raw_provider: str, raw_model: str) -> (str, str) fails { rp_core.RpError } {
+    let eff_provider = raw_provider.trim()
+    let eff_model = raw_model.trim()
+    if eff_provider.is_empty() && !eff_model.is_empty() {
+        let slash_idx = (try eff_model.find("/")).ok() ?? 0u64
+        if slash_idx > 0 {
+            let p_view: view str = eff_model[0..slash_idx]
+            let p = p_view.trim()
+            if is_canonical_http_provider(p) {
+                let m_view: view str = eff_model[(slash_idx + 1)..]
+                let m = m_view.trim()
+                return (move p, move m)
+            }
+        }
+        if eff_model.contains(":") {
+            let sel = parse_model_selection_id(eff_model)?
+            return (sel.agent, sel.model)
+        }
+        if slash_idx > 0 {
+            let p_view: view str = eff_model[0..slash_idx]
+            let p = p_view.trim()
+            let m_view: view str = eff_model[(slash_idx + 1)..]
+            let m = m_view.trim()
+            return (move p, move m)
+        }
+    } else if !eff_provider.is_empty() && eff_model.starts_with("${eff_provider}:") {
+        let m_view: view str = eff_model[(eff_provider.len() + 1)..]
+        let m = m_view.trim()
+        return (move eff_provider, move m)
+    }
+    (move eff_provider, move eff_model)
+}
+
+priv fn dispatch_cli_completion(
+    eff_provider: str,
+    clean_model: str,
+    eff_effort: str,
+    req: CompletionRequest,
+    cwd: str,
+    sandbox: str,
+) -> CompletionResponse needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { rp_core.RpError } {
+    let prompt = flatten_messages_for_cli(req.messages.view_of())
+    let est_in = rp_core.estimate_tokens_str(req.system_prompt) + rp_core.estimate_tokens_str(prompt)
+    let timeout_sec: u64 = if req.timeout_ms > 0 {
+        let s = req.timeout_ms / 1000
+        if s > 0 { s } else { 1 }
+    } else {
+        120
+    }
+    let cli_req = CliRunRequest {
+        agent: eff_provider.clone(),
+        model: clean_model.clone(),
+        prompt: move prompt,
+        system_prompt: req.system_prompt.clone(),
+        cwd: cwd.clone(),
+        sandbox: if sandbox.trim().is_empty() { "read-only" } else { sandbox.trim() },
+        reasoning_effort: eff_effort.clone(),
+        mcp_config_path: "",
+        resume_session_id: "",
+        timeout_sec,
+    }
+    let res = run_cli_agent(cli_req)?
+    if res.exit_code != 0 && res.text.is_empty() {
+        fail rp_core.RpError.internal("CLI agent '$eff_provider' exited with code ${res.exit_code}: ${redact_secrets_in_text(res.stderr)}")
+    }
+    let in_tok = if res.input_tokens > 0 { res.input_tokens } else { est_in }
+    let out_tok = if res.output_tokens > 0 { res.output_tokens } else { rp_core.estimate_tokens_str(res.text) }
+    CompletionResponse {
+        text: res.text,
+        model: clean_model.clone(),
+        provider: eff_provider.clone(),
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+        cache_read_tokens: res.cache_read_tokens,
+        cache_creation_tokens: res.cache_creation_tokens,
+        finish_reason: if res.exit_code == 0 { "stop" } else { "error" },
+        reasoning_summary: "",
+    }
+}
+
 /// Unified completion dispatcher routing automatically between CLI/ACP providers
 /// (`codexExec:*`, `claudeCode:*`, ACP kinds) and HTTP providers (`openai/*`, `anthropic/*`,
 /// `gemini/*`, `openrouter/*`, etc.).
@@ -1243,107 +1608,58 @@ pub fn dispatch_completion(
     cwd: str,
     sandbox: str,
 ) -> CompletionResponse needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } fails { rp_core.RpError } {
-    // Allow compound IDs placed either in `req.provider` + `req.model` OR packed in `req.model`
-    // (e.g. `provider: ""`, `model: "codexExec:gpt-5.3-codex"` or `model: "openai/gpt-5.2"`).
-    let eff_provider = req.provider.trim()
-    let eff_model = req.model.trim()
-
-    if eff_provider.is_empty() && !eff_model.is_empty() {
-        // Check slash-prefixed canonical HTTP provider BEFORE splitting on `:` so model tags
-        // containing colons (e.g. `ollama/qwen2.5-coder:32b`) route to the HTTP provider.
-        let handled_slash = false
-        if eff_model.contains("/") {
-            let slash_idx = try {
-                eff_model.find("/")?
-            } catch {
-                NotFound { .. } => 0
-            }
-            if slash_idx > 0 {
-                let p_view: view str = eff_model[0..slash_idx]
-                let p = p_view.trim()
-                if is_canonical_http_provider(p) {
-                    let m_view: view str = eff_model[(slash_idx + 1)..]
-                    let m = m_view.trim()
-                    eff_provider = move p
-                    eff_model = move m
-                    handled_slash = true
-                }
-            }
-        }
-        if !handled_slash {
-            if eff_model.contains(":") {
-                let sel = parse_model_selection_id(eff_model)?
-                eff_provider = sel.agent
-                eff_model = sel.model
-            } else if eff_model.contains("/") {
-                let slash_idx = try {
-                    eff_model.find("/")?
-                } catch {
-                    NotFound { .. } => 0
-                }
-                if slash_idx > 0 {
-                    let p_view: view str = eff_model[0..slash_idx]
-                    let p = p_view.trim()
-                    let m_view: view str = eff_model[(slash_idx + 1)..]
-                    let m = m_view.trim()
-                    eff_provider = move p
-                    eff_model = move m
-                }
-            }
-        }
-    } else if eff_model.starts_with("${eff_provider}:") {
-        let prefix_len = eff_provider.len() + 1
-        let m_view: view str = eff_model[prefix_len..]
-        eff_model = m_view.trim()
+    let (eff_provider, unpacked_model) = unpack_provider_and_model(req.provider, req.model)?
+    let (clean_model, split_eff) = if is_canonical_agent_kind(eff_provider) {
+        split_model_effort(unpacked_model)
+    } else {
+        split_provider_model_effort(eff_provider, unpacked_model)
     }
+    let eff_effort = if !req.reasoning_effort.trim().is_empty() {
+        req.reasoning_effort.trim()
+    } else {
+        move split_eff
+    }
+    let dbg_prov = sanitize_debug_token(eff_provider, 48)
+    let dbg_model = sanitize_model_id_for_debug(clean_model)
+    let dbg_eff = sanitize_debug_token(eff_effort, 16)
+    emit_provider_debug("completion.start", "provider=${dbg_prov} model=${dbg_model} effort=${dbg_eff}")
+    let t0 = std.perf.now_ns()
 
-    if is_canonical_agent_kind(eff_provider) {
-        let prompt = flatten_messages_for_cli(req.messages.view_of())
-        let timeout_sec: u64 = if req.timeout_ms > 0 {
-            let s = req.timeout_ms / 1000
-            if s > 0 { s } else { 1 }
+    let outcome: Result<CompletionResponse, rp_core.RpError> = try {
+        if is_canonical_agent_kind(eff_provider) {
+            dispatch_cli_completion(eff_provider, clean_model, eff_effort, req, cwd, sandbox)?
         } else {
-            120
-        }
-        let cli_req = CliRunRequest {
-            agent: eff_provider.clone(),
-            model: eff_model.clone(),
-            prompt: move prompt,
-            system_prompt: req.system_prompt.clone(),
-            cwd: cwd.clone(),
-            sandbox: if sandbox.trim().is_empty() { "read-only" } else { sandbox.trim() },
-            reasoning_effort: req.reasoning_effort.clone(),
-            mcp_config_path: "",
-            resume_session_id: "",
-            timeout_sec,
-        }
-        let res = run_cli_agent(cli_req)?
-        if res.exit_code != 0 && res.text.is_empty() {
-            fail rp_core.RpError.internal("CLI agent '$eff_provider' exited with code ${res.exit_code}: ${res.stderr}")
-        }
-        return CompletionResponse {
-            text: res.text,
-            model: move eff_model,
-            provider: move eff_provider,
-            input_tokens: rp_core.estimate_tokens_str(req.system_prompt) + rp_core.estimate_tokens_str(flatten_messages_for_cli(req.messages.view_of())),
-            output_tokens: rp_core.estimate_tokens_str(res.text),
-            finish_reason: if res.exit_code == 0 { "stop" } else { "error" },
-            reasoning_summary: "",
+            let normalized_req = CompletionRequest {
+                provider: eff_provider.clone(),
+                model: clean_model.clone(),
+                system_prompt: req.system_prompt.clone(),
+                messages: req.messages.clone(),
+                temperature: req.temperature,
+                max_tokens: req.max_tokens,
+                reasoning_effort: eff_effort.clone(),
+                base_url_override: req.base_url_override.clone(),
+                api_key_override: req.api_key_override.clone(),
+                timeout_ms: req.timeout_ms,
+                stream: req.stream,
+            }
+            call_http_provider(normalized_req)?
         }
     }
-
-    let normalized_req = CompletionRequest {
-        provider: move eff_provider,
-        model: move eff_model,
-        system_prompt: req.system_prompt.clone(),
-        messages: req.messages.clone(),
-        temperature: req.temperature,
-        max_tokens: req.max_tokens,
-        reasoning_effort: req.reasoning_effort.clone(),
-        base_url_override: req.base_url_override.clone(),
-        api_key_override: req.api_key_override.clone(),
-        timeout_ms: req.timeout_ms,
-        stream: req.stream,
+    let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    match outcome {
+        .Ok(resp) => {
+            emit_provider_debug(
+                "completion.done",
+                "ok=true provider=${dbg_prov} model=${dbg_model} elapsed_ms=${ms} in_tok=${resp.input_tokens} out_tok=${resp.output_tokens} cache_read=${resp.cache_read_tokens}",
+            )
+            resp
+        },
+        .Err(err) => {
+            emit_provider_debug(
+                "completion.done",
+                "ok=false provider=${dbg_prov} model=${dbg_model} elapsed_ms=${ms} code=${sanitize_debug_token(err.code, 32)} err=${err.message}",
+            )
+            fail err
+        },
     }
-    call_http_provider(normalized_req)?
 }

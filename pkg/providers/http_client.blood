@@ -1144,28 +1144,34 @@ priv fn extract_api_error_message(err_val: std.json.Value) -> str {
     err_val.encode()
 }
 
-/// Build an `http.ClientRequest` for an HTTP AI provider completion call.
-pub fn build_http_client_request(
-    req: CompletionRequest,
-    config: ProviderConfig,
-) -> (http.ClientRequest, str) needs { std.sys.Env, std.sys.Fs } fails { rp_core.RpError } {
-    let norm = normalize_provider_id(req.provider)
-    let base = resolve_base_url(norm, req.base_url_override, config)
-    if base.is_empty() {
-        fail rp_core.RpError.invalid_params("no base URL configured for provider '${req.provider}'")
-    }
-
-    let api_key = if !req.api_key_override.trim().is_empty() {
-        req.api_key_override.trim()
+priv fn normalize_http_request_effort(req: CompletionRequest) -> CompletionRequest {
+    let (clean_model, split_eff) = split_provider_model_effort(req.provider, req.model)
+    let eff = if !req.reasoning_effort.trim().is_empty() {
+        req.reasoning_effort.trim()
     } else {
-        resolve_api_key(norm) ?? ""
+        move split_eff
     }
-    let is_local_http = is_local_http_url(base)
-    if api_key.is_empty() && norm != "ollama" && !(norm == "custom" && is_local_http) {
-        fail rp_core.RpError.denied("missing API key for provider '${req.provider}'")
+    CompletionRequest {
+        provider: req.provider.clone(),
+        model: move clean_model,
+        system_prompt: req.system_prompt.clone(),
+        messages: req.messages.clone(),
+        temperature: req.temperature,
+        max_tokens: req.max_tokens,
+        reasoning_effort: move eff,
+        base_url_override: req.base_url_override.clone(),
+        api_key_override: req.api_key_override.clone(),
+        timeout_ms: req.timeout_ms,
+        stream: req.stream,
     }
+}
 
-    let use_responses = should_use_openai_responses_api(req.provider, req.model)
+priv fn resolve_http_endpoint_and_body(
+    eff_req: CompletionRequest,
+    norm: str,
+    base: str,
+) -> (str, str, str) {
+    let use_responses = should_use_openai_responses_api(eff_req.provider, eff_req.model)
     let wire_mode = if norm == "anthropic" {
         "anthropic"
     } else if use_responses {
@@ -1173,60 +1179,52 @@ pub fn build_http_client_request(
     } else {
         "openai_chat"
     }
-
     let url = if wire_mode == "anthropic" {
-        if base.ends_with("/messages") { base } else { "${base}/messages" }
+        if base.ends_with("/messages") { base.clone() } else { "${base}/messages" }
     } else if wire_mode == "openai_responses" {
-        if base.ends_with("/responses") { base } else { "${base}/responses" }
+        if base.ends_with("/responses") { base.clone() } else { "${base}/responses" }
     } else {
-        if base.ends_with("/chat/completions") { base } else { "${base}/chat/completions" }
+        if base.ends_with("/chat/completions") { base.clone() } else { "${base}/chat/completions" }
     }
-
     let body = if wire_mode == "anthropic" {
-        encode_anthropic_messages_request(req)
+        encode_anthropic_messages_request(eff_req)
     } else if wire_mode == "openai_responses" {
-        encode_openai_responses_request(req)
+        encode_openai_responses_request(eff_req)
     } else {
-        encode_openai_chat_request(req)
+        encode_openai_chat_request(eff_req)
     }
+    (wire_mode, url, body)
+}
 
-    let total_ms = if req.timeout_ms > 0 { req.timeout_ms } else { 1_200_000 }
-    let timeout = http.ClientTimeout {
-        connect_ms: if total_ms < 10_000 { total_ms } else { 10_000 },
-        headers_ms: total_ms,
-        total_ms: total_ms,
-        idle_ms: total_ms,
-    }
+priv struct HttpAuthHeaders {
+    norm: str
+    wire_mode: str
+    accept_val: str
+    api_key: str
+}
 
-    let http_req = http.ClientRequest.post(url)
-        .with_json_body(body)
-        .with_timeout(timeout)
-
-    let accept_val = if req.stream && wire_mode != "openai_responses" {
-        "text/event-stream, application/json"
-    } else {
-        "application/json"
-    }
-    let http_req = try {
-        let r = http_req.with_header("Accept", accept_val)?
-        let r = if wire_mode == "anthropic" {
-            let r1 = r.with_header("x-api-key", api_key)?
-            r1.with_header("anthropic-version", "2023-06-01")?
-        } else if norm == "azure" {
-            r.with_header("api-key", api_key)?
-        } else if !api_key.is_empty() {
-            r.with_bearer(api_key)?
+priv fn attach_http_provider_headers(
+    move http_req: http.ClientRequest,
+    auth: HttpAuthHeaders,
+    config: ProviderConfig,
+) -> http.ClientRequest fails { rp_core.RpError } {
+    try {
+        let r = http_req.with_header("Accept", auth.accept_val)?
+        let r = if auth.wire_mode == "anthropic" {
+            r.with_header("x-api-key", auth.api_key)?.with_header("anthropic-version", "2023-06-01")?
+        } else if auth.norm == "azure" {
+            r.with_header("api-key", auth.api_key)?
+        } else if !auth.api_key.is_empty() {
+            r.with_bearer(auth.api_key)?
         } else {
             r
         }
-        let r = if norm == "openrouter" {
-            let r1 = r.with_header("HTTP-Referer", "https://repoprompt.com/")?
-            r1.with_header("X-Title", "Repo Prompt")?
+        let r = if auth.norm == "openrouter" {
+            r.with_header("HTTP-Referer", "https://repoprompt.com/")?.with_header("X-Title", "Repo Prompt")?
         } else {
             r
         }
-        // Apply any custom headers configured in ProviderConfig.
-        if config.custom_headers.get_view(norm) is .Some(hdrs) {
+        if config.custom_headers.get_view(auth.norm) is .Some(hdrs) {
             let acc = move r
             for i in 0..hdrs.len() {
                 acc = acc.with_header(hdrs[i].name, hdrs[i].value)?
@@ -1236,12 +1234,65 @@ pub fn build_http_client_request(
             r
         }
     } catch {
-        _ => {
-            fail rp_core.RpError.invalid_params("invalid HTTP header value for provider '${req.provider}'")
-        }
+        _ => fail rp_core.RpError.invalid_params("invalid HTTP header value for provider '${auth.norm}'")
     }
+}
 
+/// Build an `http.ClientRequest` for an HTTP AI provider completion call.
+pub fn build_http_client_request(
+    req: CompletionRequest,
+    config: ProviderConfig,
+) -> (http.ClientRequest, str) needs { std.sys.Env, std.sys.Fs } fails { rp_core.RpError } {
+    let eff_req = normalize_http_request_effort(req)
+    let norm = normalize_provider_id(eff_req.provider)
+    let base = resolve_base_url(norm, eff_req.base_url_override, config)
+    if base.is_empty() {
+        fail rp_core.RpError.invalid_params("no base URL configured for provider '${eff_req.provider}'")
+    }
+    let api_key = if !eff_req.api_key_override.trim().is_empty() {
+        eff_req.api_key_override.trim()
+    } else {
+        resolve_api_key(norm) ?? ""
+    }
+    if api_key.is_empty() && norm != "ollama" && !(norm == "custom" && is_local_http_url(base)) {
+        fail rp_core.RpError.denied("missing API key for provider '${eff_req.provider}'")
+    }
+    let (wire_mode, url, body) = resolve_http_endpoint_and_body(eff_req, norm, base)
+    let total_ms = if eff_req.timeout_ms > 0 { eff_req.timeout_ms } else { 1_200_000 }
+    let timeout = http.ClientTimeout {
+        connect_ms: if total_ms < 10_000 { total_ms } else { 10_000 },
+        headers_ms: total_ms,
+        total_ms: total_ms,
+        idle_ms: total_ms,
+    }
+    let base_req = http.ClientRequest.post(url).with_json_body(body).with_timeout(timeout)
+    let accept_val = if eff_req.stream && wire_mode != "openai_responses" {
+        "text/event-stream, application/json"
+    } else {
+        "application/json"
+    }
+    let auth = HttpAuthHeaders {
+        norm: norm.clone(),
+        wire_mode: wire_mode.clone(),
+        accept_val: move accept_val,
+        api_key: move api_key,
+    }
+    let http_req = attach_http_provider_headers(move base_req, auth, config)?
     (http_req, wire_mode)
+}
+
+priv fn extract_http_error_detail(resp_text: str) -> str {
+    let raw = try {
+        let parsed = rp_core.parse_json_repaired(resp_text)?
+        if parsed.get_view("error") is .Some(ev) {
+            extract_api_error_message(ev.clone())
+        } else {
+            resp_text.clone()
+        }
+    } catch {
+        std.json.Bad { .. } => resp_text.clone()
+    }
+    redact_secrets_in_text(raw)
 }
 
 /// Execute a completion against an HTTP AI provider via `http.Client.execute`.
@@ -1249,14 +1300,20 @@ pub fn build_http_client_request(
 pub fn call_http_provider(
     req: CompletionRequest,
 ) -> CompletionResponse needs { http.Client, std.sys.Env, std.sys.Fs } fails { rp_core.RpError } {
+    let (clean_model, _) = split_provider_model_effort(req.provider, req.model)
+    let dbg_prov = sanitize_debug_token(normalize_provider_id(req.provider), 48)
+    let dbg_model = sanitize_model_id_for_debug(clean_model)
     let config = load_provider_config()
     let (http_req, wire_mode) = build_http_client_request(req, config)?
+    let t0 = std.perf.now_ns()
 
     let resp = try {
         http.Client.execute(http_req)?
     } catch {
         err => {
-            let desc = err.describe()
+            let desc = redact_secrets_in_text(err.describe())
+            let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            emit_provider_debug("http.error", "provider=${dbg_prov} model=${dbg_model} elapsed_ms=${ms} err=${desc}")
             fail rp_core.RpError.io("HTTP request to provider '${req.provider}' failed: $desc")
         }
     }
@@ -1265,22 +1322,15 @@ pub fn call_http_provider(
         resp.text()?
     } catch {
         err => {
-            let desc = err.describe()
+            let desc = redact_secrets_in_text(err.describe())
             fail rp_core.RpError.io("failed to decode UTF-8 response from '${req.provider}': $desc")
         }
     }
 
     if !resp.is_ok() {
-        let detail = try {
-            let parsed = rp_core.parse_json_repaired(resp_text)?
-            if parsed.get_view("error") is .Some(ev) {
-                extract_api_error_message(ev.clone())
-            } else {
-                resp_text.clone()
-            }
-        } catch {
-            std.json.Bad { .. } => resp_text.clone()
-        }
+        let detail = extract_http_error_detail(resp_text)
+        let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        emit_provider_debug("http.error", "provider=${dbg_prov} model=${dbg_model} status=${resp.status} elapsed_ms=${ms} err=${detail}")
         let code = if resp.status == 401u16 || resp.status == 403u16 {
             "denied"
         } else if resp.status == 429u16 {
@@ -1292,10 +1342,10 @@ pub fn call_http_provider(
     }
 
     if wire_mode == "anthropic" {
-        return parse_anthropic_messages_response(resp_text, req.model)?
+        return parse_anthropic_messages_response(resp_text, clean_model)?
     }
     if wire_mode == "openai_responses" {
-        return parse_openai_responses_response(resp_text, req.provider, req.model)?
+        return parse_openai_responses_response(resp_text, req.provider, clean_model)?
     }
-    parse_openai_chat_response(resp_text, req.provider, req.model)?
+    parse_openai_chat_response(resp_text, req.provider, clean_model)?
 }

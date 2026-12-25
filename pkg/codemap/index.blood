@@ -1,0 +1,311 @@
+namespace rp_codemap
+
+// Stat-validated persistent negative filter for codemap candidate scans, stored at
+// `<state_dir>/_codemap_cache/<xxh64(root)>.idx`. An entry can only SKIP reading a file whose stat key is
+// unchanged and whose bloom filters rule out every needle; every other candidate goes through the exact
+// same read + `ident_needle_set_matches` + `extract_codemap` path as without the index.
+
+/// Bump the trailing version digits whenever `summarize_codemap_bytes`, `is_type_decl_prefix_before`,
+/// `looks_binary` or `MAX_PARSE_UTF8_BYTES` change: persisted summaries depend on all of them.
+priv const CODEMAP_INDEX_MAGIC: str = "RPCM0002"
+priv const CODEMAP_INDEX_CHECKSUM_SEED: u64 = 0x5250434Du64
+/// Files stamped within this window before the scan started are never persisted (racy timestamps).
+priv const CODEMAP_INDEX_RACY_WINDOW_NS: i64 = 2_000_000_000
+
+/// File identity and change stamps from one `lstat`.
+@derive(Copy, std.Eq, std.Show)
+priv struct CodemapStatKey {
+    pub dev: u64
+    pub inode: u64
+    pub inode_hi: u64
+    pub size: u64
+    pub mtime_ns: u64
+    pub ctime_ns: u64
+}
+
+/// Content summary of one file: 1024-bit (`[u64; 16]`), 3-hash bloom filters over its whole identifiers.
+@derive(std.Eq, std.Show)
+priv struct CodemapContentSummary {
+    /// Binary or oversized: the scan never parses it.
+    pub unparseable: bool
+    /// Identifiers preceded by a type-declaration keyword.
+    pub decl_bloom: [u64; 16]
+    /// All identifiers.
+    pub ident_bloom: [u64; 16]
+}
+
+@derive(std.Eq, std.Show)
+priv struct CodemapIndexEntry {
+    pub key: CodemapStatKey
+    pub summary: CodemapContentSummary
+}
+
+/// Where one root's index lives, and the newest file stamp this scan may persist (exclusive).
+priv struct CodemapIndexLocation {
+    pub path: str
+    pub trusted_before_ns: u64
+}
+
+/// Precomputed bloom hashes of the needles of one scan.
+priv struct CodemapNeedleHashes {
+    pub hashes: Vec<u64>
+    /// False when some needle is not a single identifier token, so no file may be skipped.
+    pub skippable: bool
+    /// Query `decl_bloom` (definitions wanted) instead of `ident_bloom` (references wanted).
+    pub only_defs: bool
+}
+
+priv fn bloom_insert(mut words: [u64; 16], h: u64) {
+    let b0 = h & 1023u64
+    let b1 = (h >> 10u64) & 1023u64
+    let b2 = (h >> 20u64) & 1023u64
+    words[b0 >> 6u64] = words[b0 >> 6u64] | (1u64 << (b0 & 63u64))
+    words[b1 >> 6u64] = words[b1 >> 6u64] | (1u64 << (b1 & 63u64))
+    words[b2 >> 6u64] = words[b2 >> 6u64] | (1u64 << (b2 & 63u64))
+}
+
+priv fn bloom_may_contain(words: [u64; 16], h: u64) -> bool {
+    let b0 = h & 1023u64
+    let b1 = (h >> 10u64) & 1023u64
+    let b2 = (h >> 20u64) & 1023u64
+    (words[b0 >> 6u64] & (1u64 << (b0 & 63u64))) != 0u64
+        && (words[b1 >> 6u64] & (1u64 << (b1 & 63u64))) != 0u64
+        && (words[b2 >> 6u64] & (1u64 << (b2 & 63u64))) != 0u64
+}
+
+/// One pass over `raw`. Tokens are maximal `is_ident_char` runs, matching the word boundaries of
+/// `ident_needle_set_matches`, so a needle it can hit is always present in the filters.
+priv fn summarize_codemap_bytes(raw: [u8]) -> CodemapContentSummary {
+    let decl: [u64; 16] = [0u64; 16]
+    let ident: [u64; 16] = [0u64; 16]
+    let n = raw.len()
+    let pos: u64 = 0
+    while pos < n {
+        if !is_ident_char(raw[pos]) {
+            pos += 1
+            continue
+        }
+        let start = pos
+        while pos < n && is_ident_char(raw[pos]) {
+            pos += 1
+        }
+        let h = std.hash.xxh64(raw[start..pos], 0u64)
+        bloom_insert(mut ident, h)
+        if is_type_decl_prefix_before(raw, start) {
+            bloom_insert(mut decl, h)
+        }
+    }
+    CodemapContentSummary { unparseable: false, decl_bloom: decl, ident_bloom: ident }
+}
+
+priv fn unparseable_codemap_summary() -> CodemapContentSummary {
+    CodemapContentSummary {
+        unparseable: true,
+        decl_bloom: [0u64; 16],
+        ident_bloom: [0u64; 16],
+    }
+}
+
+priv fn build_codemap_needle_hashes(needles: [str], only_defs: bool) -> CodemapNeedleHashes {
+    let hashes: Vec<u64> = Vec.with_capacity(needles.len())
+    let skippable = true
+    for i in 0..needles.len() {
+        let bytes: [u8] = needles[i]
+        for k in 0..bytes.len() {
+            if !is_ident_char(bytes[k]) {
+                skippable = false
+            }
+        }
+        hashes.push(std.hash.xxh64(bytes, 0u64))
+    }
+    CodemapNeedleHashes { hashes: hashes, skippable: skippable, only_defs: only_defs }
+}
+
+/// False only when no needle can produce a hit in the summarized file.
+priv fn codemap_summary_may_match(summary: CodemapContentSummary, needles: CodemapNeedleHashes) -> bool {
+    if summary.unparseable {
+        return false
+    }
+    if !needles.skippable {
+        return true
+    }
+    let words = if needles.only_defs { summary.decl_bloom } else { summary.ident_bloom }
+    for i in 0..needles.hashes.len() {
+        if bloom_may_contain(words, needles.hashes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Stat key of a regular file, or `.None` when the filesystem cannot identify changes (e.g. `MemFs`).
+priv fn codemap_stat_key(path: str) -> Option<CodemapStatKey> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind != std.sys.FileKind.File || st.inode == 0u64 || st.changed.ns <= 0 || st.modified.ns <= 0 {
+            return .None
+        }
+        .Some(CodemapStatKey {
+            dev: st.dev,
+            inode: st.inode,
+            inode_hi: st.inode_hi,
+            size: st.len,
+            mtime_ns: st.modified.ns.to_u64(),
+            ctime_ns: st.changed.ns.to_u64(),
+        })
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Locate the index for `root` and read "now" from the filesystem clock by stamping a probe file, so file
+/// stamps are compared in their own time domain. `.None` disables the index for this scan.
+priv fn open_codemap_index(root: str) -> Option<CodemapIndexLocation> needs { std.sys.Env, std.sys.Fs } {
+    if (std.sys.Env.var("REPOPROMPT_NO_CODEMAP_INDEX") ?? "") == "1" {
+        return .None
+    }
+    try {
+        let root_st = std.sys.Fs.stat(root)?
+        if root_st.inode == 0u64 || root_st.changed.ns <= 0 {
+            return .None
+        }
+        let dir = std.path.join(rp_core.state_root_dir(), "_codemap_cache")
+        std.sys.Fs.make_dir_all(dir)?
+        let root_bytes: [u8] = root
+        let base = std.path.join(dir, "${std.hash.xxh64(root_bytes, 0u64)}")
+        let probe = "${base}.probe"
+        std.sys.write_text(probe, "probe")?
+        let probe_st = std.sys.Fs.stat(probe)?
+        match (try std.sys.Fs.remove(probe)) {
+            .Ok(_) => {}
+            // A concurrent scan already removed it, or it stays behind harmlessly.
+            .Err(_) => {}
+        }
+        if probe_st.modified.ns <= CODEMAP_INDEX_RACY_WINDOW_NS {
+            return .None
+        }
+        .Some(CodemapIndexLocation {
+            path: "${base}.idx",
+            trusted_before_ns: (probe_st.modified.ns - CODEMAP_INDEX_RACY_WINDOW_NS).to_u64(),
+        })
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn serialize_codemap_index(entries: Map<str, CodemapIndexEntry>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(32u64 + entries.len() * 360u64)
+    out.push_str(CODEMAP_INDEX_MAGIC)
+    out.push_u64_le(entries.len())
+    let paths = entries.keys_view()
+    for i in 0..paths.len() {
+        let .Some(entry) = entries.lookup(paths[i]) else { continue }
+        out.push_u64_le(paths[i].len())
+        out.push_str(paths[i])
+        out.push_u64_le(entry.key.dev)
+        out.push_u64_le(entry.key.inode)
+        out.push_u64_le(entry.key.inode_hi)
+        out.push_u64_le(entry.key.size)
+        out.push_u64_le(entry.key.mtime_ns)
+        out.push_u64_le(entry.key.ctime_ns)
+        out.push_byte(if entry.summary.unparseable { 1u8 } else { 0u8 })
+        for w in 0..16u64 {
+            out.push_u64_le(entry.summary.decl_bloom[w])
+        }
+        for w in 0..16u64 {
+            out.push_u64_le(entry.summary.ident_bloom[w])
+        }
+    }
+    let checksum = std.hash.xxh64(out.view_of(), CODEMAP_INDEX_CHECKSUM_SEED)
+    out.push_u64_le(checksum)
+    out
+}
+
+/// Fixed bytes of one serialized entry after its path: 6 stat words (48B), 1 flag byte, 32 bloom words (256B) = 305B.
+priv const CODEMAP_INDEX_ENTRY_TAIL_BYTES: u64 = 305
+
+priv fn codemap_u64_le_at(bytes: [u8], at: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..8u64 {
+        value = value | (bytes[at + i].to_u64() << (i * 8u64))
+    }
+    value
+}
+
+priv fn codemap_bloom_at(bytes: [u8], at: u64) -> [u64; 16] {
+    let out: [u64; 16] = [0u64; 16]
+    for w in 0..16u64 {
+        out[w] = codemap_u64_le_at(bytes, at + w * 8u64)
+    }
+    out
+}
+
+priv fn codemap_index_entry_at(bytes: [u8], at: u64) -> CodemapIndexEntry {
+    CodemapIndexEntry {
+        key: CodemapStatKey {
+            dev: codemap_u64_le_at(bytes, at),
+            inode: codemap_u64_le_at(bytes, at + 8u64),
+            inode_hi: codemap_u64_le_at(bytes, at + 16u64),
+            size: codemap_u64_le_at(bytes, at + 24u64),
+            mtime_ns: codemap_u64_le_at(bytes, at + 32u64),
+            ctime_ns: codemap_u64_le_at(bytes, at + 40u64),
+        },
+        summary: CodemapContentSummary {
+            unparseable: bytes[at + 48u64] != 0u8,
+            decl_bloom: codemap_bloom_at(bytes, at + 49u64),
+            ident_bloom: codemap_bloom_at(bytes, at + 177u64),
+        },
+    }
+}
+
+/// Decode a serialized index; any corruption or version mismatch yields an empty index.
+priv fn parse_codemap_index(bytes: [u8]) -> Map<str, CodemapIndexEntry> {
+    let entries: Map<str, CodemapIndexEntry> = Map.new()
+    let magic: [u8] = CODEMAP_INDEX_MAGIC
+    if bytes.len() < 24u64 || bytes[0..8u64] != magic {
+        return entries
+    }
+    let end = bytes.len() - 8u64
+    if std.hash.xxh64(bytes[0..end], CODEMAP_INDEX_CHECKSUM_SEED) != codemap_u64_le_at(bytes, end) {
+        return entries
+    }
+    let count = codemap_u64_le_at(bytes, 8u64)
+    let at: u64 = 16
+    for _ in 0..count {
+        if end - at < 8u64 {
+            return Map.new()
+        }
+        let path_len = codemap_u64_le_at(bytes, at)
+        at += 8u64
+        if path_len > end - at || end - at - path_len < CODEMAP_INDEX_ENTRY_TAIL_BYTES {
+            return Map.new()
+        }
+        let path = try {
+            std.text.from_utf8_slice(bytes[at..(at + path_len)])?
+        } catch {
+            std.Malformed { .. } => return Map.new()
+        }
+        at += path_len
+        entries.insert(move path, codemap_index_entry_at(bytes, at))
+        at += CODEMAP_INDEX_ENTRY_TAIL_BYTES
+    }
+    entries
+}
+
+priv fn load_codemap_index(path: str) -> Map<str, CodemapIndexEntry> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        parse_codemap_index(bytes.view_of())
+    } catch {
+        std.sys.IoError { .. } => Map.new()
+    }
+}
+
+/// Atomically replace the index. It is only a cache, so a failed write just leaves the next scan cold.
+priv fn save_codemap_index(path: str, entries: Map<str, CodemapIndexEntry>) needs { std.sys.Fs } {
+    let out = serialize_codemap_index(entries)
+    match (try std.sys.Fs.write_atomic(path, out.view_of())) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}

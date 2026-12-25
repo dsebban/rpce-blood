@@ -512,3 +512,267 @@ test "verify model 3e: apply_edits enforces echo guard and atomic batch rollback
         }
     }
 }
+
+test "verify model 3f: build_workspace_roots_unique produces pairwise-distinct aliases and find_root_by_alias_or_basename handles collisions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws/a/repo")?
+        std.sys.Fs.make_dir_all("/ws/b/repo")?
+        std.sys.Fs.make_dir_all("/ws/c/repo#2")?
+        std.sys.Fs.make_dir_all("/ws/d/repo#3")?
+        std.sys.Fs.make_dir_all("/ws/e/service")?
+        std.sys.Fs.make_dir_all("/ws/f/service")?
+        std.sys.Fs.write_atomic("/ws/a/repo/f.txt", "A")?
+        std.sys.Fs.write_atomic("/ws/b/repo/f.txt", "B")?
+        std.sys.Fs.write_atomic("/ws/c/repo#2/f.txt", "C")?
+        std.sys.Fs.write_atomic("/ws/e/service/s.txt", "E")?
+
+        // Deterministic collision regression: `[a/repo, b/repo, c/repo#2]` pre-reserves `repo#2`
+        // so `b/repo` gets `repo#3` and `c/repo#2` keeps `repo#2` with zero collision!
+        let fixed = build_workspace_roots_unique(["/ws/a/repo", "/ws/b/repo", "/ws/c/repo#2", "/ws/a/repo/"])
+        assert fixed.len() == 3u64
+        assert fixed[0] == WorkspaceRoot { alias: "repo", path: "/ws/a/repo" }
+        assert fixed[1] == WorkspaceRoot { alias: "repo#3", path: "/ws/b/repo" }
+        assert fixed[2] == WorkspaceRoot { alias: "repo#2", path: "/ws/c/repo#2" }
+
+        // `repo#2//f.txt` and `repo#2/f.txt` resolve to `/ws/c/repo#2/f.txt`, while `repo#3/f.txt` resolves to `/ws/b/repo/f.txt`!
+        let r_c1 = resolve_in_roots(fixed.view_of(), "repo#2//f.txt")?
+        assert r_c1.full_path == "/ws/c/repo#2/f.txt" && r_c1.root_alias == "repo#2"
+        let r_c2 = resolve_in_roots(fixed.view_of(), "repo#2/f.txt")?
+        assert r_c2.full_path == "/ws/c/repo#2/f.txt"
+        let r_b = resolve_in_roots(fixed.view_of(), "repo#3/f.txt")?
+        assert r_b.full_path == "/ws/b/repo/f.txt" && r_b.root_alias == "repo#3"
+
+        // Shared basename without matching alias returns `.None` so callers must disambiguate
+        let shared_unaliased: [WorkspaceRoot; 2] = [
+            WorkspaceRoot { alias: "alpha", path: "/ws/a/repo" },
+            WorkspaceRoot { alias: "beta", path: "/ws/b/repo" },
+        ]
+        assert find_root_by_alias_or_basename(shared_unaliased, "repo").is_none()
+        assert find_root_by_alias_or_basename(shared_unaliased, "beta") == .Some(WorkspaceRoot { alias: "beta", path: "/ws/b/repo" })
+
+        // Property proof across random subsets/permutations/duplicates/blank entries
+        let pool: [str; 10] = [
+            "/ws/a/repo",
+            "/ws/b/repo",
+            "/ws/c/repo#2",
+            "/ws/d/repo#3",
+            "/ws/e/service",
+            "/ws/f/service",
+            "/ws/a/repo/",
+            "  /ws/b/repo  ",
+            "",
+            "   ",
+        ]
+        verify.property(.{ name: "workspace_roots_unique_aliases", seed: 707u64, trials: 350u64 }) { mut t =>
+            let count = t.uint_span(1u64, 8u64)
+            let raw: Vec<str> = Vec.with_capacity(count)
+            for _ in 0..count {
+                raw.push(pool[t.pick(10u64)].clone())
+            }
+            let unique = build_workspace_roots_unique(raw.view_of())
+            for i in 0..unique.len() {
+                let ri = unique[i]
+                if ri.alias.is_empty() || ri.path.is_empty() {
+                    return false
+                }
+                // Exact alias lookup always resolves back to `ri`
+                if find_root_by_alias_or_basename(unique.view_of(), ri.alias) != .Some(ri.clone()) {
+                    return false
+                }
+                let j = i + 1u64
+                while j < unique.len() {
+                    if unique[j].alias == ri.alias || unique[j].path == ri.path {
+                        return false
+                    }
+                    j += 1u64
+                }
+            }
+            true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Differential Proof: seek-first literal scanner vs line-by-line reference oracle
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+priv struct LiteralScanCase {
+    text: str
+    needle: str
+    bom: bool
+    case_insensitive: bool
+    whole_word: bool
+    context_lines: u64
+    max_results: u64
+}
+
+priv fn gen_literal_scan_case(mut t: std.Tape) -> LiteralScanCase {
+    let atoms: [str; 14] = [
+        "foo", "Foo", "FOO", "fo", "o", "_", " ", ".", "é", "\n", "\n\n", "\r\n", "\r",
+        "padding without any hit\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+    ]
+    let needles: [str; 9] = ["foo", "Foo", "o", "oo", "o f", "é", "o\n", "\r", "absent"]
+    let bom = t.pick(4u64) == 0u64
+    let buf = std.bytes.Bytes.new()
+    if bom {
+        buf.push_str("\u{FEFF}")
+    }
+    for _ in 0..t.uint_span(0u64, 40u64) {
+        buf.push_str(atoms[t.pick(14u64)])
+    }
+    LiteralScanCase {
+        text: buf.into_str_lossy(),
+        needle: needles[t.pick(9u64)].clone(),
+        bom: bom,
+        case_insensitive: t.bool(),
+        whole_word: t.bool(),
+        context_lines: t.uint_span(0u64, 3u64),
+        max_results: t.uint_span(1u64, 5u64),
+    }
+}
+
+/// Reference 1-based column of the first accepted occurrence inside one line, byte by byte.
+priv fn ref_line_column(line: str, c: LiteralScanCase) -> Option<u64> {
+    let hay: [u8] = line
+    let needle: [u8] = c.needle
+    let m = needle.len()
+    let at: u64 = 0
+    while at + m <= hay.len() {
+        let same = for k in 0..m {
+            let equal = if c.case_insensitive {
+                std.text.ascii_lower(hay[at + k]) == std.text.ascii_lower(needle[k])
+            } else {
+                hay[at + k] == needle[k]
+            }
+            if !equal { break false }
+        } else {
+            true
+        }
+        let left_ok = at == 0 || !(std.text.is_ascii_alnum(hay[at - 1]) || hay[at - 1] == '_')
+        let right_ok = at + m >= hay.len() || !(std.text.is_ascii_alnum(hay[at + m]) || hay[at + m] == '_')
+        if same && (!c.whole_word || (left_ok && right_ok)) {
+            return .Some(at + 1)
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Reference lines: `\n`-delimited, one trailing `\r` stripped, no empty line after a final `\n`.
+priv fn ref_scan_lines(c: LiteralScanCase) -> Vec<str> {
+    let raw: [u8] = c.text
+    let lines: Vec<str> = []
+    let start: u64 = if c.bom { 3 } else { 0 }
+    while start < raw.len() {
+        let nl = start
+        while nl < raw.len() && raw[nl] != '\n' {
+            nl += 1
+        }
+        let end = if nl > start && raw[nl - 1] == '\r' { nl - 1 } else { nl }
+        lines.push(slice_bytes_to_str(raw, start, end))
+        start = nl + 1
+    }
+    lines
+}
+
+/// Reference scan: stored matches are the first `max_results` matching lines; each line belongs
+/// to at most one context window, and a stored match always ends the previous window.
+priv fn ref_literal_scan(c: LiteralScanCase, entry: FileEntry) -> FileScanHit {
+    let lines = ref_scan_lines(c)
+    let stored: Vec<(u64, u64)> = []
+    let total: u64 = 0
+    for i in 0..lines.len() {
+        if ref_line_column(lines[i], c) is .Some(column) {
+            total += 1
+            if stored.len() < c.max_results {
+                stored.push((i + 1, column))
+            }
+        }
+    }
+    let matches: Vec<ContentMatch> = []
+    let emitted: u64 = 0
+    for k in 0..stored.len() {
+        let (line_num, column) = stored[k]
+        let next_stored = if k + 1 < stored.len() { stored[k + 1].0 } else { lines.len() + 1 }
+        let before: Vec<(u64, str)> = []
+        for n in (emitted + 1)..line_num {
+            if line_num - n <= c.context_lines {
+                before.push((n, lines[n - 1].clone()))
+            }
+        }
+        let after: Vec<(u64, str)> = []
+        emitted = line_num
+        for n in (line_num + 1)..next_stored {
+            if n - line_num <= c.context_lines {
+                after.push((n, lines[n - 1].clone()))
+                emitted = n
+            }
+        }
+        matches.push(ContentMatch {
+            rel_path: entry.rel_path.clone(),
+            full_path: entry.full_path.clone(),
+            line_number: line_num,
+            column: column,
+            line: lines[line_num - 1].clone(),
+            context_before: before,
+            context_after: after,
+        })
+    }
+    FileScanHit { matches: matches, total_in_file: total, scanned: true }
+}
+
+priv fn literal_scan_entry() -> FileEntry {
+    FileEntry { rel_path: "a.txt", full_path: "/w/a.txt", name: "a.txt", ext: "txt", is_dir: false, size: 0 }
+}
+
+test "verify model 4a: seek-first literal scan equals the line-by-line reference via verify.compare" {
+    verify.compare<LiteralScanCase, FileScanHit>(
+        .{ name: "seek_first_vs_line_scan", seed: 808u64, trials: 2000u64, shrink_replays: 256u64 },
+        { mut t: std.Tape => gen_literal_scan_case(mut t) },
+        { c: LiteralScanCase =>
+            scan_literal_seek_first(
+                c.text,
+                if c.bom { 3 } else { 0 },
+                literal_scan_entry(),
+                c.needle,
+                c.case_insensitive,
+                c.whole_word,
+                c.context_lines,
+                c.max_results,
+            )
+        },
+        { c: LiteralScanCase => ref_literal_scan(c, literal_scan_entry()) },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 5. Allocation Gate: path classification never touches the heap
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn classify_path_match_without_alloc(rel_path: str, query: CompiledPathQuery) -> Option<u64> {
+    classify_path_match(rel_path, query)
+}
+
+test "verify model 5a: classify_path_match performs zero heap allocations on every query shape" {
+    let paths: [str; 6] = [
+        "src/deep/nested/File.swift",
+        "src/File.swift.more",
+        "MyFile.swift",
+        "file.swift/child.txt",
+        "docs/readme.md",
+        "",
+    ]
+    let patterns: [str; 6] = ["File.swift", "deep/nested", "*.swift", "src/**/*.swift", "zzz", ""]
+    let tier_hits: u64 = 0
+    for pi in 0..patterns.len() {
+        let exact = CompiledPathQuery.compile(patterns[pi], false)
+        let folded = CompiledPathQuery.compile(patterns[pi], true)
+        for i in 0..paths.len() {
+            if classify_path_match_without_alloc(paths[i], exact) is .Some(_) { tier_hits += 1 }
+            if classify_path_match_without_alloc(paths[i], folded) is .Some(_) { tier_hits += 1 }
+        }
+    }
+    assert tier_hits > 0
+}

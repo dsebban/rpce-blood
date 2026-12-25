@@ -65,6 +65,53 @@ priv fn seed_workspace_in_mem(
     (ws_id, tab_id)
 }
 
+/// Execute autonomous file discovery across `roots`, returning top-scored files within
+/// `budget_tokens` plus 1-hop auto-codemap dependencies.
+priv fn run_autonomous_discovery(
+    roots_raw: [str],
+    raw_instructions: str,
+    sanitized_instructions: str,
+    response_type: ContextBuilderResponseType,
+    ignore: rp_fs.IgnoreSettings,
+) -> ContextDiscoveryResult needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+    run_autonomous_discovery_with_git(
+        roots_raw,
+        raw_instructions,
+        sanitized_instructions,
+        response_type,
+        ignore,
+        [],
+    )?
+}
+
+priv fn extract_discovery_hints(instructions: str) -> DiscoveryHints {
+    extract_discovery_hints_for_mode(instructions, false)
+}
+
+/// Heuristic discovery with pre-collected repo-relative git-changed paths.
+priv fn run_autonomous_discovery_with_git(
+    roots_raw: [str],
+    raw_instructions: str,
+    sanitized_instructions: str,
+    response_type: ContextBuilderResponseType,
+    ignore: rp_fs.IgnoreSettings,
+    git_changed_rel_paths: [str],
+) -> ContextDiscoveryResult needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+    let ws_roots = rp_context.build_workspace_roots(roots_raw)
+    let walked_by_root = walk_builder_roots(ws_roots.view_of(), ignore)?
+    let candidates = rank_builder_candidates(walked_by_root.view_of(), raw_instructions, response_type, git_changed_rel_paths)
+    let picks = pick_heuristic_candidates(candidates.view_of(), context_builder_effective_budget(response_type))
+    finalize_discovery(
+        roots_raw,
+        walked_by_root.view_of(),
+        move picks,
+        sanitized_instructions,
+        response_type,
+        ignore,
+        candidates.len(),
+    )?
+}
+
 // ---------------------------------------------------------------------------
 // 1. Strict mode validation & guideline stripping
 // ---------------------------------------------------------------------------
@@ -786,7 +833,7 @@ test "validate_chat_id rejects path traversal and invalid characters in session 
 }
 
 test "builder discovery ranks core implementation files above metadata and test files" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
         let root = "/repo"
         // Metadata files that all mention `dispatch_router` heavily
         write_text_atomic(
@@ -881,7 +928,7 @@ test "M5: extract_discovery_hints skips XML closing tags and trims trailing punc
 }
 
 test "L9: score_candidate_file reads first 64 KiB of files larger than 64 KiB instead of failing" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
         let root = "/repo"
         let big = std.bytes.Bytes.with_capacity(80_000)
         big.push_str("namespace core\npub fn unique_large_file_symbol_xyz() -> u64 { 1 }\n")
@@ -2050,3 +2097,145 @@ test "multi-turn KV cache anchoring: Turn 1 mentioning <workspace_context> prese
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Context Builder: CLI discovery agent, follow-up model, and whole-repo review diff
+// ---------------------------------------------------------------------------
+
+test "context_builder CLI discovery agent confines picks to workspace files and falls back to heuristic" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } { provide { std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-oracle-agent-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let base_dir = tmp.path()
+        let root = std.path.join(base_dir, "repo")
+        let state_dir = std.path.join(base_dir, "state")
+        let store_path = std.path.join(state_dir, "workspaces/store.json")
+        let settings_path = std.path.join(state_dir, "settings.json")
+        let oracle_dir = std.path.join(state_dir, "oracle")
+        let _ = seed_workspace_in_mem(root, store_path, settings_path)?
+        write_text_atomic(std.path.join(base_dir, "outside.blood"), "namespace outside\n")?
+
+        let settings = rp_settings.load_settings_at(settings_path)?
+        let _ = settings.set_value("context_builder.model", std.json.Value.Str { value: "claudeCode:claude-sonnet-5-6:low" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+
+        let agent_bin = std.path.join(base_dir, "agent.sh")
+        write_text_atomic(agent_bin, "#!/bin/sh\ncat >/dev/null\necho '{\"type\":\"result\",\"session_id\":\"s\",\"result\":\"<selected_files>\\n../outside.blood\\n- src/billing/invoice.blood\\nmissing.blood\\n</selected_files>\"}'\n")?
+        let chmod = std.sys.Process.run(std.sys.Command {
+            program: "/bin/chmod",
+            args: ["+x", agent_bin.clone()],
+            cwd: base_dir.clone(),
+            env: .None,
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        assert chmod.status == .Code(0)
+        std.sys.Env.Test.set("REPOPROMPT_CLAUDE_COMMAND", agent_bin)
+
+        let args = "{\"instructions\":\"Fix verify_jwt_token\"}"
+        let agent_j = parse_json_t(handle_context_builder_at(parse_json_t(args)?, store_path, settings_path, oracle_dir)?)?
+        assert agent_j.get_view("discovery_mode") is .Some(mode) && mode.as_str() == .Some("agent")
+        let picked = agent_j.get_view("selected_paths") ?? std.json.Value.Null
+        let picked_json = picked.encode()
+        assert picked_json.contains("src/billing/invoice.blood")
+        assert !picked_json.contains("outside.blood")
+        assert !picked_json.contains("jwt.blood")
+
+        // A failing agent falls back to the keyword-ranked picks.
+        std.sys.Env.Test.set("REPOPROMPT_CLAUDE_COMMAND", std.path.join(base_dir, "no-such-agent"))
+        let fallback_j = parse_json_t(handle_context_builder_at(parse_json_t(args)?, store_path, settings_path, oracle_dir)?)?
+        assert fallback_j.get_view("discovery_mode") is .Some(fmode) && fmode.as_str() == .Some("heuristic")
+        let fallback_picked = fallback_j.get_view("selected_paths") ?? std.json.Value.Null
+        assert fallback_picked.encode().contains("src/auth/jwt.blood")
+    } }
+}
+
+test "resolve_builder_followup_model prefers explicit, then planning/compose, then effort-stripped context_builder.model" {
+    let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+    assert resolve_builder_followup_model(.None, settings) is .None
+    let _ = settings.set_value("context_builder.model", std.json.Value.Str { value: "claudeCode:claude-sonnet-5-6:low" })?
+    assert resolve_builder_followup_model(.None, settings) == .Some("claudeCode:claude-sonnet-5-6")
+    let _ = settings.set_value("context_builder.model", std.json.Value.Str { value: "codexExec:gpt-5.3-codex:high" })?
+    assert resolve_builder_followup_model(.None, settings) == .Some("codexExec:gpt-5.3-codex:high")
+    assert resolve_builder_followup_model(.Some("openai/o3"), settings) == .Some("openai/o3")
+    let _ = settings.set_value("models.preferred_compose_model", std.json.Value.Str { value: "openai/gpt-5.2" })?
+    assert resolve_builder_followup_model(.None, settings) is .None
+}
+
+test "context_builder review sends the whole-repo diff and reports omitted files when truncated" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-oracle-wholediff-")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let base_dir = tmp.path()
+        let repo_dir = std.path.join(base_dir, "repo")
+        let state_dir = std.path.join(base_dir, "state")
+        let store_path = std.path.join(state_dir, "workspaces/store.json")
+        let settings_path = std.path.join(state_dir, "settings.json")
+        let oracle_dir = std.path.join(state_dir, "oracle")
+        std.sys.Fs.make_dir_all(repo_dir)?
+
+        let _ = rp_vcs.run_git_checked(repo_dir, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.email", "test@repoprompt.dev"], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.name", "RP Test"], 10)?
+        // The selected file mentions the diff tag, which must not suppress the real diff.
+        let tagged = std.path.join(repo_dir, "tagged.blood")
+        write_text_atomic(tagged, "namespace app\n// wraps output in\n<git_diff>\n")?
+        let other = std.path.join(repo_dir, "other.blood")
+        write_text_atomic(other, "namespace app\npub fn other() -> u64 { 1 }\n")?
+        let trailing = std.path.join(repo_dir, "trailing.blood")
+        write_text_atomic(trailing, "namespace app\npub fn trailing() -> u64 { 1 }\n")?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(repo_dir, ["commit", "--no-gpg-sign", "-m", "init"], 10)?
+        write_text_atomic(other, "namespace app\npub fn other() -> u64 { 77 }\n")?
+
+        let ws = rp_context.create_workspace_record("WholeDiff", [repo_dir])
+        let ws_id = ws.id.clone()
+        let store = rp_context.WorkspaceStore {
+            version: rp_context.WORKSPACE_STORE_VERSION,
+            workspaces: [ws],
+            active_workspace_id: .Some(ws_id),
+            custom_presets: [],
+        }
+        rp_context.save_workspace_store_at(store_path, store)?
+        let settings = rp_settings.SettingsDocument.default_for_profile("test", "2026-01-01T00:00:00Z")
+        let _ = settings.set_value("models.planning_model", std.json.Value.Str { value: "ollama/qwen2.5-coder:32b" })?
+        let _ = rp_settings.save_settings_at(settings_path, mut settings)?
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"model\":\"qwen2.5-coder:32b\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"LGTM\"},\"finish_reason\":\"stop\"}]}",
+        )
+
+        let args = "{\"instructions\":\"Review tagged.blood\",\"response_type\":\"review\"}"
+        let small = parse_json_t(handle_context_builder_at(parse_json_t(args)?, store_path, settings_path, oracle_dir)?)?
+        assert small.get_view("diff_truncated") is .Some(st) && st.as_bool() == .Some(false)
+        assert small.get_view("included_git_diff") is .Some(inc) && inc.as_bool() == .Some(true)
+        let small_reqs = http.ClientStubCtrl.requests()
+        assert small_reqs.len() == 1
+        assert request_body_str(small_reqs[0])?.contains("+pub fn other() -> u64 { 77 }")
+
+        // A change larger than the review diff budget truncates it, omitting later files.
+        write_text_atomic(trailing, "namespace app\npub fn trailing() -> u64 { 2 }\n")?
+        let huge = std.bytes.Bytes.new()
+        huge.push_str("namespace app\n")
+        while huge.len() <= rp_vcs.MAX_REVIEW_DIFF_BYTES {
+            huge.push_str("// generated filler line for the review diff budget\n")
+        }
+        write_text_atomic(other, huge.into_str_lossy())?
+        let big = parse_json_t(handle_context_builder_at(parse_json_t(args)?, store_path, settings_path, oracle_dir)?)?
+        assert big.get_view("diff_truncated") is .Some(bt) && bt.as_bool() == .Some(true)
+        let omitted = big.get_view("omitted_diff_count") ?? std.json.Value.Null
+        assert (rp_core.json_value_as_u64(omitted.clone()) ?? 0) == 1
+        let omitted_paths = big.get_view("omitted_diff_paths") ?? std.json.Value.Null
+        assert omitted_paths.encode().contains("trailing.blood")
+    }
+}

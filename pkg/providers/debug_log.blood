@@ -1,0 +1,227 @@
+namespace rp_providers
+
+priv fn is_key_char(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '-' }
+
+priv fn is_token_char(c: u8) -> bool {
+    c > 0x20u8 && c < 0x7Fu8 && c != '"' && c != '\'' && c != ',' && c != ';'
+        && c != ')' && c != ']' && c != '}' && c != '>' && c != '\\'
+}
+
+priv fn is_inline_ws(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn skip_inline_ws(b: [u8], start: u64) -> u64 {
+    let j = start
+    while j < b.len() && is_inline_ws(b[j]) { j += 1 }
+    j
+}
+
+priv fn match_ascii_icase_at(b: [u8], pos: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if pos + lb.len() > b.len() { return false }
+    for i in 0..lb.len() {
+        if std.text.ascii_lower(b[pos + i]) != std.text.ascii_lower(lb[i]) { return false }
+    }
+    true
+}
+
+priv fn is_secret_key_name(key: str) -> bool {
+    let low = std.text.ascii_lower_str(key)
+    low == "authorization" || low == "proxy-authorization" || low == "x-api-key"
+        || low == "api-key" || low == "api_key" || low == "apikey"
+        || low == "access_token" || low == "secret_key" || low == "auth_token"
+        || low.ends_with("_api_key") || low.ends_with("-api-key")
+        || low.ends_with("_access_token") || low.ends_with("_secret_key")
+        || low.ends_with("_auth_token") || low.ends_with("_token") || low.ends_with("_secret")
+}
+
+priv fn consume_auth_scheme(b: [u8], pos: u64, mut out: std.bytes.Bytes) -> u64 {
+    let schemes: [str; 3] = ["Bearer", "Basic", "Token"]
+    for i in 0..3 {
+        let sc = schemes[i]
+        let after = pos + sc.len()
+        if match_ascii_icase_at(b, pos, sc) && after < b.len() && is_inline_ws(b[after]) {
+            let val_start = skip_inline_ws(b, after)
+            out.push_bytes(b[pos..val_start])
+            return val_start
+        }
+    }
+    pos
+}
+
+priv fn emit_quoted_secret(b: [u8], quote_idx: u64, mut out: std.bytes.Bytes) -> u64 {
+    let q = b[quote_idx]
+    out.push_byte(q)
+    let inner_start = consume_auth_scheme(b, quote_idx + 1, mut out)
+    let j = inner_start
+    while j < b.len() && b[j] != q && b[j] != '\n' && b[j] != '\r' {
+        j += if b[j] == '\\' && j + 1 < b.len() { 2 } else { 1 }
+    }
+    if j > inner_start { out.push_str("[REDACTED]") }
+    if j < b.len() && b[j] == q { out.push_byte(q); return j + 1 }
+    j
+}
+
+priv fn try_redact_kv_secret(b: [u8], i: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    if i > 0 && is_key_char(b[i - 1]) { return .None }
+    let k_end = i
+    while k_end < b.len() && is_key_char(b[k_end]) { k_end += 1 }
+    if k_end == i || !is_secret_key_name(std.text.from_utf8_lossy(b[i..k_end])) { return .None }
+    let p = k_end
+    if p < b.len() && (b[p] == '"' || b[p] == '\'') && i > 0 && b[i - 1] == b[p] { p += 1 }
+    p = skip_inline_ws(b, p)
+    if p >= b.len() || (b[p] != ':' && b[p] != '=') { return .None }
+    p = skip_inline_ws(b, p + 1)
+    if p >= b.len() { return .None }
+    out.push_bytes(b[i..p])
+    if b[p] == '"' || b[p] == '\'' { return .Some(emit_quoted_secret(b, p, mut out)) }
+    let val_start = consume_auth_scheme(b, p, mut out)
+    if val_start < b.len() && (b[val_start] == '"' || b[val_start] == '\'') {
+        return .Some(emit_quoted_secret(b, val_start, mut out))
+    }
+    let v_end = val_start
+    while v_end < b.len() && is_token_char(b[v_end]) { v_end += 1 }
+    if v_end > val_start { out.push_str("[REDACTED]") }
+    .Some(v_end)
+}
+
+priv fn try_redact_standalone_bearer(b: [u8], i: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    if (i > 0 && is_key_char(b[i - 1])) || !match_ascii_icase_at(b, i, "Bearer") { return .None }
+    if i + 6 >= b.len() || !is_inline_ws(b[i + 6]) { return .None }
+    let val_start = skip_inline_ws(b, i + 6)
+    let v_end = val_start
+    while v_end < b.len() && is_token_char(b[v_end]) { v_end += 1 }
+    if v_end == val_start { return .None }
+    out.push_bytes(b[i..val_start])
+    out.push_str("[REDACTED]")
+    .Some(v_end)
+}
+
+priv fn try_redact_prefixed_token(b: [u8], i: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    if i > 0 && is_key_char(b[i - 1]) { return .None }
+    let prefixes: [str; 8] = ["github_pat_", "glpat-", "AIza", "xai-", "ghp_", "gho_", "sk-", "rk-"]
+    let plen: u64 = 0
+    for k in 0..8 {
+        let pb: [u8] = prefixes[k]
+        if i + pb.len() < b.len() && b[i..(i + pb.len())] == pb { plen = pb.len(); break }
+    }
+    if plen == 0 { return .None }
+    let v_end = i + plen
+    while v_end < b.len() && is_token_char(b[v_end]) { v_end += 1 }
+    if v_end < i + plen + 4 { return .None }
+    out.push_str("[REDACTED]")
+    .Some(v_end)
+}
+
+/// Redact credentials, auth headers, `*_API_KEY`/`*_TOKEN`/`*_SECRET` bindings, standalone `Bearer`,
+/// and common API token prefixes (`sk-`, `rk-`, `AIza`, `xai-`, `ghp_`, `gho_`, `github_pat_`, `glpat-`).
+pub fn redact_secrets_in_text(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if try_redact_kv_secret(b, i, mut out) is .Some(next_i) { i = next_i }
+        else if try_redact_standalone_bearer(b, i, mut out) is .Some(next_i) { i = next_i }
+        else if try_redact_prefixed_token(b, i, mut out) is .Some(next_i) { i = next_i }
+        else { out.push_byte(b[i]); i += 1 }
+    }
+    out.into_str_lossy()
+}
+
+/// Sanitize a single-token debug value (strips control chars/spaces, caps UTF-8 byte length).
+pub fn sanitize_debug_token(raw: str, max_len: u64) -> str {
+    if max_len == 0 { return "" }
+    let redacted = redact_secrets_in_text(raw.trim())
+    let b: [u8] = redacted
+    let cap = if b.len() < max_len { b.len() } else { redacted.floor_char_boundary(max_len) }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..cap { out.push_byte(if b[i] <= 0x20u8 || b[i] == 0x7Fu8 { '_' } else { b[i] }) }
+    out.into_str_lossy()
+}
+
+priv fn truncate_at_char(s: str, needle: str) -> str {
+    match (try s.find(needle)).ok() {
+        .Some(idx) => { let v: view str = s[0..idx]; v.to_owned() }
+        .None => s
+    }
+}
+
+/// Sanitize a model identifier for debug telemetry, stripping embedded URL userinfo and query/fragment.
+pub fn sanitize_model_id_for_debug(model_id: str) -> str {
+    let cut = truncate_at_char(truncate_at_char(model_id.trim(), "?"), "#")
+    let cleaned = match (try cut.find("://")).ok() {
+        .Some(sch_idx) => {
+            let rest_start = sch_idx + 3
+            let rest_v: view str = cut[rest_start..cut.len()]
+            let rest = rest_v.to_owned()
+            let auth_v: view str = rest[0..((try rest.find("/")).ok() ?? rest.len())]
+            match (try auth_v.find("@")).ok() {
+                .Some(at_rel) => {
+                    let head_v: view str = cut[0..rest_start]
+                    let tail_v: view str = rest[(at_rel + 1)..rest.len()]
+                    "${head_v}${tail_v}"
+                }
+                .None => cut
+            }
+        }
+        .None => cut
+    }
+    sanitize_debug_token(cleaned, 128)
+}
+
+priv fn format_debug_line(ts: str, event: str, fields: str) -> str {
+    let ev = sanitize_debug_token(event, 64)
+    let fb: [u8] = redact_secrets_in_text(fields)
+    let f_out = std.bytes.Bytes.with_capacity(fb.len())
+    for i in 0..fb.len() { f_out.push_byte(if fb[i] < 0x20u8 || fb[i] == 0x7Fu8 { ' ' } else { fb[i] }) }
+    let clean_fields = f_out.into_str_lossy().trim()
+    if clean_fields.is_empty() { "[rpce-debug ${ts}] ${ev}" } else { "[rpce-debug ${ts}] ${ev} ${clean_fields}" }
+}
+
+priv fn append_debug_log_file(path: str, line: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind != .File { return }
+    if (try std.path.parent(path)) is .Ok(pdir) && !pdir.is_empty() && pdir != "." {
+        if (try std.sys.Fs.make_dir_all(pdir)).is_err() { return }
+    }
+    let .Ok(fd) = (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384u32)) else { return }
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) && st.kind == .File {
+        match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) { .Ok(_) => {}, .Err(_) => {} }
+        if (try std.sys.Fs.size(fd)) is .Ok(sz) {
+            let buf = std.bytes.Bytes.with_capacity(line.len() + 1)
+            buf.push_str(line)
+            buf.push_byte('\n')
+            match (try std.sys.Fs.write_at(fd, sz, buf.view_of())) { .Ok(_) => {}, .Err(_) => {} }
+        }
+        match (try std.sys.Fs.lock(fd, .Unlock)) { .Ok(_) => {}, .Err(_) => {} }
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn write_debug_line_to_sinks(line: str) needs { std.sys.Env, std.sys.Fs } {
+    let fd2 = std.os.from_raw(2)
+    if std.sys.Fs.native_fd(fd2).is_some() {
+        let err_buf = std.bytes.Bytes.with_capacity(line.len() + 1)
+        err_buf.push_str(line)
+        err_buf.push_byte('\n')
+        match (try std.sys.Fs.write_all(fd2, err_buf.view_of())) { .Ok(_) => {}, .Err(_) => {} }
+    }
+    let _ = std.os.into_raw(move fd2)
+    if std.sys.Env.var("REPOPROMPT_DEBUG_LOG") is .Some(raw_log) {
+        let log_path = rp_core.expand_tilde(raw_log.trim())
+        if !log_path.is_empty() { append_debug_log_file(log_path, line) }
+    }
+}
+
+/// Emit a single-line redacted `[rpce-debug <rfc3339>] <event> <fields>` diagnostic to fd 2 (`stderr`)
+/// and optionally append to `REPOPROMPT_DEBUG_LOG` (`0600`, `O_NOFOLLOW`, regular-file verified)
+/// without requiring `std.sys.Stdio` in caller effect signatures.
+pub fn debug_event(event: str, fields: str) needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    if !rp_core.debug_log_enabled() { return }
+    let line = format_debug_line(rp_core.now_rfc3339(), event, fields)
+    write_debug_line_to_sinks(line)
+}
+
+priv fn emit_provider_debug(event: str, fields: str) needs { std.sys.Env, std.sys.Fs } {
+    if !rp_core.debug_log_enabled() { return }
+    let line = format_debug_line("+${std.perf.now_ns() / 1_000_000u64}ms", event, fields)
+    write_debug_line_to_sinks(line)
+}

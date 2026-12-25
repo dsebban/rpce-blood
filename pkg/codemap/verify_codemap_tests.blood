@@ -1,0 +1,320 @@
+namespace rp_codemap
+
+// Differential proofs that the persistent codemap negative filter never changes a result.
+
+priv fn gen_index_haystack(mut t: std.Tape) -> std.bytes.Bytes {
+    let atoms: [str; 20] = [
+        "struct ", "class ", "enum ", "protocol ", "typealias ", "typedef Old ", "} ", "fn ", "*",
+        "Alpha", "AuthState", "Beta", "MidService", "MidServiceExtra", "S", "T9", "_Internal", "$$Store",
+        "9lives", "é",
+    ]
+    let seps: [str; 7] = [" ", "\n", " {\n  ", "(", ": ", ".", ""]
+    let count = t.uint_span(0u64, 60u64)
+    let buf = std.bytes.Bytes.with_capacity(count * 12u64)
+    for _ in 0..count {
+        buf.push_str(atoms[t.pick(20u64)])
+        buf.push_str(seps[t.pick(7u64)])
+        if t.pick(8u64) == 0u64 {
+            buf.push_byte(t.uint_span(0u64, 255u64).to_u8())
+        }
+    }
+    buf
+}
+
+test "verify.property: bloom summaries have no false negatives against the ident needle matcher" {
+    let pool: [str; 12] = [
+        "Alpha", "AuthState", "Beta", "MidService", "MidServiceExtra", "S", "T9", "_Internal", "$$Store",
+        "9lives", "é", "Alpha.Beta",
+    ]
+    verify.property(.{ name: "codemap_bloom_no_false_negatives", seed: 4101u64, trials: 1000u64 }) { mut t =>
+        let buf = gen_index_haystack(mut t)
+        let raw = buf.view_of()
+        let summary = summarize_codemap_bytes(raw)
+
+        // Every identifier passes `ident_bloom`; every declared one also passes `decl_bloom`.
+        let pos: u64 = 0
+        while pos < raw.len() {
+            if !is_ident_char(raw[pos]) {
+                pos += 1
+                continue
+            }
+            let start = pos
+            while pos < raw.len() && is_ident_char(raw[pos]) {
+                pos += 1
+            }
+            let h = std.hash.xxh64(raw[start..pos], 0u64)
+            if !bloom_may_contain(summary.ident_bloom, h) {
+                return false
+            }
+            if is_type_decl_prefix_before(raw, start) && !bloom_may_contain(summary.decl_bloom, h) {
+                return false
+            }
+        }
+
+        // Whatever the exact matcher accepts, the filter lets through.
+        let needles: Vec<str> = []
+        for _ in 0..t.uint_span(1u64, 4u64) {
+            needles.push(pool[t.pick(12u64)].clone())
+        }
+        let set = build_ident_needle_set(needles.view_of())
+        let only_defs = t.bool()
+        let hashes = build_codemap_needle_hashes(set.sorted_needles.view_of(), only_defs)
+        !ident_needle_set_matches(raw, set, only_defs) || codemap_summary_may_match(summary, hashes)
+    }
+}
+
+priv fn gen_index_entry(mut t: std.Tape) -> CodemapIndexEntry {
+    let buf = gen_index_haystack(mut t)
+    CodemapIndexEntry {
+        key: CodemapStatKey {
+            dev: t.uint_span(0u64, std.u64.MAX),
+            inode: t.uint_span(0u64, std.u64.MAX),
+            inode_hi: t.uint_span(0u64, 1u64),
+            size: t.uint_span(0u64, 1u64 << 40u64),
+            mtime_ns: t.uint_span(0u64, std.u64.MAX),
+            ctime_ns: t.uint_span(0u64, std.u64.MAX),
+        },
+        summary: if t.bool() { unparseable_codemap_summary() } else { summarize_codemap_bytes(buf.view_of()) },
+    }
+}
+
+priv fn same_codemap_index(a: Map<str, CodemapIndexEntry>, b: Map<str, CodemapIndexEntry>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let keys = a.keys_view()
+    for i in 0..keys.len() {
+        if a.lookup(keys[i]) != b.lookup(keys[i]) {
+            return false
+        }
+    }
+    true
+}
+
+test "verify.property: index round-trips and any corrupted or truncated index decodes as empty" {
+    verify.property(.{ name: "codemap_index_codec", seed: 4102u64, trials: 400u64 }) { mut t =>
+        let entries: Map<str, CodemapIndexEntry> = Map.new()
+        for i in 0..t.uint_span(0u64, 6u64) {
+            entries.insert("src/é${i}.rs", gen_index_entry(mut t))
+        }
+        let encoded = serialize_codemap_index(entries)
+        let bytes = encoded.view_of()
+        if !same_codemap_index(parse_codemap_index(bytes), entries) {
+            return false
+        }
+
+        let cut = t.uint_span(0u64, bytes.len() - 1u64)
+        if !parse_codemap_index(bytes[0..cut]).keys_view().is_empty() {
+            return false
+        }
+
+        let flip_at = t.uint_span(0u64, bytes.len() - 1u64)
+        let corrupt = std.bytes.Bytes.with_capacity(bytes.len())
+        corrupt.push_bytes(bytes[0..flip_at])
+        corrupt.push_byte(bytes[flip_at] ^ t.uint_span(1u64, 255u64).to_u8())
+        corrupt.push_bytes(bytes[(flip_at + 1u64)..bytes.len()])
+        parse_codemap_index(corrupt.view_of()).len() == 0u64
+    }
+}
+
+/// Files the differential trials never mutate, so their index entries stay warm.
+priv const STABLE_CORPUS_FILES: u64 = 16
+priv const MUTABLE_CORPUS_FILES: u64 = 8
+
+priv fn index_corpus_source(i: u64, variant: u64) -> str {
+    let def = "Type${i}"
+    let used = "Type${(i + 1u64 + variant) % 24u64}"
+    let far = "Type${(i * 5u64 + 3u64) % 24u64}"
+    "pub struct $def {\n    pub next: Option<Box<$used>>,\n}\n\npub fn make_$i(x: $far) -> $def {\n    todo!()\n}\n"
+}
+
+priv fn index_corpus_path(i: u64) -> str {
+    "src/file_${i}.rs"
+}
+
+priv fn mutate_index_corpus(mut t: std.Tape, root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let i = STABLE_CORPUS_FILES + t.pick(MUTABLE_CORPUS_FILES)
+    let path = std.path.join(root, index_corpus_path(i))
+    let renamed = std.path.join(root, "src/renamed_${i}.rs")
+    match t.pick(5u64) {
+        0u64 => std.sys.write_text(path, index_corpus_source(i, t.pick(20u64)))?
+        // Redefine a stable type so ambiguity and definition targets change.
+        1u64 => std.sys.write_text(path, "pub enum Type${t.pick(24u64)} { A }\n// grown ${t.pick(1000u64)}\n")?
+        2u64 => {
+            if std.sys.Fs.exists(path)? {
+                std.sys.Fs.rename(path, renamed)?
+            } else if std.sys.Fs.exists(renamed)? {
+                std.sys.Fs.rename(renamed, path)?
+            }
+        }
+        3u64 => std.sys.write_text(path, "struct Type${t.pick(24u64)}\u{0}binary")?
+        _ => {
+            if std.sys.Fs.exists(path)? {
+                std.sys.Fs.remove(path)?
+            }
+        }
+    }
+}
+
+priv fn corrupt_index_file(mut t: std.Tape, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.is_empty() {
+        return
+    }
+    let keep = t.uint_span(0u64, bytes.len())
+    let view = bytes.view_of()
+    let damaged = std.bytes.Bytes.with_capacity(keep + 8u64)
+    damaged.push_bytes(view[0..keep])
+    damaged.push_u64_le(t.uint_span(0u64, std.u64.MAX))
+    std.sys.Fs.write_atomic(path, damaged.view_of())?
+}
+
+/// Wait until the index trusts `newest` (and so every file written before it): the racy window has passed.
+priv fn await_codemap_trust(
+    root: str,
+    newest: str,
+) -> () needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(key) = codemap_stat_key(newest) else { return }
+    loop {
+        let .Some(location) = open_codemap_index(root) else { return }
+        if key.ctime_ns < location.trusted_before_ns && key.mtime_ns < location.trusted_before_ns {
+            return
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+}
+
+/// Every codemap answer that scans candidates, for one selection.
+priv fn index_corpus_answers(
+    root: str,
+    selected: str,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+    let ignore = rp_fs.IgnoreSettings.default()
+    let walked = rp_fs.walk_files(root, ignore)?
+    let sel: [str; 1] = [selected.clone()]
+    let answers: Vec<str> = []
+    let targets = resolve_auto_codemap_targets_from_entries(root, walked.view_of(), sel)
+    answers.push(std.text.join(targets, ","))
+    let modes: [str; 3] = ["uses", "used_by", "both"]
+    for m in 0..modes.len() {
+        let g = build_graph_targeted(root, sel, modes[m], 2u64, ignore)?
+        let q = CodeStructureQuery { seeds: [selected.clone()], expand: modes[m].clone(), depth: 2u64 }
+        answers.push(query_code_structure(g, q))
+    }
+    answers
+}
+
+priv fn codemap_index_path(state: str, root: str) -> str {
+    let root_bytes: [u8] = root
+    std.path.join(std.path.join(state, "_codemap_cache"), "${std.hash.xxh64(root_bytes, 0u64)}.idx")
+}
+
+/// Write the corpus under `root`, then run one scan that persists its index in `state` and return its path.
+priv fn warm_index_corpus(
+    root: str,
+    state: str,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.tasks.Tasks } fails {
+    rp_core.RpError,
+    std.sys.IoError,
+} {
+    std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+    for i in 0..(STABLE_CORPUS_FILES + MUTABLE_CORPUS_FILES) {
+        std.sys.write_text(std.path.join(root, index_corpus_path(i)), index_corpus_source(i, 0u64))?
+    }
+    let blob = std.path.join(root, "src/blob.rs")
+    std.sys.write_text(blob, "struct Type1\u{0}binary")?
+    std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", state)
+    await_codemap_trust(root, blob)
+    let _ = index_corpus_answers(root, index_corpus_path(0u64))?
+    codemap_index_path(state, root)
+}
+
+/// One differential trial: indexed answers must equal unindexed ones for a random stable selection.
+priv fn index_matches_direct_scan(
+    mut t: std.Tape,
+    root: str,
+) -> bool needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.tasks.Tasks } {
+    let selected = index_corpus_path(t.pick(STABLE_CORPUS_FILES))
+    try {
+        std.sys.Env.Test.unset("REPOPROMPT_NO_CODEMAP_INDEX")
+        let indexed = index_corpus_answers(root, selected)?
+        std.sys.Env.Test.set("REPOPROMPT_NO_CODEMAP_INDEX", "1")
+        let direct = index_corpus_answers(root, selected)?
+        std.sys.Env.Test.unset("REPOPROMPT_NO_CODEMAP_INDEX")
+        indexed == direct
+    } catch {
+        rp_core.RpError { .. } => false
+    }
+}
+
+test "verify.property: warm index answers over mutated files equal REPOPROMPT_NO_CODEMAP_INDEX=1" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.tasks.PoolTasks } {
+            let tmp = std.r#test.TempDir.with_prefix("rpce_codemap_index_diff")?
+            defer tmp.close_quiet()
+            let root = std.path.join(tmp.path(), "repo")
+            let index_path = warm_index_corpus(root, std.path.join(tmp.path(), "state"))?
+            let warm = load_codemap_index(index_path)
+            assert warm.len() > STABLE_CORPUS_FILES
+            assert warm.lookup("src/blob.rs") is .Some(entry) && entry.summary.unparseable
+
+            verify.property(.{ name: "codemap_index_differential", seed: 4103u64, trials: 60u64, shrink_replays: 0u64 }) { mut t =>
+                let mutated = if t.pick(3u64) == 0u64 {
+                    (try mutate_index_corpus(mut t, root)).is_ok()
+                } else {
+                    true
+                }
+                mutated && index_matches_direct_scan(mut t, root)
+            }
+
+            // The filter is live: a forged summary with a matching stat key hides its file.
+            let selected = index_corpus_path(0u64)
+            let honest = index_corpus_answers(root, selected)?
+            let entries = load_codemap_index(index_path)
+            for i in 1..STABLE_CORPUS_FILES {
+                let .Some(key) = codemap_stat_key(std.path.join(root, index_corpus_path(i))) else { continue }
+                let blank = CodemapContentSummary {
+                    unparseable: false,
+                    decl_bloom: [0u64; 16],
+                    ident_bloom: [0u64; 16],
+                }
+                entries.insert(index_corpus_path(i), CodemapIndexEntry { key: key, summary: blank })
+            }
+            save_codemap_index(index_path, entries)
+            assert index_corpus_answers(root, selected)? != honest
+        }
+    }
+}
+
+test "verify.property: corrupted index answers equal REPOPROMPT_NO_CODEMAP_INDEX=1" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.tasks.PoolTasks } {
+            let tmp = std.r#test.TempDir.with_prefix("rpce_codemap_index_corrupt")?
+            defer tmp.close_quiet()
+            let root = std.path.join(tmp.path(), "repo")
+            let index_path = warm_index_corpus(root, std.path.join(tmp.path(), "state"))?
+
+            verify.property(.{ name: "codemap_index_corruption", seed: 4104u64, trials: 45u64, shrink_replays: 0u64 }) { mut t =>
+                (try corrupt_index_file(mut t, index_path)).is_ok() && index_matches_direct_scan(mut t, root)
+            }
+        }
+    }
+}
+
+test "freshly written files are scanned but never persisted (racy-timestamp window)" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.tasks.PoolTasks } {
+            let tmp = std.r#test.TempDir.with_prefix("rpce_codemap_index_racy")?
+            defer tmp.close_quiet()
+            let root = std.path.join(tmp.path(), "repo")
+            let state = std.path.join(tmp.path(), "state")
+            std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+            for i in 0..3u64 {
+                std.sys.write_text(std.path.join(root, index_corpus_path(i)), index_corpus_source(i, 0u64))?
+            }
+            std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", state)
+            let _ = index_corpus_answers(root, index_corpus_path(0u64))?
+            assert !std.sys.Fs.exists(codemap_index_path(state, root))?
+        }
+    }
+}

@@ -7,8 +7,9 @@ BINDIR ?= $(PREFIX)/bin
 BANDAGE_BASE ?= origin/main
 DOCKER ?= docker
 DOCKER_IMAGE ?= rpce-blood:local
+LLVM_PROFDATA ?= $(shell xcrun -f llvm-profdata 2>/dev/null || command -v llvm-profdata 2>/dev/null)
 
-.PHONY: help check test lint bandage bandage-audit build build-debug bench smoke parity tear verify install install-cli install-debug-cli uninstall-debug-cli debug-cli-status install-skills uninstall install-bandage docker-build docker-smoke clean
+.PHONY: help check test lint bandage bandage-audit build build-pgo build-debug dogfood bench smoke parity tear verify install install-cli install-debug-cli uninstall-debug-cli debug-cli-status install-skills uninstall install-bandage docker-build docker-smoke clean
 
 help:
 	@printf '%s\n' \
@@ -18,8 +19,10 @@ help:
 		'  make test                 Run full Blood test suite' \
 		'  make bandage              Run bandage dead-code, architecture, duplication, and complexity checks' \
 		'  make bandage-audit        Run bandage audit against $(BANDAGE_BASE) (fails on new warnings/errors)' \
-		'  make build                Build optimized release binary ($(BIN))' \
+		'  make build                Build optimized release binary with full LTO ($(BIN))' \
+		'  make build-pgo            Build $(BIN) with full LTO and PGO trained on smoke.sh' \
 		'  make build-debug          Build isolated debug-flavor binary ($(DEBUG_BIN))' \
+		'  make dogfood              Run the multi-workflow end-to-end test on $(DEBUG_BIN)' \
 		'  make bench                Run Blood benchmark harness' \
 		'  make smoke                Run end-to-end CLI and dual-era MCP stdio smoke tests' \
 		'  make parity               Run 32-tool differential parity validator against rpce-cli (or standalone)' \
@@ -67,10 +70,26 @@ bandage-audit:
 	$(BANDAGE) audit --base "$(BANDAGE_BASE)" --format human --fail-on warn
 
 build:
-	$(BLOOD) build rp_cli.main --lto thin --opt 3 -o "$(BIN)"
+	$(BLOOD) build rp_cli.main --lto full --opt 3 -o "$(BIN)"
+
+build-pgo:
+	@set -eu; \
+	if [ -z "$(LLVM_PROFDATA)" ]; then \
+		printf 'build-pgo: llvm-profdata not found; set LLVM_PROFDATA\n' >&2; \
+		exit 1; \
+	fi; \
+	tmp="$$(mktemp -d)"; \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	$(BLOOD) build rp_cli.main --lto full --opt 3 --pgo generate="$$tmp/raw" -o "$$tmp/rpce-blood"; \
+	./tools/ci/smoke.sh "$$tmp/rpce-blood"; \
+	"$(LLVM_PROFDATA)" merge -o "$$tmp/rpce.profdata" "$$tmp"/raw/*.profraw; \
+	$(BLOOD) build rp_cli.main --lto full --opt 3 --pgo use="$$tmp/rpce.profdata" -o "$(BIN)"
 
 build-debug:
 	$(BLOOD) build rp_cli.main --lto thin --opt 3 -o "$(DEBUG_BIN)"
+
+dogfood: build-debug
+	./tools/ci/dogfood-e2e.sh "$(DEBUG_BIN)"
 
 bench:
 	$(BLOOD) bench

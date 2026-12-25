@@ -1,0 +1,140 @@
+/// Property-based formal verification proofs (`pkg/verify`) for `rp_vcs`:
+/// 1. `cap_utf8_bytes` UTF-8 boundary safety & prefix preservation across ASCII + multi-byte scalars (`é`, `λ`, `🦀`).
+/// 2. `escape_tsv_field` control-char elimination (`\t`, `\n`, `\r`) & lossless round-trip.
+/// 3. Subroot confinement (`repo_subroot_prefix_pure` / `strip_subroot_prefix`) & prod-vs-test classification (`is_review_test_path`).
+namespace rp_vcs
+
+priv fn gen_multibyte_utf8_str(mut t: std.Tape) -> str {
+    let atoms: [str; 8] = ["a", "Z", "9", "/", "é", "λ", "漢", "🦀"]
+    let n = t.uint_span(0u64, 24u64)
+    let out = std.bytes.Bytes.with_capacity(n * 4u64)
+    for _ in 0..n {
+        out.push_str(atoms[t.pick(8u64)])
+    }
+    out.into_str_lossy()
+}
+
+test "verify vcs theorem 1: cap_utf8_bytes never exceeds max_bytes, preserves valid UTF-8, and forms an exact prefix" {
+    verify.property(.{ name: "cap_utf8_bytes_safety", seed: 5101u64, trials: 350u64 }) { mut t =>
+        let orig = gen_multibyte_utf8_str(mut t)
+        let max_b = t.uint_span(0u64, orig.len() + 8u64)
+        let capped = cap_utf8_bytes(orig, max_b)
+        let cb: [u8] = capped
+        if capped.len() > max_b || !std.bytes.is_valid_utf8(cb) || !orig.starts_with(capped) {
+            return false
+        }
+        // Maximality: if truncated, no longer valid char boundary <= max_b exists.
+        if orig.len() <= max_b {
+            capped == orig
+        } else {
+            let next_gap = max_b - capped.len()
+            next_gap < 4u64 && !orig.is_char_boundary(max_b + 1u64 - (if next_gap == 0u64 { 0u64 } else { 1u64 })) || capped.len() == orig.floor_char_boundary(max_b)
+        }
+    }
+}
+
+priv fn unescape_tsv_field_for_proof(escaped: str) -> Option<str> {
+    let b: [u8] = escaped
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == '\t' || c == '\n' || c == '\r' {
+            return .None
+        }
+        if c == '\\' {
+            if i + 1u64 >= b.len() {
+                return .None
+            }
+            let nxt = b[i + 1u64]
+            if nxt == '\\' {
+                out.push_byte('\\')
+            } else if nxt == 't' {
+                out.push_byte('\t')
+            } else if nxt == 'n' {
+                out.push_byte('\n')
+            } else if nxt == 'r' {
+                out.push_byte('\r')
+            } else {
+                return .None
+            }
+            i += 2u64
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    .Some(out.into_str_lossy())
+}
+
+test "verify vcs theorem 2: escape_tsv_field eliminates raw tabs/CR/LF and round-trips losslessly" {
+    verify.property(.{ name: "escape_tsv_field_roundtrip", seed: 5102u64, trials: 350u64 }) { mut t =>
+        let atoms: [str; 10] = ["src/a.blood", "\t", "\n", "\r", "\r\n", "\\", "\\t", "\\n", "é", "🦀"]
+        let count = t.uint_span(0u64, 16u64)
+        let buf = std.bytes.Bytes.with_capacity(64)
+        for _ in 0..count {
+            buf.push_str(atoms[t.pick(10u64)])
+        }
+        let raw = buf.into_str_lossy()
+        let escaped = escape_tsv_field(raw)
+        if escaped.contains("\t") || escaped.contains("\n") || escaped.contains("\r") {
+            return false
+        }
+        unescape_tsv_field_for_proof(escaped) == .Some(raw)
+    }
+}
+
+test "verify vcs theorem 3: subroot confinement and prod-vs-test path classification invariants" {
+    verify.property(.{ name: "subroot_confinement_and_test_classification", seed: 5103u64, trials: 300u64 }) { mut t =>
+        let segs: [str; 5] = ["apps", "api", "web", "pkg", "core"]
+        let s1 = segs[t.pick(5u64)]
+        let s2 = segs[t.pick(5u64)]
+        let root = "/mono/repo"
+        let sub_dir = "${root}/${s1}/${s2}"
+        let sibling_evil = "${root}-evil/${s1}"
+        let outside = "/etc/passwd"
+
+        // 1. Exact root -> Some(""), strict child -> Some("s1/s2"), sibling prefix collision & outside -> None!
+        if repo_subroot_prefix_pure(root, root) != .Some("") {
+            return false
+        }
+        let .Some(prefix) = repo_subroot_prefix_pure(root, sub_dir) else {
+            return false
+        }
+        if prefix != "${s1}/${s2}" {
+            return false
+        }
+        if repo_subroot_prefix_pure(root, sibling_evil).is_some() || repo_subroot_prefix_pure(root, outside).is_some() {
+            return false
+        }
+
+        // 2. `strip_subroot_prefix` accepts ONLY paths strictly under `prefix/` (never sibling `prefix2/...` or parent).
+        let leaf = "mod_${t.pick(20u64)}.blood"
+        let inside_rel = "${prefix}/${leaf}"
+        let sibling_rel = "${prefix}2/${leaf}"
+        if strip_subroot_prefix(inside_rel, prefix) != .Some(leaf.clone()) {
+            return false
+        }
+        if strip_subroot_prefix(sibling_rel, prefix).is_some() || strip_subroot_prefix(prefix, prefix).is_some() {
+            return false
+        }
+
+        // 3. Prod vs test classification invariants.
+        let prod_path = "${s1}/${s2}/handler.blood"
+        let test_kind = t.pick(6u64)
+        let test_path = if test_kind == 0u64 {
+            "${s1}/${s2}/handler_tests.blood"
+        } else if test_kind == 1u64 {
+            "${s1}/${s2}/handler_test.go"
+        } else if test_kind == 2u64 {
+            "${s1}/${s2}/handler.test.ts"
+        } else if test_kind == 3u64 {
+            "${s1}/${s2}/handler.spec.ts"
+        } else if test_kind == 4u64 {
+            "tests/${s1}/handler.blood"
+        } else {
+            "${s1}/__tests__/handler.ts"
+        }
+        !is_review_test_path(prod_path) && is_review_test_path(test_path)
+    }
+}

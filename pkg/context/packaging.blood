@@ -558,6 +558,214 @@ pub fn collect_workspace_git_diff(
     out.into_str_lossy()
 }
 
+priv const MAX_REVIEW_OMITTED_SAMPLE: u64 = 50
+
+priv struct PreparedRootReview {
+    pub alias: str
+    pub plan: rp_vcs.RepoReviewPlan
+    pub prod_diff: str
+    pub test_diff: str
+}
+
+priv fn push_qualified_omitted_paths(
+    mut dst: Vec<str>,
+    src: [str],
+    alias: str,
+    multi_root: bool,
+) {
+    for i in 0..src.len() {
+        if dst.len() >= MAX_REVIEW_OMITTED_SAMPLE {
+            break
+        }
+        let item = if multi_root { "${alias}/${src[i]}" } else { src[i].clone() }
+        dst.push(move item)
+    }
+}
+
+priv fn scope_selected_untracked_by_root(
+    roots: [rp_fs.WorkspaceRoot],
+    selected_paths: [str],
+) -> Vec<Vec<str>> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let by_root: Vec<Vec<str>> = Vec.with_capacity(roots.len())
+    for _ in 0..roots.len() {
+        by_root.push([])
+    }
+    for i in 0..selected_paths.len() {
+        let raw = selected_paths[i].trim()
+        if raw.is_empty() || raw == "_git_data" || raw.starts_with("_git_data/") {
+            continue
+        }
+        let resolved = match (try rp_fs.resolve_in_roots(roots, raw)) {
+            .Ok(rp) => rp
+            .Err(err) => {
+                if err.code == "conflict" {
+                    fail err
+                }
+                continue
+            }
+        }
+        for r in 0..roots.len() {
+            if roots[r].path == resolved.root_path {
+                if !by_root[r].contains(resolved.full_path) {
+                    by_root[r].push(resolved.full_path.clone())
+                }
+                break
+            }
+        }
+    }
+    by_root
+}
+
+priv fn combine_root_review_diffs(
+    items: [PreparedRootReview],
+    multi_root: bool,
+    max_bytes: u64,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let emitted: u64 = 0u64
+    for i in 0..items.len() {
+        let it = items[i]
+        if it.prod_diff.is_empty() && it.test_diff.is_empty() {
+            continue
+        }
+        if emitted > 0u64 {
+            out.push_byte('\n')
+        }
+        if multi_root {
+            out.push_str("# Repo: ")
+            out.push_str(it.alias)
+            out.push_byte('\n')
+        }
+        if !it.prod_diff.is_empty() {
+            out.push_str(it.prod_diff)
+            if !it.prod_diff.ends_with("\n") {
+                out.push_byte('\n')
+            }
+        }
+        if !it.test_diff.is_empty() {
+            out.push_str(it.test_diff)
+            if !it.test_diff.ends_with("\n") {
+                out.push_byte('\n')
+            }
+        }
+        emitted += 1u64
+    }
+    rp_vcs.cap_utf8_bytes(out.into_str_lossy(), max_bytes)
+}
+
+priv struct ReviewByteBudget {
+    pub used_bytes: u64
+    pub truncated: bool
+    pub omitted_count: u64
+    pub omitted_paths: Vec<str>
+}
+
+priv fn render_review_phase_across_roots(
+    mut prepared: Vec<PreparedRootReview>,
+    test_phase: bool,
+    multi_root: bool,
+    mut budget: ReviewByteBudget,
+) needs { std.sys.Process } fails { rp_core.RpError } {
+    let max_bytes = rp_vcs.MAX_REVIEW_DIFF_BYTES
+    for i in 0..prepared.len() {
+        // The `# Repo:` header is charged to the first non-empty phase of each root.
+        let needs_header = multi_root && (!test_phase || prepared[i].prod_diff.is_empty())
+        let hdr_overhead = if needs_header { prepared[i].alias.len() + 10u64 } else { 0u64 }
+        let avail = if !budget.truncated && budget.used_bytes + hdr_overhead < max_bytes {
+            max_bytes - budget.used_bytes - hdr_overhead
+        } else {
+            0u64
+        }
+        let (diff, truncated, omitted_n, omitted) = rp_vcs.render_repo_review_phase(prepared[i].plan, test_phase, avail)?
+        if !diff.is_empty() {
+            budget.used_bytes += hdr_overhead + diff.len()
+        }
+        if test_phase {
+            prepared[i].test_diff = move diff
+        } else {
+            prepared[i].prod_diff = move diff
+        }
+        if truncated {
+            budget.truncated = true
+        }
+        budget.omitted_count += omitted_n
+        push_qualified_omitted_paths(mut budget.omitted_paths, omitted.view_of(), prepared[i].alias, multi_root)
+    }
+}
+
+/// Collect a whole-workspace, subroot-confined, production-first bounded review diff across `roots`.
+/// - Deduplicates roots sharing the same `(git_top_level, sub_prefix)`.
+/// - Pre-validates `compare_override` across all roots (failing closed on invalid `compare` or ambiguous
+///   unqualified relative paths across multiple roots).
+/// - Pass 1 renders production changes across ALL roots within `rp_vcs.MAX_REVIEW_DIFF_BYTES`.
+/// - Pass 2 renders test changes across ALL roots using the remaining byte budget.
+pub fn collect_review_git_diff_checked(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    selected_paths: [str],
+    compare_override: Option<str>,
+) -> rp_vcs.ReviewDiffResult needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    if roots.len() == 0 {
+        return rp_vcs.ReviewDiffResult { diff: "", truncated: false, omitted_count: 0u64, omitted_paths: [] }
+    }
+    // Single-root fast path delegates directly to `rp_vcs.collect_single_repo_review_diff`.
+    if roots.len() == 1 {
+        let scoped_one = scope_selected_untracked_by_root(roots, selected_paths)?
+        return rp_vcs.collect_single_repo_review_diff(
+            roots[0].path,
+            state_dir,
+            scoped_one[0].view_of(),
+            compare_override,
+            rp_vcs.MAX_REVIEW_DIFF_BYTES,
+        )?
+    }
+
+    let scoped_by_root = scope_selected_untracked_by_root(roots, selected_paths)?
+    let seen_keys: Set<str> = Set.new()
+    let prepared: Vec<PreparedRootReview> = []
+    for i in 0..roots.len() {
+        let r = roots[i]
+        let plan_opt = rp_vcs.prepare_repo_review_plan(
+            r.path,
+            state_dir,
+            scoped_by_root[i].view_of(),
+            compare_override,
+        )?
+        if plan_opt is .Some(plan) {
+            let dedup_key = "${plan.root}\x00${plan.sub_prefix}"
+            if seen_keys.contains(dedup_key) {
+                continue
+            }
+            seen_keys.insert(move dedup_key)
+            prepared.push(PreparedRootReview {
+                alias: r.alias.clone(),
+                plan: move plan,
+                prod_diff: "",
+                test_diff: "",
+            })
+        }
+    }
+
+    if prepared.is_empty() {
+        return rp_vcs.ReviewDiffResult { diff: "", truncated: false, omitted_count: 0u64, omitted_paths: [] }
+    }
+
+    let multi_root = roots.len() > 1
+    let max_bytes = rp_vcs.MAX_REVIEW_DIFF_BYTES
+    let budget = ReviewByteBudget { used_bytes: 0u64, truncated: false, omitted_count: 0u64, omitted_paths: [] }
+    // Production changes across ALL roots first, then tests with the remaining budget.
+    render_review_phase_across_roots(mut prepared, false, multi_root, mut budget)?
+    render_review_phase_across_roots(mut prepared, true, multi_root, mut budget)?
+
+    let final_diff = combine_root_review_diffs(prepared.view_of(), multi_root, max_bytes)
+    rp_vcs.ReviewDiffResult {
+        diff: move final_diff,
+        truncated: budget.truncated,
+        omitted_count: budget.omitted_count,
+        omitted_paths: budget.omitted_paths.clone(),
+    }
+}
+
 /// Build the `<git_diff>` XML block or Markdown section.
 pub fn render_git_diff_block(diff_text: str, is_markdown: bool) -> str {
     if diff_text.trim().is_empty() {
@@ -582,37 +790,185 @@ priv fn estimate_if_emitted(emitted: bool, block: str) -> u64 {
     if emitted { rp_core.estimate_tokens_str(block) } else { 0u64 }
 }
 
+priv fn walk_roots_once(
+    roots: [rp_fs.WorkspaceRoot],
+    ignore: rp_fs.IgnoreSettings,
+) -> Vec<Vec<rp_fs.FileEntry>> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let out: Vec<Vec<rp_fs.FileEntry>> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() {
+        out.push(rp_fs.walk_workspace(roots[i].path, ignore)?)
+    }
+    out
+}
+
+priv fn render_packaging_git_diff(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    sorted_files: [str],
+    git_compare: Option<str>,
+    is_markdown: bool,
+) -> str needs { std.sys.Process, std.sys.Fs } {
+    render_git_diff_block(collect_workspace_git_diff(roots, state_dir, sorted_files, git_compare), is_markdown)
+}
+
+priv fn render_title_block(title: str, is_markdown: bool) -> str {
+    let trimmed = title.trim()
+    if trimmed.is_empty() {
+        ""
+    } else if is_markdown {
+        "# $trimmed\n"
+    } else {
+        "<title>${rp_core.xml_escape(trimmed)}</title>\n"
+    }
+}
+
+priv fn packaging_tree_needs_walk(config: PackagingConfig) -> bool {
+    config.include_file_tree && std.text.ascii_lower_str(config.tree_mode.trim()) != "roots"
+}
+
+priv fn resolve_packaging_auto_codemaps(
+    roots: [rp_fs.WorkspaceRoot],
+    walked_opt: Option<[Vec<rp_fs.FileEntry>]>,
+    precomputed: Option<[str]>,
+    selection: StoredSelection,
+    ignore: rp_fs.IgnoreSettings,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    if precomputed is .Some(ready) {
+        return ready.to_vec()
+    }
+    if walked_opt is .Some(walked) {
+        return compute_auto_codemap_paths_with_walked(roots, walked, selection)
+    }
+    compute_auto_codemap_paths_par(roots, selection, ignore)
+}
+
+priv fn push_unique_paths(mut dst: Vec<str>, src: [str]) {
+    for i in 0..src.len() {
+        if !dst.contains(src[i]) { dst.push(src[i].clone()) }
+    }
+}
+
+priv struct PackagedSectionBlocks {
+    pub title: str
+    pub file_tree: str
+    pub codemaps: str
+    pub file_contents: str
+    pub git_diff: str
+    pub meta_prompts: str
+    pub user_instructions: str
+}
+
+@derive(Copy)
+priv struct EmittedSections {
+    pub file_tree: bool
+    pub codemaps: bool
+    pub file_contents: bool
+    pub git_diff: bool
+    pub meta_prompts: bool
+    pub user_instructions_count: u64
+}
+
+/// Append a non-empty block, newline-separated from earlier blocks. Returns whether it was emitted.
+priv fn push_packaged_block(mut out: std.bytes.Bytes, block: str) -> bool {
+    if block.is_empty() {
+        return false
+    }
+    if !out.is_empty() { out.push_byte('\n') }
+    out.push_str(block)
+    true
+}
+
+priv fn push_ordered_section(
+    mut out: std.bytes.Bytes,
+    section: str,
+    blocks: PackagedSectionBlocks,
+    mut emitted: EmittedSections,
+) {
+    if section == "file_tree" {
+        if push_packaged_block(mut out, blocks.file_tree) { emitted.file_tree = true }
+    } else if section == "codemaps" {
+        if push_packaged_block(mut out, blocks.codemaps) { emitted.codemaps = true }
+    } else if section == "file_contents" {
+        if push_packaged_block(mut out, blocks.file_contents) { emitted.file_contents = true }
+    } else if section == "git_diff" {
+        if push_packaged_block(mut out, blocks.git_diff) { emitted.git_diff = true }
+    } else if section == "system_prompt" {
+        if push_packaged_block(mut out, blocks.meta_prompts) { emitted.meta_prompts = true }
+    } else if section == "user_instructions" {
+        if push_packaged_block(mut out, blocks.user_instructions) { emitted.user_instructions_count += 1 }
+    }
+}
+
+/// Assemble the final output honoring `sections_order` and `duplicate_user_instructions_at_top`.
+priv fn assemble_packaged_sections(
+    mut out: std.bytes.Bytes,
+    config: PackagingConfig,
+    blocks: PackagedSectionBlocks,
+) -> EmittedSections {
+    let emitted = EmittedSections {
+        file_tree: false,
+        codemaps: false,
+        file_contents: false,
+        git_diff: false,
+        meta_prompts: false,
+        user_instructions_count: 0,
+    }
+    let _ = push_packaged_block(mut out, blocks.title)
+    if config.duplicate_user_instructions_at_top && push_packaged_block(mut out, blocks.user_instructions) {
+        emitted.user_instructions_count += 1
+    }
+    for i in 0..config.sections_order.len() {
+        push_ordered_section(mut out, config.sections_order[i], blocks, mut emitted)
+    }
+    // Emit git diff and meta prompts even if a custom `prompt_sections_order` omitted them.
+    if config.include_git_diff && !emitted.git_diff && push_packaged_block(mut out, blocks.git_diff) {
+        emitted.git_diff = true
+    }
+    if !emitted.meta_prompts && push_packaged_block(mut out, blocks.meta_prompts) {
+        emitted.meta_prompts = true
+    }
+    emitted
+}
+
 /// Package a `WorkspaceRecord` + `ComposeTab` into exact RepoPrompt XML or Markdown format
 /// honoring `PackagingConfig` (section order, duplicate instructions at top, path display, sorting, datetime)
-/// and computing the exact `TokenBreakdown`.
-pub fn package_context(
+/// and computing the exact `TokenBreakdown`, reusing optional `prewalked_by_root` and `precomputed_auto_codemaps`
+/// so workspace roots are walked at most ONCE.
+pub fn package_context_with_walked(
     roots_raw: [str],
+    prewalked_by_root: Option<[Vec<rp_fs.FileEntry>]>,
+    precomputed_auto_codemaps: Option<[str]>,
     state_dir: str,
     tab: ComposeTab,
     config: PackagingConfig,
     ignore: rp_fs.IgnoreSettings,
     codemaps_globally_disabled: bool,
-) -> PackagedContext needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+) -> PackagedContext needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     let is_md = std.text.ascii_lower_str(config.format.trim()) == "markdown"
     let roots = build_workspace_roots(roots_raw)
     let now_iso = rp_core.now_rfc3339()
 
-    // Compute auto + manual codemaps
-    let auto_cm = if codemaps_globally_disabled || !config.include_codemaps {
-        []
+    let want_cm = config.include_codemaps && !codemaps_globally_disabled
+    let need_walk_for_cm = want_cm && precomputed_auto_codemaps.is_none() && tab.selection.codemap_auto_enabled && !tab.selection.selected_paths.is_empty()
+    let owned_walked: Vec<Vec<rp_fs.FileEntry>> = if prewalked_by_root.is_none() && (need_walk_for_cm || packaging_tree_needs_walk(config)) {
+        walk_roots_once(roots.view_of(), ignore)?
     } else {
-        compute_auto_codemap_paths_par(roots.view_of(), tab.selection, ignore)
+        []
+    }
+    let eff_walked_opt: Option<[Vec<rp_fs.FileEntry>]> = match prewalked_by_root {
+        .Some(pw) => .Some(pw)
+        .None => if !owned_walked.is_empty() { .Some(owned_walked.view_of()) } else { .None }
+    }
+
+    let auto_cm: Vec<str> = if want_cm {
+        resolve_packaging_auto_codemaps(roots.view_of(), eff_walked_opt, precomputed_auto_codemaps, tab.selection, ignore)
+    } else {
+        []
     }
     let all_codemaps: Vec<str> = []
-    if !codemaps_globally_disabled && config.include_codemaps {
-        for i in 0..tab.selection.manual_codemap_paths.len() {
-            let p = tab.selection.manual_codemap_paths[i]
-            if !all_codemaps.contains(p) { all_codemaps.push(p.clone()) }
-        }
-        for i in 0..auto_cm.len() {
-            let p = auto_cm[i]
-            if !all_codemaps.contains(p) { all_codemaps.push(p.clone()) }
-        }
+    if want_cm {
+        push_unique_paths(mut all_codemaps, tab.selection.manual_codemap_paths.view_of())
+        push_unique_paths(mut all_codemaps, auto_cm.view_of())
     }
 
     let sorted_files = sort_selected_files(
@@ -624,17 +980,12 @@ pub fn package_context(
     )
 
     // Pre-render each candidate section so token breakdown is exact and section order is respected.
-    let title_block = if tab.title.trim().is_empty() {
-        ""
-    } else if is_md {
-        "# ${tab.title.trim()}\n"
-    } else {
-        "<title>${rp_core.xml_escape(tab.title.trim())}</title>\n"
-    }
+    let title_block = render_title_block(tab.title, is_md)
 
     let file_tree_block = if config.include_file_tree && !roots.is_empty() {
-        let tree_txt = build_file_tree_text(
+        let tree_txt = build_file_tree_text_with_walked(
             roots_raw,
+            eff_walked_opt,
             tab.selection,
             auto_cm.view_of(),
             ignore,
@@ -649,7 +1000,7 @@ pub fn package_context(
         ""
     }
 
-    let codemaps_block = if config.include_codemaps && !codemaps_globally_disabled {
+    let codemaps_block = if want_cm {
         render_codemaps_block(
             roots.view_of(),
             state_dir,
@@ -675,13 +1026,7 @@ pub fn package_context(
     }
 
     let git_diff_block = if config.include_git_diff && !roots.is_empty() {
-        let diff_txt = collect_workspace_git_diff(
-            roots.view_of(),
-            state_dir,
-            sorted_files.view_of(),
-            config.git_compare,
-        )
-        render_git_diff_block(diff_txt, is_md)
+        render_packaging_git_diff(roots.view_of(), state_dir, sorted_files.view_of(), config.git_compare, is_md)
     } else {
         ""
     }
@@ -699,92 +1044,30 @@ pub fn package_context(
         ""
     }
 
-    // Assemble final output honoring `sections_order` and `duplicate_user_instructions_at_top`
     let out = std.bytes.Bytes.with_capacity(2048)
-    let emitted_any = false
-
-    if !title_block.is_empty() {
-        out.push_str(title_block)
-        emitted_any = true
-    }
-
-    let user_inst_occurrences: u64 = 0
-    if config.duplicate_user_instructions_at_top && !user_inst_block.is_empty() {
-        if emitted_any { out.push_byte('\n') }
-        out.push_str(user_inst_block)
-        emitted_any = true
-        user_inst_occurrences += 1
-    }
-
-    let emitted_tree = false
-    let emitted_cm = false
-    let emitted_fc = false
-    let emitted_meta = false
-    let emitted_git_diff = false
-    for i in 0..config.sections_order.len() {
-        let sec = config.sections_order[i]
-        if sec == "file_tree" && !file_tree_block.is_empty() {
-            emitted_tree = true
-            if emitted_any { out.push_byte('\n') }
-            out.push_str(file_tree_block)
-            emitted_any = true
-        } else if sec == "codemaps" && !codemaps_block.is_empty() {
-            emitted_cm = true
-            if emitted_any { out.push_byte('\n') }
-            out.push_str(codemaps_block)
-            emitted_any = true
-        } else if sec == "file_contents" && !file_contents_block.is_empty() {
-            emitted_fc = true
-            if emitted_any { out.push_byte('\n') }
-            out.push_str(file_contents_block)
-            emitted_any = true
-        } else if sec == "git_diff" {
-            if !git_diff_block.is_empty() {
-                emitted_git_diff = true
-                if emitted_any { out.push_byte('\n') }
-                out.push_str(git_diff_block)
-                emitted_any = true
-            }
-        } else if sec == "system_prompt" {
-            if !meta_prompts_block.is_empty() {
-                emitted_meta = true
-                if emitted_any { out.push_byte('\n') }
-                out.push_str(meta_prompts_block)
-                emitted_any = true
-            }
-        } else if sec == "user_instructions" && !user_inst_block.is_empty() {
-            user_inst_occurrences += 1
-            if emitted_any { out.push_byte('\n') }
-            out.push_str(user_inst_block)
-            emitted_any = true
-        }
-    }
-
-    // Emit git diff even if a custom `prompt_sections_order` omitted `"git_diff"`
-    if config.include_git_diff && !emitted_git_diff && !git_diff_block.is_empty() {
-        emitted_git_diff = true
-        if emitted_any { out.push_byte('\n') }
-        out.push_str(git_diff_block)
-        emitted_any = true
-    }
-
-    // Emit meta prompts even if `system_prompt` was omitted from `sections_order`
-    if !emitted_meta && !meta_prompts_block.is_empty() {
-        emitted_meta = true
-        if emitted_any { out.push_byte('\n') }
-        out.push_str(meta_prompts_block)
-        emitted_any = true
-    }
+    let emitted = assemble_packaged_sections(
+        mut out,
+        config,
+        PackagedSectionBlocks {
+            title: title_block.clone(),
+            file_tree: file_tree_block.clone(),
+            codemaps: codemaps_block.clone(),
+            file_contents: file_contents_block.clone(),
+            git_diff: git_diff_block.clone(),
+            meta_prompts: meta_prompts_block.clone(),
+            user_instructions: user_inst_block.clone(),
+        },
+    )
 
     let final_content = out.into_str_lossy()
     let title_toks = rp_core.estimate_tokens_str(title_block)
-    let tree_toks = estimate_if_emitted(emitted_tree, file_tree_block)
-    let cm_toks = estimate_if_emitted(emitted_cm, codemaps_block)
-    let fc_toks = estimate_if_emitted(emitted_fc, file_contents_block)
-    let diff_toks = estimate_if_emitted(emitted_git_diff, git_diff_block)
-    let meta_toks = estimate_if_emitted(emitted_meta, meta_prompts_block)
+    let tree_toks = estimate_if_emitted(emitted.file_tree, file_tree_block)
+    let cm_toks = estimate_if_emitted(emitted.codemaps, codemaps_block)
+    let fc_toks = estimate_if_emitted(emitted.file_contents, file_contents_block)
+    let diff_toks = estimate_if_emitted(emitted.git_diff, git_diff_block)
+    let meta_toks = estimate_if_emitted(emitted.meta_prompts, meta_prompts_block)
     let ui_single = rp_core.estimate_tokens_str(user_inst_block)
-    let ui_toks = ui_single * user_inst_occurrences
+    let ui_toks = ui_single * emitted.user_instructions_count
     let total_toks = rp_core.estimate_tokens_str(final_content)
 
     PackagedContext {
@@ -802,6 +1085,28 @@ pub fn package_context(
         selected_count: sorted_files.len(),
         codemap_count: all_codemaps.len(),
     }
+}
+
+/// Package a `WorkspaceRecord` + `ComposeTab` into exact RepoPrompt XML or Markdown format
+/// honoring `PackagingConfig` (walking each workspace root at most once).
+pub fn package_context(
+    roots_raw: [str],
+    state_dir: str,
+    tab: ComposeTab,
+    config: PackagingConfig,
+    ignore: rp_fs.IgnoreSettings,
+    codemaps_globally_disabled: bool,
+) -> PackagedContext needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+    package_context_with_walked(
+        roots_raw,
+        .None,
+        .None,
+        state_dir,
+        tab,
+        config,
+        ignore,
+        codemaps_globally_disabled,
+    )?
 }
 
 priv fn pkg_arg_raw_str_any(args: std.json.Value, k1: str, k2: str) -> Option<str> {

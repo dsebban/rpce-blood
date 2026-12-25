@@ -12,13 +12,14 @@ set -euo pipefail
 # never touch production `~/.local/share/repoprompt-ce` workspaces, settings, or sessions.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+DEFAULT_DEBUG_STATE_DIR="${XDG_DATA_HOME:+$XDG_DATA_HOME/repoprompt-ce-debug}"
+DEFAULT_DEBUG_STATE_DIR="${DEFAULT_DEBUG_STATE_DIR:-$HOME/.local/share/repoprompt-ce-debug}"
 DEBUG_BIN="${RPCE_BLOOD_DEBUG_BIN:-$ROOT_DIR/rpce-blood-debug}"
-USER_LINK="${RPCE_BLOOD_DEBUG_USER_LINK:-$HOME/.local/share/repoprompt-ce-debug/bin/rpce-blood-debug}"
+USER_LINK="${RPCE_BLOOD_DEBUG_USER_LINK:-$DEFAULT_DEBUG_STATE_DIR/bin/rpce-blood-debug}"
 MARKER_FILE="$(dirname "$USER_LINK")/.rpce-blood-debug.managed"
 LOCK_DIR="$(dirname "$(dirname "$USER_LINK")")/.rpce-blood-debug.install.lock"
 LOCK_HELD=0
 PATH_LINK="${RPCE_BLOOD_DEBUG_PATH_LINK:-$HOME/.local/bin/rpce-blood-debug}"
-INSTALL_DIR="$(dirname "$PATH_LINK")"
 COMMAND_NAME="$(basename "$PATH_LINK")"
 
 ACTION="status"
@@ -169,7 +170,12 @@ do_install() {
     record_marker_targets "$DEBUG_BIN"
 
     printf 'Installed: %s -> %s -> %s\n' "$PATH_LINK" "$USER_LINK" "$DEBUG_BIN"
-    "$PATH_LINK" --version
+    local ver_out
+    ver_out="$(env -u REPOPROMPT_BLOOD_FLAVOR "$PATH_LINK" --version)"
+    printf '%s\n' "$ver_out"
+    printf '%s\n' "$ver_out" | grep -Fq 'flavor: debug' \
+        || fail "Installed '$PATH_LINK' did not activate debug flavor (debug_log_enabled=true)!"
+    printf '  debug_log_enabled: true (REPOPROMPT_DEBUG=0 disables)\n'
 }
 
 do_uninstall() {
@@ -274,8 +280,14 @@ do_status() {
 
     printf '  Overall status:    %s\n' "$overall"
     if [[ "$overall" == "installed" && -x "$PATH_LINK" ]]; then
+        local ver_out dbg_enabled="false"
+        ver_out="$(env -u REPOPROMPT_BLOOD_FLAVOR "$PATH_LINK" --version 2>/dev/null || true)"
+        if printf '%s\n' "$ver_out" | grep -Fq 'flavor: debug'; then
+            dbg_enabled="true"
+        fi
+        printf '  debug_log_enabled: %s\n' "$dbg_enabled"
         printf '  Version output:\n'
-        ("$PATH_LINK" --version 2>/dev/null || true) | sed 's/^/    /'
+        printf '%s\n' "$ver_out" | sed 's/^/    /'
     fi
     printf '  Install/update:    make install-debug-cli\n'
 }

@@ -15,6 +15,20 @@ pub const MAX_DISCOVERY_SCAN_BYTES: u64 = 65_536
 /// Tag name stripped before forwarding instructions to follow-up Oracle models.
 priv const GUIDELINES_TAG: str = "discovery_agent-guidelines"
 
+/// Maximum full files selected by one discovery pass (heuristic or agent).
+priv const MAX_DISCOVERY_FULL_FILES: u64 = 40
+
+/// Candidates claimed per atomic fetch so one large file never stalls a whole worker stripe.
+priv const DISCOVERY_SCORE_BATCH: u64 = 16
+
+/// Keyword-ranked candidates listed in the discovery agent prompt.
+priv const MAX_AGENT_PROMPT_CANDIDATES: u64 = 60
+
+/// Git-changed paths listed in the discovery agent prompt.
+priv const MAX_AGENT_PROMPT_GIT_PATHS: u64 = 200
+
+priv const BUILDER_AGENT_TIMEOUT_SEC: u64 = 600
+
 /// Parsed `context_builder` response_type.
 @derive(Copy, std.Eq, std.Show)
 pub enum ContextBuilderResponseType {
@@ -333,6 +347,145 @@ priv fn is_stopword(word: str) -> bool {
         || word == "can"
 }
 
+priv fn is_pure_digits(word: str) -> bool {
+    let b: [u8] = word
+    if b.is_empty() { return false }
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
+priv fn is_review_stopword(word: str) -> bool {
+    is_pure_digits(word)
+        || word == "review"
+        || word == "diff"
+        || word == "commit"
+        || word == "commits"
+        || word == "branch"
+        || word == "changes"
+        || word == "changed"
+        || word == "regression"
+        || word == "regressions"
+        || word == "audit"
+        || word == "inspect"
+        || word == "check"
+        || word == "pull"
+        || word == "request"
+        || word == "merge"
+        || word == "base"
+        || word == "head"
+        || word == "main"
+        || word == "master"
+        || word == "origin"
+        || word == "upstream"
+        || word == "uncommitted"
+        || word == "staged"
+        || word == "unstaged"
+        || word.starts_with("head")
+}
+
+priv fn is_hint_stopword(word: str, is_review: bool) -> bool {
+    is_stopword(word) || (is_review && is_review_stopword(word))
+}
+
+/// Zero-alloc case-insensitive ASCII substring search using a SIMD `std.bytes.ByteSet` on `needle[0]`.
+pub fn bytes_contains_ascii_icase(haystack: [u8], needle_low: [u8]) -> bool {
+    let hn = haystack.len()
+    let nn = needle_low.len()
+    if nn == 0 { return true }
+    if hn < nn { return false }
+    let first_low = ascii_lower_byte(needle_low[0])
+    let first_up = if first_low >= 'a' && first_low <= 'z' { first_low - 32u8 } else { first_low }
+    let mask: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    mask[(first_low >> 6).to_u64()] = mask[(first_low >> 6).to_u64()] | (1u64 << (first_low & 63u8).to_u64())
+    mask[(first_up >> 6).to_u64()] = mask[(first_up >> 6).to_u64()] | (1u64 << (first_up & 63u8).to_u64())
+    let bs = std.bytes.ByteSet.from_bitmap(mask)
+    let limit = hn - nn
+    let pos: u64 = 0
+    while pos <= limit {
+        let .Some(hit) = bs.find_first(haystack, pos) else {
+            return false
+        }
+        if hit > limit {
+            return false
+        }
+        let ok = for k in 1..nn {
+            if ascii_lower_byte(haystack[hit + k]) != ascii_lower_byte(needle_low[k]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+        pos = hit + 1
+    }
+    false
+}
+
+/// Zero-alloc exact byte-slice substring search backed by `std.bytes.find`.
+pub fn bytes_contains_exact(haystack: [u8], needle: [u8]) -> bool {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0 { return true }
+    if n < m { return false }
+    std.bytes.find(haystack, 0u64, n, needle) < n
+}
+
+/// Zero-alloc check whether `raw` contains at least one non-ASCII-whitespace byte.
+pub fn bytes_has_non_ws(raw: [u8]) -> bool {
+    for i in 0..raw.len() {
+        if !is_ascii_ws(raw[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bytes_eq_ascii_icase(a: [u8], b_low: [u8]) -> bool {
+    if a.len() != b_low.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a[i]) != b_low[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_starts_with_ascii_icase(a: [u8], prefix_low: [u8]) -> bool {
+    if a.len() < prefix_low.len() { return false }
+    for i in 0..prefix_low.len() {
+        if ascii_lower_byte(a[i]) != prefix_low[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_ends_with_ascii_icase(a: [u8], suffix_low: [u8]) -> bool {
+    let al = a.len()
+    let sl = suffix_low.len()
+    if al < sl { return false }
+    let base = al - sl
+    for i in 0..sl {
+        if ascii_lower_byte(a[base + i]) != suffix_low[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_ends_with_slash_and_icase(a: [u8], ph_low: [u8]) -> bool {
+    let al = a.len()
+    let pl = ph_low.len()
+    if al < pl + 1 { return false }
+    let slash_idx = al - pl - 1
+    if a[slash_idx] != '/' { return false }
+    bytes_ends_with_ascii_icase(a, ph_low)
+}
+
 priv fn is_ident_byte(c: u8) -> bool {
     (c >= 'a' && c <= 'z')
         || (c >= 'A' && c <= 'Z')
@@ -396,6 +549,7 @@ priv struct DiscoveryHints {
     pub keywords: Vec<str>
     pub path_hints: Vec<str>
     pub symbol_hints: Vec<str>
+    pub symbol_hints_low: Vec<str>
     pub mentions_tests: bool
 }
 
@@ -414,48 +568,48 @@ priv fn prompt_mentions_tests(instructions: str) -> bool {
 }
 
 /// Detect repository metadata / manifest / lock / agent-config files that should not outrank source files.
-priv fn is_metadata_filename(name_low: str) -> bool {
-    name_low == ".gitattributes"
-        || name_low == ".gitignore"
-        || name_low == ".repoignore"
-        || name_low == ".cursorignore"
-        || name_low == "agents.md"
-        || name_low == "claude.md"
-        || name_low == "package.blood"
-        || name_low == "package.lock"
-        || name_low == "workspace.blood"
-        || name_low == "cargo.lock"
-        || name_low == "package-lock.json"
-        || name_low == "yarn.lock"
-        || name_low == "pnpm-lock.yaml"
-        || name_low == "bun.lock"
-        || name_low == "bun.lockb"
+priv fn is_metadata_filename_bytes(name_bytes: [u8]) -> bool {
+    bytes_eq_ascii_icase(name_bytes, b".gitattributes")
+        || bytes_eq_ascii_icase(name_bytes, b".gitignore")
+        || bytes_eq_ascii_icase(name_bytes, b".repoignore")
+        || bytes_eq_ascii_icase(name_bytes, b".cursorignore")
+        || bytes_eq_ascii_icase(name_bytes, b"agents.md")
+        || bytes_eq_ascii_icase(name_bytes, b"claude.md")
+        || bytes_eq_ascii_icase(name_bytes, b"package.blood")
+        || bytes_eq_ascii_icase(name_bytes, b"package.lock")
+        || bytes_eq_ascii_icase(name_bytes, b"workspace.blood")
+        || bytes_eq_ascii_icase(name_bytes, b"cargo.lock")
+        || bytes_eq_ascii_icase(name_bytes, b"package-lock.json")
+        || bytes_eq_ascii_icase(name_bytes, b"yarn.lock")
+        || bytes_eq_ascii_icase(name_bytes, b"pnpm-lock.yaml")
+        || bytes_eq_ascii_icase(name_bytes, b"bun.lock")
+        || bytes_eq_ascii_icase(name_bytes, b"bun.lockb")
 }
 
 /// Detect test files (`*_tests.blood`, `*_test.*`, `*.test.*`, `*.spec.*`, or under `tests/` / `test/` / `__tests__/`).
-priv fn is_test_file(rel_low: str, name_low: str) -> bool {
-    if name_low.ends_with("_tests.blood") || name_low.ends_with("_test.blood") {
+priv fn is_test_file_bytes(rel_bytes: [u8], name_bytes: [u8]) -> bool {
+    if bytes_ends_with_ascii_icase(name_bytes, b"_tests.blood") || bytes_ends_with_ascii_icase(name_bytes, b"_test.blood") {
         return true
     }
-    if name_low.contains("_test.")
-        || name_low.contains("_tests.")
-        || name_low.contains(".test.")
-        || name_low.contains(".spec.")
-        || name_low.starts_with("test_") {
+    if bytes_contains_ascii_icase(name_bytes, b"_test.")
+        || bytes_contains_ascii_icase(name_bytes, b"_tests.")
+        || bytes_contains_ascii_icase(name_bytes, b".test.")
+        || bytes_contains_ascii_icase(name_bytes, b".spec.")
+        || bytes_starts_with_ascii_icase(name_bytes, b"test_") {
         return true
     }
-    rel_low.starts_with("tests/")
-        || rel_low.starts_with("test/")
-        || rel_low.contains("/tests/")
-        || rel_low.contains("/test/")
-        || rel_low.contains("/__tests__/")
+    bytes_starts_with_ascii_icase(rel_bytes, b"tests/")
+        || bytes_starts_with_ascii_icase(rel_bytes, b"test/")
+        || bytes_contains_ascii_icase(rel_bytes, b"/tests/")
+        || bytes_contains_ascii_icase(rel_bytes, b"/test/")
+        || bytes_contains_ascii_icase(rel_bytes, b"/__tests__/")
 }
 
 /// Check whether any explicit path hint directly targets this file.
-priv fn is_explicitly_hinted(rel_low: str, name_low: str, path_hints: [str]) -> bool {
+priv fn is_explicitly_hinted_bytes(rel_bytes: [u8], name_bytes: [u8], path_hints: [str]) -> bool {
     for i in 0..path_hints.len() {
-        let ph = path_hints[i]
-        if rel_low == ph || name_low == ph || rel_low.ends_with("/${ph}") {
+        let ph_b: [u8] = path_hints[i]
+        if bytes_eq_ascii_icase(rel_bytes, ph_b) || bytes_eq_ascii_icase(name_bytes, ph_b) || bytes_ends_with_slash_and_icase(rel_bytes, ph_b) {
             return true
         }
     }
@@ -480,19 +634,56 @@ priv fn trim_path_hint_token(tok: str) -> str {
     v.to_owned()
 }
 
-/// Extract keywords, path hints (containing `/` or `.ext`), and symbol hints (CamelCase or snake_case)
-/// from `instructions`.
-priv fn extract_discovery_hints(instructions: str) -> DiscoveryHints {
+/// End of the path-like token starting at `start`, keeping `{a,b}` brace groups together.
+priv fn scan_path_token_end(raw: [u8], start: u64) -> u64 {
+    let i = start
+    let brace_depth: u64 = 0
+    while i < raw.len() && is_brace_path_token_byte(raw[i]) {
+        let c = raw[i]
+        if c == '{' {
+            brace_depth += 1
+        } else if c == '}' {
+            if brace_depth == 0 {
+                break
+            }
+            brace_depth -= 1
+        } else if c == ',' && brace_depth == 0 {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn is_git_ref_path_hint(low: str) -> bool {
+    low == "origin/main"
+        || low == "origin/master"
+        || low == "origin/head"
+        || low == "upstream/main"
+        || low == "upstream/master"
+        || low == "upstream/head"
+        || low.starts_with("refs/")
+}
+
+priv fn push_path_hints_from_token(token: str, mut path_hints: Vec<str>, mut seen: Set<str>) {
+    let expanded = expand_brace_path_token(token)
+    for ei in 0..expanded.len() {
+        let tok = trim_path_hint_token(expanded[ei])
+        if !tok.contains("/") && !tok.contains(".") {
+            continue
+        }
+        let low = std.text.ascii_lower_str(tok)
+        if low.len() >= 3 && !low.starts_with("http") && !low.contains("{") && !low.contains("}") && !is_git_ref_path_hint(low) {
+            push_unique_str(mut path_hints, mut seen, low)
+        }
+    }
+}
+
+priv fn scan_path_hints_from_instructions(instructions: str) -> Vec<str> {
     let raw: [u8] = instructions
     let n = raw.len()
-    let keywords: Vec<str> = []
-    let kw_seen: Set<str> = Set.new()
     let path_hints: Vec<str> = []
     let ph_seen: Set<str> = Set.new()
-    let symbol_hints: Vec<str> = []
-    let sym_seen: Set<str> = Set.new()
-
-    // First scan path-like tokens (including brace expansions like `dir/{a,b,c}.go`, `src/auth/jwt.rs`, `auth.ts`).
     let i: u64 = 0
     while i < n {
         if !is_path_hint_byte(raw[i]) && raw[i] != '{' {
@@ -500,49 +691,72 @@ priv fn extract_discovery_hints(instructions: str) -> DiscoveryHints {
             continue
         }
         let start = i
-        let brace_depth: u64 = 0
-        while i < n && is_brace_path_token_byte(raw[i]) {
-            let c = raw[i]
-            if c == '{' {
-                brace_depth += 1
-                i += 1
-                continue
-            }
-            if c == '}' {
-                if brace_depth == 0 {
-                    break
-                }
-                brace_depth -= 1
-                i += 1
-                continue
-            }
-            if c == ',' && brace_depth == 0 {
-                break
-            }
-            i += 1
-        }
+        i = scan_path_token_end(raw, start)
         if i == start {
             i += 1
             continue
         }
-        // Skip closing XML tags such as `</context>` or `</task>` whose token starts with `/` right after `<`.
         if start > 0 && raw[start - 1] == '<' && raw[start] == '/' {
             continue
         }
         let tok_view: view str = instructions[start..i]
-        let expanded = expand_brace_path_token(tok_view.trim())
-        for ei in 0..expanded.len() {
-            let tok = trim_path_hint_token(expanded[ei])
-            if tok.contains("/") || tok.contains(".") {
-                let low = std.text.ascii_lower_str(tok)
-                if low.len() >= 3 && !low.starts_with("http") && !low.contains("{") && !low.contains("}") {
-                    push_unique_str(mut path_hints, mut ph_seen, low)
-                }
+        push_path_hints_from_token(tok_view.trim(), mut path_hints, mut ph_seen)
+    }
+    path_hints
+}
+
+priv struct IdentHints {
+    pub keywords: Vec<str>
+    pub kw_seen: Set<str>
+    pub symbol_hints: Vec<str>
+    pub sym_seen: Set<str>
+}
+
+/// Classify one identifier token into symbol hints (CamelCase / snake_case) and keywords.
+priv fn push_identifier_hints(tok: str, is_review: bool, mut hints: IdentHints) {
+    let low = std.text.ascii_lower_str(tok)
+    if low == "task" || low == "context" || low == "discovery_agent" || low == "guidelines" {
+        return
+    }
+    let bytes: [u8] = tok
+    let has_upper = false
+    let has_lower = false
+    let has_underscore = false
+    let upper_count: u64 = 0
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c >= 'A' && c <= 'Z' {
+            has_upper = true
+            upper_count += 1
+        }
+        if c >= 'a' && c <= 'z' { has_lower = true }
+        if c == '_' { has_underscore = true }
+    }
+    let is_camel = has_upper && has_lower && (upper_count >= 2 || !(bytes[0] >= 'A' && bytes[0] <= 'Z'))
+    if tok.len() >= 4 && (is_camel || has_underscore) && !is_hint_stopword(low, is_review) {
+        push_unique_str(mut hints.symbol_hints, mut hints.sym_seen, tok)
+    }
+    if !is_hint_stopword(low, is_review) {
+        push_unique_str(mut hints.keywords, mut hints.kw_seen, low)
+    }
+    // Also split snake_case into component keywords.
+    if has_underscore {
+        let parts = low.split("_")
+        for k in 0..parts.len() {
+            if !is_hint_stopword(parts[k], is_review) {
+                push_unique_str(mut hints.keywords, mut hints.kw_seen, parts[k].clone())
             }
         }
     }
+}
 
-    // Next scan identifier tokens for symbols (CamelCase / snake_case) and general keywords.
+/// Extract keywords, path hints (containing `/` or `.ext`), and symbol hints (CamelCase or snake_case)
+/// from `instructions`; review mode also drops generic review vocabulary.
+priv fn extract_discovery_hints_for_mode(instructions: str, is_review: bool) -> DiscoveryHints {
+    let raw: [u8] = instructions
+    let n = raw.len()
+    let idents = IdentHints { keywords: [], kw_seen: Set.new(), symbol_hints: [], sym_seen: Set.new() }
+
     let j: u64 = 0
     while j < n {
         if !is_ident_byte(raw[j]) {
@@ -550,44 +764,30 @@ priv fn extract_discovery_hints(instructions: str) -> DiscoveryHints {
             continue
         }
         let start = j
-        let has_upper = false
-        let has_lower = false
-        let has_underscore = false
         while j < n && is_ident_byte(raw[j]) {
-            let c = raw[j]
-            if c >= 'A' && c <= 'Z' { has_upper = true }
-            if c >= 'a' && c <= 'z' { has_lower = true }
-            if c == '_' { has_underscore = true }
             j += 1
         }
-        let tok_view: view str = instructions[start..j]
-        let tok = tok_view.to_owned()
-        let low = std.text.ascii_lower_str(tok)
-        if low == "task" || low == "context" || low == "discovery_agent" || low == "guidelines" {
+        // Skip XML tag names (`<task>`, `</task>`, `<context>`, etc.).
+        if start > 0 && raw[start - 1] == '<' {
             continue
         }
-        if (has_upper && has_lower && tok.len() >= 4) || (has_underscore && tok.len() >= 4) {
-            push_unique_str(mut symbol_hints, mut sym_seen, tok)
+        if start >= 2 && raw[start - 2] == '<' && raw[start - 1] == '/' {
+            continue
         }
-        if !is_stopword(low) {
-            push_unique_str(mut keywords, mut kw_seen, low)
-        }
-        // Also split snake_case into component keywords.
-        if has_underscore {
-            let parts = low.split("_")
-            for k in 0..parts.len() {
-                let p = parts[k]
-                if !is_stopword(p) {
-                    push_unique_str(mut keywords, mut kw_seen, p)
-                }
-            }
-        }
+        let tok_view: view str = instructions[start..j]
+        push_identifier_hints(tok_view.to_owned(), is_review, mut idents)
+    }
+
+    let symbol_hints_low: Vec<str> = Vec.with_capacity(idents.symbol_hints.len())
+    for si in 0..idents.symbol_hints.len() {
+        symbol_hints_low.push(std.text.ascii_lower_str(idents.symbol_hints[si]))
     }
 
     DiscoveryHints {
-        keywords: move keywords,
-        path_hints: move path_hints,
-        symbol_hints: move symbol_hints,
+        keywords: idents.keywords.clone(),
+        path_hints: scan_path_hints_from_instructions(instructions),
+        symbol_hints: idents.symbol_hints.clone(),
+        symbol_hints_low: move symbol_hints_low,
         mentions_tests: prompt_mentions_tests(instructions),
     }
 }
@@ -599,9 +799,10 @@ priv struct ScoredCandidate {
     pub est_tokens: u64
 }
 
-/// Read up to `max_bytes` from a regular file at `path`, returning `(prefix_bytes, full_file_len)`
-/// and truncating cleanly for larger files instead of failing when the file exceeds `max_bytes`.
-priv fn read_regular_prefix_with_len(path: str, max_bytes: u64) -> Option<(std.bytes.Bytes, u64)> needs { std.sys.Fs } {
+/// Read up to `max_bytes` from a regular file at `path` into reusable `scratch`,
+/// returning `Some(full_file_len)` and truncating cleanly for larger files.
+priv fn read_regular_prefix_into(path: str, max_bytes: u64, mut scratch: std.bytes.Bytes) -> Option<u64> needs { std.sys.Fs } {
+    scratch.clear()
     try {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
         defer { std.sys.Fs.close_quiet(move fd) }
@@ -610,33 +811,130 @@ priv fn read_regular_prefix_with_len(path: str, max_bytes: u64) -> Option<(std.b
             return .None
         }
         let to_read = if st.len < max_bytes { st.len } else { max_bytes }
-        let buf = std.bytes.Bytes.with_capacity(to_read)
         let offset: u64 = 0
         while offset < to_read {
-            let got = std.sys.Fs.read_at(fd, offset, to_read - offset, mut buf)?
+            let got = std.sys.Fs.read_at(fd, offset, to_read - offset, mut scratch)?
             if got == 0 {
                 break
             }
             offset += got
         }
-        .Some((buf, st.len))
+        .Some(st.len)
     } catch {
         std.sys.IoError { .. } => .None
     }
 }
 
-/// Score a workspace file against extracted `DiscoveryHints` and optional git-changed paths.
+priv fn stat_regular_file_len(path: str, fallback_size: u64) -> Option<u64> needs { std.sys.Fs } {
+    if fallback_size > 0 {
+        return .Some(fallback_size)
+    }
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind != std.sys.FileKind.File {
+            return .None
+        }
+        .Some(st.len)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn score_candidate_metadata(
+    rel_bytes: [u8],
+    name_bytes: [u8],
+    rel_path: str,
+    hints: DiscoveryHints,
+    git_changed_set: Set<str>,
+    git_changed_low: Set<str>,
+    has_git_changes: bool,
+) -> u64 {
+    let score: u64 = 0
+    if has_git_changes && !git_changed_low.is_empty() {
+        let matched_git = if git_changed_set.contains(rel_path) {
+            true
+        } else {
+            git_changed_low.contains(std.text.ascii_lower_str(rel_path))
+        }
+        if matched_git {
+            score += 95
+        }
+    }
+
+    for i in 0..hints.path_hints.len() {
+        let ph_b: [u8] = hints.path_hints[i]
+        if bytes_eq_ascii_icase(rel_bytes, ph_b) || bytes_eq_ascii_icase(name_bytes, ph_b) {
+            score += 120
+        } else if bytes_ends_with_slash_and_icase(rel_bytes, ph_b) || bytes_contains_ascii_icase(rel_bytes, ph_b) {
+            score += 65
+        }
+    }
+
+    for i in 0..hints.symbol_hints_low.len() {
+        let sym_b: [u8] = hints.symbol_hints_low[i]
+        if bytes_contains_ascii_icase(name_bytes, sym_b) {
+            score += 40
+        } else if bytes_contains_ascii_icase(rel_bytes, sym_b) {
+            score += 20
+        }
+    }
+
+    for i in 0..hints.keywords.len() {
+        let kw_b: [u8] = hints.keywords[i]
+        if bytes_contains_ascii_icase(name_bytes, kw_b) {
+            score += 24
+        } else if bytes_contains_ascii_icase(rel_bytes, kw_b) {
+            score += 12
+        }
+    }
+    score
+}
+
+priv fn apply_test_and_metadata_penalties(
+    score: u64,
+    rel_bytes: [u8],
+    name_bytes: [u8],
+    hints: DiscoveryHints,
+) -> u64 {
+    if score <= 1 {
+        return score
+    }
+    let directly_hinted = is_explicitly_hinted_bytes(rel_bytes, name_bytes, hints.path_hints.view_of())
+    let is_test = is_test_file_bytes(rel_bytes, name_bytes)
+    let test_symbol_named = is_test && (for si in 0..hints.symbol_hints_low.len() {
+        let s_low = hints.symbol_hints_low[si]
+        let sb: [u8] = s_low
+        if (s_low.contains("_test") || s_low.starts_with("test_")) && bytes_contains_ascii_icase(name_bytes, sb) {
+            break true
+        }
+    } else {
+        false
+    })
+    if directly_hinted || test_symbol_named {
+        return score
+    }
+    if is_metadata_filename_bytes(name_bytes) {
+        let reduced = score / 8
+        return if reduced == 0 { 1 } else { reduced }
+    }
+    if is_test {
+        let reduced = if hints.mentions_tests { (score * 2) / 3 } else { score / 3 }
+        return if reduced == 0 { 1 } else { reduced }
+    }
+    score
+}
+
+/// Score a workspace file against extracted `DiscoveryHints` and optional git-changed paths
+/// using zero-alloc byte scanning and a worker-local reusable `scratch` buffer.
 priv fn score_candidate_file(
     entry: rp_fs.FileEntry,
     hints: DiscoveryHints,
+    git_changed_set: Set<str>,
     git_changed_low: Set<str>,
     is_review: bool,
+    has_any_git_or_path_signal: bool,
+    mut scratch: std.bytes.Bytes,
 ) -> ScoredCandidate needs { std.sys.Fs } {
-    let rel_low = std.text.ascii_lower_str(entry.rel_path)
-    let name_low = std.text.ascii_lower_str(entry.name)
-    let score: u64 = 0
-
-    // Skip obviously noisy / binary extensions.
     if rp_context.is_auto_bad_ext(entry.ext) {
         return ScoredCandidate {
             full_path: entry.full_path.clone(),
@@ -646,114 +944,83 @@ priv fn score_candidate_file(
         }
     }
 
-    // 0. Git-changed boost in review mode (+95 so modified PR files reliably enter review context).
-    if is_review && git_changed_low.contains(rel_low) {
-        score += 95
-    }
+    let rel_bytes: [u8] = entry.rel_path
+    let name_bytes: [u8] = entry.name
+    let score = score_candidate_metadata(
+        rel_bytes,
+        name_bytes,
+        entry.rel_path,
+        hints,
+        git_changed_set,
+        git_changed_low,
+        is_review,
+    )
 
-    // 1. Path hints (strongest signal: direct directory or file match).
-    for i in 0..hints.path_hints.len() {
-        let ph = hints.path_hints[i]
-        if rel_low == ph || name_low == ph {
-            score += 120
-        } else if rel_low.ends_with("/${ph}") || rel_low.contains(ph) {
-            score += 65
-        }
-    }
-
-    // 2. Symbol hints in filename/path.
-    for i in 0..hints.symbol_hints.len() {
-        let sym_low = std.text.ascii_lower_str(hints.symbol_hints[i])
-        if name_low.contains(sym_low) {
-            score += 40
-        } else if rel_low.contains(sym_low) {
-            score += 20
-        }
-    }
-
-    // 3. Keyword hits in filename and relative path.
-    for i in 0..hints.keywords.len() {
-        let kw = hints.keywords[i]
-        if name_low.contains(kw) {
-            score += 24
-        } else if rel_low.contains(kw) {
-            score += 12
-        }
-    }
-
-    // 4. Content scan for text files (reads up to MAX_DISCOVERY_SCAN_BYTES and captures exact `st.len`
-    //    since `walk.Walk` skips eager per-file `stat` syscalls during directory listing).
-    let actual_size = entry.size
-    let content_opt: Option<str> = match read_regular_prefix_with_len(entry.full_path, MAX_DISCOVERY_SCAN_BYTES) {
-        .Some((raw, st_len)) => {
-            actual_size = st_len
-            if rp_fs.looks_binary(raw.view_of()) {
-                .None
-            } else {
-                .Some(raw.into_str_lossy())
+    // Fast path: when both `symbol_hints` and `keywords` are empty (e.g. generic review prompt
+    // `"Review uncommitted changes"` with all words filtered as stopwords), skip disk `open` + `read_at`!
+    // Unchanged/unhinted files have `score == 0` when any git/path signal exists, or receive the small `<= 32 KiB`
+    // baseline fallback via `stat` alone when no signals exist at all.
+    if hints.symbol_hints.is_empty() && hints.keywords.is_empty() {
+        if score == 0 && has_any_git_or_path_signal {
+            return ScoredCandidate {
+                full_path: entry.full_path.clone(),
+                rel_path: entry.rel_path.clone(),
+                score: 0,
+                est_tokens: 1,
             }
-        },
-        .None => .None,
+        }
+        let actual_len = stat_regular_file_len(entry.full_path, entry.size) ?? 0u64
+        if score == 0 && actual_len > 0 && actual_len <= 32_768 {
+            score = 1
+        }
+        let adj = apply_test_and_metadata_penalties(score, rel_bytes, name_bytes, hints)
+        let est = rp_core.estimate_tokens(actual_len)
+        return ScoredCandidate {
+            full_path: entry.full_path.clone(),
+            rel_path: entry.rel_path.clone(),
+            score: adj,
+            est_tokens: if est == 0 { 1 } else { est },
+        }
+    }
+
+    let actual_size = entry.size
+    let has_text = match read_regular_prefix_into(entry.full_path, MAX_DISCOVERY_SCAN_BYTES, mut scratch) {
+        .Some(st_len) => {
+            actual_size = st_len
+            !rp_fs.looks_binary(scratch.view_of())
+        }
+        .None => false,
     }
     let est_tokens = rp_core.estimate_tokens(actual_size)
 
-    if content_opt is .Some(body) {
-        let body_low = std.text.ascii_lower_str(body)
-        // Exact-case symbol matches are very high signal.
+    if has_text {
+        let body_bytes = scratch.view_of()
         for i in 0..hints.symbol_hints.len() {
-            if body.contains(hints.symbol_hints[i]) {
+            let sym_b: [u8] = hints.symbol_hints[i]
+            if bytes_contains_exact(body_bytes, sym_b) {
                 score += 35
             }
         }
         let kw_hits: u64 = 0
         for i in 0..hints.keywords.len() {
-            if body_low.contains(hints.keywords[i]) {
+            let kw_b: [u8] = hints.keywords[i]
+            if bytes_contains_ascii_icase(body_bytes, kw_b) {
                 kw_hits += 1
                 if kw_hits <= 12 {
                     score += 8
                 }
             }
         }
-        // Small baseline boost for non-empty source files when hints are very generic.
-        if score == 0 && !body.trim().is_empty() && actual_size <= 32_768 {
+        if score == 0 && bytes_has_non_ws(body_bytes) && actual_size <= 32_768 {
             score = 1
         }
     }
 
-    // 5. Penalize metadata files and down-weight unhinted test files (`1/3` when tests are not mentioned;
-    //    mild `2/3` discount even when `"tests"` appears in prose) so core production files rank first
-    //    unless the test file itself was explicitly named in `path_hints` or symbol hints!
-    let directly_hinted = is_explicitly_hinted(rel_low, name_low, hints.path_hints.view_of())
-    let test_symbol_named = is_test_file(rel_low, name_low) && (for si in 0..hints.symbol_hints.len() {
-        let s_low = std.text.ascii_lower_str(hints.symbol_hints[si])
-        if (s_low.contains("_test") || s_low.starts_with("test_")) && name_low.contains(s_low) {
-            break true
-        }
-    } else {
-        false
-    })
-    if !directly_hinted && !test_symbol_named {
-        if is_metadata_filename(name_low) {
-            if score > 1 {
-                let reduced = score / 8
-                score = if reduced == 0 { 1 } else { reduced }
-            }
-        } else if is_test_file(rel_low, name_low) {
-            if score > 1 {
-                let reduced = if hints.mentions_tests {
-                    (score * 2) / 3
-                } else {
-                    score / 3
-                }
-                score = if reduced == 0 { 1 } else { reduced }
-            }
-        }
-    }
-
+    let final_score = apply_test_and_metadata_penalties(score, rel_bytes, name_bytes, hints)
     ScoredCandidate {
         full_path: entry.full_path.clone(),
         rel_path: entry.rel_path.clone(),
-        score: score,
+        score: final_score,
         est_tokens: if est_tokens == 0 { 1 } else { est_tokens },
     }
 }
@@ -765,7 +1032,11 @@ priv fn compare_scored_candidates(a: ScoredCandidate, b: ScoredCandidate) -> Ord
     if a.est_tokens != b.est_tokens {
         return if a.est_tokens < b.est_tokens { Ordering.Less } else { Ordering.Greater }
     }
-    std.text.cmp(a.rel_path, b.rel_path)
+    let by_rel = std.text.cmp(a.rel_path, b.rel_path)
+    if by_rel != Ordering.Equal {
+        return by_rel
+    }
+    std.text.cmp(a.full_path, b.full_path)
 }
 
 /// Build a clarified prompt from sanitized instructions and selected workspace context summary.
@@ -823,96 +1094,115 @@ pub struct ContextDiscoveryResult {
     pub scanned_files: u64
 }
 
-/// Execute autonomous file discovery across `roots`, returning top-scored files within
-/// `budget_tokens` plus 1-hop auto-codemap dependencies (parallelized via `std.tasks.par_map`).
-priv fn run_autonomous_discovery(
-    roots_raw: [str],
-    raw_instructions: str,
-    sanitized_instructions: str,
-    response_type: ContextBuilderResponseType,
-    ignore: rp_fs.IgnoreSettings,
-) -> ContextDiscoveryResult needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
-    run_autonomous_discovery_with_git(
-        roots_raw,
-        raw_instructions,
-        sanitized_instructions,
-        response_type,
-        ignore,
-        [],
-    )?
+/// Full-file picks (heuristic or agent) awaiting codemap/tree finalization.
+priv struct DiscoveryPicks {
+    pub selected_paths: Vec<str>
+    pub selected_rels: Vec<str>
+    pub selected_tokens: u64
 }
 
-/// Execute autonomous file discovery across `roots` with optional pre-collected repo-relative
-/// git-changed file paths (boosted by `+95` when `response_type == .Review`).
-pub fn run_autonomous_discovery_with_git(
-    roots_raw: [str],
-    raw_instructions: str,
-    sanitized_instructions: str,
-    response_type: ContextBuilderResponseType,
+/// Walk every workspace root exactly once; the result is parallel to `roots` and shared by
+/// candidate ranking, auto-codemap resolution, the tree preview, and context packaging.
+priv fn walk_builder_roots(
+    roots: [rp_fs.WorkspaceRoot],
     ignore: rp_fs.IgnoreSettings,
-    git_changed_rel_paths: [str],
-) -> ContextDiscoveryResult needs { std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
-    let budget = context_builder_effective_budget(response_type)
-    // Extract hints from raw instructions (including `<discovery_agent-guidelines>` leads!),
-    // while keeping `sanitized_instructions` for the clarified prompt and follow-up Oracle.
-    let hints = extract_discovery_hints(raw_instructions)
-    let is_review = response_type == .Review
-    let git_changed_low: Set<str> = Set.new()
-    for gi in 0..git_changed_rel_paths.len() {
-        let gp = std.text.ascii_lower_str(git_changed_rel_paths[gi].trim())
-        if !gp.is_empty() {
-            git_changed_low.insert(move gp)
-        }
+) -> Vec<Vec<rp_fs.FileEntry>> needs { std.sys.Fs } fails { rp_core.RpError } {
+    let walked_by_root: Vec<Vec<rp_fs.FileEntry>> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() {
+        walked_by_root.push(rp_fs.walk_workspace(roots[i].path, ignore)?)
     }
+    walked_by_root
+}
 
+priv fn collect_unique_file_entries(walked_by_root: [Vec<rp_fs.FileEntry>]) -> Vec<rp_fs.FileEntry> {
     let all_entries: Vec<rp_fs.FileEntry> = []
     let seen_paths: Set<str> = Set.new()
-    for r in 0..roots_raw.len() {
-        let root_dir = roots_raw[r]
-        let walked_opt: Option<Vec<rp_fs.FileEntry>> = try {
-            .Some(rp_fs.walk_files(root_dir, ignore)?)
-        } catch {
-            rp_core.RpError { .. } => .None
-        }
-        if walked_opt is .Some(entries) {
-            for j in 0..entries.len() {
-                let e = entries[j]
-                if seen_paths.contains(e.full_path) {
-                    continue
-                }
-                seen_paths.insert(e.full_path.clone())
-                all_entries.push(e.clone())
+    for r in 0..walked_by_root.len() {
+        let entries = walked_by_root[r].view_of()
+        for j in 0..entries.len() {
+            let e = entries[j]
+            if e.is_dir || seen_paths.contains(e.full_path) {
+                continue
             }
+            seen_paths.insert(e.full_path.clone())
+            all_entries.push(e.clone())
         }
     }
+    all_entries
+}
+
+/// Score every walked file against hints from `raw_instructions`, best candidate first.
+/// Workers claim atomic mini-batches so uneven file sizes stay balanced.
+priv fn rank_builder_candidates(
+    walked_by_root: [Vec<rp_fs.FileEntry>],
+    raw_instructions: str,
+    response_type: ContextBuilderResponseType,
+    git_changed_rel_paths: [str],
+) -> Vec<ScoredCandidate> needs { std.sys.Fs, std.tasks.Tasks } {
+    // Extract hints from raw instructions (including `<discovery_agent-guidelines>` leads!),
+    // while the clarified prompt and follow-up Oracle only see the sanitized instructions.
+    let is_review = response_type == .Review || !git_changed_rel_paths.is_empty()
+    let hints = extract_discovery_hints_for_mode(raw_instructions, is_review)
+    let git_changed_set: Set<str> = Set.new()
+    let git_changed_low: Set<str> = Set.new()
+    for gi in 0..git_changed_rel_paths.len() {
+        let gtrim = git_changed_rel_paths[gi].trim()
+        if !gtrim.is_empty() {
+            git_changed_set.insert(gtrim.clone())
+            git_changed_low.insert(std.text.ascii_lower_str(gtrim))
+        }
+    }
+    let has_any_signal = !git_changed_low.is_empty() || !hints.path_hints.is_empty()
+
+    let all_entries = collect_unique_file_entries(walked_by_root)
 
     let scanned = all_entries.len()
     let all_candidates: Vec<ScoredCandidate> = Vec.with_capacity(scanned)
-    let chunk_size: u64 = 64
-    let start: u64 = 0
-    while start < scanned {
-        let end = if start + chunk_size < scanned { start + chunk_size } else { scanned }
-        let chunk_view = all_entries.view_of()[start..end]
-        let chunk_scored: Vec<ScoredCandidate> = std.tasks.par_map(chunk_view) { e =>
-            score_candidate_file(e, hints, git_changed_low, is_review)
+    if scanned > 0 {
+        let workers: u64 = if scanned < 8 { scanned } else { 8u64 }
+        let next_index = std.sync.Atomic.new(0u64)
+        let batches = std.tasks.run_workers(workers, |_: u64| -> Vec<ScoredCandidate> {
+            let out_s: Vec<ScoredCandidate> = []
+            let scratch = std.bytes.Bytes.with_capacity(65_536)
+            loop {
+                let lo = next_index.fetch_add(DISCOVERY_SCORE_BATCH, std.sync.Ordering.Relaxed)
+                if lo >= scanned {
+                    break
+                }
+                let hi = if lo + DISCOVERY_SCORE_BATCH < scanned { lo + DISCOVERY_SCORE_BATCH } else { scanned }
+                for idx in lo..hi {
+                    out_s.push(score_candidate_file(
+                        all_entries[idx],
+                        hints,
+                        git_changed_set,
+                        git_changed_low,
+                        is_review,
+                        has_any_signal,
+                        mut scratch,
+                    ))
+                }
+            }
+            out_s
+        })
+        for batch in move batches {
+            for item in move batch {
+                all_candidates.push(move item)
+            }
         }
-        for ci in 0..chunk_scored.len() {
-            all_candidates.push(chunk_scored[ci].clone())
-        }
-        start = end
     }
     all_candidates.sort_by { a, b => compare_scored_candidates(a, b) }
+    all_candidates
+}
 
-    // Select top relevant files within the effective token budget.
-    // Allow up to 40 full files within `budget` (`min_rel_score = (top_score * 20) / 100` when `top_score >= 40`, else `2`)
-    // while 1-hop auto-codemaps supply compact dependency signatures!
+/// Select top relevant files within the effective token budget: up to 40 full files above
+/// `min_rel_score` while 1-hop auto-codemaps supply compact dependency signatures.
+priv fn pick_heuristic_candidates(all_candidates: [ScoredCandidate], budget: u64) -> DiscoveryPicks {
     let selected_paths: Vec<str> = []
     let selected_rels: Vec<str> = []
     let used_tokens: u64 = 0
     let top_score = if !all_candidates.is_empty() { all_candidates[0].score } else { 0u64 }
     let has_strong_hits = top_score > 1
     let min_rel_score: u64 = if top_score >= 40 { (top_score * 20) / 100 } else { 2u64 }
-    let max_full_files: u64 = 40
 
     for i in 0..all_candidates.len() {
         let cand = all_candidates[i]
@@ -922,7 +1212,7 @@ pub fn run_autonomous_discovery_with_git(
         if has_strong_hits && cand.score < min_rel_score {
             break
         }
-        if selected_paths.len() >= max_full_files {
+        if selected_paths.len() >= MAX_DISCOVERY_FULL_FILES {
             break
         }
         if used_tokens + cand.est_tokens > budget {
@@ -933,19 +1223,37 @@ pub fn run_autonomous_discovery_with_git(
         used_tokens += cand.est_tokens
     }
 
+    DiscoveryPicks {
+        selected_paths: move selected_paths,
+        selected_rels: move selected_rels,
+        selected_tokens: used_tokens,
+    }
+}
+
+/// Resolve auto-codemaps, the tree preview, and the clarified prompt for `picks`
+/// from the already walked roots (one auto-codemap pass, no further directory walks).
+priv fn finalize_discovery(
+    roots_raw: [str],
+    walked_by_root: [Vec<rp_fs.FileEntry>],
+    move picks: DiscoveryPicks,
+    sanitized_instructions: str,
+    response_type: ContextBuilderResponseType,
+    ignore: rp_fs.IgnoreSettings,
+    scanned_files: u64,
+) -> ContextDiscoveryResult needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
     let sel = rp_context.StoredSelection {
-        selected_paths: selected_paths.clone(),
+        selected_paths: picks.selected_paths.clone(),
         manual_codemap_paths: [],
         slices: Map.new(),
         codemap_auto_enabled: true,
     }
-
     let ws_roots = rp_context.build_workspace_roots(roots_raw)
-    let auto_codemaps = rp_context.compute_auto_codemap_paths_par(ws_roots.view_of(), sel, ignore)
+    let auto_codemaps = rp_context.compute_auto_codemap_paths_with_walked(ws_roots.view_of(), walked_by_root, sel)
 
     let tree_preview = if roots_raw.len() > 0 {
-        rp_context.build_file_tree_text(
+        rp_context.build_file_tree_text_with_walked(
             roots_raw,
+            .Some(walked_by_root),
             sel,
             auto_codemaps.view_of(),
             ignore,
@@ -959,16 +1267,228 @@ pub fn run_autonomous_discovery_with_git(
         ""
     }
 
-    let clarified = build_clarified_prompt(sanitized_instructions, response_type, selected_rels.view_of())
+    let clarified = build_clarified_prompt(sanitized_instructions, response_type, picks.selected_rels.view_of())
 
     ContextDiscoveryResult {
-        selected_paths: move selected_paths,
+        selected_paths: picks.selected_paths.clone(),
         auto_codemap_paths: move auto_codemaps,
         file_tree_preview: move tree_preview,
         clarified_prompt: move clarified,
-        selected_tokens: used_tokens,
-        budget_tokens: budget,
-        scanned_files: scanned,
+        selected_tokens: picks.selected_tokens,
+        budget_tokens: context_builder_effective_budget(response_type),
+        scanned_files: scanned_files,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optional CLI discovery agent (`context_builder.model = <agent>:<model>[:<effort>]`)
+// ---------------------------------------------------------------------------
+
+priv struct DiscoveryAgentTarget {
+    pub agent: str
+    pub model: str
+    pub reasoning_effort: str
+}
+
+/// `.Some` when `context_builder.agent != "builtin"` and `context_builder.model` names a CLI agent.
+priv fn resolve_discovery_agent_target(settings: rp_settings.SettingsDocument) -> Option<DiscoveryAgentTarget> {
+    let agent_setting = settings.get_opt_str("context_builder.agent") ?? "auto"
+    if std.text.ascii_lower_str(agent_setting.trim()) == "builtin" {
+        return .None
+    }
+    let .Some(raw_model) = settings.get_opt_str("context_builder.model") else { return .None }
+    let (compound, effort) = rp_providers.split_model_effort(raw_model)
+    let sel = match (try rp_providers.parse_model_selection_id(compound)) {
+        .Ok(parsed) => parsed
+        .Err(_) => return .None
+    }
+    if !rp_providers.is_canonical_agent_kind(sel.agent) {
+        return .None
+    }
+    .Some(DiscoveryAgentTarget {
+        agent: sel.agent.clone(),
+        model: sel.model.clone(),
+        reasoning_effort: move effort,
+    })
+}
+
+/// Path shown to (and accepted from) the discovery agent: `alias/rel` for multi-root workspaces.
+priv fn discovery_display_path(roots: [rp_fs.WorkspaceRoot], cand: ScoredCandidate) -> str {
+    if roots.len() > 1 {
+        for i in 0..roots.len() {
+            if cand.full_path == std.path.join(roots[i].path, cand.rel_path) {
+                return "${roots[i].alias}/${cand.rel_path}"
+            }
+        }
+    }
+    cand.rel_path.clone()
+}
+
+priv fn build_discovery_agent_prompt(
+    roots: [rp_fs.WorkspaceRoot],
+    candidates: [ScoredCandidate],
+    raw_instructions: str,
+    git_changed_rel_paths: [str],
+    budget: u64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw_instructions.len() + 4096)
+    out.push_str("<instructions>\n")
+    out.push_str(raw_instructions)
+    out.push_str("\n</instructions>\n\n")
+    if !git_changed_rel_paths.is_empty() {
+        out.push_str("<git_changed_files>\n")
+        for i in 0..git_changed_rel_paths.len() {
+            if i >= MAX_AGENT_PROMPT_GIT_PATHS {
+                break
+            }
+            out.push_str(git_changed_rel_paths[i])
+            out.push_byte('\n')
+        }
+        out.push_str("</git_changed_files>\n\n")
+    }
+    out.push_str("<candidate_files>\n")
+    let listed: u64 = 0
+    for i in 0..candidates.len() {
+        if listed >= MAX_AGENT_PROMPT_CANDIDATES {
+            break
+        }
+        if rp_context.is_auto_bad_ext(rp_fs.extract_extension(candidates[i].rel_path)) {
+            continue
+        }
+        out.push_str(discovery_display_path(roots, candidates[i]))
+        out.push_byte('\n')
+        listed += 1
+    }
+    out.push_str("</candidate_files>\n\nChoose the files needed for these instructions, at most ${MAX_DISCOVERY_FULL_FILES} files and about $budget tokens in total. You may name other workspace files you find.\nReply with exactly one block, one workspace path per line, most important first:\n<selected_files>\npath/to/file\n</selected_files>\n")
+    out.into_str_lossy()
+}
+
+/// Confine agent `<selected_files>` picks to scanned, text, non-noise workspace files within `budget`.
+/// Anything else (unknown, ambiguous, escaping, binary, over budget) is dropped.
+priv fn confine_agent_picks(
+    roots: [rp_fs.WorkspaceRoot],
+    candidates: [ScoredCandidate],
+    agent_reply: str,
+    budget: u64,
+) -> DiscoveryPicks needs { std.sys.Fs } {
+    let picks = DiscoveryPicks { selected_paths: [], selected_rels: [], selected_tokens: 0 }
+    let .Some(block) = extract_xml_tag_content(agent_reply, "selected_files") else { return picks }
+    // `.None` marks an unqualified path that names files in more than one root.
+    let by_path: Map<str, Option<u64>> = Map.new()
+    for i in 0..candidates.len() {
+        by_path.insert(candidates[i].full_path.clone(), .Some(i))
+        by_path.insert(discovery_display_path(roots, candidates[i]), .Some(i))
+    }
+    if roots.len() > 1 {
+        let rel_owner: Map<str, Option<u64>> = Map.new()
+        for i in 0..candidates.len() {
+            let owner: Option<u64> = if rel_owner.contains(candidates[i].rel_path) { .None } else { .Some(i) }
+            rel_owner.insert(candidates[i].rel_path.clone(), owner)
+        }
+        for i in 0..candidates.len() {
+            let rel = candidates[i].rel_path
+            if !by_path.contains(rel) {
+                by_path.insert(rel.clone(), rel_owner.lookup(rel) ?? .None)
+            }
+        }
+    }
+
+    let taken: Set<str> = Set.new()
+    let scratch = std.bytes.Bytes.with_capacity(4096)
+    let lines = block.lines()
+    for i in 0..lines.len() {
+        if picks.selected_paths.len() >= MAX_DISCOVERY_FULL_FILES {
+            break
+        }
+        let path = lines[i].trim().replace("`", "").replace("- ", "")
+        let hit: Option<u64> = by_path.lookup(path.trim()) ?? .None
+        let .Some(idx) = hit else { continue }
+        let cand = candidates[idx]
+        if taken.contains(cand.full_path) || rp_context.is_auto_bad_ext(rp_fs.extract_extension(cand.rel_path)) {
+            continue
+        }
+        let .Some(len) = read_regular_prefix_into(cand.full_path, 4096, mut scratch) else { continue }
+        if rp_fs.looks_binary(scratch.view_of()) {
+            continue
+        }
+        let est = rp_core.estimate_tokens(len)
+        if picks.selected_tokens + est > budget {
+            continue
+        }
+        taken.insert(cand.full_path.clone())
+        picks.selected_paths.push(cand.full_path.clone())
+        picks.selected_rels.push(cand.rel_path.clone())
+        picks.selected_tokens += est
+    }
+    picks
+}
+
+/// Ask the configured CLI agent for picks; `.None` means "fall back to the heuristic picks".
+priv fn run_discovery_agent(
+    target: DiscoveryAgentTarget,
+    roots: [rp_fs.WorkspaceRoot],
+    candidates: [ScoredCandidate],
+    raw_instructions: str,
+    git_changed_rel_paths: [str],
+    budget: u64,
+) -> Option<DiscoveryPicks> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if roots.is_empty() {
+        return .None
+    }
+    let req = rp_providers.CliRunRequest {
+        agent: target.agent.clone(),
+        model: target.model.clone(),
+        prompt: build_discovery_agent_prompt(roots, candidates, raw_instructions, git_changed_rel_paths, budget),
+        system_prompt: "You are a read-only context discovery agent. Do not modify files. Select the workspace files needed for the task.",
+        cwd: roots[0].path.clone(),
+        sandbox: "read-only",
+        reasoning_effort: target.reasoning_effort.clone(),
+        mcp_config_path: "",
+        resume_session_id: "",
+        timeout_sec: BUILDER_AGENT_TIMEOUT_SEC,
+    }
+    let failure = match (try rp_providers.run_cli_agent(req)) {
+        .Ok(res) => {
+            if res.exit_code == 0 {
+                let picks = confine_agent_picks(roots, candidates, res.text, budget)
+                if !picks.selected_paths.is_empty() {
+                    return .Some(picks)
+                }
+                "no_eligible_picks"
+            } else {
+                "exit_code"
+            }
+        }
+        .Err(err) => err.code.clone()
+    }
+    rp_providers.debug_event("builder.agent.fallback", "agent=${rp_providers.sanitize_debug_token(target.agent, 32)} reason=$failure")
+    .None
+}
+
+/// Follow-up Oracle model override: explicit `model` -> `.None` when a planning/compose model is
+/// configured (the runner resolves it) -> `context_builder.model` without a `:low`/`:minimal` effort.
+priv fn resolve_builder_followup_model(
+    model_override: Option<str>,
+    settings: rp_settings.SettingsDocument,
+) -> Option<str> {
+    if model_override is .Some(explicit) {
+        return .Some(explicit.clone())
+    }
+    if settings.get_opt_str("models.planning_model") is .Some(pm) && !pm.trim().is_empty() {
+        return .None
+    }
+    if settings.get_opt_str("models.preferred_compose_model") is .Some(cm) && !cm.trim().is_empty() {
+        return .None
+    }
+    let .Some(cbm) = settings.get_opt_str("context_builder.model") else { return .None }
+    if cbm.trim().is_empty() {
+        return .None
+    }
+    let (clean, effort) = rp_providers.split_model_effort(cbm)
+    if effort == "low" || effort == "minimal" {
+        .Some(move clean)
+    } else {
+        .Some(cbm.trim().clone())
     }
 }
 
@@ -981,13 +1501,342 @@ priv fn resolve_builder_instructions_arg(args: std.json.Value) -> str {
     ""
 }
 
+/// Workspace roots' changed paths for review boosting. An explicit `compare_override` is validated
+/// with the checked listing so invalid specs and non-git roots fail closed.
+priv fn collect_builder_git_changes(
+    folders: [str],
+    state_dir: str,
+    compare_override: Option<str>,
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+    let changed: Vec<str> = []
+    for ri in 0..folders.len() {
+        let paths = if compare_override.is_some() {
+            rp_vcs.list_git_changed_rel_paths_checked(folders[ri], state_dir, compare_override)?
+        } else {
+            rp_vcs.list_git_changed_rel_paths(folders[ri], state_dir, .None)
+        }
+        for pi in 0..paths.len() {
+            if !changed.contains(paths[pi]) {
+                changed.push(paths[pi].clone())
+            }
+        }
+    }
+    changed
+}
+
+priv struct BuilderDiscovery {
+    pub disc: ContextDiscoveryResult
+    pub walked_by_root: Vec<Vec<rp_fs.FileEntry>>
+    pub mode: str
+}
+
+/// One walk -> ranking -> agent or heuristic picks -> codemaps, tree preview, and clarified prompt.
+priv fn discover_builder_context(
+    roots: [str],
+    settings: rp_settings.SettingsDocument,
+    raw_instructions: str,
+    sanitized_instructions: str,
+    response_type: ContextBuilderResponseType,
+    git_changed: [str],
+) -> BuilderDiscovery needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+    let ignore = rp_context.ignore_settings_from_doc(settings)
+    let ws_roots = rp_context.build_workspace_roots(roots)
+    let walked_by_root = walk_builder_roots(ws_roots.view_of(), ignore)?
+    let candidates = rank_builder_candidates(walked_by_root.view_of(), raw_instructions, response_type, git_changed)
+    let budget = context_builder_effective_budget(response_type)
+    let agent_picks: Option<DiscoveryPicks> = match resolve_discovery_agent_target(settings) {
+        .Some(target) => run_discovery_agent(target, ws_roots.view_of(), candidates.view_of(), raw_instructions, git_changed, budget)
+        .None => .None
+    }
+    let mode = if agent_picks.is_some() { "agent" } else { "heuristic" }
+    let picks = match agent_picks {
+        .Some(chosen) => chosen
+        .None => pick_heuristic_candidates(candidates.view_of(), budget)
+    }
+    let disc = finalize_discovery(
+        roots,
+        walked_by_root.view_of(),
+        move picks,
+        sanitized_instructions,
+        response_type,
+        ignore,
+        candidates.len(),
+    )?
+    rp_providers.debug_event(
+        "builder.discovery",
+        "mode=$mode scanned=${disc.scanned_files} selected=${disc.selected_paths.len()} codemaps=${disc.auto_codemap_paths.len()} tokens=${disc.selected_tokens}",
+    )
+    BuilderDiscovery { disc: move disc, walked_by_root: move walked_by_root, mode: mode }
+}
+
+priv struct PersistedBuilderSelection {
+    pub pack_roots: Vec<str>
+    pub tab: Option<rp_context.ComposeTab>
+    pub custom_presets: Vec<rp_context.CopyPreset>
+    pub created_tab_id: Option<str>
+}
+
+priv fn builder_selection(disc: ContextDiscoveryResult) -> rp_context.StoredSelection {
+    rp_context.StoredSelection {
+        selected_paths: disc.selected_paths.clone(),
+        manual_codemap_paths: [],
+        slices: Map.new(),
+        codemap_auto_enabled: true,
+    }
+}
+
+/// Write the discovered selection to the active tab (or a new isolated tab). The caller holds the store lock.
+priv fn write_builder_selection(
+    store_path: str,
+    target_ws_id: str,
+    disc: ContextDiscoveryResult,
+    response_type: ContextBuilderResponseType,
+    sanitized_instructions: str,
+    new_tab: bool,
+    mut out: PersistedBuilderSelection,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let fresh_store = rp_context.load_workspace_store_at(store_path, true)?
+    out.custom_presets = fresh_store.custom_presets.clone()
+    let ws_idx_opt: Option<u64> = match fresh_store.find_workspace_index(target_ws_id) {
+        .Some(idx) => .Some(idx),
+        .None => fresh_store.active_workspace_index(),
+    }
+    let .Some(ws_idx) = ws_idx_opt else { return }
+    out.pack_roots = fresh_store.workspaces[ws_idx].folders.clone()
+    let now = rp_core.now_rfc3339()
+    if new_tab {
+        let tab_id = rp_core.new_uuid()
+        let tab_label = derive_session_name(
+            match response_type {
+                .Plan => .Plan
+                .Review => .Review
+                _ => .Chat
+            },
+            sanitized_instructions,
+        )
+        let isolated_tab = rp_context.ComposeTab.new(tab_id, tab_label, now)
+        isolated_tab.selection = builder_selection(disc)
+        isolated_tab.prompt_text = disc.clarified_prompt.clone()
+        let saved_tab = isolated_tab.clone()
+        fresh_store.workspaces[ws_idx].tabs.push(move isolated_tab)
+        fresh_store.workspaces[ws_idx].updated_at = now
+        rp_context.save_workspace_store_at(store_path, fresh_store)?
+        out.created_tab_id = .Some(tab_id)
+        out.tab = .Some(saved_tab)
+        return
+    }
+    let .Some(tab_idx) = fresh_store.workspaces[ws_idx].active_tab_index() else { return }
+    fresh_store.workspaces[ws_idx].tabs[tab_idx].selection = builder_selection(disc)
+    fresh_store.workspaces[ws_idx].tabs[tab_idx].prompt_text = disc.clarified_prompt.clone()
+    fresh_store.workspaces[ws_idx].tabs[tab_idx].updated_at = now.clone()
+    fresh_store.workspaces[ws_idx].updated_at = now
+    let updated_tab = fresh_store.workspaces[ws_idx].tabs[tab_idx].clone()
+    rp_context.save_workspace_store_at(store_path, fresh_store)?
+    out.tab = .Some(updated_tab)
+}
+
+/// Guard the workspace-store read-modify-write with the shared OS-level exclusive advisory lock
+/// so concurrent `context_builder` processes never lose updates.
+priv fn persist_builder_selection(
+    store_path: str,
+    target_ws_id: str,
+    roots: [str],
+    disc: ContextDiscoveryResult,
+    response_type: ContextBuilderResponseType,
+    sanitized_instructions: str,
+    new_tab: bool,
+) -> PersistedBuilderSelection needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let out = PersistedBuilderSelection { pack_roots: roots.to_vec(), tab: .None, custom_presets: [], created_tab_id: .None }
+    let store_lock = rp_context.acquire_store_lock(store_path)?
+    let written = try {
+        write_builder_selection(store_path, target_ws_id, disc, response_type, sanitized_instructions, new_tab, mut out)?
+    }
+    rp_context.release_store_lock(move store_lock)
+    written?
+    out
+}
+
+/// Package the shared repository prefix (file tree, sorted codemaps, sorted file contents) without
+/// per-task `prompt_text` or `<git_diff>`, so the frozen pack and follow-up `chat`/`plan`/`review`
+/// calls share an identical KV-cached prefix.
+priv fn package_builder_prefix(
+    settings: rp_settings.SettingsDocument,
+    state_dir: str,
+    pack_tab: rp_context.ComposeTab,
+    custom_presets: [rp_context.CopyPreset],
+    pack_roots: [str],
+    roots: [str],
+    found: BuilderDiscovery,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
+    let preset = rp_context.find_copy_preset(pack_tab.preset_id, custom_presets)
+        ?? rp_context.default_copy_preset()
+    let cfg = rp_context.packaging_config_from_settings(settings, preset)
+    cfg.sections_order = ["file_tree", "codemaps", "file_contents", "user_instructions"]
+    cfg.duplicate_user_instructions_at_top = false
+    cfg.include_datetime_in_user_instructions = false
+    cfg.include_git_diff = false
+    if cfg.selected_files_sort_method == "manual" {
+        cfg.selected_files_sort_method = "path"
+    }
+    let prefix_tab = pack_tab.clone()
+    prefix_tab.selection.selected_paths.sort()
+    prefix_tab.selection.manual_codemap_paths.sort()
+    prefix_tab.prompt_text = ""
+    // Reuse the single walk and codemap pass unless the store's roots changed meanwhile.
+    let same_roots = pack_roots.to_vec() == roots.to_vec()
+    let prewalked: Option<[Vec<rp_fs.FileEntry>]> = if same_roots { .Some(found.walked_by_root.view_of()) } else { .None }
+    let precomputed: Option<[str]> = if same_roots { .Some(found.disc.auto_codemap_paths.view_of()) } else { .None }
+    let packaged = rp_context.package_context_with_walked(
+        pack_roots,
+        prewalked,
+        precomputed,
+        state_dir,
+        prefix_tab,
+        cfg,
+        rp_context.ignore_settings_from_doc(settings),
+        settings.get_bool("code_maps.globally_disabled", false),
+    )?
+    packaged.content
+}
+
+/// Fallback pack body when no packaged context exists: tree preview plus clarified prompt.
+priv fn build_preview_pack_body(disc: ContextDiscoveryResult) -> str {
+    let p = std.bytes.Bytes.with_capacity(disc.clarified_prompt.len() + disc.file_tree_preview.len() + 256)
+    p.push_str("<file_map>\n")
+    p.push_str(disc.file_tree_preview)
+    if !disc.file_tree_preview.ends_with("\n") { p.push_byte('\n') }
+    p.push_str("</file_map>\n\n<user_instructions>\n")
+    p.push_str(disc.clarified_prompt)
+    p.push_str("\n</user_instructions>\n")
+    p.into_str_lossy()
+}
+
+priv fn encode_clarify_response(
+    saved_pack_ref: str,
+    discovery_mode: str,
+    created_tab_id: Option<str>,
+    discovery_opt: Option<ContextDiscoveryResult>,
+    frozen_pack_opt: Option<str>,
+    sanitized_instructions: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "response_type", "clarify", false)
+    rp_core.json_push_str_field(mut out, "discovery_mode", discovery_mode, false)
+    rp_core.json_push_str_field(mut out, "context_pack_ref", saved_pack_ref, false)
+    if created_tab_id is .Some(tid) {
+        rp_core.json_push_str_field(mut out, "tab_id", tid, false)
+    }
+    if discovery_opt is .Some(disc) {
+        push_discovery_fields(mut out, disc)
+        rp_core.json_push_u64_field(mut out, "scanned_files", disc.scanned_files, false)
+        rp_core.json_push_str_field(mut out, "file_tree", disc.file_tree_preview, false)
+    } else if frozen_pack_opt is .Some(fpack) {
+        rp_core.json_push_str_field(mut out, "prompt", sanitized_instructions, false)
+        rp_core.json_push_str_field(mut out, "frozen_context", fpack, false)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn push_discovery_fields(mut out: std.bytes.Bytes, disc: ContextDiscoveryResult) {
+    rp_core.json_push_str_field(mut out, "prompt", disc.clarified_prompt, false)
+    rp_core.json_push_u64_field(mut out, "selected_tokens", disc.selected_tokens, false)
+    rp_core.json_push_u64_field(mut out, "budget_tokens", disc.budget_tokens, false)
+    rp_core.json_push_key(mut out, "selected_paths", false)
+    rp_core.json_push_str_list(mut out, disc.selected_paths.view_of())
+    rp_core.json_push_key(mut out, "auto_codemap_paths", false)
+    rp_core.json_push_str_list(mut out, disc.auto_codemap_paths.view_of())
+}
+
+priv fn forward_oracle_str_fields(mut out: std.bytes.Bytes, oracle_json: std.json.Value, keys: [str]) {
+    for i in 0..keys.len() {
+        if oracle_json.get_view(keys[i]) is .Some(v) && v.as_str() is .Some(s) {
+            rp_core.json_push_str_field(mut out, keys[i], s, false)
+        }
+    }
+}
+
+priv fn forward_oracle_bool_fields(mut out: std.bytes.Bytes, oracle_json: std.json.Value, keys: [str]) {
+    for i in 0..keys.len() {
+        if oracle_json.get_view(keys[i]) is .Some(v) && v.as_bool() is .Some(b) {
+            rp_core.json_push_bool_field(mut out, keys[i], b, false)
+        }
+    }
+}
+
+priv fn forward_oracle_u64_fields(mut out: std.bytes.Bytes, oracle_json: std.json.Value, keys: [str]) {
+    for i in 0..keys.len() {
+        if oracle_json.get_view(keys[i]) is .Some(v) {
+            rp_core.json_push_u64_field(mut out, keys[i], rp_core.json_value_as_u64(v.clone()) ?? 0, false)
+        }
+    }
+}
+
+priv fn forward_oracle_raw_fields(mut out: std.bytes.Bytes, oracle_json: std.json.Value, keys: [str]) {
+    for i in 0..keys.len() {
+        if oracle_json.get_view(keys[i]) is .Some(v) {
+            rp_core.json_push_key(mut out, keys[i], false)
+            out.push_str(v.encode())
+        }
+    }
+}
+
+/// Forward the follow-up Oracle turn's chat, diff, token, response, export, and lane fields.
+priv fn push_oracle_turn_fields(mut out: std.bytes.Bytes, oracle_json: std.json.Value) {
+    forward_oracle_bool_fields(mut out, oracle_json, ["included_git_diff", "diff_truncated"])
+    forward_oracle_u64_fields(mut out, oracle_json, ["omitted_diff_count"])
+    forward_oracle_raw_fields(mut out, oracle_json, ["omitted_diff_paths"])
+    forward_oracle_str_fields(mut out, oracle_json, ["chat_id", "short_id", "oracle_group_id", "status", "model"])
+    forward_oracle_u64_fields(mut out, oracle_json, ["input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "cache_hit_pct"])
+    forward_oracle_str_fields(mut out, oracle_json, ["response", "oracle_export_path", "oracle_export_instruction", "oracle_export_error"])
+    forward_oracle_raw_fields(mut out, oracle_json, ["lane_results"])
+}
+
+/// JSON args for the follow-up Oracle turn.
+priv fn build_followup_turn_args(
+    args: std.json.Value,
+    response_type: ContextBuilderResponseType,
+    message: str,
+    export_response: bool,
+    model: Option<str>,
+    compare_override: Option<str>,
+) -> std.json.Value {
+    let oracle_mode_str = match response_type {
+        .Question => "chat"
+        .Plan => "plan"
+        .Review => "review"
+        .Clarify => "chat"
+    }
+    let turn_obj = std.json.object()
+    turn_obj.push("op", std.json.Value.Str { value: "send" })
+    turn_obj.push("mode", std.json.Value.Str { value: oracle_mode_str })
+    turn_obj.push("message", std.json.Value.Str { value: message.clone() })
+    turn_obj.push("new_chat", std.json.Value.Bool { value: true })
+    turn_obj.push("export_response", std.json.Value.Bool { value: export_response })
+    if model is .Some(m) {
+        turn_obj.push("model", std.json.Value.Str { value: m.clone() })
+    }
+    if compare_override is .Some(cmp) {
+        turn_obj.push("compare", std.json.Value.Str { value: cmp.clone() })
+    }
+    let forwarded: [str; 4] = ["timeout_ms", "timeout_sec", "timeout", "additional_oracles"]
+    for i in 0..4 {
+        if args.get_view(forwarded[i]) is .Some(v) {
+            turn_obj.push(forwarded[i], v.clone())
+        }
+    }
+    turn_obj.finish()
+}
+
 /// Full `context_builder` handler with explicit store/settings/oracle directories.
 ///
 /// Parameters:
 /// - `instructions` (aliases: `task`, `prompt`, `query`): task description (may include `<task>`, `<context>`, `<discovery_agent-guidelines>`)
 /// - `response_type`: `clarify` (default) | `question` | `plan` | `review`
 /// - `export_response` (alias: `export`): bool (requires a response-generating `response_type`)
-/// - `model`: optional primary model override for follow-up Oracle dispatch (falls back to `context_builder.model` when `models.planning_model` is unset, or as configured)
+/// - `model`: optional primary model override for follow-up Oracle dispatch (see `resolve_builder_followup_model`)
 /// - `compare` / `git_compare`: optional git diff compare spec for `review` discovery & diff attachment
 /// - `timeout` / `timeout_sec` / `timeout_ms`: optional follow-up Oracle timeout override
 /// - `context_pack_ref`: optional canonical `oracle-pack:sha256:<64 hex>` frozen context pack ref
@@ -1031,154 +1880,92 @@ pub fn handle_context_builder_at(
     }
 
     let settings = rp_settings.load_settings_at(settings_path)?
-    let ignore = rp_context.ignore_settings_from_doc(settings)
     let store = rp_context.load_workspace_store_at(store_path, true)?
     let state_dir = (try std.path.parent(oracle_dir)).ok() ?? oracle_dir.clone()
+
+    let active_folders: Vec<str> = match store.active_workspace_index() {
+        .Some(idx) => store.workspaces[idx].folders.clone()
+        .None => []
+    }
+    // Collect changed paths upfront so an invalid `compare` (or an explicit compare outside git)
+    // fails closed before any selection, tab, or context pack is persisted.
+    let git_changed: Vec<str> = if compare_override.is_some() || (response_type == .Review && pack_ref_arg.is_none()) {
+        collect_builder_git_changes(active_folders.view_of(), state_dir, compare_override)?
+    } else {
+        []
+    }
 
     // Branch 1: Explicit `context_pack_ref` resolves a frozen persisted blob directly.
     let frozen_pack_opt: Option<str> = match pack_ref_arg {
         .Some(pref) => .Some(load_context_pack_at(oracle_dir, pref)?),
         .None => .None,
     }
-    let discovery_mode = if frozen_pack_opt.is_some() { "frozen_pack" } else { "heuristic" }
+    let discovery_mode = "frozen_pack"
+
+    // Snapshot pinned for the follow-up Oracle turn (overwritten by discovery below).
+    let turn_workspace_id = ""
+    let turn_context_id = ""
+    let turn_roots: Vec<str> = []
+    let turn_selected_paths: Vec<str> = []
+    if frozen_pack_opt.is_some() && store.active_workspace_index() is .Some(idx) {
+        turn_workspace_id = store.workspaces[idx].id.clone()
+        turn_roots = store.workspaces[idx].folders.clone()
+        if store.workspaces[idx].active_tab_index() is .Some(t_idx) {
+            turn_context_id = store.workspaces[idx].tabs[t_idx].id.clone()
+            turn_selected_paths = store.workspaces[idx].tabs[t_idx].selection.selected_paths.clone()
+        }
+    }
 
     let packaged_pack_body_opt: Option<str> = .None
     let created_tab_id_opt: Option<str> = .None
     let discovery_opt: Option<ContextDiscoveryResult> = if frozen_pack_opt.is_none() {
-        let ws_idx_opt = store.active_workspace_index()
-        let .Some(ws_idx) = ws_idx_opt else {
+        let .Some(ws_idx) = store.active_workspace_index() else {
             fail rp_core.RpError.not_found("no active workspace found in workspace store")
         }
         let target_ws_id = store.workspaces[ws_idx].id.clone()
         let roots = store.workspaces[ws_idx].folders.clone()
-        let git_changed: Vec<str> = if response_type == .Review || compare_override.is_some() {
-            let acc: Vec<str> = []
-            for ri in 0..roots.len() {
-                let paths = rp_vcs.list_git_changed_rel_paths(roots[ri], state_dir, compare_override)
-                for pi in 0..paths.len() {
-                    if !acc.contains(paths[pi]) {
-                        acc.push(paths[pi].clone())
-                    }
-                }
-            }
-            acc
-        } else {
-            []
-        }
-        let disc = run_autonomous_discovery_with_git(
+        let found = discover_builder_context(
             roots.view_of(),
+            settings,
             raw_instructions,
             sanitized_instructions,
             response_type,
-            ignore,
             git_changed.view_of(),
         )?
-
-        let pack_roots = roots.clone()
-        let pack_tab_opt: Option<rp_context.ComposeTab> = .None
-        let pack_custom_presets: Vec<rp_context.CopyPreset> = []
-
-        // Guard workspace-store read-modify-write with the shared OS-level exclusive advisory lock
-        // (`rp_context.acquire_store_lock`) so concurrent `context_builder` processes never lose updates.
-        let store_lock = rp_context.acquire_store_lock(store_path)?
-        let mut_res = try {
-            let fresh_store = rp_context.load_workspace_store_at(store_path, true)?
-            let fresh_ws_idx_opt = fresh_store.find_workspace_index(target_ws_id)
-            let effective_ws_idx_opt: Option<u64> = match fresh_ws_idx_opt {
-                .Some(idx) => .Some(idx),
-                .None => fresh_store.active_workspace_index(),
-            }
-            pack_custom_presets = fresh_store.custom_presets.clone()
-
-            if effective_ws_idx_opt is .Some(f_ws_idx) {
-                pack_roots = fresh_store.workspaces[f_ws_idx].folders.clone()
-                let now = rp_core.now_rfc3339()
-                let new_sel = rp_context.StoredSelection {
-                    selected_paths: disc.selected_paths.clone(),
-                    manual_codemap_paths: [],
-                    slices: Map.new(),
-                    codemap_auto_enabled: true,
-                }
-                if new_tab {
-                    let tab_id = rp_core.new_uuid()
-                    let tab_label = derive_session_name(
-                        match response_type {
-                            .Plan => .Plan
-                            .Review => .Review
-                            _ => .Chat
-                        },
-                        sanitized_instructions,
-                    )
-                    let isolated_tab = rp_context.ComposeTab.new(tab_id, tab_label, now)
-                    isolated_tab.selection = move new_sel
-                    isolated_tab.prompt_text = disc.clarified_prompt.clone()
-                    let saved_tab = isolated_tab.clone()
-                    fresh_store.workspaces[f_ws_idx].tabs.push(move isolated_tab)
-                    fresh_store.workspaces[f_ws_idx].updated_at = now
-                    rp_context.save_workspace_store_at(store_path, fresh_store)?
-                    created_tab_id_opt = .Some(tab_id)
-                    pack_tab_opt = .Some(saved_tab)
-                } else {
-                    let tab_idx_opt = fresh_store.workspaces[f_ws_idx].active_tab_index()
-                    if tab_idx_opt is .Some(t_idx) {
-                        fresh_store.workspaces[f_ws_idx].tabs[t_idx].selection = move new_sel
-                        fresh_store.workspaces[f_ws_idx].tabs[t_idx].prompt_text = disc.clarified_prompt.clone()
-                        fresh_store.workspaces[f_ws_idx].tabs[t_idx].updated_at = now.clone()
-                        fresh_store.workspaces[f_ws_idx].updated_at = now
-                        let updated_tab = fresh_store.workspaces[f_ws_idx].tabs[t_idx].clone()
-                        rp_context.save_workspace_store_at(store_path, fresh_store)?
-                        pack_tab_opt = .Some(updated_tab)
-                    }
-                }
-            }
-        }
-        rp_context.release_store_lock(move store_lock)
-        mut_res?
-
-        // Package full workspace context (file tree, sorted codemaps, sorted file contents, git diff for review)
-        // in prefix-first order (shared repository context BEFORE per-task user instructions) for maximum KV cache hits.
-        let pack_tab = match pack_tab_opt {
-            .Some(t) => t,
+        discovery_mode = found.mode.clone()
+        let persisted = persist_builder_selection(
+            store_path,
+            target_ws_id,
+            roots.view_of(),
+            found.disc,
+            response_type,
+            sanitized_instructions,
+            new_tab,
+        )?
+        created_tab_id_opt = persisted.created_tab_id.clone()
+        let pack_tab = match persisted.tab {
+            .Some(t) => t.clone(),
             .None => {
                 let fallback_tab = rp_context.ComposeTab.new("context-builder", "Context Builder", rp_core.now_rfc3339())
-                fallback_tab.selection = rp_context.StoredSelection {
-                    selected_paths: disc.selected_paths.clone(),
-                    manual_codemap_paths: [],
-                    slices: Map.new(),
-                    codemap_auto_enabled: true,
-                }
-                fallback_tab.prompt_text = disc.clarified_prompt.clone()
+                fallback_tab.selection = builder_selection(found.disc)
+                fallback_tab.prompt_text = found.disc.clarified_prompt.clone()
                 fallback_tab
             },
         }
-        let preset = rp_context.find_copy_preset(pack_tab.preset_id, pack_custom_presets.view_of())
-            ?? rp_context.default_copy_preset()
-        let cfg = rp_context.packaging_config_from_settings(settings, preset)
-        // Keep `<workspace_context>` free of `<git_diff>` (`cfg.include_git_diff = false`) so the frozen pack
-        // and follow-up `chat`/`plan`/`review` calls share an identical KV-cached repository prefix!
-        cfg.sections_order = ["file_tree", "codemaps", "file_contents", "user_instructions"]
-        cfg.duplicate_user_instructions_at_top = false
-        cfg.include_datetime_in_user_instructions = false
-        cfg.include_git_diff = false
-        if cfg.selected_files_sort_method == "manual" {
-            cfg.selected_files_sort_method = "path"
-        }
-        let cm_disabled = settings.get_bool("code_maps.globally_disabled", false)
-        // Package shared repo prefix without per-task `prompt_text` so concurrent/sequential tasks share an identical prefix.
-        let prefix_tab = pack_tab.clone()
-        prefix_tab.selection.selected_paths.sort()
-        prefix_tab.selection.manual_codemap_paths.sort()
-        prefix_tab.prompt_text = ""
-        let packaged = rp_context.package_context(
-            pack_roots.view_of(),
+        packaged_pack_body_opt = .Some(package_builder_prefix(
+            settings,
             state_dir,
-            prefix_tab,
-            cfg,
-            ignore,
-            cm_disabled,
-        )?
-        packaged_pack_body_opt = .Some(packaged.content)
-        .Some(disc)
+            pack_tab,
+            persisted.custom_presets.view_of(),
+            persisted.pack_roots.view_of(),
+            roots.view_of(),
+            found,
+        )?)
+        turn_workspace_id = target_ws_id.clone()
+        turn_context_id = pack_tab.id.clone()
+        turn_roots = persisted.pack_roots.clone()
+        turn_selected_paths = found.disc.selected_paths.clone()
+        .Some(found.disc.clone())
     } else {
         .None
     }
@@ -1190,14 +1977,7 @@ pub fn handle_context_builder_at(
             let pack_body = if packaged_pack_body_opt is .Some(full_ctx) {
                 full_ctx
             } else if discovery_opt is .Some(disc) {
-                let p = std.bytes.Bytes.with_capacity(disc.clarified_prompt.len() + disc.file_tree_preview.len() + 256)
-                p.push_str("<file_map>\n")
-                p.push_str(disc.file_tree_preview)
-                if !disc.file_tree_preview.ends_with("\n") { p.push_byte('\n') }
-                p.push_str("</file_map>\n\n<user_instructions>\n")
-                p.push_str(disc.clarified_prompt)
-                p.push_str("\n</user_instructions>\n")
-                p.into_str_lossy()
+                build_preview_pack_body(disc)
             } else {
                 sanitized_instructions.clone()
             }
@@ -1207,41 +1987,17 @@ pub fn handle_context_builder_at(
 
     // If `response_type == clarify`, return the built selection, codemaps, clarified prompt, and pack ref.
     if !response_type.generates_response() {
-        let out = std.bytes.Bytes.with_capacity(2048)
-        out.push_byte('{')
-        rp_core.json_push_bool_field(mut out, "ok", true, true)
-        rp_core.json_push_str_field(mut out, "response_type", "clarify", false)
-        rp_core.json_push_str_field(mut out, "discovery_mode", discovery_mode, false)
-        rp_core.json_push_str_field(mut out, "context_pack_ref", saved_pack_ref, false)
-        if created_tab_id_opt is .Some(tid) {
-            rp_core.json_push_str_field(mut out, "tab_id", tid, false)
-        }
-        if discovery_opt is .Some(disc) {
-            rp_core.json_push_str_field(mut out, "prompt", disc.clarified_prompt, false)
-            rp_core.json_push_u64_field(mut out, "selected_tokens", disc.selected_tokens, false)
-            rp_core.json_push_u64_field(mut out, "budget_tokens", disc.budget_tokens, false)
-            rp_core.json_push_u64_field(mut out, "scanned_files", disc.scanned_files, false)
-            rp_core.json_push_key(mut out, "selected_paths", false)
-            rp_core.json_push_str_list(mut out, disc.selected_paths.view_of())
-            rp_core.json_push_key(mut out, "auto_codemap_paths", false)
-            rp_core.json_push_str_list(mut out, disc.auto_codemap_paths.view_of())
-            rp_core.json_push_str_field(mut out, "file_tree", disc.file_tree_preview, false)
-        } else if frozen_pack_opt is .Some(fpack) {
-            rp_core.json_push_str_field(mut out, "prompt", sanitized_instructions, false)
-            rp_core.json_push_str_field(mut out, "frozen_context", fpack, false)
-        }
-        out.push_byte('}')
-        return out.into_str_lossy()
+        return encode_clarify_response(
+            saved_pack_ref,
+            discovery_mode,
+            created_tab_id_opt,
+            discovery_opt,
+            frozen_pack_opt,
+            sanitized_instructions,
+        )
     }
 
     // Response-generating `question` | `plan` | `review`: dispatch follow-up Oracle turn via `runner.blood`.
-    let oracle_mode_str = match response_type {
-        .Question => "chat"
-        .Plan => "plan"
-        .Review => "review"
-        .Clarify => "chat"
-    }
-
     let follow_up_msg = if discovery_opt is .Some(disc) {
         disc.clarified_prompt.clone()
     } else if !sanitized_instructions.is_empty() {
@@ -1249,63 +2005,37 @@ pub fn handle_context_builder_at(
     } else {
         "Respond based on the provided context pack."
     }
+    let effective_model_override = resolve_builder_followup_model(model_override, settings)
+    let turn_args = build_followup_turn_args(
+        args,
+        response_type,
+        follow_up_msg,
+        export_response,
+        effective_model_override,
+        compare_override,
+    )
 
-    // Resolve follow-up model: explicit `model` arg -> `models.planning_model` (in runner) -> `context_builder.model` fallback.
-    let effective_model_override: Option<str> = match model_override {
-        .Some(m) => .Some(m),
-        .None => {
-            if settings.get_opt_str("models.planning_model") is .Some(pm) && !pm.trim().is_empty() {
-                .None
-            } else if settings.get_opt_str("context_builder.model") is .Some(cbm) && !cbm.trim().is_empty() {
-                .Some(cbm)
-            } else {
-                .None
-            }
-        },
+    // Pin the packaged prefix-first context and its workspace/tab/roots/selection so `new_tab=true`
+    // never reads the shared active tab, and the shared repo prefix precedes the per-task query.
+    let turn_context = match frozen_pack_opt {
+        .Some(fpack) => fpack
+        .None => match packaged_pack_body_opt {
+            .Some(body) => body
+            .None => fail rp_core.RpError.internal("context_builder produced no context to send")
+        }
     }
-
-    // Build JSON args for `execute_oracle_turn_at`.
-    let turn_obj = std.json.object()
-    turn_obj.push("op", std.json.Value.Str { value: "send" })
-    turn_obj.push("mode", std.json.Value.Str { value: oracle_mode_str })
-    turn_obj.push("message", std.json.Value.Str { value: follow_up_msg })
-    turn_obj.push("new_chat", std.json.Value.Bool { value: true })
-    turn_obj.push("export_response", std.json.Value.Bool { value: export_response })
-    if effective_model_override is .Some(m) {
-        turn_obj.push("model", std.json.Value.Str { value: m })
-    }
-    if compare_override is .Some(cmp) {
-        turn_obj.push("compare", std.json.Value.Str { value: cmp })
-    }
-    if args.get_view("timeout_ms") is .Some(tv) {
-        turn_obj.push("timeout_ms", tv.clone())
-    }
-    if args.get_view("timeout_sec") is .Some(tv) {
-        turn_obj.push("timeout_sec", tv.clone())
-    }
-    if args.get_view("timeout") is .Some(tv) {
-        turn_obj.push("timeout", tv.clone())
-    }
-    if args.get_view("additional_oracles") is .Some(ao) {
-        turn_obj.push("additional_oracles", ao.clone())
-    }
-    let turn_args = turn_obj.finish()
-
-    // Pass the already-packaged prefix-first context directly to `execute_oracle_turn_at` so:
-    // (a) `new_tab=true` uses its own isolated context (not the shared active tab), and
-    // (b) the shared repo prefix is guaranteed to appear before the per-task user query.
-    let turn_context_override: Option<str> = match frozen_pack_opt {
-        .Some(fpack) => .Some(fpack),
-        .None => packaged_pack_body_opt,
-    }
-
-    let oracle_raw = execute_oracle_turn_at(
+    let oracle_raw = execute_oracle_turn_from_builder(
         turn_args,
         store_path,
         settings_path,
         oracle_dir,
-        .StartNew,
-        turn_context_override,
+        BuilderTurnContext {
+            workspace_id: move turn_workspace_id,
+            context_id: move turn_context_id,
+            roots: move turn_roots,
+            selected_paths: move turn_selected_paths,
+            packaged_context: move turn_context,
+        },
     )?
 
     let oracle_json = try {
@@ -1327,63 +2057,9 @@ pub fn handle_context_builder_at(
     if created_tab_id_opt is .Some(tid) {
         rp_core.json_push_str_field(mut out, "tab_id", tid, false)
     }
-    if oracle_json.get_view("included_git_diff") is .Some(v) && v.as_bool() is .Some(b) {
-        rp_core.json_push_bool_field(mut out, "included_git_diff", b, false)
-    }
-    if oracle_json.get_view("chat_id") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "chat_id", s, false)
-    }
-    if oracle_json.get_view("short_id") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "short_id", s, false)
-    }
-    if oracle_json.get_view("oracle_group_id") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "oracle_group_id", s, false)
-    }
-    if oracle_json.get_view("status") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "status", s, false)
-    }
-    if oracle_json.get_view("model") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "model", s, false)
-    }
-    if oracle_json.get_view("input_tokens") is .Some(v) {
-        rp_core.json_push_u64_field(mut out, "input_tokens", rp_core.json_value_as_u64(v.clone()) ?? 0, false)
-    }
-    if oracle_json.get_view("output_tokens") is .Some(v) {
-        rp_core.json_push_u64_field(mut out, "output_tokens", rp_core.json_value_as_u64(v.clone()) ?? 0, false)
-    }
-    if oracle_json.get_view("cache_read_tokens") is .Some(v) {
-        rp_core.json_push_u64_field(mut out, "cache_read_tokens", rp_core.json_value_as_u64(v.clone()) ?? 0, false)
-    }
-    if oracle_json.get_view("cache_creation_tokens") is .Some(v) {
-        rp_core.json_push_u64_field(mut out, "cache_creation_tokens", rp_core.json_value_as_u64(v.clone()) ?? 0, false)
-    }
-    if oracle_json.get_view("cache_hit_pct") is .Some(v) {
-        rp_core.json_push_u64_field(mut out, "cache_hit_pct", rp_core.json_value_as_u64(v.clone()) ?? 0, false)
-    }
-    if oracle_json.get_view("response") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "response", s, false)
-    }
-    if oracle_json.get_view("oracle_export_path") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "oracle_export_path", s, false)
-    }
-    if oracle_json.get_view("oracle_export_instruction") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "oracle_export_instruction", s, false)
-    }
-    if oracle_json.get_view("oracle_export_error") is .Some(v) && v.as_str() is .Some(s) {
-        rp_core.json_push_str_field(mut out, "oracle_export_error", s, false)
-    }
-    if oracle_json.get_view("lane_results") is .Some(lr) {
-        rp_core.json_push_key(mut out, "lane_results", false)
-        out.push_str(lr.encode())
-    }
+    push_oracle_turn_fields(mut out, oracle_json)
     if discovery_opt is .Some(disc) {
-        rp_core.json_push_str_field(mut out, "prompt", disc.clarified_prompt, false)
-        rp_core.json_push_u64_field(mut out, "selected_tokens", disc.selected_tokens, false)
-        rp_core.json_push_u64_field(mut out, "budget_tokens", disc.budget_tokens, false)
-        rp_core.json_push_key(mut out, "selected_paths", false)
-        rp_core.json_push_str_list(mut out, disc.selected_paths.view_of())
-        rp_core.json_push_key(mut out, "auto_codemap_paths", false)
-        rp_core.json_push_str_list(mut out, disc.auto_codemap_paths.view_of())
+        push_discovery_fields(mut out, disc)
     }
     out.push_byte('}')
     out.into_str_lossy()

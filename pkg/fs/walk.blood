@@ -117,8 +117,26 @@ priv fn resolve_symlink_target(
     .None
 }
 
+priv fn probe_and_load_extra_ignore_file(
+    mut ig: walk.Ignore,
+    dir_full: str,
+    rel_dir: str,
+    filename: str,
+    tier: walk.Tier,
+) needs { std.sys.Fs } {
+    let p = std.path.join(dir_full, filename)
+    if (try std.sys.Fs.exists(p)).ok() != .Some(true) {
+        return
+    }
+    if (try std.sys.Fs.read_regular_bounded(p, 1_048_576)).ok() is .Some(raw) {
+        ig.add_bytes_tiered(rel_dir, walk.BaseKind.UnderRoot, raw.view_of(), tier)
+    }
+}
+
 /// Load `.cursorignore` and `.repoignore` directly inside `dir_full` into `ig` at `Tier.Ignore` / `Tier.Rgignore`
 /// (which outrank `Tier.Gitignore` in `walk.Ignore`, matching `.gitignore -> .cursorignore -> .repoignore` precedence).
+/// Uses a cheap `Fs.exists` (`lstat`) gate before `open()` so directories without extra ignore files never pay
+/// `open()`/`close()` syscall overhead!
 priv fn load_extra_dir_ignores(
     mut ig: walk.Ignore,
     dir_full: str,
@@ -129,20 +147,11 @@ priv fn load_extra_dir_ignores(
         return
     }
     if settings.respect_cursorignore {
-        let p = std.path.join(dir_full, ".cursorignore")
-        if (try std.sys.Fs.read_regular_bounded(p, 1_048_576)).ok() is .Some(raw) {
-            ig.add_bytes_tiered(rel_dir, walk.BaseKind.UnderRoot, raw.view_of(), walk.Tier.Ignore)
-        }
+        probe_and_load_extra_ignore_file(mut ig, dir_full, rel_dir, ".cursorignore", walk.Tier.Ignore)
     }
     if settings.respect_repo_ignore {
-        let p = std.path.join(dir_full, ".repoignore")
-        if (try std.sys.Fs.read_regular_bounded(p, 1_048_576)).ok() is .Some(raw) {
-            ig.add_bytes_tiered(rel_dir, walk.BaseKind.UnderRoot, raw.view_of(), walk.Tier.Rgignore)
-        }
-        let p_alt = std.path.join(dir_full, ".repo_ignore")
-        if (try std.sys.Fs.read_regular_bounded(p_alt, 1_048_576)).ok() is .Some(raw_alt) {
-            ig.add_bytes_tiered(rel_dir, walk.BaseKind.UnderRoot, raw_alt.view_of(), walk.Tier.Rgignore)
-        }
+        probe_and_load_extra_ignore_file(mut ig, dir_full, rel_dir, ".repoignore", walk.Tier.Rgignore)
+        probe_and_load_extra_ignore_file(mut ig, dir_full, rel_dir, ".repo_ignore", walk.Tier.Rgignore)
     }
 }
 
@@ -156,51 +165,63 @@ priv struct DirBucket {
     pub files: Vec<FileEntry>
 }
 
-priv fn insert_into_bucket(mut root: DirBucket, move entry: FileEntry) {
-    let segs = entry.rel_path.split("/")
-    insert_bucket_segs(mut root, segs.view_of(), 0u64, move entry)
+/// Step one `/`-delimited path component in `rel_path` starting at byte offset `pos`.
+/// Returns `Option<(seg_start, seg_end, next_pos, is_last)>` with ZERO heap allocations!
+pub fn next_rel_path_segment(rel_path: str, pos: u64) -> Option<(u64, u64, u64, bool)> {
+    let path_len = rel_path.len()
+    let cur = pos
+    while cur < path_len && rel_path.byte(cur) == '/' {
+        cur += 1
+    }
+    if cur >= path_len {
+        return .None
+    }
+    let slash = std.text.find_byte_in(rel_path, cur, path_len, '/')
+    let next_pos = if slash < path_len { slash + 1 } else { path_len }
+    while next_pos < path_len && rel_path.byte(next_pos) == '/' {
+        next_pos += 1
+    }
+    let is_last = slash >= path_len || next_pos >= path_len
+    .Some((cur, slash, next_pos, is_last))
 }
 
-priv fn insert_bucket_segs(mut bucket: DirBucket, segs: [str], idx: u64, move entry: FileEntry) {
-    if idx >= segs.len() {
+priv fn find_or_push_subdir_bucket(mut bucket: DirBucket, rel_path: str, seg_lo: u64, seg_hi: u64) -> u64 {
+    let seg: view str = rel_path[seg_lo..seg_hi]
+    for i in 0..bucket.subdirs.len() {
+        if bucket.subdirs[i].rel_prefix == seg {
+            return i
+        }
+    }
+    let idx = bucket.subdirs.len()
+    bucket.subdirs.push(DirBucket {
+        rel_prefix: seg.to_owned(),
+        dir_entry: .None,
+        subdirs: [],
+        files: [],
+    })
+    idx
+}
+
+priv fn insert_into_bucket(mut root: DirBucket, move entry: FileEntry) {
+    let rel_copy = entry.rel_path.clone()
+    insert_bucket_rel_path(mut root, rel_copy, 0u64, move entry)
+}
+
+priv fn insert_bucket_rel_path(mut bucket: DirBucket, rel_path: str, pos: u64, move entry: FileEntry) {
+    let .Some((seg_lo, seg_hi, next_pos, is_last)) = next_rel_path_segment(rel_path, pos) else {
         return
     }
-    let is_last = idx + 1 == segs.len()
     if is_last {
         if entry.is_dir {
-            let name = entry.name.clone()
-            for i in 0..bucket.subdirs.len() {
-                if bucket.subdirs[i].rel_prefix == name {
-                    bucket.subdirs[i].dir_entry = .Some(move entry)
-                    return
-                }
-            }
-            bucket.subdirs.push(DirBucket {
-                rel_prefix: name,
-                dir_entry: .Some(move entry),
-                subdirs: [],
-                files: [],
-            })
+            let sub_idx = find_or_push_subdir_bucket(mut bucket, rel_path, seg_lo, seg_hi)
+            bucket.subdirs[sub_idx].dir_entry = .Some(move entry)
         } else {
             bucket.files.push(move entry)
         }
         return
     }
-    let seg = segs[idx]
-    for i in 0..bucket.subdirs.len() {
-        if bucket.subdirs[i].rel_prefix == seg {
-            insert_bucket_segs(mut bucket.subdirs[i], segs, idx + 1, move entry)
-            return
-        }
-    }
-    let child = DirBucket {
-        rel_prefix: seg.clone(),
-        dir_entry: .None,
-        subdirs: [],
-        files: [],
-    }
-    insert_bucket_segs(mut child, segs, idx + 1, move entry)
-    bucket.subdirs.push(move child)
+    let sub_idx = find_or_push_subdir_bucket(mut bucket, rel_path, seg_lo, seg_hi)
+    insert_bucket_rel_path(mut bucket.subdirs[sub_idx], rel_path, next_pos, move entry)
 }
 
 priv fn flatten_bucket(mut bucket: DirBucket, show_empty: bool, mut out: Vec<FileEntry>) -> bool {
@@ -263,11 +284,13 @@ pub fn walk_workspace(root: str, settings: IgnoreSettings) -> Vec<FileEntry> nee
     let visited: Set<str> = Set.new()
     visited.insert(resolved_root.clone())
     let raw_entries = walk_with_native_walker(resolved_root, "", settings, true, mut visited)?
+    let total_raw = raw_entries.len()
     let tree = DirBucket { rel_prefix: "", dir_entry: .None, subdirs: [], files: [] }
-    for i in 0..raw_entries.len() {
-        insert_into_bucket(mut tree, raw_entries[i].clone())
+    while !raw_entries.is_empty() {
+        let .Ok(entry) = (try raw_entries.pop()) else { break }
+        insert_into_bucket(mut tree, move entry)
     }
-    let out: Vec<FileEntry> = Vec.with_capacity(raw_entries.len())
+    let out: Vec<FileEntry> = Vec.with_capacity(total_raw)
     let _ = flatten_bucket(mut tree, settings.show_empty_folders, mut out)
     out
 }
@@ -502,7 +525,7 @@ priv fn unwind_extra_scopes(rel: str, mut extra_ig: walk.Ignore, mut extra_scope
     while !extra_scopes.is_empty() {
         let top_idx = extra_scopes.len() - 1
         let (scope_dir, scope_mark) = extra_scopes[top_idx]
-        if rel.starts_with("${scope_dir}/") {
+        if rel.len() > scope_dir.len() && rel.starts_with(scope_dir) && rel.byte(scope_dir.len()) == '/' {
             break
         }
         extra_ig.rewind(scope_mark)
@@ -663,6 +686,98 @@ pub fn walk_rel_paths(root: str, settings: IgnoreSettings) -> Vec<str> needs { s
 pub struct WorkspaceRoot {
     pub alias: str
     pub path: str
+}
+
+priv fn root_natural_basename(canon_path: str) -> str {
+    let trimmed = strip_trailing_slashes(canon_path)
+    (try std.path.file_name(trimmed)).ok() ?? trimmed
+}
+
+/// Build `WorkspaceRoot` entries with canonical deduplicated paths and pairwise-distinct non-empty aliases.
+/// Pre-reserves all natural basenames first so `[a/repo, b/repo, c/repo#2]` assigns `repo`, `repo#3`, `repo#2`
+/// without colliding with an explicit `#2` folder basename.
+pub fn build_workspace_roots_unique(roots: [str]) -> Vec<WorkspaceRoot> needs { std.sys.Fs } {
+    let canon_paths: Vec<str> = Vec.with_capacity(roots.len())
+    let seen_paths: Set<str> = Set.new()
+    for i in 0..roots.len() {
+        let raw = roots[i].trim()
+        if raw.is_empty() {
+            continue
+        }
+        let resolved = try {
+            std.sys.Fs.resolve(raw)?
+        } catch {
+            std.sys.IoError { .. } => std.path.normalize(raw)
+        }
+        let canon = strip_trailing_slashes(resolved)
+        if !seen_paths.contains(canon) {
+            seen_paths.insert(canon.clone())
+            canon_paths.push(move canon)
+        }
+    }
+
+    let natural_names: Vec<str> = Vec.with_capacity(canon_paths.len())
+    let reserved_names: Set<str> = Set.new()
+    for i in 0..canon_paths.len() {
+        let base = root_natural_basename(canon_paths[i])
+        reserved_names.insert(base.clone())
+        natural_names.push(move base)
+    }
+
+    let claimed_aliases: Set<str> = Set.new()
+    let out: Vec<WorkspaceRoot> = Vec.with_capacity(canon_paths.len())
+    for i in 0..canon_paths.len() {
+        let base = natural_names[i]
+        let chosen = if !claimed_aliases.contains(base) {
+            base.clone()
+        } else {
+            let suffix: u64 = 2
+            loop {
+                let cand = "${base}#${suffix}"
+                if !claimed_aliases.contains(cand) && !reserved_names.contains(cand) {
+                    break cand
+                }
+                suffix += 1
+            }
+        }
+        claimed_aliases.insert(chosen.clone())
+        out.push(WorkspaceRoot { alias: move chosen, path: canon_paths[i].clone() })
+    }
+    out
+}
+
+/// Match `name` against `roots` by exact unique `alias` first, falling back to directory basename
+/// ONLY when `name` matches a single root's basename unambiguously across `roots`.
+pub fn find_root_by_alias_or_basename(roots: [WorkspaceRoot], name: str) -> Option<WorkspaceRoot> {
+    if name.is_empty() {
+        return .None
+    }
+    let alias_hit: Option<u64> = .None
+    for i in 0..roots.len() {
+        if roots[i].alias == name {
+            if alias_hit.is_some() {
+                return .None
+            }
+            alias_hit = .Some(i)
+        }
+    }
+    if alias_hit is .Some(idx) {
+        return .Some(roots[idx].clone())
+    }
+
+    let base_hit: Option<u64> = .None
+    for i in 0..roots.len() {
+        if root_natural_basename(roots[i].path) == name {
+            if base_hit.is_some() {
+                return .None
+            }
+            base_hit = .Some(i)
+        }
+    }
+    match base_hit {
+        .Some(idx) => .Some(roots[idx].clone())
+        .None => .None
+    }
 }
 
 /// Result of resolving a user-supplied path against one or more confined roots.
@@ -853,8 +968,19 @@ priv fn try_resolve_in_root(r: WorkspaceRoot, candidate: str) -> Option<Resolved
     }
 }
 
+priv fn resolve_in_explicit_root(r: WorkspaceRoot, rel_part: str) -> ResolvedPath needs { std.sys.Fs } fails { rp_core.RpError } {
+    let res = resolve_confined_path(r.path, rel_part)?
+    let out_alias = if r.alias.is_empty() { res.root_alias } else { r.alias.clone() }
+    ResolvedPath {
+        root_path: res.root_path,
+        root_alias: out_alias,
+        full_path: res.full_path,
+        rel_path: res.rel_path,
+    }
+}
+
 /// Resolve `input` across multiple workspace `roots`, supporting:
-/// 1. Explicit `<root-alias>//<rel-path>` addressing (matched against root alias or root basename).
+/// 1. Explicit `<root-alias>//<rel-path>` addressing (matched against root alias or unambiguous root basename).
 /// 2. Absolute paths falling inside one of `roots`.
 /// 3. Relative paths: if single root, resolved against it; if multiple roots, prefers a unique existing match
 ///    or falls back to the first root if none exist yet (e.g. creating a new file), failing on ambiguity.
@@ -866,22 +992,8 @@ pub fn resolve_in_roots(roots: [WorkspaceRoot], input: str) -> ResolvedPath need
 
     // 1. `<root-alias>//<rel-path>` syntax
     if split_root_alias_prefix(trimmed) is .Some((alias, rel_part)) {
-        for i in 0..roots.len() {
-            let r = roots[i]
-            let r_base = try {
-                std.path.file_name(strip_trailing_slashes(r.path))?
-            } catch {
-                NotFound { .. } => r.path.clone()
-            }
-            if r.alias == alias || r_base == alias {
-                let res = resolve_confined_path(r.path, rel_part)?
-                return ResolvedPath {
-                    root_path: res.root_path,
-                    root_alias: if r.alias.is_empty() { res.root_alias } else { r.alias.clone() },
-                    full_path: res.full_path,
-                    rel_path: res.rel_path,
-                }
-            }
+        if find_root_by_alias_or_basename(roots, alias) is .Some(r) {
+            return resolve_in_explicit_root(r, rel_part)?
         }
         fail rp_core.RpError.not_found("unknown workspace root alias: $alias")
     }
@@ -898,44 +1010,25 @@ pub fn resolve_in_roots(roots: [WorkspaceRoot], input: str) -> ResolvedPath need
 
     // 3. Single root fast path
     if roots.len() == 1 {
-        let r = roots[0]
-        let res = resolve_confined_path(r.path, trimmed)?
-        return ResolvedPath {
-            root_path: res.root_path,
-            root_alias: if r.alias.is_empty() { res.root_alias } else { r.alias.clone() },
-            full_path: res.full_path,
-            rel_path: res.rel_path,
-        }
+        return resolve_in_explicit_root(roots[0], trimmed)?
     }
 
-    // 4. Multi-root relative path: check for `<alias>/<rel>` prefix first, then existing file matches
-    for i in 0..roots.len() {
-        let r = roots[i]
-        let prefix = if r.alias.is_empty() {
-            (try std.path.file_name(strip_trailing_slashes(r.path))).ok() ?? ""
-        } else {
-            r.alias.clone()
-        }
-        if !prefix.is_empty() {
-            if trimmed == prefix {
-                let res = resolve_confined_path(r.path, "")?
-                return ResolvedPath {
-                    root_path: res.root_path,
-                    root_alias: prefix,
-                    full_path: res.full_path,
-                    rel_path: res.rel_path,
+    // 4. Multi-root relative path: check for `<alias>` or `<alias>/<rel>` prefix first, then existing file matches
+    let first_slash_opt: Option<u64> = (try trimmed.find("/")).ok()
+    match first_slash_opt {
+        .Some(slash_pos) => {
+            if slash_pos > 0 {
+                let head_v: view str = trimmed[0..slash_pos]
+                let head = head_v.to_owned()
+                if find_root_by_alias_or_basename(roots, head) is .Some(r) {
+                    let rest_v: view str = trimmed[(slash_pos + 1)..trimmed.len()]
+                    return resolve_in_explicit_root(r, rest_v.to_owned())?
                 }
             }
-            let slash_prefix = "${prefix}/"
-            if trimmed.starts_with(slash_prefix) {
-                let rest_v: view str = trimmed[slash_prefix.len()..trimmed.len()]
-                let res = resolve_confined_path(r.path, rest_v.to_owned())?
-                return ResolvedPath {
-                    root_path: res.root_path,
-                    root_alias: prefix,
-                    full_path: res.full_path,
-                    rel_path: res.rel_path,
-                }
+        }
+        .None => {
+            if find_root_by_alias_or_basename(roots, trimmed) is .Some(r) {
+                return resolve_in_explicit_root(r, "")?
             }
         }
     }
