@@ -27,6 +27,7 @@ pub struct CliRunResult {
     pub output_tokens: u64 = 0
     pub cache_read_tokens: u64 = 0
     pub cache_creation_tokens: u64 = 0
+    pub stop_reason: str = ""
 }
 
 @derive(Copy)
@@ -629,6 +630,39 @@ priv fn emit_claude_tool_debug(stdout: str, session_id: str) needs { std.sys.Env
     }
 }
 
+/// Inspect Codex `--json` NDJSON output for `turn.failed` or `error` events.
+/// Returns `.Some(error_message)` when a failure event was emitted.
+pub fn codex_stream_error(raw: str) -> Option<str> {
+    let lines = raw.lines()
+    let last_err: Option<str> = .None
+    for i in 0..lines.len() {
+        let .Some(ev) = parse_ndjson_object_line(lines[i]) else { continue }
+        let ev_type = match ev.get_view("type") {
+            .Some(tv) => tv.as_str() ?? "",
+            .None => "",
+        }
+        if ev_type == "turn.failed" {
+            if ev.get_view("error") is .Some(err_v) {
+                if err_v.get_view("message") is .Some(mv) && mv.as_str() is .Some(s) && !s.trim().is_empty() {
+                    last_err = .Some(s.trim())
+                } else if err_v.as_str() is .Some(s) && !s.trim().is_empty() {
+                    last_err = .Some(s.trim())
+                }
+            }
+            if last_err.is_none() {
+                last_err = .Some("codex turn failed")
+            }
+        } else if ev_type == "error" {
+            if ev.get_view("message") is .Some(mv) && mv.as_str() is .Some(s) && !s.trim().is_empty() {
+                last_err = .Some(s.trim())
+            } else if ev.get_view("error") is .Some(err_v) && err_v.as_str() is .Some(s) && !s.trim().is_empty() {
+                last_err = .Some(s.trim())
+            }
+        }
+    }
+    last_err
+}
+
 /// Inspect Claude CLI stream-json NDJSON for a `result` event with `"is_error": true`.
 /// Returns `Some(error_message)` when an error result event is present.
 pub fn claude_stream_error(raw: str) -> Option<str> {
@@ -825,10 +859,19 @@ pub fn run_codex_cli(
     let ms = (std.perf.now_ns() - t0) / 1_000_000u64
     let (parsed_text, sid, ev_count) = parse_codex_jsonl_detailed(out.stdout)
     let usage = parse_codex_usage(out.stdout)
+    let stream_err = codex_stream_error(out.stdout)
     if code != 0 {
-        let detail = redact_secrets_in_text(format_cli_failure_detail(out.stderr, parsed_text, out.stdout))
+        let detail = redact_secrets_in_text(match stream_err {
+            .Some(se) => se,
+            .None => format_cli_failure_detail(out.stderr, parsed_text, out.stdout),
+        })
         emit_provider_debug("codex.exit", "ok=false code=${code} elapsed_ms=${ms} events=${ev_count}")
         fail rp_core.RpError.internal("codex CLI exited with code $code: $detail")
+    }
+    if stream_err is .Some(err_msg) && parsed_text.is_empty() {
+        let clean_err = redact_secrets_in_text(err_msg)
+        emit_provider_debug("codex.exit", "ok=false code=0 elapsed_ms=${ms} events=${ev_count} stream_error=true")
+        fail rp_core.RpError.internal("codex CLI returned error: $clean_err")
     }
     emit_provider_debug("codex.exit", "ok=true code=0 elapsed_ms=${ms} events=${ev_count} in_tok=${usage.input_tokens} out_tok=${usage.output_tokens}")
     finalize_cli_run_result(parsed_text, out.stdout, out.stderr, sid, code, ev_count, usage)
@@ -953,7 +996,7 @@ pub fn encode_acp_initialize_request(id: u64) -> str {
     rp_core.json_push_key(mut out, "clientInfo", false)
     out.push_byte('{')
     rp_core.json_push_str_field(mut out, "name", "repoprompt-blood", true)
-    rp_core.json_push_str_field(mut out, "version", "0.4.0", false)
+    rp_core.json_push_str_field(mut out, "version", "0.5.0", false)
     out.push_byte('}')
     out.push_byte('}')
     out.push_byte('}')
@@ -980,6 +1023,151 @@ pub fn encode_acp_session_new_request(id: u64, cwd: str, model: str) -> str {
     out.push_byte('}')
     out.push_byte('\n')
     out.into_str_lossy()
+}
+
+/// Encode an ACP JSON-RPC 2.0 `session/load` request line.
+pub fn encode_acp_session_load_request(id: u64, session_id: str, cwd: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "jsonrpc", "2.0", true)
+    rp_core.json_push_u64_field(mut out, "id", id, false)
+    rp_core.json_push_str_field(mut out, "method", "session/load", false)
+    rp_core.json_push_key(mut out, "params", false)
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "sessionId", session_id, true)
+    rp_core.json_push_str_field(mut out, "cwd", if cwd.is_empty() { "." } else { cwd }, false)
+    rp_core.json_push_key(mut out, "mcpServers", false)
+    out.push_str("[]")
+    out.push_byte('}')
+    out.push_byte('}')
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+/// Encode an ACP JSON-RPC 2.0 `session/set_config_option` request line.
+pub fn encode_acp_set_config_option_request(id: u64, session_id: str, config_id: str, value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "jsonrpc", "2.0", true)
+    rp_core.json_push_u64_field(mut out, "id", id, false)
+    rp_core.json_push_str_field(mut out, "method", "session/set_config_option", false)
+    rp_core.json_push_key(mut out, "params", false)
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "sessionId", session_id, true)
+    rp_core.json_push_str_field(mut out, "configId", config_id, false)
+    rp_core.json_push_str_field(mut out, "value", value, false)
+    out.push_byte('}')
+    out.push_byte('}')
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+/// Inspect an ACP `initialize` response for `result.agentCapabilities.loadSession == true`.
+pub fn acp_init_supports_load_session(init_resp: std.json.Value) -> bool {
+    let .Some(res) = init_resp.get_view("result") else { return false }
+    if res.get_view("agentCapabilities") is .Some(caps) {
+        if caps.get_view("loadSession") is .Some(lv) {
+            return lv.as_bool() ?? false
+        }
+    }
+    false
+}
+
+priv fn flatten_acp_select_option_values(opts: std.json.Value, mut out: Vec<str>) {
+    if !opts.is_array() { return }
+    for i in 0..opts.len() {
+        let .Some(item) = opts.at_view(i) else { continue }
+        if item.get_view("value") is .Some(vv) && vv.as_str() is .Some(s) && !s.trim().is_empty() {
+            out.push(s.trim())
+        } else if item.get_view("options") is .Some(nested) {
+            flatten_acp_select_option_values(nested.clone(), mut out)
+        }
+    }
+}
+
+priv fn match_acp_select_choice(values: [str], req_trim: str) -> str {
+    let req_low = std.text.ascii_lower_str(req_trim)
+    let ci_match = ""
+    for j in 0..values.len() {
+        if values[j] == req_trim {
+            return values[j].clone()
+        }
+        if ci_match.is_empty() && std.text.ascii_lower_str(values[j]) == req_low {
+            ci_match = values[j].clone()
+        }
+    }
+    ci_match
+}
+
+priv fn is_acp_model_select_option(opt: std.json.Value) -> Option<str> {
+    let opt_type = match opt.get_view("type") { .Some(v) => std.text.ascii_lower_str(v.as_str() ?? ""), .None => "" }
+    if opt_type != "select" { return .None }
+    let opt_id = match opt.get_view("id") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+    if opt_id.is_empty() { return .None }
+    let cat = match opt.get_view("category") { .Some(v) => std.text.ascii_lower_str((v.as_str() ?? "").trim()), .None => "" }
+    let is_model = if !cat.is_empty() { cat == "model" } else { std.text.ascii_lower_str(opt_id) == "model" }
+    if is_model { .Some(move opt_id) } else { .None }
+}
+
+/// Inspect an ACP `session/new` or `session/load` response's `result.configOptions` for a `model`
+/// select option matching `requested_model`. Returns `.Some((config_id, canonical_value))` when
+/// `session/set_config_option` should be sent (skipping when `currentValue` already matches).
+pub fn resolve_acp_model_config_mutation(session_resp: std.json.Value, requested_model: str) -> Option<(str, str)> {
+    let req_trim = requested_model.trim()
+    if req_trim.is_empty() || std.text.ascii_lower_str(req_trim) == "default" {
+        return .None
+    }
+    let .Some(res) = session_resp.get_view("result") else { return .None }
+    let .Some(cfg_opts) = res.get_view("configOptions") else { return .None }
+    if !cfg_opts.is_array() { return .None }
+
+    for i in 0..cfg_opts.len() {
+        let .Some(opt_v) = cfg_opts.at_view(i) else { continue }
+        let opt = opt_v.to_owned()
+        let .Some(opt_id) = is_acp_model_select_option(opt) else { continue }
+        let cur_val = match opt.get_view("currentValue") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+        let values: Vec<str> = []
+        if opt.get_view("options") is .Some(raw_choices) {
+            flatten_acp_select_option_values(raw_choices.to_owned(), mut values)
+        }
+        let matched_val = match_acp_select_choice(values.view_of(), req_trim)
+        if matched_val.is_empty() || cur_val == matched_val {
+            return .None
+        }
+        return .Some((move opt_id, move matched_val))
+    }
+    .None
+}
+
+/// Extract `result.stopReason` (normalized lowercase, e.g. `"end_turn"`, `"max_tokens"`,
+/// `"max_turn_requests"`, `"refusal"`, `"cancelled"`) from an ACP `session/prompt` response.
+pub fn extract_acp_stop_reason(prompt_resp: std.json.Value) -> str {
+    let .Some(res) = prompt_resp.get_view("result") else { return "" }
+    if res.get_view("stopReason") is .Some(sv) && sv.as_str() is .Some(s) {
+        return std.text.ascii_lower_str(s.trim())
+    }
+    if res.get_view("stop_reason") is .Some(sv) && sv.as_str() is .Some(s) {
+        return std.text.ascii_lower_str(s.trim())
+    }
+    ""
+}
+
+priv fn parse_acp_usage(prompt_resp: std.json.Value) -> CliTokenUsage {
+    let zero = CliTokenUsage { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 }
+    let .Some(res) = prompt_resp.get_view("result") else { return zero }
+    let usage_opt: Option<std.json.Value> = if res.get_view("usage") is .Some(uv) && uv.is_object() {
+        .Some(uv.to_owned())
+    } else if res.get_view("_meta") is .Some(mv) && mv.get_view("usage") is .Some(muv) && muv.is_object() {
+        .Some(muv.to_owned())
+    } else {
+        .None
+    }
+    let .Some(u) = usage_opt else { return zero }
+    let in_tok = match u.get_view("inputTokens") { .Some(v) => rp_core.json_value_as_u64(v.to_owned()) ?? 0, .None => 0 }
+    let out_tok = match u.get_view("outputTokens") { .Some(v) => rp_core.json_value_as_u64(v.to_owned()) ?? 0, .None => 0 }
+    let cr_tok = match u.get_view("cachedReadTokens") { .Some(v) => rp_core.json_value_as_u64(v.to_owned()) ?? 0, .None => 0 }
+    let cw_tok = match u.get_view("cachedWriteTokens") { .Some(v) => rp_core.json_value_as_u64(v.to_owned()) ?? 0, .None => 0 }
+    CliTokenUsage { input_tokens: in_tok, output_tokens: out_tok, cache_read_tokens: cr_tok, cache_creation_tokens: cw_tok }
 }
 
 /// Encode an ACP JSON-RPC 2.0 `session/prompt` request line.
@@ -1361,8 +1549,69 @@ pub fn drain_acp_pending(
     matched
 }
 
-/// Run an ACP JSON-RPC 2.0 stdio agent (`initialize` -> `session/new` -> `session/prompt`)
-/// over `std.sys.IoChild`.
+priv fn open_or_load_acp_session(
+    mut child: std.sys.IoChild,
+    req: CliRunRequest,
+    init_resp: std.json.Value,
+    mut next_id: u64,
+    mut pending: std.bytes.Bytes,
+    mut transcript: std.bytes.Bytes,
+    mut stderr_buf: std.bytes.Bytes,
+    timeout_ns: u64,
+) -> (str, std.json.Value) fails { rp_core.RpError } {
+    let resume_id = req.resume_session_id.trim()
+    if !resume_id.is_empty() && acp_init_supports_load_session(init_resp) {
+        let load_id = next_id
+        next_id += 1
+        let load_bytes: [u8] = encode_acp_session_load_request(load_id, resume_id, req.cwd)
+        let pre_load_err = try { child.write_all(load_bytes)?; false } catch { std.sys.IoError { .. } => true }
+        if pre_load_err {
+            fail rp_core.RpError.io("ACP stdio write failed for '${req.agent}'")
+        }
+        // Capture replayed history notifications into a separate buffer so `parse_acp_ndjson`
+        // only returns the assistant text from the NEW turn, matching RepoPrompt CE.
+        let load_replay = std.bytes.Bytes.new()
+        let load_resp_opt = acp_read_until_id(mut child, load_id, mut pending, mut load_replay, mut stderr_buf, timeout_ns)?
+        let .Some(load_resp) = load_resp_opt else {
+            fail rp_core.RpError.io("ACP agent '${req.agent}' timed out or closed before session/load response")
+        }
+        if acp_jsonrpc_error_message(load_resp).is_none() {
+            return (resume_id, move load_resp)
+        }
+        // Fall through to `session/new` when the previous session is missing or expired.
+    }
+
+    let new_id = next_id
+    next_id += 1
+    let (clean_model, _) = split_model_effort(req.model)
+    let new_bytes: [u8] = encode_acp_session_new_request(new_id, req.cwd, clean_model)
+    let write_err = try { child.write_all(new_bytes)?; false } catch { std.sys.IoError { .. } => true }
+    if write_err {
+        fail rp_core.RpError.io("ACP stdio write failed for '${req.agent}'")
+    }
+    let resp2 = acp_read_until_id(mut child, new_id, mut pending, mut transcript, mut stderr_buf, timeout_ns)?
+    let .Some(r2) = resp2 else {
+        fail rp_core.RpError.io("ACP agent '${req.agent}' timed out or closed before session/new response")
+    }
+    if acp_jsonrpc_error_message(r2) is .Some(emsg) {
+        fail rp_core.RpError.internal("ACP session/new failed for '${req.agent}': $emsg")
+    }
+    let sid = ""
+    if r2.get_view("result") is .Some(res) {
+        if res.get_view("sessionId") is .Some(sv) {
+            sid = sv.as_str() ?? ""
+        } else if res.get_view("session_id") is .Some(sv) {
+            sid = sv.as_str() ?? ""
+        }
+    }
+    if sid.is_empty() {
+        fail rp_core.RpError.internal("ACP session/new response for '${req.agent}' did not include a sessionId")
+    }
+    (move sid, move r2)
+}
+
+/// Run an ACP JSON-RPC 2.0 stdio agent (`initialize` -> `session/load` or `session/new` ->
+/// optional `session/set_config_option` -> `session/prompt`) over `std.sys.IoChild`.
 pub fn run_acp_cli(
     req: CliRunRequest,
 ) -> CliRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { rp_core.RpError } {
@@ -1393,6 +1642,9 @@ pub fn run_acp_cli(
     let pending = std.bytes.Bytes.new()
     let transcript = std.bytes.Bytes.new()
     let stderr_buf = std.bytes.Bytes.new()
+    let active_sid = ""
+    let stop_reason = ""
+    let acp_usage = CliTokenUsage { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 }
 
     // 1. initialize (id = 1)
     let init_line = encode_acp_initialize_request(1)
@@ -1407,50 +1659,39 @@ pub fn run_acp_cli(
             fail rp_core.RpError.internal("ACP initialize failed for '${req.agent}': $emsg")
         }
 
-        // 2. session/new (id = 2)
-        let session_id = if !req.resume_session_id.trim().is_empty() {
-            req.resume_session_id.trim()
-        } else {
-            let new_line = encode_acp_session_new_request(2, req.cwd, req.model)
-            let new_bytes: [u8] = new_line
-            child.write_all(new_bytes)?
-            let resp2 = acp_read_until_id(mut child, 2, mut pending, mut transcript, mut stderr_buf, timeout_ns)?
-            let .Some(r2) = resp2 else {
-                fail rp_core.RpError.io("ACP agent '${req.agent}' timed out or closed before session/new response")
-            }
-            if acp_jsonrpc_error_message(r2) is .Some(emsg) {
-                fail rp_core.RpError.internal("ACP session/new failed for '${req.agent}': $emsg")
-            }
-            let sid = ""
-            if r2.get_view("result") is .Some(res) {
-                if res.get_view("sessionId") is .Some(sv) {
-                    sid = sv.as_str() ?? ""
-                } else if res.get_view("session_id") is .Some(sv) {
-                    sid = sv.as_str() ?? ""
-                }
-            }
-            if sid.is_empty() {
-                fail rp_core.RpError.internal("ACP session/new response for '${req.agent}' did not include a sessionId")
-            }
-            sid
+        let next_id: u64 = 2
+        let (session_id, sess_resp) = open_or_load_acp_session(
+            mut child, req, r1, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
+        )?
+        active_sid = session_id.clone()
+
+        let (clean_model, _) = split_model_effort(req.model)
+        if resolve_acp_model_config_mutation(sess_resp, clean_model) is .Some((cfg_id, cfg_val)) {
+            let cfg_rpc_id = next_id
+            next_id += 1
+            let cfg_bytes: [u8] = encode_acp_set_config_option_request(cfg_rpc_id, session_id, cfg_id, cfg_val)
+            child.write_all(cfg_bytes)?
+            let _ = acp_read_until_id(mut child, cfg_rpc_id, mut pending, mut transcript, mut stderr_buf, timeout_ns)?
         }
 
-        // 3. session/prompt (id = 3)
+        // session/prompt
         let full_prompt = if !req.system_prompt.trim().is_empty() {
             "${req.system_prompt}\n\n${req.prompt}"
         } else {
             req.prompt.clone()
         }
-        let prompt_line = encode_acp_session_prompt_request(3, session_id, full_prompt)
-        let prompt_bytes: [u8] = prompt_line
+        let prompt_id = next_id
+        let prompt_bytes: [u8] = encode_acp_session_prompt_request(prompt_id, session_id, full_prompt)
         child.write_all(prompt_bytes)?
-        let resp3 = acp_read_until_id(mut child, 3, mut pending, mut transcript, mut stderr_buf, timeout_ns)?
+        let resp3 = acp_read_until_id(mut child, prompt_id, mut pending, mut transcript, mut stderr_buf, timeout_ns)?
         let .Some(r3) = resp3 else {
             fail rp_core.RpError.io("ACP agent '${req.agent}' timed out or closed before session/prompt response")
         }
         if acp_jsonrpc_error_message(r3) is .Some(emsg) {
             fail rp_core.RpError.internal("ACP session/prompt failed for '${req.agent}': $emsg")
         }
+        stop_reason = extract_acp_stop_reason(r3)
+        acp_usage = parse_acp_usage(r3)
         .None
     } catch {
         std.sys.IoError { .. } => .Some(rp_core.RpError.io("ACP stdio write failed for '${req.agent}'")),
@@ -1471,8 +1712,6 @@ pub fn run_acp_cli(
     } catch {
         std.sys.IoError { .. } => .None
     }
-    // Prompt already completed cleanly (valid response for id 3 received); if the agent stays
-    // resident after stdin EOF, abort it cleanly and treat exit_code as 0 rather than -1 error.
     let exit_code: i32 = match exit_opt {
         .Some(st) => {
             child.abort()
@@ -1487,13 +1726,19 @@ pub fn run_acp_cli(
     if !pending.is_empty() {
         transcript.push_bytes(pending.view_of())
     }
-    let (text, sid, ev_count) = parse_acp_ndjson(transcript.into_str_lossy())
+    let (text, parsed_sid, ev_count) = parse_acp_ndjson(transcript.into_str_lossy())
+    let eff_sid = if !active_sid.is_empty() { active_sid } else { parsed_sid }
     CliRunResult {
         text: move text,
-        session_id: move sid,
+        session_id: move eff_sid,
         exit_code,
         stderr: stderr_buf.into_str_lossy(),
         events_count: ev_count,
+        input_tokens: acp_usage.input_tokens,
+        output_tokens: acp_usage.output_tokens,
+        cache_read_tokens: acp_usage.cache_read_tokens,
+        cache_creation_tokens: acp_usage.cache_creation_tokens,
+        stop_reason: move stop_reason,
     }
 }
 
@@ -1596,8 +1841,23 @@ priv fn dispatch_cli_completion(
         timeout_sec,
     }
     let res = run_cli_agent(cli_req)?
+    if res.stop_reason == "refusal" {
+        fail rp_core.RpError.denied("ACP agent '$eff_provider' refused to continue this turn")
+    }
+    if res.stop_reason == "cancelled" {
+        fail rp_core.RpError.internal("ACP agent '$eff_provider' cancelled the turn")
+    }
     if res.exit_code != 0 && res.text.is_empty() {
         fail rp_core.RpError.internal("CLI agent '$eff_provider' exited with code ${res.exit_code}: ${redact_secrets_in_text(res.stderr)}")
+    }
+    let finish = if res.exit_code != 0 {
+        "error"
+    } else if res.stop_reason == "end_turn" || res.stop_reason.is_empty() {
+        "stop"
+    } else if res.stop_reason == "max_tokens" {
+        "length"
+    } else {
+        res.stop_reason.clone()
     }
     let in_tok = if res.input_tokens > 0 { res.input_tokens } else { est_in }
     let out_tok = if res.output_tokens > 0 { res.output_tokens } else { rp_core.estimate_tokens_str(res.text) }
@@ -1609,7 +1869,7 @@ priv fn dispatch_cli_completion(
         output_tokens: out_tok,
         cache_read_tokens: res.cache_read_tokens,
         cache_creation_tokens: res.cache_creation_tokens,
-        finish_reason: if res.exit_code == 0 { "stop" } else { "error" },
+        finish_reason: move finish,
         reasoning_summary: "",
     }
 }

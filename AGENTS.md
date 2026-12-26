@@ -21,7 +21,7 @@ export PATH="$HOME/.local/bin:$PATH"
 rpce-blood --version
 ```
 
-Flags: `--version v0.4.0`, `--bin-dir /custom/bin`, `--no-cli-symlink` (keep an existing `rpce-cli` untouched), `--with-skills`.
+Flags: `--version v0.5.0`, `--bin-dir /custom/bin`, `--no-cli-symlink` (keep an existing `rpce-cli` untouched), `--with-skills`.
 
 ### Copy-Paste Zero-Touch Agent Self-Bootstrap Playbook
 
@@ -47,7 +47,7 @@ rpce-blood -c bind_context -j "{\"op\":\"bind\",\"working_dirs\":[\"$PWD\"]}" --
 rpce-blood -e 'tree --max-depth 2'
 ```
 
-### Option B — Manual Verified Linux Release Tarball (`v0.4.0`)
+### Option B — Manual Verified Linux Release Tarball (`v0.5.0`)
 
 Targets: `linux-x86_64`, `linux-arm64`.
 
@@ -57,7 +57,7 @@ mkdir -p "${HOME}/.local/bin"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 TARGET="linux-x86_64" # or linux-arm64
-TAG="v0.4.0"
+TAG="v0.5.0"
 ARCHIVE="rpce-blood-${TAG}-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/dsebban/rpce-blood/releases/download/${TAG}/${ARCHIVE}"
 curl -fsSLO "https://github.com/dsebban/rpce-blood/releases/download/${TAG}/SHA256SUMS.txt"
@@ -97,7 +97,7 @@ docker run -i --rm \
 
 Pass provider keys via `-e OPENAI_API_KEY` / `-e ANTHROPIC_API_KEY` (or mount/store `credentials.json` inside the `rpce-state` volume). For local Docker builds and smoke tests, see `make docker-build` and `make docker-smoke`.
 
-### Option D — Build from Source & Install onto `$PATH` (Blood `0.0.22`, Linux & macOS)
+### Option D — Build from Source & Install onto `$PATH` (Blood `0.0.24`, Linux & macOS)
 
 Prerequisites: `clang`, `lld`, `jq` on Linux; Xcode Command Line Tools + `jq` on macOS.
 
@@ -397,7 +397,7 @@ make install-cli
 
 ## 5. Developer & Contributor Guidelines (Modifying `rpce-blood`)
 
-If you are editing `.blood` source files in this repository, follow these Blood `0.0.22` language rules and workspace gates. Run `blood guide` (syntax/laws) and `blood guide std` (typed stdlib signatures) before guessing APIs.
+If you are editing `.blood` source files in this repository, follow these Blood `0.0.24` language rules and workspace gates. Run `blood guide` (syntax/laws) and `blood guide std` (typed stdlib signatures) before guessing APIs.
 
 Read these first:
 
@@ -406,7 +406,7 @@ Read these first:
 - [`docs/ci-cd.md`](docs/ci-cd.md) before editing workflows, install scripts or Dockerfiles.
 - [`docs/known-gaps.md`](docs/known-gaps.md) for open problems. Remove an entry when you fix it.
 
-### Blood `0.0.22` Language Rules
+### Blood `0.0.24` Language Rules
 
 - **No `let mut`**: all `let` bindings are reassignable by default; write `let x = 0`, never `let mut x = 0`. Use `mut` only on function parameters and call-site arguments (`fn push(mut out: Bytes)` / `push(mut out)`).
 - **No block comments (`/* ... */`)**: use `//` and `///` line comments only.

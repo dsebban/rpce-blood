@@ -6,7 +6,7 @@ set -euo pipefail
 # and version-tagged installer script, verifying the archive digest before running
 # `install.sh --archive ... --checksums ...`.
 
-BLOOD_VERSION="${BLOOD_VERSION:-0.0.22}"
+BLOOD_VERSION="${BLOOD_VERSION:-0.0.24}"
 BLOOD_REPO="${BLOOD_REPO:-anomalyco/blood}"
 BLOOD_HOME="${BLOOD_HOME:-$HOME/.blood}"
 BLOOD_SHA256="${BLOOD_SHA256:-}"
@@ -39,18 +39,18 @@ detect_target() {
 default_sha256_for() {
     local ver="$1"
     local target="$2"
-    if [ "$ver" != "0.0.22" ]; then
+    if [ "$ver" != "0.0.24" ]; then
         return 0
     fi
     case "$target" in
         linux-x86_64)
-            printf '%s\n' "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b"
+            printf '%s\n' "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94"
             ;;
         linux-arm64)
-            printf '%s\n' "2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468"
+            printf '%s\n' "668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9"
             ;;
         macos-arm64)
-            printf '%s\n' "c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4"
+            printf '%s\n' "092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7"
             ;;
     esac
 }

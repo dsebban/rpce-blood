@@ -1970,3 +1970,107 @@ test "split_model_effort, :effort dispatch wiring, real CLI token usage, Claude 
         assert sub_err.is_none()
     }
 }
+
+test "codex_stream_error and ACP session/load + configOptions + stopReason helpers" {
+    assert codex_stream_error("{\"type\":\"turn.completed\"}\n").is_none()
+    assert codex_stream_error("{\"type\":\"turn.failed\",\"error\":{\"message\":\"quota exceeded\"}}\n") == .Some("quota exceeded")
+    assert codex_stream_error("{\"type\":\"error\",\"message\":\"auth token invalid\"}\n") == .Some("auth token invalid")
+
+    let init_with_load = std.json.Value.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":true}}}")?
+    let init_no_load = std.json.Value.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"agentCapabilities\":{}}}")?
+    assert acp_init_supports_load_session(init_with_load)
+    assert !acp_init_supports_load_session(init_no_load)
+
+    let load_wire = encode_acp_session_load_request(2, "sess-prev", "/repo")
+    let load_doc = std.json.Value.parse(load_wire.trim())?
+    assert load_doc.get_view("method") is .Some(mv) && mv.as_str() == .Some("session/load")
+    assert load_doc.get_view("params") is .Some(pv)
+        && pv.get_view("sessionId") is .Some(sv) && sv.as_str() == .Some("sess-prev")
+
+    let sess_resp = std.json.Value.parse("""
+        {"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-prev","configOptions":[
+            {"id":"model_selector","category":"model","type":"select","currentValue":"claude-sonnet-4-6","options":[
+                {"value":"claude-sonnet-4-6","name":"Sonnet"},
+                {"group":"Frontier","options":[{"value":"claude-opus-4-7","name":"Opus"}]}
+            ]}
+        ]}}
+        """)?
+    assert resolve_acp_model_config_mutation(sess_resp, "claude-sonnet-4-6").is_none()
+    assert resolve_acp_model_config_mutation(sess_resp, "CLAUDE-OPUS-4-7") == .Some(("model_selector", "claude-opus-4-7"))
+    assert resolve_acp_model_config_mutation(sess_resp, "unknown-model").is_none()
+
+    let cfg_wire = encode_acp_set_config_option_request(3, "sess-prev", "model_selector", "claude-opus-4-7")
+    let cfg_doc = std.json.Value.parse(cfg_wire.trim())?
+    assert cfg_doc.get_view("method") is .Some(cmv) && cmv.as_str() == .Some("session/set_config_option")
+
+    let stop_doc = std.json.Value.parse("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":\"Refusal\"}}")?
+    assert extract_acp_stop_reason(stop_doc) == "refusal"
+
+    // End-to-end ACP resume over fake ACP agent with loadSession=true + replay suppression + configOptions + stopReason
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("rp-prov-acp-")?
+        let dir = td.path()
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let acp_script = std.path.join(dir, "fake-acp.sh")
+        std.sys.write_text(acp_script, """
+            #!/bin/sh
+            seen_cfg=0
+            while IFS= read -r line; do
+              case "$$line" in
+                *'"method":"initialize"'*)
+                  echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+                  ;;
+                *'"method":"session/load"'*)
+                  echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-42","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OLD_HISTORY_MUST_NOT_LEAK"}}}}'
+                  echo '{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"model","category":"model","type":"select","currentValue":"sonnet","options":[{"value":"sonnet"},{"value":"opus"}]}]}}'
+                  ;;
+                *'"method":"session/set_config_option"'*)
+                  seen_cfg=1
+                  echo '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"model","category":"model","type":"select","currentValue":"opus","options":[{"value":"sonnet"},{"value":"opus"}]}]}}'
+                  ;;
+                *'"method":"session/prompt"'*)
+                  printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-42","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fresh-turn-cfg=%s"}}}}\n' "$$seen_cfg"
+                  if [ "$$seen_cfg" = "1" ]; then
+                    echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"max_tokens","usage":{"inputTokens":111,"outputTokens":22}}}'
+                  else
+                    echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+                  fi
+                  exit 0
+                  ;;
+              esac
+            done
+            """)?
+        let _ = std.sys.Process.run_status(std.sys.Command {
+            program: "/bin/chmod",
+            args: ["+x", acp_script.clone()],
+            cwd: dir.clone(),
+            env: .None,
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 5_000_000_000u64,
+        })?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("REPOPROMPT_OPENCODE_COMMAND", acp_script)
+            let acp_res = run_acp_cli(CliRunRequest {
+                agent: "openCode",
+                model: "opus",
+                prompt: "follow up",
+                system_prompt: "",
+                cwd: dir.clone(),
+                sandbox: "read-only",
+                reasoning_effort: "",
+                mcp_config_path: "",
+                resume_session_id: "sess-42",
+                timeout_sec: 10,
+            })?
+            assert acp_res.session_id == "sess-42"
+            assert acp_res.text == "fresh-turn-cfg=1"
+            assert !acp_res.text.contains("OLD_HISTORY_MUST_NOT_LEAK")
+            assert acp_res.stop_reason == "max_tokens"
+            assert acp_res.input_tokens == 111
+            assert acp_res.output_tokens == 22
+        }
+    }
+}

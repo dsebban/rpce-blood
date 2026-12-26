@@ -362,8 +362,8 @@ const mcpHost = host<McpHostApp, McpAction, McpReply, McpSnap>({
     }
 
     const toolsArr = Array.isArray(resultObj?.tools) ? resultObj.tools : null;
-    const supportedVersions = Array.isArray(resultObj?.supportedProtocolVersions)
-      ? resultObj.supportedProtocolVersions
+    const supportedVersions = Array.isArray(resultObj?.supportedVersions)
+      ? resultObj.supportedVersions
       : [];
     const metaObj =
       resultObj?._meta && typeof resultObj._meta === "object"

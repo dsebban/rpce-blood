@@ -1,6 +1,6 @@
 # A starter package for `verify`
 
-This small package has a layer test, a comparison test, a property test, a proved model, a planted bug and a conformance test. All six tests pass on Blood 0.0.22.
+This small package has a layer test, a comparison test, a property test, a proved model, a planted bug and a conformance test. All six tests pass on Blood 0.0.24.
 
 Create an empty directory with these three files, then run:
 

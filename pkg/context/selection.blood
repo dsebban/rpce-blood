@@ -796,115 +796,83 @@ pub struct ManageSelectionResult {
     pub output: str
 }
 
-/// Locked read-modify-write helper for executing `manage_selection` directly against a persisted
-/// workspace store file at `store_path`. Acquires the cross-process store lockfile before reading
-/// and holds it through `save_workspace_store_at` so concurrent processes never lose updates.
-pub fn manage_selection_at(
-    store_path: str,
-    state_dir: str,
-    fallback_cwd: str,
-    ignore: rp_fs.IgnoreSettings,
-    args: std.json.Value,
-) -> ManageSelectionResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rp_core.RpError } {
-    let lock = acquire_store_lock(store_path)?
-    defer release_store_lock(move lock)
-
-    let store = load_workspace_store_at(store_path, true)?
-    let .Some(ws_idx) = store.active_workspace_index() else {
-        fail rp_core.RpError.not_found("no active workspace configured; create or bind a workspace first")
-    }
-    let ws = store.workspaces[ws_idx].clone()
-    let roots: Vec<str> = if ws.folders.is_empty() { [fallback_cwd.clone()] } else { ws.folders.clone() }
-    let tab_idx_opt = ws.active_tab_index()
-    let sel = match tab_idx_opt {
-        .Some(ti) => ws.tabs[ti].selection.clone()
-        .None => StoredSelection.empty()
-    }
-
-    let result = manage_selection(
-        roots.view_of(),
-        state_dir,
-        ignore,
-        mut sel,
-        args,
-    )?
-
-    if result.changed {
-        let now = rp_core.now_rfc3339()
-        match tab_idx_opt {
-            .Some(ti) => {
-                ws.tabs[ti].selection = result.selection.clone()
-                ws.tabs[ti].updated_at = now.clone()
-            }
-            .None => {
-                let new_tab = ComposeTab.new(rp_core.new_uuid(), "Default", now)
-                new_tab.selection = result.selection.clone()
-                ws.active_tab_id = new_tab.id.clone()
-                ws.tabs.push(move new_tab)
-            }
-        }
-        ws.updated_at = now
-        store.workspaces[ws_idx] = move ws
-        save_workspace_store_at(store_path, store)?
-    }
-
-    result
+priv struct PreparedSelectionOp {
+    pub op: str
+    pub view: str
+    pub path_display: str
+    pub roots: Vec<rp_fs.WorkspaceRoot>
+    pub render_sel: StoredSelection
+    pub changed: bool
+    pub warnings: Vec<str>
 }
 
-/// Full RepoPrompt `manage_selection` implementation.
-///
-/// Supported `op`:
-/// - `get` (default): inspect current selection (`view=summary|files|content|codemaps`)
-/// - `add`: add paths/slices/codemaps (`mode=full|slices|codemap_only`, `strict`)
-/// - `remove`: remove paths or specific slices from selection and manual codemaps
-/// - `set`: replace selection with provided paths/slices/codemaps
-/// - `clear`: clear all selected paths, slices, and manual codemaps
-/// - `preview`: non-mutating preview of the resulting selection (`view=summary|files|content|codemaps`)
-/// - `promote`: move paths from codemap-only (or sliced) to full file selection
-/// - `demote`: move paths from full/sliced file selection to manual codemap-only
-///
-/// Additional args:
-/// - `mode`: `"full"` (default) | `"slices"` | `"codemap_only"`
-/// - `view`: `"summary"` (default) | `"files"` | `"content"` | `"codemaps"`
-/// - `path_display`: `"relative"` (default) | `"full"` | `"filename"`
-/// - `strict`: `bool` (default `false`) — fail on missing/unresolvable targets instead of warning
-/// - `codemap_auto_enabled`: optional `bool` toggle
-/// - `paths` / `path`: inline specs (`a.rs`, `dir/`, `a.rs#L10-20,40`, `a.rs:10-20`, `_git_data/...`)
-/// - `slices`: JSON array or object of explicit path line ranges
-priv fn preview_selection(
+priv fn apply_selection_mutation_by_op(
+    op: str,
     roots: [rp_fs.WorkspaceRoot],
     state_dir: str,
     ignore: rp_fs.IgnoreSettings,
     mode: str,
     strict: bool,
     specs: [ParsedPathSpec],
-    sel: StoredSelection,
-    view_opt: Option<str>,
-    path_display: str,
-    move warnings: Vec<str>,
-) -> ManageSelectionResult needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
-    let eff_view = std.text.ascii_lower_str(view_opt ?? "content")
-    let scratch = sel.clone()
-    if !specs.is_empty() {
-        let _ = apply_add_specs(roots, state_dir, ignore, mode, strict, specs, mut scratch, mut warnings)?
+    mut sel: StoredSelection,
+    mut warnings: Vec<str>,
+) -> bool needs { std.sys.Fs } fails { rp_core.RpError } {
+    if op == "get" {
+        return false
     }
-    let rendered = render_selection_view(roots, state_dir, ignore, scratch, eff_view, path_display, warnings.view_of())?
-    ManageSelectionResult {
-        op: "preview",
-        selection: sel.clone(),
-        changed: false,
-        warnings: move warnings,
-        output: move rendered,
+    if op == "clear" {
+        if !sel.selected_paths.is_empty() || !sel.manual_codemap_paths.is_empty() || sel.slices.len() > 0 {
+            sel.selected_paths = []
+            sel.manual_codemap_paths = []
+            sel.slices = Map.new()
+            return true
+        }
+        return false
     }
+    if op == "set" {
+        sel.selected_paths = []
+        sel.manual_codemap_paths = []
+        sel.slices = Map.new()
+        let _ = apply_add_specs(roots, state_dir, ignore, mode, strict, specs, mut sel, mut warnings)?
+        return true
+    }
+    if op == "add" {
+        return apply_add_specs(roots, state_dir, ignore, mode, strict, specs, mut sel, mut warnings)?
+    }
+    if op == "remove" {
+        return apply_remove_specs(roots, state_dir, ignore, mode, strict, specs, mut sel, mut warnings)?
+    }
+    if op == "promote" {
+        return apply_promote_specs(roots, state_dir, ignore, strict, specs, mut sel, mut warnings)?
+    }
+    if op == "demote" {
+        return apply_demote_specs(roots, state_dir, ignore, strict, specs, mut sel, mut warnings)?
+    }
+    fail rp_core.RpError.invalid_params("unknown manage_selection op '${op}'; expected get|add|remove|set|clear|preview|promote|demote")
 }
 
-pub fn manage_selection(
+priv fn parse_selection_specs(args: std.json.Value) -> Vec<ParsedPathSpec> fails { rp_core.RpError } {
+    let raw_paths = collect_raw_path_args(args)
+    let specs: Vec<ParsedPathSpec> = []
+    for i in 0..raw_paths.len() {
+        specs.push(parse_inline_path_spec(raw_paths[i])?)
+    }
+    if args.get_view("slices") is .Some(sv) && !sv.is_null() {
+        let parsed_slices = parse_json_slices(sv.clone())?
+        for i in 0..parsed_slices.len() {
+            specs.push(parsed_slices[i].clone())
+        }
+    }
+    specs
+}
+
+priv fn prepare_selection_op(
     roots_raw: [str],
     state_dir: str,
     ignore: rp_fs.IgnoreSettings,
     mut sel: StoredSelection,
     args: std.json.Value,
-) -> ManageSelectionResult needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+) -> PreparedSelectionOp needs { std.sys.Fs } fails { rp_core.RpError } {
     let op = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "get")
     let mode = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "mode") ?? "full")
     let view_opt = rp_core.arg_opt_str(args, "view")
@@ -919,148 +887,132 @@ pub fn manage_selection(
     let warnings: Vec<str> = []
     let changed = false
 
-    // Optional toggle of `codemap_auto_enabled`
-    if rp_core.arg_opt_bool(args, "codemap_auto_enabled") is .Some(auto_flag) {
-        if sel.codemap_auto_enabled != auto_flag {
-            sel.codemap_auto_enabled = auto_flag
-            changed = true
-        }
-    }
-
-    // Parse all incoming path & slice specs
-    let raw_paths = collect_raw_path_args(args)
-    let specs: Vec<ParsedPathSpec> = []
-    for i in 0..raw_paths.len() {
-        specs.push(parse_inline_path_spec(raw_paths[i])?)
-    }
-    if args.get_view("slices") is .Some(sv) && !sv.is_null() {
-        let parsed_slices = parse_json_slices(sv.clone())?
-        for i in 0..parsed_slices.len() {
-            specs.push(parsed_slices[i].clone())
-        }
-    }
-
-    if op == "get" {
-        let eff_view = std.text.ascii_lower_str(view_opt ?? "summary")
-        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
-        return ManageSelectionResult {
-            op: "get",
-            selection: sel.clone(),
-            changed: changed,
-            warnings: move warnings,
-            output: move rendered,
-        }
-    }
-
-    if op == "preview" {
-        return preview_selection(
-            roots.view_of(),
-            state_dir,
-            ignore,
-            mode,
-            strict,
-            specs.view_of(),
-            sel,
-            view_opt,
-            path_display,
-            move warnings,
-        )?
-    }
-
-    if op == "clear" {
-        if !sel.selected_paths.is_empty() || !sel.manual_codemap_paths.is_empty() || sel.slices.len() > 0 {
-            sel.selected_paths = []
-            sel.manual_codemap_paths = []
-            sel.slices = Map.new()
-            changed = true
-        }
-        let eff_view = std.text.ascii_lower_str(view_opt ?? "summary")
-        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
-        return ManageSelectionResult {
-            op: "clear",
-            selection: sel.clone(),
-            changed: changed,
-            warnings: move warnings,
-            output: move rendered,
-        }
-    }
-
-    if op == "set" {
-        sel.selected_paths = []
-        sel.manual_codemap_paths = []
-        sel.slices = Map.new()
+    if rp_core.arg_opt_bool(args, "codemap_auto_enabled") is .Some(auto_flag) && sel.codemap_auto_enabled != auto_flag {
+        sel.codemap_auto_enabled = auto_flag
         changed = true
-        apply_add_specs(roots.view_of(), state_dir, ignore, mode, strict, specs.view_of(), mut sel, mut warnings)?
-        let eff_view = std.text.ascii_lower_str(view_opt ?? "summary")
-        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
-        return ManageSelectionResult {
-            op: "set",
-            selection: sel.clone(),
-            changed: changed,
+    }
+
+    let specs = parse_selection_specs(args)?
+    if op == "preview" {
+        let eff_view = std.text.ascii_lower_str(view_opt ?? "content")
+        let scratch = sel.clone()
+        if !specs.is_empty() {
+            let _ = apply_add_specs(roots.view_of(), state_dir, ignore, mode, strict, specs.view_of(), mut scratch, mut warnings)?
+        }
+        return PreparedSelectionOp {
+            op: "preview",
+            view: move eff_view,
+            path_display: move path_display,
+            roots: move roots,
+            render_sel: move scratch,
+            changed: false,
             warnings: move warnings,
-            output: move rendered,
         }
     }
 
-    if op == "add" {
-        let added_any = apply_add_specs(roots.view_of(), state_dir, ignore, mode, strict, specs.view_of(), mut sel, mut warnings)?
-        if added_any { changed = true }
-        let eff_view = std.text.ascii_lower_str(view_opt ?? "summary")
-        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
-        return ManageSelectionResult {
-            op: "add",
-            selection: sel.clone(),
-            changed: changed,
-            warnings: move warnings,
-            output: move rendered,
+    if apply_selection_mutation_by_op(op, roots.view_of(), state_dir, ignore, mode, strict, specs.view_of(), mut sel, mut warnings)? {
+        changed = true
+    }
+    PreparedSelectionOp {
+        op: move op,
+        view: std.text.ascii_lower_str(view_opt ?? "summary"),
+        path_display: move path_display,
+        roots: move roots,
+        render_sel: sel.clone(),
+        changed: changed,
+        warnings: move warnings,
+    }
+}
+
+priv fn persist_selection_result_at(
+    store_path: str,
+    mut store: WorkspaceStore,
+    ws_idx: u64,
+    move ws: WorkspaceRecord,
+    tab_idx_opt: Option<u64>,
+    result: ManageSelectionResult,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    if !result.changed {
+        return
+    }
+    let now = rp_core.now_rfc3339()
+    match tab_idx_opt {
+        .Some(ti) => {
+            ws.tabs[ti].selection = result.selection.clone()
+            ws.tabs[ti].updated_at = now.clone()
+        }
+        .None => {
+            let new_tab = ComposeTab.new(rp_core.new_uuid(), "Default", now)
+            new_tab.selection = result.selection.clone()
+            ws.active_tab_id = new_tab.id.clone()
+            ws.tabs.push(move new_tab)
         }
     }
+    ws.updated_at = now
+    store.workspaces[ws_idx] = move ws
+    save_workspace_store_at(store_path, store)?
+}
 
-    if op == "remove" {
-        let removed_any = apply_remove_specs(roots.view_of(), state_dir, ignore, mode, strict, specs.view_of(), mut sel, mut warnings)?
-        if removed_any { changed = true }
-        let eff_view = std.text.ascii_lower_str(view_opt ?? "summary")
-        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
-        return ManageSelectionResult {
-            op: "remove",
-            selection: sel.clone(),
-            changed: changed,
-            warnings: move warnings,
-            output: move rendered,
-        }
+priv fn load_active_selection_context_at(
+    store_path: str,
+    fallback_cwd: str,
+) -> (WorkspaceStore, u64, WorkspaceRecord, Vec<str>, Option<u64>, StoredSelection) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let store = load_workspace_store_at(store_path, true)?
+    let .Some(ws_idx) = store.active_workspace_index() else {
+        fail rp_core.RpError.not_found("no active workspace configured; create or bind a workspace first")
     }
-
-    if op == "promote" {
-        // Promote codemap-only or sliced paths to full selection
-        let promoted_any = apply_promote_specs(roots.view_of(), state_dir, ignore, strict, specs.view_of(), mut sel, mut warnings)?
-        if promoted_any { changed = true }
-        let eff_view = std.text.ascii_lower_str(view_opt ?? "summary")
-        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
-        return ManageSelectionResult {
-            op: "promote",
-            selection: sel.clone(),
-            changed: changed,
-            warnings: move warnings,
-            output: move rendered,
-        }
+    let ws = store.workspaces[ws_idx].clone()
+    let roots: Vec<str> = if ws.folders.is_empty() { [fallback_cwd.clone()] } else { ws.folders.clone() }
+    let tab_idx_opt = ws.active_tab_index()
+    let sel = match tab_idx_opt {
+        .Some(ti) => ws.tabs[ti].selection.clone()
+        .None => StoredSelection.empty()
     }
+    (move store, ws_idx, move ws, move roots, tab_idx_opt, move sel)
+}
 
-    if op == "demote" {
-        // Demote full/sliced selected paths to manual codemap-only
-        let demoted_any = apply_demote_specs(roots.view_of(), state_dir, ignore, strict, specs.view_of(), mut sel, mut warnings)?
-        if demoted_any { changed = true }
-        let eff_view = std.text.ascii_lower_str(view_opt ?? "summary")
-        let rendered = render_selection_view(roots.view_of(), state_dir, ignore, sel, eff_view, path_display, warnings.view_of())?
-        return ManageSelectionResult {
-            op: "demote",
-            selection: sel.clone(),
-            changed: changed,
-            warnings: move warnings,
-            output: move rendered,
-        }
+/// Locked read-modify-write helper for executing `manage_selection` directly against a persisted
+/// workspace store file at `store_path`. Acquires the cross-process store lockfile before reading
+/// and holds it through `save_workspace_store_at` so concurrent processes never lose updates.
+pub fn manage_selection_at(
+    store_path: str,
+    state_dir: str,
+    fallback_cwd: str,
+    ignore: rp_fs.IgnoreSettings,
+    args: std.json.Value,
+) -> ManageSelectionResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rp_core.RpError } {
+    let lock = acquire_store_lock(store_path)?
+    defer release_store_lock(move lock)
+    let (store, ws_idx, ws, roots, tab_idx_opt, sel) = load_active_selection_context_at(store_path, fallback_cwd)?
+    let result = manage_selection(roots.view_of(), state_dir, ignore, mut sel, args)?
+    persist_selection_result_at(store_path, mut store, ws_idx, move ws, tab_idx_opt, result)?
+    result
+}
+
+pub fn manage_selection(
+    roots_raw: [str],
+    state_dir: str,
+    ignore: rp_fs.IgnoreSettings,
+    mut sel: StoredSelection,
+    args: std.json.Value,
+) -> ManageSelectionResult needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+    let prep = prepare_selection_op(roots_raw, state_dir, ignore, mut sel, args)?
+    let rendered = render_selection_view(
+        prep.roots.view_of(),
+        state_dir,
+        ignore,
+        prep.render_sel,
+        prep.view,
+        prep.path_display,
+        prep.warnings.view_of(),
+    )?
+    ManageSelectionResult {
+        op: prep.op,
+        selection: sel.clone(),
+        changed: prep.changed,
+        warnings: prep.warnings,
+        output: move rendered,
     }
-
-    fail rp_core.RpError.invalid_params("unknown manage_selection op '${op}'; expected get|add|remove|set|clear|preview|promote|demote")
 }
 
 priv fn apply_add_specs(
@@ -1413,157 +1365,195 @@ pub fn render_selection_view(
     if view != "summary" && view != "files" && view != "content" && view != "codemaps" {
         fail rp_core.RpError.invalid_params("invalid selection view '${view}'; expected summary|files|content|codemaps")
     }
+    let auto_codemaps = if view == "content" {
+        []
+    } else {
+        compute_auto_codemap_paths_par(roots, sel, ignore)
+    }
+    render_selection_view_from_auto(roots, state_dir, sel, auto_codemaps.view_of(), view, path_display, warnings)?
+}
 
-    let auto_codemaps = compute_auto_codemap_paths_par(roots, sel, ignore)
-    let out = std.bytes.Bytes.with_capacity(512)
-
+priv fn render_selection_summary_into(
+    mut out: std.bytes.Bytes,
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    sel: StoredSelection,
+    auto_codemaps: [str],
+    path_display: str,
+) needs { std.sys.Fs } {
     let total_file_tokens: u64 = 0
     let total_codemap_tokens: u64 = 0
+    out.push_str("Selection: ")
+    out.push_u64(sel.selected_paths.len())
+    out.push_str(" file(s), ")
+    out.push_u64(sel.manual_codemap_paths.len())
+    out.push_str(" manual codemap(s), ")
+    out.push_u64(auto_codemaps.len())
+    out.push_str(" auto codemap(s)\n")
 
-    if view == "summary" || view == "files" {
-        out.push_str("Selection: ")
-        out.push_u64(sel.selected_paths.len())
-        out.push_str(" file(s), ")
-        out.push_u64(sel.manual_codemap_paths.len())
-        out.push_str(" manual codemap(s), ")
-        out.push_u64(auto_codemaps.len())
-        out.push_str(" auto codemap(s)\n")
-
-        if !sel.selected_paths.is_empty() {
-            out.push_str("\nSelected files:\n")
-            for i in 0..sel.selected_paths.len() {
-                let .Some((verified, disp, rng_opt)) = resolve_selected_display(roots, state_dir, sel, sel.selected_paths[i], path_display) else {
-                    continue
-                }
-                let toks = estimate_selected_file_tokens(roots, state_dir, verified, rng_opt)
-                total_file_tokens += toks
-                out.push_str("  - ")
-                out.push_str(disp)
-                if rng_opt is .Some(rngs) && !rngs.is_empty() {
-                    out.push_str(" [slices: ")
-                    out.push_str(format_ranges_summary(rngs.view_of()))
-                    out.push_str("]")
-                }
-                out.push_str(" (~")
-                out.push_str(rp_core.format_tokens(toks))
-                out.push_str(" tokens)\n")
+    if !sel.selected_paths.is_empty() {
+        out.push_str("\nSelected files:\n")
+        for i in 0..sel.selected_paths.len() {
+            let .Some((verified, disp, rng_opt)) = resolve_selected_display(roots, state_dir, sel, sel.selected_paths[i], path_display) else {
+                continue
             }
-        }
-
-        total_codemap_tokens += append_codemap_summary_section(
-            mut out,
-            "\nManual codemaps:\n",
-            roots,
-            state_dir,
-            sel.manual_codemap_paths.view_of(),
-            path_display,
-        )
-        total_codemap_tokens += append_codemap_summary_section(
-            mut out,
-            "\nAuto codemaps:\n",
-            roots,
-            state_dir,
-            auto_codemaps.view_of(),
-            path_display,
-        )
-
-        let combined = total_file_tokens + total_codemap_tokens
-        out.push_str("\nTotal estimated tokens: ")
-        out.push_str(rp_core.format_tokens(combined))
-        out.push_str(" (files: ")
-        out.push_str(rp_core.format_tokens(total_file_tokens))
-        out.push_str(", codemaps: ")
-        out.push_str(rp_core.format_tokens(total_codemap_tokens))
-        out.push_str(")\n")
-    } else if view == "content" {
-        if sel.selected_paths.is_empty() {
-            out.push_str("(no files selected)\n")
-        } else {
-            let emitted_content: u64 = 0
-            for i in 0..sel.selected_paths.len() {
-                let .Some((verified, disp, rng_opt)) = resolve_selected_display(roots, state_dir, sel, sel.selected_paths[i], path_display) else {
-                    continue
-                }
-                let raw_opt: Option<str> = try {
-                    let bytes = std.sys.Fs.read_regular_bounded(verified, rp_fs.MAX_READ_FILE_BYTES)?
-                    .Some(bytes.into_str_lossy())
-                } catch {
-                    std.sys.IoError { .. } => .None
-                }
-                if emitted_content > 0 { out.push_byte('\n') }
-                emitted_content += 1
-                out.push_str("=== ")
-                out.push_str(disp)
-                if rng_opt is .Some(rngs) && !rngs.is_empty() {
-                    out.push_str(" [")
-                    out.push_str(format_ranges_summary(rngs.view_of()))
-                    out.push_str("]")
-                }
-                out.push_str(" ===\n")
-                match raw_opt {
-                    .Some(text) => {
-                        match rng_opt {
-                            .Some(rngs) => {
-                                if !rngs.is_empty() {
-                                    out.push_str(assemble_file_slices(text, rngs.view_of()))
-                                } else {
-                                    out.push_str(text)
-                                    if !text.ends_with("\n") { out.push_byte('\n') }
-                                }
-                            },
-                            .None => {
-                                out.push_str(text)
-                                if !text.ends_with("\n") { out.push_byte('\n') }
-                            },
-                        }
-                    },
-                    .None => {
-                        out.push_str("[unable to read file]\n")
-                    },
-                }
+            let toks = estimate_selected_file_tokens(roots, state_dir, verified, rng_opt)
+            total_file_tokens += toks
+            out.push_str("  - ")
+            out.push_str(disp)
+            if rng_opt is .Some(rngs) && !rngs.is_empty() {
+                out.push_str(" [slices: ")
+                out.push_str(format_ranges_summary(rngs.view_of()))
+                out.push_str("]")
             }
-            if emitted_content == 0 {
-                out.push_str("(no files selected)\n")
-            }
-        }
-    } else {
-        // `view == "codemaps"`
-        let all_cm: Vec<str> = []
-        for i in 0..sel.manual_codemap_paths.len() {
-            push_unique_str(mut all_cm, sel.manual_codemap_paths[i])
-        }
-        for i in 0..auto_codemaps.len() {
-            push_unique_str(mut all_cm, auto_codemaps[i])
-        }
-        if all_cm.is_empty() {
-            out.push_str("(no codemaps active)\n")
-        } else {
-            let emitted_cm: u64 = 0
-            for i in 0..all_cm.len() {
-                let p = all_cm[i]
-                let .Some(verified) = is_allowed_selected_path(roots, state_dir, p) else {
-                    continue
-                }
-                let disp = format_display_path(roots, state_dir, verified, path_display)
-                let art = rp_codemap.extract_codemap_from_disk(verified)
-                if emitted_cm > 0 { out.push_byte('\n') }
-                emitted_cm += 1
-                out.push_str("--- ")
-                out.push_str(disp)
-                out.push_str(" ---\n")
-                if art.api_description.is_empty() {
-                    out.push_str("[no codemap symbols]\n")
-                } else {
-                    out.push_str(art.api_description)
-                    if !art.api_description.ends_with("\n") { out.push_byte('\n') }
-                }
-            }
-            if emitted_cm == 0 {
-                out.push_str("(no codemaps active)\n")
-            }
+            out.push_str(" (~")
+            out.push_str(rp_core.format_tokens(toks))
+            out.push_str(" tokens)\n")
         }
     }
 
+    total_codemap_tokens += append_codemap_summary_section(
+        mut out,
+        "\nManual codemaps:\n",
+        roots,
+        state_dir,
+        sel.manual_codemap_paths.view_of(),
+        path_display,
+    )
+    total_codemap_tokens += append_codemap_summary_section(
+        mut out,
+        "\nAuto codemaps:\n",
+        roots,
+        state_dir,
+        auto_codemaps,
+        path_display,
+    )
+
+    let combined = total_file_tokens + total_codemap_tokens
+    out.push_str("\nTotal estimated tokens: ")
+    out.push_str(rp_core.format_tokens(combined))
+    out.push_str(" (files: ")
+    out.push_str(rp_core.format_tokens(total_file_tokens))
+    out.push_str(", codemaps: ")
+    out.push_str(rp_core.format_tokens(total_codemap_tokens))
+    out.push_str(")\n")
+}
+
+priv fn append_selected_content_body(mut out: std.bytes.Bytes, raw_opt: Option<str>, rng_opt: Option<Vec<LineRange>>) {
+    let .Some(text) = raw_opt else {
+        out.push_str("[unable to read file]\n")
+        return
+    }
+    if rng_opt is .Some(rngs) && !rngs.is_empty() {
+        out.push_str(assemble_file_slices(text, rngs.view_of()))
+        return
+    }
+    out.push_str(text)
+    if !text.ends_with("\n") { out.push_byte('\n') }
+}
+
+priv fn render_selection_content_into(
+    mut out: std.bytes.Bytes,
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    sel: StoredSelection,
+    path_display: str,
+) needs { std.sys.Fs } {
+    if sel.selected_paths.is_empty() {
+        out.push_str("(no files selected)\n")
+        return
+    }
+    let emitted_content: u64 = 0
+    for i in 0..sel.selected_paths.len() {
+        let .Some((verified, disp, rng_opt)) = resolve_selected_display(roots, state_dir, sel, sel.selected_paths[i], path_display) else {
+            continue
+        }
+        let raw_opt: Option<str> = try {
+            let bytes = std.sys.Fs.read_regular_bounded(verified, rp_fs.MAX_READ_FILE_BYTES)?
+            .Some(bytes.into_str_lossy())
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if emitted_content > 0 { out.push_byte('\n') }
+        emitted_content += 1
+        out.push_str("=== ")
+        out.push_str(disp)
+        if rng_opt is .Some(rngs) && !rngs.is_empty() {
+            out.push_str(" [")
+            out.push_str(format_ranges_summary(rngs.view_of()))
+            out.push_str("]")
+        }
+        out.push_str(" ===\n")
+        append_selected_content_body(mut out, raw_opt, rng_opt)
+    }
+    if emitted_content == 0 {
+        out.push_str("(no files selected)\n")
+    }
+}
+
+priv fn render_selection_codemaps_into(
+    mut out: std.bytes.Bytes,
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    sel: StoredSelection,
+    auto_codemaps: [str],
+    path_display: str,
+) needs { std.sys.Fs } {
+    let all_cm: Vec<str> = []
+    for i in 0..sel.manual_codemap_paths.len() {
+        push_unique_str(mut all_cm, sel.manual_codemap_paths[i])
+    }
+    for i in 0..auto_codemaps.len() {
+        push_unique_str(mut all_cm, auto_codemaps[i])
+    }
+    if all_cm.is_empty() {
+        out.push_str("(no codemaps active)\n")
+        return
+    }
+    let emitted_cm: u64 = 0
+    for i in 0..all_cm.len() {
+        let .Some(verified) = is_allowed_selected_path(roots, state_dir, all_cm[i]) else {
+            continue
+        }
+        let disp = format_display_path(roots, state_dir, verified, path_display)
+        let art = rp_codemap.extract_codemap_from_disk(verified)
+        if emitted_cm > 0 { out.push_byte('\n') }
+        emitted_cm += 1
+        out.push_str("--- ")
+        out.push_str(disp)
+        out.push_str(" ---\n")
+        if art.api_description.is_empty() {
+            out.push_str("[no codemap symbols]\n")
+        } else {
+            out.push_str(art.api_description)
+            if !art.api_description.ends_with("\n") { out.push_byte('\n') }
+        }
+    }
+    if emitted_cm == 0 {
+        out.push_str("(no codemaps active)\n")
+    }
+}
+
+priv fn render_selection_view_from_auto(
+    roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    sel: StoredSelection,
+    auto_codemaps: [str],
+    view: str,
+    path_display: str,
+    warnings: [str],
+) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+    if view != "summary" && view != "files" && view != "content" && view != "codemaps" {
+        fail rp_core.RpError.invalid_params("invalid selection view '${view}'; expected summary|files|content|codemaps")
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    if view == "summary" || view == "files" {
+        render_selection_summary_into(mut out, roots, state_dir, sel, auto_codemaps, path_display)
+    } else if view == "content" {
+        render_selection_content_into(mut out, roots, state_dir, sel, path_display)
+    } else {
+        render_selection_codemaps_into(mut out, roots, state_dir, sel, auto_codemaps, path_display)
+    }
     if warnings.len() > 0 {
         out.push_str("\nWarnings:\n")
         for i in 0..warnings.len() {
@@ -1572,6 +1562,5 @@ pub fn render_selection_view(
             out.push_byte('\n')
         }
     }
-
     out.into_str_lossy()
 }

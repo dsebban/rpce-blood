@@ -26,16 +26,16 @@ A run went from about 14 minutes to about 2.
 
 - **Native arm64 runners instead of emulation.** Each architecture builds its own image and pushes it by digest. A last job joins them into one tag.
 - **Build once.** `Dockerfile.release` copies the binary that CI already built and tested. The full `Dockerfile` compiles from source and is for local use.
-- **Cache three things:** `~/.blood` (compiler and packages), `.blood` (build database) and the bandage binary.
+- **Cache three things:** `~/.blood` (compiler and packages), `~/.cache/blood` (workspace build database) and the bandage binary.
 - **No macOS job.** This removed the longest wait, but it means macOS is only tested on developer machines.
 
 ## Pins
 
 - Blood is pinned by version and SHA-256. `tools/ci/install-blood.sh` checks the archive before running the installer.
-- Bandage is pinned by commit and built from source, because it is not distributed as a binary here.
+- Bandage is pinned by release version (`0.1.2`) and SHA-256 in `tools/ci/install-bandage.sh`.
 - `package.lock` is committed.
 
-To upgrade Blood, change `toolchain: "0.0.22"` in `workspace.blood` and the version/checksums in `ci.yml`, `release.yml`, `Dockerfile` and `install-blood.sh`.
+To upgrade Blood, change `toolchain: "0.0.24"` in `workspace.blood` and the version/checksums in `ci.yml`, `release.yml`, `Dockerfile` and `install-blood.sh`.
 
 ## Failures we hit
 

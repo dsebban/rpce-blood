@@ -1,6 +1,6 @@
 # Blood pitfalls
 
-Checked against Blood 0.0.22. The compiler's hints are good, so read the whole message before changing code.
+Checked against Blood 0.0.24. The compiler's hints are good, so read the whole message before changing code.
 
 ## Look things up first
 
