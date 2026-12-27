@@ -1,0 +1,162 @@
+namespace rp_mcp
+
+// Private newline-delimited JSON protocol spoken only by the RepoPrompt CE app (`--app-engine`).
+// The app owns workspaces, authority and matching; this process only rules files out of a search.
+
+pub const APP_ENGINE_PROTOCOL: u64 = 1
+priv const APP_ENGINE_MAX_FRAME_BYTES: u64 = 67_108_864
+
+/// A file list named by the app, as slots into the shared index.
+priv struct AppEngineCatalog {
+    pub key: str
+    pub slots: Vec<u64>
+}
+
+priv struct AppEngineState {
+    pub index: rp_fs.EngineIndex
+    pub catalogs: Vec<AppEngineCatalog>
+}
+
+/// Paths kept before the index starts over, which bounds memory across many worktrees.
+priv const APP_ENGINE_MAX_PATHS: u64 = 400_000
+
+/// Catalogs kept before the oldest is dropped.
+priv const APP_ENGINE_MAX_CATALOGS: u64 = 8
+
+priv fn engine_error(id: u64, code: str, message: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    rp_core.json_push_u64_field(mut out, "id", id, true)
+    rp_core.json_push_bool_field(mut out, "ok", false, false)
+    rp_core.json_push_str_field(mut out, "code", code, false)
+    rp_core.json_push_str_field(mut out, "message", message, false)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn string_items(req: std.json.Value, key: str) -> Option<Vec<str>> {
+    let .Some(arr) = req.get_view(key) else { return .None }
+    if !arr.is_array() { return .None }
+    let out: Vec<str> = Vec.with_capacity(arr.len())
+    for i in 0..arr.len() {
+        let .Some(item) = arr.at_view(i) else { return .None }
+        let .Some(text) = item.as_str() else { return .None }
+        out.push(move text)
+    }
+    .Some(out)
+}
+
+priv fn engine_open(mut state: AppEngineState, id: u64, req: std.json.Value) -> str {
+    let .Some(key) = rp_core.arg_raw_str(req, "catalog") else {
+        return engine_error(id, "invalid_request", "open requires catalog")
+    }
+    let .Some(paths) = string_items(req, "paths") else {
+        return engine_error(id, "invalid_request", "open requires string paths")
+    }
+    let count = paths.len()
+    if state.index.len() + count > APP_ENGINE_MAX_PATHS {
+        state.index = rp_fs.EngineIndex.new()
+        state.catalogs = []
+    }
+    let others: Vec<AppEngineCatalog> = []
+    for c in move std.mem.take(mut state.catalogs) {
+        if c.key != key { others.push(move c) }
+    }
+    // Oldest first, so dropping from the front leaves room for the new list.
+    let excess: u64 = if others.len() >= APP_ENGINE_MAX_CATALOGS { others.len() + 1 - APP_ENGINE_MAX_CATALOGS } else { 0 }
+    let position: u64 = 0
+    for c in move others {
+        if position >= excess { state.catalogs.push(move c) }
+        position += 1
+    }
+    let slots = state.index.intern(paths.view_of())
+    state.catalogs.push(AppEngineCatalog { key: move key, slots: move slots })
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    rp_core.json_push_u64_field(mut out, "id", id, true)
+    rp_core.json_push_bool_field(mut out, "ok", true, false)
+    rp_core.json_push_u64_field(mut out, "files", count, false)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn engine_candidates(
+    mut state: AppEngineState,
+    id: u64,
+    req: std.json.Value,
+) -> str needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let key = rp_core.arg_raw_str(req, "catalog") ?? ""
+    let .Some(needles) = string_items(req, "needles") else {
+        return engine_error(id, "invalid_request", "candidates requires string needles")
+    }
+    for i in 0..state.catalogs.len() {
+        if state.catalogs[i].key != key { continue }
+        let slots = state.catalogs[i].slots.clone()
+        let reread = state.index.refresh(slots.view_of())
+        let ordinals = state.index.candidates(slots.view_of(), needles.view_of())
+        let out = std.bytes.Bytes.with_capacity(64 + ordinals.len() * 5)
+        out.push_byte('{')
+        rp_core.json_push_u64_field(mut out, "id", id, true)
+        rp_core.json_push_bool_field(mut out, "ok", true, false)
+        rp_core.json_push_u64_field(mut out, "reread", reread, false)
+        rp_core.json_push_key(mut out, "ordinals", false)
+        out.push_byte('[')
+        for k in 0..ordinals.len() {
+            if k > 0 { out.push_byte(',') }
+            out.push_u64(ordinals[k])
+        }
+        out.push_str("]}")
+        return out.into_str_lossy()
+    }
+    engine_error(id, "unknown_catalog", "open the catalog first")
+}
+
+priv fn handle_engine_line(
+    mut state: AppEngineState,
+    line: [u8],
+) -> str needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let req = try {
+        std.json.Value.parse_bytes(line)?
+    } catch {
+        std.json.Bad { .. } => return engine_error(0, "parse_error", "invalid JSON")
+    }
+    let id = rp_core.arg_opt_u64(req, "id") ?? 0u64
+    let op = rp_core.arg_raw_str(req, "op") ?? ""
+    if op == "hello" {
+        let out = std.bytes.Bytes.new()
+        out.push_byte('{')
+        rp_core.json_push_u64_field(mut out, "id", id, true)
+        rp_core.json_push_bool_field(mut out, "ok", true, false)
+        rp_core.json_push_str_field(mut out, "engine", "rpce-blood-app-engine", false)
+        rp_core.json_push_u64_field(mut out, "protocol", APP_ENGINE_PROTOCOL, false)
+        rp_core.json_push_str_field(mut out, "version", MCP_SERVER_VERSION, false)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+    if op == "open" { return engine_open(mut state, id, req) }
+    if op == "candidates" { return engine_candidates(mut state, id, req) }
+    engine_error(id, "unknown_op", "unknown op")
+}
+
+/// Serve the app until EOF. A frame over the limit ends the session instead of being misread.
+pub fn run_app_engine() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let state = AppEngineState { index: rp_fs.EngineIndex.new(), catalogs: [] }
+    let chunk = std.bytes.Bytes.with_capacity(1_048_576)
+    let line = std.bytes.Bytes.with_capacity(65_536)
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 { return }
+        let data = chunk.view_of()
+        let start: u64 = 0
+        while start < data.len() {
+            let nl = std.bytes.find_byte(data, start, data.len(), '\n')
+            line.push_bytes(data[start..nl])
+            if line.len() > APP_ENGINE_MAX_FRAME_BYTES { return }
+            if nl >= data.len() { break }
+            let resp = handle_engine_line(mut state, line.view_of())
+            line.clear()
+            if !write_response_line(resp)? { return }
+            start = nl + 1
+        }
+    }
+}
