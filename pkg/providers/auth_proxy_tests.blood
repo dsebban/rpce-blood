@@ -19,67 +19,162 @@ test "auth-proxy: parse_ipv4_host and parse_auth_proxy_listen validate addresses
     assert (try parse_auth_proxy_listen("example.com:8080")).is_err()
 }
 
+test "auth-proxy: provider specs and URL validation cover all built-in providers" {
+    let ant = resolve_auth_proxy_provider_spec("anthropic")?
+    assert ant.provider_id == "anthropic"
+    assert ant.upstream_base_url == "https://api.anthropic.com"
+    assert ant.default_key_env == "ANTHROPIC_API_KEY"
+    assert ant.auth_header_mode == "x-api-key"
+
+    let oai = resolve_auth_proxy_provider_spec("openai-responses")?
+    assert oai.provider_id == "openai"
+    assert oai.upstream_base_url == "https://api.openai.com/v1"
+    assert oai.default_key_env == "OPENAI_API_KEY"
+    assert oai.auth_header_mode == "bearer"
+
+    let gem = resolve_auth_proxy_provider_spec("google")?
+    assert gem.provider_id == "gemini"
+    assert gem.default_key_env == "GEMINI_API_KEY"
+    assert gem.auth_header_mode == "bearer"
+
+    let az = resolve_auth_proxy_provider_spec("azure-openai")?
+    assert az.provider_id == "azure"
+    assert az.auth_header_mode == "api-key"
+    assert az.upstream_base_url == ""
+
+    let orp = resolve_auth_proxy_provider_spec("openrouter")?
+    assert orp.provider_id == "openrouter"
+    assert (try resolve_auth_proxy_provider_spec("deepseek")).is_ok()
+    assert (try resolve_auth_proxy_provider_spec("xai")).is_ok()
+    assert (try resolve_auth_proxy_provider_spec("groq")).is_ok()
+    assert (try resolve_auth_proxy_provider_spec("fireworks")).is_ok()
+    assert (try resolve_auth_proxy_provider_spec("glm")).is_ok()
+    assert (try resolve_auth_proxy_provider_spec("moonshot")).is_ok()
+    assert (try resolve_auth_proxy_provider_spec("custom")).is_ok()
+    assert (try resolve_auth_proxy_provider_spec("unknown-vendor")).is_err()
+
+    // Upstream overrides must be plain HTTPS URLs with no userinfo/query/fragment.
+    assert validate_auth_proxy_upstream_url("https://my-gw.example.com/v1/")? == "https://my-gw.example.com/v1"
+    assert (try validate_auth_proxy_upstream_url("http://insecure.example.com")).is_err()
+    assert (try validate_auth_proxy_upstream_url("https://user:pass@example.com")).is_err()
+    assert (try validate_auth_proxy_upstream_url("https://example.com?x=1")).is_err()
+
+    // Prefix deduplication avoids /v1/v1/...
+    assert join_auth_proxy_upstream_url("https://api.openai.com/v1", "/v1/chat/completions")
+        == "https://api.openai.com/v1/chat/completions"
+    assert join_auth_proxy_upstream_url("https://api.openai.com/v1", "/responses")
+        == "https://api.openai.com/v1/responses"
+    assert join_auth_proxy_upstream_url("https://generativelanguage.googleapis.com/v1beta/openai", "/v1/chat/completions")
+        == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    assert join_auth_proxy_upstream_url("https://api.anthropic.com", "/v1/messages")
+        == "https://api.anthropic.com/v1/messages"
+}
+
 test "auth-proxy: constant_time_eq_str and extract_proxy_client_token" {
     assert constant_time_eq_str("secret-123", "secret-123")
     assert !constant_time_eq_str("secret-123", "secret-124")
     assert !constant_time_eq_str("short", "longer")
 
-    assert extract_proxy_client_token(.Some("  tok-a  "), .Some("Bearer tok-b")) == .Some("tok-a")
-    assert extract_proxy_client_token(.None, .Some("bearer tok-b")) == .Some("tok-b")
-    assert extract_proxy_client_token(.None, .Some("Basic abc")) == .None
-    assert extract_proxy_client_token(.Some("   "), .None) == .None
+    assert extract_proxy_client_token(.Some("  tok-a  "), .None, .Some("Bearer tok-b")) == .Some("tok-a")
+    assert extract_proxy_client_token(.None, .Some("tok-az"), .None) == .Some("tok-az")
+    assert extract_proxy_client_token(.None, .None, .Some("bearer tok-b")) == .Some("tok-b")
+    assert extract_proxy_client_token(.None, .None, .Some("Basic abc")) == .None
+    assert extract_proxy_client_token(.Some("   "), .None, .None) == .None
 }
 
-test "auth-proxy: evaluate_auth_proxy_request enforces allowlist, token, query, and max_requests" {
-    assert evaluate_auth_proxy_request(http.Method.Get, "/healthz", .None, .None, .None, 0u64, 0u64) == AuthProxyDecision.Health
-    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages", .None, .None, .None, 0u64, 0u64)
+test "auth-proxy: request policy enforces per-provider allowlist, token, query, and cap" {
+    let ant = resolve_auth_proxy_provider_spec("anthropic")?
+    assert evaluate_auth_proxy_request_for_provider(ant, http.Method.Get, "/healthz", .None, .None, .None, .None, 0u64, 0u64) == AuthProxyDecision.Health
+    assert evaluate_auth_proxy_request_for_provider(ant, http.Method.Post, "/v1/messages", .None, .None, .None, .None, 0u64, 0u64)
         == AuthProxyDecision.Forward { path: "/v1/messages" }
-    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages?beta=true", .None, .None, .None, 0u64, 0u64)
+    assert evaluate_auth_proxy_request_for_provider(ant, http.Method.Post, "/v1/messages?beta=true", .None, .None, .None, .None, 0u64, 0u64)
         == AuthProxyDecision.Forward { path: "/v1/messages?beta=true" }
-    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages/count_tokens", .None, .None, .None, 0u64, 0u64)
-        == AuthProxyDecision.Forward { path: "/v1/messages/count_tokens" }
-
-    // Non-POST or disallowed paths / traversal / unexpected query strings fail closed.
-    assert evaluate_auth_proxy_request(http.Method.Get, "/v1/messages", .None, .None, .None, 0u64, 0u64)
-        == AuthProxyDecision.Reject { status: 405u16, message: "method not allowed" }
-    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/files", .None, .None, .None, 0u64, 0u64)
+    assert evaluate_auth_proxy_request_for_provider(ant, http.Method.Post, "/v1/chat/completions", .None, .None, .None, .None, 0u64, 0u64)
         == AuthProxyDecision.Reject { status: 403u16, message: "endpoint not allowlisted" }
-    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages/../admin", .None, .None, .None, 0u64, 0u64)
+    assert evaluate_auth_proxy_request_for_provider(ant, http.Method.Get, "/v1/messages", .None, .None, .None, .None, 0u64, 0u64)
+        == AuthProxyDecision.Reject { status: 405u16, message: "method not allowed" }
+    assert evaluate_auth_proxy_request_for_provider(ant, http.Method.Post, "/v1/messages/../admin", .None, .None, .None, .None, 0u64, 0u64)
         == AuthProxyDecision.Reject { status: 403u16, message: "path not allowed" }
-    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages?foo=bar", .None, .None, .None, 0u64, 0u64)
+    assert evaluate_auth_proxy_request_for_provider(ant, http.Method.Post, "/v1/messages?foo=bar", .None, .None, .None, .None, 0u64, 0u64)
         == AuthProxyDecision.Reject { status: 403u16, message: "query string not allowed" }
-
-    // Per-run proxy token check accepts either x-api-key or Authorization: Bearer.
-    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages", .Some("wrong"), .None, .Some("good"), 0u64, 0u64)
+    assert evaluate_auth_proxy_request_for_provider(ant, http.Method.Post, "/v1/messages", .Some("wrong"), .None, .None, .Some("good"), 0u64, 0u64)
         == AuthProxyDecision.Reject { status: 401u16, message: "invalid proxy token" }
-    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages", .None, .Some("Bearer good"), .Some("good"), 0u64, 0u64)
+    assert evaluate_auth_proxy_request_for_provider(ant, http.Method.Post, "/v1/messages", .None, .None, .Some("Bearer good"), .Some("good"), 0u64, 0u64)
         == AuthProxyDecision.Forward { path: "/v1/messages" }
-
-    // Request cap stops forwarding once reached.
-    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages", .None, .None, .None, 5u64, 5u64)
+    assert evaluate_auth_proxy_request_for_provider(ant, http.Method.Post, "/v1/messages", .None, .None, .None, .None, 5u64, 5u64)
         == AuthProxyDecision.Reject { status: 429u16, message: "proxy max requests reached" }
+
+    let oai = resolve_auth_proxy_provider_spec("openai")?
+    assert evaluate_auth_proxy_request_for_provider(oai, http.Method.Post, "/v1/chat/completions", .None, .None, .None, .None, 0u64, 0u64)
+        == AuthProxyDecision.Forward { path: "/v1/chat/completions" }
+    assert evaluate_auth_proxy_request_for_provider(oai, http.Method.Post, "/v1/responses", .None, .None, .None, .None, 0u64, 0u64)
+        == AuthProxyDecision.Forward { path: "/v1/responses" }
+    assert evaluate_auth_proxy_request_for_provider(oai, http.Method.Post, "/v1/messages", .None, .None, .None, .None, 0u64, 0u64)
+        == AuthProxyDecision.Reject { status: 403u16, message: "endpoint not allowlisted" }
+    assert evaluate_auth_proxy_request_for_provider(oai, http.Method.Post, "/v1/responses?beta=true", .None, .None, .None, .None, 0u64, 0u64)
+        == AuthProxyDecision.Reject { status: 403u16, message: "query string not allowed" }
 }
 
-test "auth-proxy: build_auth_proxy_upstream_request injects host key and targets api.anthropic.com" {
-    let body: Vec<u8> = std.bytes.of_str("{\"model\":\"claude-sonnet-5-6\"}")
-    let req = build_auth_proxy_upstream_request(
+test "auth-proxy: upstream request injects right auth header per provider" {
+    let ant = resolve_auth_proxy_provider_spec("anthropic")?
+    let ant_body: Vec<u8> = std.bytes.of_str("{\"model\":\"claude-sonnet-5-6\"}")
+    let ant_req = build_auth_proxy_upstream_request(
+        ant,
         "/v1/messages",
-        move body,
+        move ant_body,
         .Some("application/json"),
-        .Some("2023-06-01"),
-        .Some("prompt-caching-2024-07-31"),
+        [("anthropic-beta", "prompt-caching-2024-07-31"), ("x-evil", "drop-me")],
         "sk-ant-real-host-key",
         1_024_000u64,
         30_000u64,
     )?
-    assert req.url == "https://api.anthropic.com/v1/messages"
-    assert req.headers.get("x-api-key") == .Some("sk-ant-real-host-key")
-    assert req.headers.get("anthropic-version") == .Some("2023-06-01")
-    assert req.headers.get("anthropic-beta") == .Some("prompt-caching-2024-07-31")
-    assert req.headers.get("authorization").is_none()
+    assert ant_req.url == "https://api.anthropic.com/v1/messages"
+    assert ant_req.headers.get("x-api-key") == .Some("sk-ant-real-host-key")
+    assert ant_req.headers.get("anthropic-version") == .Some("2023-06-01")
+    assert ant_req.headers.get("anthropic-beta") == .Some("prompt-caching-2024-07-31")
+    assert ant_req.headers.get("x-evil").is_none()
+    assert ant_req.headers.get("authorization").is_none()
+
+    let oai = resolve_auth_proxy_provider_spec("openai")?
+    let oai_body: Vec<u8> = std.bytes.of_str("{\"model\":\"gpt-5\"}")
+    let oai_req = build_auth_proxy_upstream_request(
+        oai,
+        "/v1/responses",
+        move oai_body,
+        .None,
+        [("openai-project", "proj_123"), ("cookie", "drop-me")],
+        "sk-openai-host-key",
+        1_024_000u64,
+        30_000u64,
+    )?
+    assert oai_req.url == "https://api.openai.com/v1/responses"
+    assert oai_req.headers.get("authorization") == .Some("Bearer sk-openai-host-key")
+    assert oai_req.headers.get("openai-project") == .Some("proj_123")
+    assert oai_req.headers.get("cookie").is_none()
+    assert oai_req.headers.get("x-api-key").is_none()
+
+    let az = resolve_auth_proxy_provider_spec("azure")?
+    az.upstream_base_url = "https://my-az.openai.azure.com/openai/deployments/gpt4"
+    let az_body: Vec<u8> = std.bytes.of_str("{}")
+    let az_req = build_auth_proxy_upstream_request(
+        az,
+        "/chat/completions",
+        move az_body,
+        .None,
+        [],
+        "az-secret",
+        1_024_000u64,
+        30_000u64,
+    )?
+    assert az_req.url == "https://my-az.openai.azure.com/openai/deployments/gpt4/chat/completions"
+    assert az_req.headers.get("api-key") == .Some("az-secret")
+    assert az_req.headers.get("authorization").is_none()
 
     assert is_safe_proxy_response_header("request-id")
+    assert is_safe_proxy_response_header("x-request-id")
+    assert is_safe_proxy_response_header("x-ratelimit-remaining-tokens")
     assert is_safe_proxy_response_header("anthropic-ratelimit-tokens-remaining")
+    assert is_safe_proxy_response_header("openai-processing-ms")
     assert !is_safe_proxy_response_header("set-cookie")
 }
 
