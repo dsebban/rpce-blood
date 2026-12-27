@@ -100,6 +100,32 @@ workflow_edit_patch() {
     echo "  [PASS] B: selection + apply_edits + git patch artifact"
 }
 
+workflow_plan_export_and_worktree() {
+    setup_workspace d
+    local wt_dir="$tmp/d/wt_isolated"
+    local pack
+    tool context_builder '{"instructions":"<task>Investigate total and add overflow behavior</task><constraints>Preserve u64 signature</constraints>","response_type":"clarify"}'
+    expect "clarify preserves constraints and builds pack" \
+        '(.prompt | contains("Preserve u64 signature")) and (.context_pack_ref | startswith("oracle-pack:sha256:")) and (.total_tokens <= .budget_tokens)'
+    pack="$(field .context_pack_ref)"
+    tool workspace_context '{"op":"export","copy_preset":"plan","output_path":"prompt-exports/plan-pack.xml"}'
+    expect "plan copy_preset export includes [Architect] meta prompt" \
+        '(.preset_id == "plan") and (.content | contains("[Architect]"))'
+    # Subsequent context_builder discovery must exclude prompt-exports/ artifacts
+    tool context_builder '{"instructions":"total add overflow","response_type":"clarify"}'
+    expect "prompt-exports excluded from discovery" \
+        '[.selected_paths[]] | all(contains("prompt-exports") | not)'
+    # Worktree creation via agent_run + worktree-bound file isolation
+    tool agent_run "$(jq -nc --arg wp "$wt_dir" '{op:"start", message:"Build isolated feature", detach:true, worktree_create:true, worktree_branch:"feat/dogfood-wt", worktree_path:$wp}')"
+    expect "agent_run worktree_create" '.ok and (.session.worktree_path | length > 0)'
+    printf 'namespace demo\n\npub fn add(a: u64, b: u64) -> u64 {\n    a.saturating_add(b)\n}\n' >"$wt_dir/src/math.blood"
+    tool manage_worktree '{"op":"select","worktree":"feat/dogfood-wt"}'
+    tool read_file '{"path":"src/math.blood"}'
+    expect "read_file reads selected worktree copy" '([.lines[]] | join("\n")) | contains("saturating_add")'
+    grep -q 'wrapping_add' "$tmp/d/repo/src/math.blood" || fail "main checkout should remain wrapping_add"
+    echo "  [PASS] D: plan preset export + prompt-exports exclusion + worktree isolation"
+}
+
 workflow_context_pack() {
     setup_workspace c
     local pack chat_id
@@ -108,10 +134,11 @@ workflow_context_pack() {
     expect "clarify returns selection, codemaps and pack ref" \
         '(.selected_paths | length > 0) and (.auto_codemap_paths | type == "array") and (.context_pack_ref | startswith("oracle-pack:sha256:"))'
     pack="$(field .context_pack_ref)"
-    tool context_builder "$(jq -nc --arg i "$task" --arg p "$pack" --arg m "$fast_model" \
-        '{instructions:$i, response_type:"plan", context_pack_ref:$p, model:$m, timeout_sec:60}')"
+    # Omit `instructions` when reusing `context_pack_ref` so provenance-bound instruction recovery is exercised!
+    tool context_builder "$(jq -nc --arg p "$pack" --arg m "$fast_model" \
+        '{response_type:"plan", context_pack_ref:$p, model:$m, export_response:true, chat_name:"Dogfood Plan", timeout_sec:60}')"
     expect "plan from the frozen pack" \
-        '.ok == true and .discovery_mode == "frozen_pack" and (.chat_id // "" | length > 0) and (.response // "" | length > 0)'
+        '.ok == true and .discovery_mode == "frozen_pack" and (.chat_id // "" | length > 0) and (.response // "" | length > 0) and (.oracle_export_path // "" | length > 0)'
     chat_id="$(field .chat_id)"
     tool oracle_send "$(jq -nc --arg c "$chat_id" '{chat_id:$c, message:"Reply with the single token DOGFOOD_CONT_OK.", timeout_sec:60}')"
     expect "oracle_send continues the chat" '.continued == true'
@@ -133,7 +160,7 @@ if [ -z "$fast_model" ]; then
     fi
 fi
 
-workflows=(workflow_overseer_mesh workflow_edit_patch)
+workflows=(workflow_overseer_mesh workflow_edit_patch workflow_plan_export_and_worktree)
 if [ -n "$fast_model" ]; then
     workflows+=(workflow_context_pack)
 else

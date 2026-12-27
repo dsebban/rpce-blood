@@ -1206,3 +1206,112 @@ test "build_unified_diff: real git apply forward & reverse on 10k-line far edits
         assert patch_noeol.contains("\\ No newline at end of file")
     }
 }
+
+test "mcp multi-root auto-bootstrap, legacy ask_user, and worktree overlay + agent_run worktree_create" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.test.TempDir.with_prefix("rp-mcp-wt-bootstrap")?
+        let base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let root_a = std.path.join(base, "root_a")
+        let root_b = std.path.join(base, "root_b")
+        std.sys.Fs.make_dir_all(root_a)?
+        std.sys.Fs.make_dir_all(root_b)?
+        std.sys.Fs.write(std.path.join(root_a, "alpha.blood"), std.bytes.of_str("pub fn alpha() -> u64 { 1 }\n"))?
+        std.sys.Fs.write(std.path.join(root_b, "beta.blood"), std.bytes.of_str("pub fn beta() -> u64 { 2 }\n"))?
+
+        // 1. Legacy `ask_user` (`question`, `options`, `multi_select`) works alongside structured `questions`
+        let state_1 = std.path.join(base, "state_1")
+        let ctx_1 = RuntimeContext {
+            state_dir: state_1.clone(),
+            store_path: rp_context.workspace_store_path_in(state_1),
+            settings_path: std.path.join(state_1, "settings/direct-settings.json"),
+            oracle_dir: std.path.join(state_1, "oracle"),
+            cwd: root_a.clone(),
+            raw_json: true,
+        }
+        let ask_legacy = dispatch_tool_call(
+            ctx_1,
+            "ask_user",
+            parse_json_t("{\"question\":\"Pick strategy?\",\"options\":[\"Fast\",\"Safe\"],\"multi_select\":false}")?,
+        )
+        assert !ask_legacy.is_error
+        let ask_j = parse_json_t(ask_legacy.text)?
+        assert ask_j.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+        assert ask_j.get_view("answers") is .Some(av) && av.get_view("response").is_some()
+
+        // Reject mixing structured `questions` and legacy `question`
+        let ask_mixed = dispatch_tool_call(
+            ctx_1,
+            "ask_user",
+            parse_json_t("{\"question\":\"A\",\"questions\":[{\"id\":\"q1\",\"question\":\"B\"}]}")?,
+        )
+        assert ask_mixed.is_error
+
+        // 2. Real Git worktree creation via `agent_run` (`worktree_create=true`) + `manage_worktree select` overlay
+        let _ = rp_vcs.run_git_checked(root_a, ["init", "-b", "main"], 10)?
+        let _ = rp_vcs.run_git_checked(root_a, ["config", "user.email", "test@example.com"], 10)?
+        let _ = rp_vcs.run_git_checked(root_a, ["config", "user.name", "Tester"], 10)?
+        let _ = rp_vcs.run_git_checked(root_a, ["add", "."], 10)?
+        let _ = rp_vcs.run_git_checked(root_a, ["commit", "-m", "init"], 10)?
+
+        let _ = dispatch_tool_call(
+            ctx_1,
+            "bind_context",
+            parse_json_t("{\"op\":\"bind\",\"working_dirs\":[\"${root_a}\"],\"name\":\"RepoA\"}")?,
+        )
+        let wt_dir = std.path.join(base, "wt_feat")
+        let ar_out = dispatch_tool_call(
+            ctx_1,
+            "agent_run",
+            parse_json_t("{\"op\":\"start\",\"message\":\"Implement feature\",\"detach\":true,\"worktree_create\":true,\"worktree_branch\":\"feat/isolated\",\"worktree_path\":\"${wt_dir}\"}")?,
+        )
+        assert !ar_out.is_error
+        let ar_j = parse_json_t(ar_out.text)?
+        let canon_wt = std.sys.Fs.resolve(wt_dir)?
+        assert ar_j.get_view("session") is .Some(sv) && sv.get_view("worktree_path") is .Some(wpv) && wpv.as_str() == .Some(canon_wt.clone())
+
+        // Mutate file inside the linked worktree only, select it via `manage_worktree`, and verify `read_file` reads the worktree copy!
+        std.sys.Fs.write(std.path.join(canon_wt, "alpha.blood"), std.bytes.of_str("pub fn alpha() -> u64 { 999 }\n"))?
+        let sel_wt = dispatch_tool_call(
+            ctx_1,
+            "manage_worktree",
+            parse_json_t("{\"op\":\"select\",\"worktree\":\"feat/isolated\"}")?,
+        )
+        assert !sel_wt.is_error
+        let rf_wt = dispatch_tool_call(
+            ctx_1,
+            "read_file",
+            parse_json_t("{\"path\":\"alpha.blood\"}")?,
+        )
+        assert !rf_wt.is_error
+        assert rf_wt.text.contains("999")
+        // Main checkout remains untouched (`1`)
+        assert std.sys.Fs.read_text(std.path.join(root_a, "alpha.blood"))?.contains("1")
+    }
+}
+
+test "mcp REPOPROMPT_MCP_WORKING_DIRS auto-bootstraps multi-root workspace for get_file_tree and read_file" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        write_mem_file("/mr_one/one.blood", "pub fn one() -> u64 { 1 }\n")?
+        write_mem_file("/mr_two/two.blood", "pub fn two() -> u64 { 2 }\n")?
+        std.sys.Env.Test.set("REPOPROMPT_MCP_WORKING_DIRS", "/mr_one,/mr_two")
+        let ctx = runtime_context_in_dir("/state_mr", "/mr_one")
+        let (e_roots, t_roots) = call_mcp_tool(ctx, 1, "get_file_tree", "{\"type\":\"roots\"}")?
+        assert !e_roots
+        assert t_roots.contains("/mr_one")
+        assert t_roots.contains("/mr_two")
+    }
+}

@@ -302,6 +302,35 @@ priv fn record_cli_turn_outcome(
     }
 }
 
+priv fn write_ephemeral_claude_mcp_config(
+    state_dir: str,
+    session_id: str,
+    eff_cwd: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(self_bin) = rp_providers.detect_cli_binary("rpce-blood", "REPOPROMPT_MCP_COMMAND") else {
+        return .None
+    }
+    let mcp_dir = std.path.join(state_dir, "mcp-configs")
+    let dir_ok = try { std.sys.Fs.make_dir_all(mcp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !dir_ok {
+        return .None
+    }
+    let cfg_path = std.path.join(mcp_dir, "${session_id}.json")
+    let jb = std.bytes.Bytes.with_capacity(512)
+    jb.push_str("{\"mcpServers\":{\"RepoPrompt\":{\"command\":")
+    std.json.push_str(mut jb, self_bin)
+    jb.push_str(",\"args\":[\"--mcp-stdio\",\"--state-dir\",")
+    std.json.push_str(mut jb, state_dir)
+    jb.push_str(",\"--cwd\",")
+    std.json.push_str(mut jb, eff_cwd)
+    jb.push_str("],\"env\":{\"REPOPROMPT_SESSION_ID\":")
+    std.json.push_str(mut jb, session_id)
+    jb.push_str("}}}}")
+    let bytes: [u8] = jb.into_str_lossy()
+    let wrote = try { std.sys.Fs.write_atomic(cfg_path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if wrote { .Some(cfg_path) } else { .None }
+}
+
 /// Execute a single turn synchronously against a CLI/ACP provider when `execute_now` is true
 /// and the backing CLI agent is available on the host. When `detach` is true, records the user
 /// turn and leaves the session in `Running` state for external polling/steering.
@@ -345,19 +374,29 @@ priv fn run_or_record_turn(
     let eff_timeout = if timeout_sec == 0 { 1 } else { timeout_sec }
     if rp_providers.is_canonical_agent_kind(rec.agent_kind) && rp_providers.is_agent_available(rec.agent_kind) {
         let start_ns = std.time.wall_ns()
+        let eff_cwd = if !rec.worktree_path.is_empty() { rec.worktree_path.clone() } else { cwd.clone() }
+        let mcp_cfg = if rp_providers.is_claude_cli_agent(rec.agent_kind) {
+            write_ephemeral_claude_mcp_config(state_dir, rec.id, eff_cwd) ?? ""
+        } else {
+            ""
+        }
         let cli_req = rp_providers.CliRunRequest {
             agent: rec.agent_kind.clone(),
             model: move model_segment,
             prompt: prompt_text.clone(),
             system_prompt: "",
-            cwd: if !rec.worktree_path.is_empty() { rec.worktree_path.clone() } else { cwd.clone() },
+            cwd: move eff_cwd,
             sandbox: sandbox.clone(),
             reasoning_effort: "",
-            mcp_config_path: "",
+            mcp_config_path: mcp_cfg.clone(),
             resume_session_id: rec.provider_session_id.clone(),
             timeout_sec: eff_timeout,
         }
         let cli_res: Result<rp_providers.CliRunResult, rp_core.RpError> = try rp_providers.run_cli_agent(cli_req)
+        if !mcp_cfg.is_empty() {
+            let _rm = try { std.sys.Fs.remove(mcp_cfg)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = _rm
+        }
         let elapsed_ns = std.time.wall_ns() - start_ns
         if elapsed_ns > 0 {
             rec.duration_seconds += (elapsed_ns / 1_000_000_000i64).to_u64()
@@ -2386,53 +2425,106 @@ pub fn handle_wait_for_next_user_instruction(
     out.into_str_lossy()
 }
 
-/// Handle `ask_user` — validates structured `questions` (`[{id, question, ...}]`), persists a
-/// `waiting_for_input` pending interaction on the active session when present, and returns
-/// structured answer placeholders + `interaction_id`.
-pub fn handle_ask_user(
-    args: std.json.Value,
-    state_dir: str,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
-    let .Some(qv) = args.get_view("questions") else {
-        fail rp_core.RpError.invalid_params("ask_user requires 'questions' array")
+priv fn parse_ask_user_options(ov: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if !ov.is_array() {
+        return out
     }
+    for oi in 0..ov.len() {
+        let .Some(opt_el) = ov.at_view(oi) else { continue }
+        if opt_el.as_str() is .Some(s) {
+            out.push(move s)
+        } else if opt_el.get_view("label") is .Some(lv) {
+            if lv.as_str() is .Some(lbl) {
+                out.push(move lbl)
+            }
+        }
+    }
+    out
+}
+
+priv fn has_non_null_field(args: std.json.Value, key: str) -> bool {
+    match args.get_view(key) {
+        .Some(v) => !v.is_null(),
+        .None => false,
+    }
+}
+
+priv fn parse_structured_ask_user_questions(
+    qv: std.json.Value,
+) -> (Vec<str>, Vec<str>, Vec<str>) fails { rp_core.RpError } {
     if !qv.is_array() || qv.len() == 0 {
         fail rp_core.RpError.invalid_params("ask_user 'questions' must be a non-empty array")
     }
-
+    if qv.len() > 10 {
+        fail rp_core.RpError.invalid_params("ask_user supports at most 10 questions per request")
+    }
     let q_ids: Vec<str> = []
     let q_prompts: Vec<str> = []
     let first_options: Vec<str> = []
     for i in 0..qv.len() {
-        let Some(q) = qv.at_view(i) else { continue }
-        let qid = match q.get_view("id") {
-            .Some(iv) => iv.as_str() ?? "",
-            .None => "",
-        }
-        let qtext = match q.get_view("question") {
-            .Some(tv) => tv.as_str() ?? "",
-            .None => "",
-        }
+        let .Some(q) = qv.at_view(i) else { continue }
+        let qid = match q.get_view("id") { .Some(iv) => iv.as_str() ?? "", .None => "" }
+        let qtext = match q.get_view("question") { .Some(tv) => tv.as_str() ?? "", .None => "" }
         if qid.trim().is_empty() || qtext.trim().is_empty() {
             fail rp_core.RpError.invalid_params("ask_user: every question requires non-empty 'id' and 'question'")
         }
         q_ids.push(qid.trim())
         q_prompts.push(qtext.trim())
-        if i == 0 {
-            if q.get_view("options") is .Some(ov) && ov.is_array() {
-                for oi in 0..ov.len() {
-                    if ov.at_view(oi) is .Some(opt_el) {
-                        if opt_el.as_str() is .Some(s) {
-                            first_options.push(move s)
-                        } else if opt_el.get_view("label") is .Some(lv) {
-                            if lv.as_str() is .Some(lbl) {
-                                first_options.push(move lbl)
-                            }
-                        }
-                    }
-                }
-            }
+        if i == 0 && q.get_view("options") is .Some(ov) {
+            first_options = parse_ask_user_options(ov.to_owned())
         }
+    }
+    (move q_ids, move q_prompts, move first_options)
+}
+
+priv fn parse_legacy_ask_user_question(
+    args: std.json.Value,
+) -> (Vec<str>, Vec<str>, Vec<str>) fails { rp_core.RpError } {
+    let .Some(qtext) = rp_core.arg_opt_str(args, "question") else {
+        fail rp_core.RpError.invalid_params("ask_user requires 'questions' array")
+    }
+    if args.get_view("multi_select") is .Some(msv) && !msv.is_null() {
+        if rp_core.json_value_as_bool(msv.to_owned()).is_none() {
+            fail rp_core.RpError.invalid_params("ask_user 'multi_select' must be a boolean")
+        }
+    }
+    let opts: Vec<str> = if args.get_view("options") is .Some(ov) && !ov.is_null() {
+        if !ov.is_array() {
+            fail rp_core.RpError.invalid_params("ask_user 'options' must be an array")
+        }
+        parse_ask_user_options(ov.to_owned())
+    } else {
+        []
+    }
+    (["response"], [qtext], move opts)
+}
+
+/// Handle `ask_user` — validates structured `questions` (`[{id, question, ...}]`) or legacy
+/// `question` / `options` / `multi_select`, persists a `waiting_for_input` pending interaction
+/// on the active session when present, and returns structured answer placeholders + `interaction_id`.
+pub fn handle_ask_user(
+    args: std.json.Value,
+    state_dir: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let has_questions = has_non_null_field(args, "questions")
+    let has_legacy = has_non_null_field(args, "question")
+        || has_non_null_field(args, "options")
+        || has_non_null_field(args, "multi_select")
+
+    if has_questions && has_legacy {
+        fail rp_core.RpError.invalid_params("ask_user accepts either structured questions or legacy question/options/multi_select, not both")
+    }
+
+    let (q_ids, q_prompts, first_options, include_legacy_response): (Vec<str>, Vec<str>, Vec<str>, bool) = if has_questions {
+        let .Some(qv) = args.get_view("questions") else {
+            fail rp_core.RpError.invalid_params("ask_user requires 'questions' array")
+        }
+        let (ids, prompts, opts) = parse_structured_ask_user_questions(qv.to_owned())?
+        (move ids, move prompts, move opts, false)
+    } else {
+        let (ids, prompts, opts) = parse_legacy_ask_user_question(args)?
+        (move ids, move prompts, move opts, true)
     }
 
     let title = rp_core.arg_opt_str(args, "title") ?? ""
@@ -2470,6 +2562,10 @@ pub fn handle_ask_user(
     rp_core.json_push_bool_field(mut out, "timed_out", false, false)
     rp_core.json_push_bool_field(mut out, "skipped", false, false)
     rp_core.json_push_u64_field(mut out, "elapsed_seconds", 0, false)
+    if include_legacy_response {
+        rp_core.json_push_key(mut out, "response", false)
+        out.push_str("null")
+    }
     rp_core.json_push_key(mut out, "answers", false)
     out.push_byte('{')
     for i in 0..q_ids.len() {

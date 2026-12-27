@@ -75,16 +75,56 @@ priv fn load_settings_safe(
     }
 }
 
+priv fn resolve_bound_worktree_override(
+    state_dir: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("REPOPROMPT_SESSION_ID") is .Some(sid_raw) {
+        let sid = sid_raw.trim()
+        if !sid.is_empty() {
+            if (try rp_agents.load_session_at(state_dir, sid)).ok() is .Some(sopt) && sopt is .Some(rec) {
+                let wp = rec.worktree_path.trim()
+                if !wp.is_empty() {
+                    return .Some(wp)
+                }
+            }
+        }
+    }
+    if (try rp_vcs.load_worktree_state(state_dir)).ok() is .Some(wt_state) {
+        let sel_wt = wt_state.selected_worktree.trim()
+        if !sel_wt.is_empty() {
+            return .Some(sel_wt)
+        }
+    }
+    .None
+}
+
+priv fn apply_worktree_overlay_to_roots(
+    state_dir: str,
+    roots: Vec<str>,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match resolve_bound_worktree_override(state_dir) {
+        .Some(wt_path) => rp_vcs.remap_roots_for_worktree(roots.view_of(), wt_path),
+        .None => roots,
+    }
+}
+
 priv fn load_active_workspace_state(
     ctx: RuntimeContext,
-) -> (Vec<str>, rp_context.StoredSelection) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+) -> (Vec<str>, rp_context.StoredSelection) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
     let exists = try {
         std.sys.Fs.exists(ctx.store_path)?
     } catch {
         std.sys.IoError { .. } => false
     }
     if !exists {
-        return ([ctx.cwd.clone()], rp_context.StoredSelection.empty())
+        let has_env_dirs = match std.sys.Env.var("REPOPROMPT_MCP_WORKING_DIRS") {
+            .Some(raw) => !raw.trim().is_empty(),
+            .None => false,
+        }
+        if !has_env_dirs {
+            let base_roots: Vec<str> = [ctx.cwd.clone()]
+            return (apply_worktree_overlay_to_roots(ctx.state_dir, base_roots), rp_context.StoredSelection.empty())
+        }
     }
     let store = rp_context.load_workspace_store_at(ctx.store_path, true)?
     if store.active_workspace() is .Some(ws) {
@@ -93,21 +133,22 @@ priv fn load_active_workspace_state(
             .Some(tab) => tab.selection.clone()
             .None => rp_context.StoredSelection.empty()
         }
-        return (roots, sel)
+        return (apply_worktree_overlay_to_roots(ctx.state_dir, roots), sel)
     }
-    ([ctx.cwd.clone()], rp_context.StoredSelection.empty())
+    let fallback_roots: Vec<str> = [ctx.cwd.clone()]
+    (apply_worktree_overlay_to_roots(ctx.state_dir, fallback_roots), rp_context.StoredSelection.empty())
 }
 
 priv fn resolve_active_roots(
     ctx: RuntimeContext,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
     let (roots, _sel) = load_active_workspace_state(ctx)?
     roots
 }
 
 priv fn resolve_active_cwd(
     ctx: RuntimeContext,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
     let roots = resolve_active_roots(ctx)?
     if !roots.is_empty() && !roots[0].trim().is_empty() {
         return roots[0].clone()
@@ -224,6 +265,138 @@ priv fn rewrite_json_object_fields(
     }
 }
 
+priv fn json_with_default_str_field(
+    args: std.json.Value,
+    key: str,
+    val: str,
+) -> std.json.Value {
+    if val.trim().is_empty() {
+        return args.clone()
+    }
+    if args.get_view(key) is .Some(existing) && !existing.is_null() {
+        if existing.as_str() is .Some(es) && !es.trim().is_empty() {
+            return args.clone()
+        }
+    }
+    json_with_set_str_field(args, key, val)
+}
+
+priv fn json_with_set_str_field(
+    args: std.json.Value,
+    key: str,
+    val: str,
+) -> std.json.Value {
+    if !args.is_object() {
+        return args.clone()
+    }
+    match args.clone() {
+        .Object { keys, values } => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte('{')
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let saw_key = false
+            for i in 0..n {
+                let k = keys[i]
+                let v = values[i]
+                rp_core.json_push_key(mut out, k, i == 0)
+                if k == key {
+                    saw_key = true
+                    std.json.push_str(mut out, val)
+                } else {
+                    out.push_str(v.encode())
+                }
+            }
+            if !saw_key {
+                rp_core.json_push_str_field(mut out, key, val, n == 0)
+            }
+            out.push_byte('}')
+            (try std.json.Value.parse(out.into_str_lossy())).ok() ?? args.clone()
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => args.clone(),
+    }
+}
+
+priv fn resolve_active_workspace_id(
+    ctx: RuntimeContext,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let exists = try {
+        std.sys.Fs.exists(ctx.store_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return ""
+    }
+    match (try rp_context.load_workspace_store_at(ctx.store_path, false)).ok() {
+        .Some(store) => match store.active_workspace() {
+            .Some(ws) => ws.id,
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn prepare_agent_launch_args_and_cwd(
+    ctx: RuntimeContext,
+    args: std.json.Value,
+    is_explore: bool,
+) -> (std.json.Value, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
+    let active_cwd = resolve_active_cwd(ctx)?
+    let op_low = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "")
+    if op_low != "start" {
+        return (args.clone(), active_cwd)
+    }
+    // Preserve `agent_explore` multi-message fan-out guard on explicit shared `worktree_branch`/`worktree_path`.
+    if is_explore {
+        if args.get_view("messages") is .Some(mv) && mv.is_array() && mv.len() > 1 {
+            if rp_core.arg_opt_str(args, "worktree_branch").is_some() || rp_core.arg_opt_str(args, "worktree_path").is_some() {
+                fail rp_core.RpError.invalid_params("agent_explore start: multi-message fan-out rejects a shared explicit worktree_branch or worktree_path")
+            }
+        }
+    }
+    let roots = resolve_active_roots(ctx)?
+    if rp_vcs.resolve_agent_worktree_arg(roots.view_of(), ctx.state_dir, args)? is .Some(wt_path) {
+        let remapped_cwd = rp_vcs.remap_root_for_worktree(active_cwd, wt_path)
+        let eff_cwd = if !remapped_cwd.trim().is_empty() { remapped_cwd } else { wt_path.clone() }
+        let norm = json_with_set_str_field(args, "worktree_path", wt_path)
+        return (norm, eff_cwd)
+    }
+    let inherit = rp_core.arg_opt_bool(args, "inherit_worktree") ?? true
+    if inherit {
+        if resolve_bound_worktree_override(ctx.state_dir) is .Some(bound_wt) {
+            let norm = json_with_default_str_field(args, "worktree_path", bound_wt)
+            return (norm, active_cwd)
+        }
+    }
+    (args.clone(), active_cwd)
+}
+
+priv fn dispatch_oracle_utils(
+    ctx: RuntimeContext,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
+    let op_low = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "")
+    let scoped_args = if op_low == "sessions" {
+        json_with_default_str_field(args, "workspace_id", resolve_active_workspace_id(ctx))
+    } else {
+        args.clone()
+    }
+    rp_oracle.handle_oracle_utils(scoped_args, ctx.settings_path, ctx.oracle_dir)?
+}
+
+priv fn dispatch_oracle_chat_log(
+    ctx: RuntimeContext,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let op_low = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "read")
+    let scoped_args = if op_low == "read" && rp_core.arg_opt_str(args, "chat_id").is_none() {
+        json_with_default_str_field(args, "workspace_id", resolve_active_workspace_id(ctx))
+    } else {
+        args.clone()
+    }
+    rp_oracle.handle_oracle_chat_log(scoped_args, ctx.oracle_dir)?
+}
+
 priv fn dispatch_bind_context(
     ctx: RuntimeContext,
     args: std.json.Value,
@@ -286,7 +459,7 @@ priv fn dispatch_manage_selection(
 priv fn dispatch_file_actions(
     ctx: RuntimeContext,
     args: std.json.Value,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
     let .Some(action_raw) = rp_core.arg_opt_str(args, "action") else {
         fail rp_core.RpError.invalid_params("file_actions requires 'action' (create|delete|move|rename)")
     }
@@ -360,7 +533,7 @@ priv fn dispatch_file_actions(
 priv fn dispatch_get_code_structure(
     ctx: RuntimeContext,
     args: std.json.Value,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     let (roots, sel) = load_active_workspace_state(ctx)?
     let settings = load_settings_safe(ctx.settings_path)
     let ignore = rp_context.ignore_settings_from_doc(settings)
@@ -390,7 +563,7 @@ priv fn dispatch_get_code_structure(
 priv fn dispatch_get_file_tree(
     ctx: RuntimeContext,
     args: std.json.Value,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     let (roots, sel) = load_active_workspace_state(ctx)?
     let settings = load_settings_safe(ctx.settings_path)
     let ignore = rp_context.ignore_settings_from_doc(settings)
@@ -418,7 +591,7 @@ priv fn format_read_file_json(res: rp_fs.ReadFileResult) -> str {
 priv fn dispatch_read_file(
     ctx: RuntimeContext,
     args: std.json.Value,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
     let .Some(path_in) = rp_core.arg_opt_str(args, "path") else {
         fail rp_core.RpError.invalid_params("read_file requires non-empty 'path'")
     }
@@ -800,7 +973,7 @@ priv fn execute_root_searches(
 priv fn dispatch_file_search(
     ctx: RuntimeContext,
     args: std.json.Value,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     let .Some(pattern) = rp_core.arg_raw_str(args, "pattern") else {
         fail rp_core.RpError.invalid_params("file_search requires non-empty 'pattern'")
     }
@@ -915,7 +1088,7 @@ priv fn dispatch_file_search(
 priv fn dispatch_apply_edits(
     ctx: RuntimeContext,
     args: std.json.Value,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
     let .Some(path_in) = rp_core.arg_opt_str(args, "path") else {
         fail rp_core.RpError.invalid_params("apply_edits requires non-empty 'path'")
     }
@@ -1176,7 +1349,7 @@ priv fn dispatch_canonical_inner(
     }
     // 13. oracle_utils
     if canonical == "oracle_utils" {
-        return rp_oracle.handle_oracle_utils(args, ctx.settings_path, ctx.oracle_dir)?
+        return dispatch_oracle_utils(ctx, args)?
     }
     // 14. ask_oracle
     if canonical == "ask_oracle" {
@@ -1188,7 +1361,7 @@ priv fn dispatch_canonical_inner(
     }
     // 16. oracle_chat_log
     if canonical == "oracle_chat_log" {
-        return rp_oracle.handle_oracle_chat_log(args, ctx.oracle_dir)?
+        return dispatch_oracle_chat_log(ctx, args)?
     }
     // 17. git
     if canonical == "git" {
@@ -1210,13 +1383,13 @@ priv fn dispatch_canonical_inner(
     }
     // 21. agent_explore
     if canonical == "agent_explore" {
-        let active_cwd = resolve_active_cwd(ctx)?
-        return rp_agents.handle_agent_explore(args, ctx.state_dir, ctx.settings_path, active_cwd)?
+        let (eff_args, eff_cwd) = prepare_agent_launch_args_and_cwd(ctx, args, true)?
+        return rp_agents.handle_agent_explore(eff_args, ctx.state_dir, ctx.settings_path, eff_cwd)?
     }
     // 22. agent_run
     if canonical == "agent_run" {
-        let active_cwd = resolve_active_cwd(ctx)?
-        return rp_agents.handle_agent_run(args, ctx.state_dir, ctx.settings_path, active_cwd)?
+        let (eff_args, eff_cwd) = prepare_agent_launch_args_and_cwd(ctx, args, false)?
+        return rp_agents.handle_agent_run(eff_args, ctx.state_dir, ctx.settings_path, eff_cwd)?
     }
     // 23. agent_manage
     if canonical == "agent_manage" {

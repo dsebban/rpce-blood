@@ -192,9 +192,9 @@ offline() {
 }
 
 dog_out="$(offline "$ROOT_DIR/tools/ci/dogfood-e2e.sh" "$ABS_BIN" 2>&1)" || fail "dogfood-e2e.sh without keys: $dog_out"
-printf '%s' "$dog_out" | grep -q '2 workflows passed' || fail "dogfood-e2e.sh without keys ran the wrong workflows: $dog_out"
+printf '%s' "$dog_out" | grep -q '3 workflows passed' || fail "dogfood-e2e.sh without keys ran the wrong workflows: $dog_out"
 dog_out="$(offline ANTHROPIC_API_KEY=mock "$ROOT_DIR/tools/ci/dogfood-e2e.sh" "$ABS_BIN" 2>&1)" || fail "dogfood-e2e.sh mock model: $dog_out"
-printf '%s' "$dog_out" | grep -q '3 workflows passed' || fail "dogfood-e2e.sh mock model skipped a workflow: $dog_out"
+printf '%s' "$dog_out" | grep -q '4 workflows passed' || fail "dogfood-e2e.sh mock model skipped a workflow: $dog_out"
 pass "dogfood-e2e.sh local and mock-model workflows"
 
 REVIEW_REPO="$TMPSTATE/review-repo"

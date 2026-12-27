@@ -18,6 +18,24 @@ priv const GUIDELINES_TAG: str = "discovery_agent-guidelines"
 /// Maximum full files selected by one discovery pass (heuristic or agent).
 priv const MAX_DISCOVERY_FULL_FILES: u64 = 40
 
+/// Maximum 1-hop auto-codemap files included by Context Builder so structural signatures stay bounded.
+priv const MAX_BUILDER_AUTO_CODEMAPS: u64 = 24
+
+/// Reserve ~25% of the Context Builder budget for `<file_map>` + `<codemaps>` so full file contents
+/// plus structural signatures stay within `context_builder_effective_budget`.
+priv fn builder_full_file_budget(total_budget: u64) -> u64 {
+    let tree_est = rp_context.AUTO_TOKEN_BUDGET
+    let cm_reserve = total_budget / 5
+    let overhead = tree_est + cm_reserve
+    if total_budget > overhead + 4_000 {
+        total_budget - overhead
+    } else if total_budget > tree_est {
+        total_budget - tree_est
+    } else {
+        total_budget
+    }
+}
+
 /// Candidates claimed per atomic fetch so one large file never stalls a whole worker stripe.
 priv const DISCOVERY_SCORE_BATCH: u64 = 16
 
@@ -1041,7 +1059,53 @@ priv fn compare_scored_candidates(a: ScoredCandidate, b: ScoredCandidate) -> Ord
     std.text.cmp(a.full_path, b.full_path)
 }
 
-/// Build a clarified prompt from sanitized instructions and selected workspace context summary.
+priv fn find_closing_xml_tag_end(raw: [u8], from: u64, tag: str) -> Option<u64> {
+    let n = raw.len()
+    let j = from
+    while j < n {
+        if raw[j] == '<' && j + 1 < n && raw[j + 1] == '/' && matches_tag_name_at(raw, j + 2, tag) {
+            if scan_xml_tag_end(raw, j) is .Some((close_gt, _)) {
+                return .Some(close_gt + 1)
+            }
+        }
+        j += 1
+    }
+    .None
+}
+
+priv fn skip_xml_tag_pair_at(raw: [u8], pos: u64, tag: str) -> Option<u64> {
+    let n = raw.len()
+    if raw[pos] != '<' || pos + 1 >= n || raw[pos + 1] == '/' || !matches_tag_name_at(raw, pos + 1, tag) {
+        return .None
+    }
+    let .Some((gt_idx, is_self)) = scan_xml_tag_end(raw, pos) else {
+        return .None
+    }
+    if is_self {
+        return .Some(gt_idx + 1)
+    }
+    find_closing_xml_tag_end(raw, gt_idx + 1, tag)
+}
+
+/// Strip all occurrences of `<tag>...</tag>` (and self-closing `<tag/>`) from `text`.
+priv fn strip_xml_tag_pair(text: str, tag: str) -> str {
+    let raw: [u8] = text
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if skip_xml_tag_pair_at(raw, i, tag) is .Some(next_pos) {
+            i = next_pos
+            continue
+        }
+        out.push_byte(raw[i])
+        i += 1
+    }
+    out.into_str_lossy().trim()
+}
+
+/// Build a clarified prompt from sanitized instructions and selected workspace context summary,
+/// preserving any preamble, `<constraints>`, or trailing notes outside `<task>` / `<context>`.
 priv fn build_clarified_prompt(
     sanitized_instructions: str,
     response_type: ContextBuilderResponseType,
@@ -1058,6 +1122,12 @@ priv fn build_clarified_prompt(
         if ctx_body is .Some(cb) && !cb.is_empty() {
             out.push_str("\n## Context\n")
             out.push_str(cb)
+            out.push_byte('\n')
+        }
+        let residual = strip_xml_tag_pair(strip_xml_tag_pair(sanitized_instructions, "task"), "context")
+        if !residual.is_empty() {
+            out.push_str("\n## Additional Notes\n")
+            out.push_str(residual)
             out.push_byte('\n')
         }
     } else {
@@ -1092,6 +1162,7 @@ pub struct ContextDiscoveryResult {
     pub file_tree_preview: str
     pub clarified_prompt: str
     pub selected_tokens: u64
+    pub total_tokens: u64 = 0
     pub budget_tokens: u64
     pub scanned_files: u64
 }
@@ -1116,6 +1187,13 @@ priv fn walk_builder_roots(
     walked_by_root
 }
 
+priv fn is_generated_export_rel_path(rel_path: str) -> bool {
+    let clean = std.text.ascii_lower_str(rel_path.trim())
+    clean == "prompt-exports"
+        || clean.starts_with("prompt-exports/")
+        || clean.contains("/prompt-exports/")
+}
+
 priv fn collect_unique_file_entries(walked_by_root: [Vec<rp_fs.FileEntry>]) -> Vec<rp_fs.FileEntry> {
     let all_entries: Vec<rp_fs.FileEntry> = []
     let seen_paths: Set<str> = Set.new()
@@ -1123,7 +1201,7 @@ priv fn collect_unique_file_entries(walked_by_root: [Vec<rp_fs.FileEntry>]) -> V
         let entries = walked_by_root[r].view_of()
         for j in 0..entries.len() {
             let e = entries[j]
-            if e.is_dir || seen_paths.contains(e.full_path) {
+            if e.is_dir || is_generated_export_rel_path(e.rel_path) || seen_paths.contains(e.full_path) {
                 continue
             }
             seen_paths.insert(e.full_path.clone())
@@ -1239,8 +1317,39 @@ priv fn pick_heuristic_candidates(all_candidates: [ScoredCandidate], budget: u64
     }
 }
 
+priv fn trim_auto_codemaps_to_budget(
+    ws_roots: [rp_fs.WorkspaceRoot],
+    state_dir: str,
+    raw_codemaps: [str],
+    codemaps_disabled: bool,
+    max_tokens: u64,
+) -> (Vec<str>, u64) needs { std.sys.Fs } {
+    if codemaps_disabled || raw_codemaps.is_empty() || max_tokens == 0 {
+        return ([], 0u64)
+    }
+    let out: Vec<str> = []
+    let used: u64 = 0
+    for i in 0..raw_codemaps.len() {
+        if out.len() >= MAX_BUILDER_AUTO_CODEMAPS {
+            break
+        }
+        let p = raw_codemaps[i]
+        let toks = rp_context.estimate_codemap_file_tokens(ws_roots, state_dir, p)
+        if toks == 0 {
+            continue
+        }
+        if used + toks > max_tokens {
+            continue
+        }
+        out.push(p.clone())
+        used += toks
+    }
+    (move out, used)
+}
+
 /// Resolve auto-codemaps, the tree preview, and the clarified prompt for `picks`
-/// from the already walked roots (one auto-codemap pass, no further directory walks).
+/// from the already walked roots (one auto-codemap pass, no further directory walks),
+/// enforcing the total packaged token budget across files + codemaps + tree.
 priv fn finalize_discovery(
     roots_raw: [str],
     walked_by_root: [Vec<rp_fs.FileEntry>],
@@ -1248,8 +1357,11 @@ priv fn finalize_discovery(
     sanitized_instructions: str,
     response_type: ContextBuilderResponseType,
     ignore: rp_fs.IgnoreSettings,
+    codemaps_disabled: bool,
+    state_dir: str,
     scanned_files: u64,
 ) -> ContextDiscoveryResult needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { rp_core.RpError } {
+    let eff_budget = context_builder_effective_budget(response_type)
     let sel = rp_context.StoredSelection {
         selected_paths: picks.selected_paths.clone(),
         manual_codemap_paths: [],
@@ -1257,7 +1369,24 @@ priv fn finalize_discovery(
         codemap_auto_enabled: true,
     }
     let ws_roots = rp_context.build_workspace_roots(roots_raw)
-    let auto_codemaps = rp_context.compute_auto_codemap_paths_with_walked(ws_roots.view_of(), walked_by_root, sel)
+    let raw_codemaps = rp_context.compute_auto_codemap_paths_with_walked(ws_roots.view_of(), walked_by_root, sel)
+
+    // Reserve room for the `<file_map>` auto tree (~8k) when budgeting `<codemaps>`.
+    let tree_reserve = if roots_raw.len() > 0 { rp_context.AUTO_TOKEN_BUDGET } else { 0u64 }
+    let remaining_for_cm = if eff_budget > picks.selected_tokens + tree_reserve {
+        eff_budget - picks.selected_tokens - tree_reserve
+    } else if eff_budget > picks.selected_tokens {
+        eff_budget - picks.selected_tokens
+    } else {
+        0u64
+    }
+    let (auto_codemaps, cm_tokens) = trim_auto_codemaps_to_budget(
+        ws_roots.view_of(),
+        state_dir,
+        raw_codemaps.view_of(),
+        codemaps_disabled,
+        remaining_for_cm,
+    )
 
     let tree_preview = if roots_raw.len() > 0 {
         rp_context.build_file_tree_text_with_walked(
@@ -1275,6 +1404,8 @@ priv fn finalize_discovery(
     } else {
         ""
     }
+    let tree_tokens = rp_core.estimate_tokens_str(tree_preview)
+    let total_packaged_est = picks.selected_tokens + cm_tokens + tree_tokens
 
     let clarified = build_clarified_prompt(sanitized_instructions, response_type, picks.selected_rels.view_of())
 
@@ -1284,7 +1415,8 @@ priv fn finalize_discovery(
         file_tree_preview: move tree_preview,
         clarified_prompt: move clarified,
         selected_tokens: picks.selected_tokens,
-        budget_tokens: context_builder_effective_budget(response_type),
+        total_tokens: total_packaged_est,
+        budget_tokens: eff_budget,
         scanned_files: scanned_files,
     }
 }
@@ -1587,7 +1719,7 @@ priv fn build_filtered_git_changed_lists(
         let walked_full_by_rel: Map<str, str> = Map.new()
         let entries = walked_by_root[r].view_of()
         for e in 0..entries.len() {
-            if !entries[e].is_dir {
+            if !entries[e].is_dir && !is_generated_export_rel_path(entries[e].rel_path) {
                 walked_full_by_rel.insert(entries[e].rel_path.clone(), entries[e].full_path.clone())
             }
         }
@@ -1619,6 +1751,7 @@ priv struct BuilderDiscovery {
 priv fn discover_builder_context(
     ws_roots: [rp_fs.WorkspaceRoot],
     roots: [str],
+    state_dir: str,
     settings: rp_settings.SettingsDocument,
     raw_instructions: str,
     sanitized_instructions: str,
@@ -1626,18 +1759,20 @@ priv fn discover_builder_context(
     git_changed_by_root: [Vec<str>],
 ) -> BuilderDiscovery needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     let ignore = rp_context.ignore_settings_from_doc(settings)
+    let codemaps_disabled = settings.get_bool("code_maps.globally_disabled", false)
     let walked_by_root = walk_builder_roots(ws_roots, ignore)?
     let (rank_git_rels, agent_git_paths) = build_filtered_git_changed_lists(ws_roots, walked_by_root.view_of(), git_changed_by_root)
     let candidates = rank_builder_candidates(walked_by_root.view_of(), raw_instructions, response_type, rank_git_rels.view_of())
     let budget = context_builder_effective_budget(response_type)
+    let file_budget = builder_full_file_budget(budget)
     let agent_picks: Option<DiscoveryPicks> = match resolve_discovery_agent_target(settings) {
-        .Some(target) => run_discovery_agent(target, ws_roots, candidates.view_of(), raw_instructions, agent_git_paths.view_of(), budget)
+        .Some(target) => run_discovery_agent(target, ws_roots, candidates.view_of(), raw_instructions, agent_git_paths.view_of(), file_budget)
         .None => .None
     }
     let mode = if agent_picks.is_some() { "agent" } else { "heuristic" }
     let picks = match agent_picks {
         .Some(chosen) => chosen
-        .None => pick_heuristic_candidates(candidates.view_of(), budget)
+        .None => pick_heuristic_candidates(candidates.view_of(), file_budget)
     }
     let disc = finalize_discovery(
         roots,
@@ -1646,6 +1781,8 @@ priv fn discover_builder_context(
         sanitized_instructions,
         response_type,
         ignore,
+        codemaps_disabled,
+        state_dir,
         candidates.len(),
     )?
     rp_providers.debug_event(
@@ -1665,9 +1802,9 @@ priv struct PersistedBuilderSelection {
 priv fn builder_selection(disc: ContextDiscoveryResult) -> rp_context.StoredSelection {
     rp_context.StoredSelection {
         selected_paths: disc.selected_paths.clone(),
-        manual_codemap_paths: [],
+        manual_codemap_paths: disc.auto_codemap_paths.clone(),
         slices: Map.new(),
-        codemap_auto_enabled: true,
+        codemap_auto_enabled: false,
     }
 }
 
@@ -1782,12 +1919,14 @@ priv fn package_builder_prefix(
     cfg.duplicate_user_instructions_at_top = false
     cfg.include_datetime_in_user_instructions = false
     cfg.include_git_diff = false
+    cfg.preset_meta_prompts = []
     if cfg.selected_files_sort_method == "manual" {
         cfg.selected_files_sort_method = "path"
     }
     let prefix_tab = pack_tab.clone()
     prefix_tab.selection.selected_paths.sort()
     prefix_tab.selection.manual_codemap_paths.sort()
+    prefix_tab.meta_prompts = []
     prefix_tab.prompt_text = ""
     // Reuse the single walk and codemap pass unless the store's roots changed meanwhile.
     let same_roots = pack_roots.to_vec() == roots.to_vec()
@@ -1847,9 +1986,46 @@ priv fn encode_clarify_response(
     out.into_str_lossy()
 }
 
+/// Map absolute paths back to root-relative paths using the longest matching root prefix.
+priv fn relative_paths_for_roots(roots: [str], full_paths: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..full_paths.len() {
+        let fp = full_paths[i]
+        let best_rel = fp.clone()
+        let best_root_len: u64 = 0
+        for r in 0..roots.len() {
+            let rp = roots[r]
+            if rp_context.relative_to_root(rp, fp) is .Some(rel) && !rel.is_empty() && rp.len() > best_root_len {
+                best_root_len = rp.len()
+                best_rel = move rel
+            }
+        }
+        out.push(move best_rel)
+    }
+    out
+}
+
+priv fn resolve_builder_followup_message(
+    discovery_opt: Option<ContextDiscoveryResult>,
+    effective_instructions: str,
+    response_type: ContextBuilderResponseType,
+    turn_roots: [str],
+    turn_selected_paths: [str],
+) -> str {
+    if discovery_opt is .Some(disc) {
+        return disc.clarified_prompt.clone()
+    }
+    if !effective_instructions.is_empty() {
+        let frozen_rels = relative_paths_for_roots(turn_roots, turn_selected_paths)
+        return build_clarified_prompt(effective_instructions, response_type, frozen_rels.view_of())
+    }
+    "Respond based on the provided context pack."
+}
+
 priv fn push_discovery_fields(mut out: std.bytes.Bytes, disc: ContextDiscoveryResult) {
     rp_core.json_push_str_field(mut out, "prompt", disc.clarified_prompt, false)
     rp_core.json_push_u64_field(mut out, "selected_tokens", disc.selected_tokens, false)
+    rp_core.json_push_u64_field(mut out, "total_tokens", disc.total_tokens, false)
     rp_core.json_push_u64_field(mut out, "budget_tokens", disc.budget_tokens, false)
     rp_core.json_push_key(mut out, "selected_paths", false)
     rp_core.json_push_str_list(mut out, disc.selected_paths.view_of())
@@ -1928,8 +2104,8 @@ priv fn build_followup_turn_args(
     if compare_override is .Some(cmp) {
         turn_obj.push("compare", std.json.Value.Str { value: cmp.clone() })
     }
-    let forwarded: [str; 4] = ["timeout_ms", "timeout_sec", "timeout", "additional_oracles"]
-    for i in 0..4 {
+    let forwarded: [str; 5] = ["timeout_ms", "timeout_sec", "timeout", "additional_oracles", "chat_name"]
+    for i in 0..5 {
         if args.get_view(forwarded[i]) is .Some(v) {
             turn_obj.push(forwarded[i], v.clone())
         }
@@ -2050,6 +2226,7 @@ pub fn handle_context_builder_at(
     let turn_roots: Vec<str> = []
     let turn_root_identities: Vec<PinnedRootIdentity> = []
     let turn_selected_paths: Vec<str> = []
+    let turn_saved_instructions = ""
     let turn_contains_git_diff: Option<bool> = .None
     let turn_verify_frozen_roots = false
     let turn_include_unselected_untracked = false
@@ -2059,6 +2236,7 @@ pub fn handle_context_builder_at(
         turn_roots = prov.roots
         turn_root_identities = prov.root_identities
         turn_selected_paths = prov.selected_paths
+        turn_saved_instructions = prov.instructions
         turn_contains_git_diff = .Some(prov.contains_git_diff)
         turn_verify_frozen_roots = true
     }
@@ -2081,6 +2259,7 @@ pub fn handle_context_builder_at(
         let found = discover_builder_context(
             ws_roots.view_of(),
             canon_roots.view_of(),
+            state_dir,
             settings,
             raw_instructions,
             sanitized_instructions,
@@ -2152,8 +2331,16 @@ pub fn handle_context_builder_at(
                 root_identities: turn_root_identities.clone(),
                 selected_paths: turn_selected_paths.clone(),
                 contains_git_diff: false,
+                instructions: sanitized_instructions.clone(),
             })?
         },
+    }
+
+    // Effective instructions when reusing a frozen pack without overriding `instructions`.
+    let effective_instructions = if !sanitized_instructions.is_empty() {
+        sanitized_instructions.clone()
+    } else {
+        turn_saved_instructions
     }
 
     // If `response_type == clarify`, return the built selection, codemaps, clarified prompt, and pack ref.
@@ -2164,18 +2351,18 @@ pub fn handle_context_builder_at(
             created_tab_id_opt,
             discovery_opt,
             frozen_pack_opt,
-            sanitized_instructions,
+            effective_instructions,
         )
     }
 
     // Response-generating `question` | `plan` | `review`: dispatch follow-up Oracle turn via `runner.blood`.
-    let follow_up_msg = if discovery_opt is .Some(disc) {
-        disc.clarified_prompt.clone()
-    } else if !sanitized_instructions.is_empty() {
-        sanitized_instructions.clone()
-    } else {
-        "Respond based on the provided context pack."
-    }
+    let follow_up_msg = resolve_builder_followup_message(
+        discovery_opt,
+        effective_instructions,
+        response_type,
+        turn_roots.view_of(),
+        turn_selected_paths.view_of(),
+    )
     let effective_model_override = resolve_builder_followup_model(model_override, settings)
     let turn_args = build_followup_turn_args(
         args,

@@ -1445,3 +1445,166 @@ pub fn handle_manage_worktree(
         "unknown manage_worktree op '${op}'; expected list|show|create|bind|select|unbind|preview|apply|status|continue|abort",
     )
 }
+
+/// If `override_wt_path` is a linked/main worktree sharing the same Git `common_dir` as `root`,
+/// remap `root` onto the corresponding path inside `override_wt_path` (preserving any subdirectory
+/// suffix inside the repository). Uses pure-`Fs` `.git` inspection first with zero subprocesses on
+/// non-git or standard checkouts.
+pub fn remap_root_for_worktree(
+    root: str,
+    override_wt_path: str,
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    let trimmed_wt = override_wt_path.trim()
+    if trimmed_wt.is_empty() || root.trim().is_empty() {
+        return root.clone()
+    }
+    let canon_wt = canon_path(trimmed_wt)
+    if !path_exists_quiet(canon_wt) {
+        return root.clone()
+    }
+    let canon_root = canon_path(root)
+    if canon_root == canon_wt {
+        return root.clone()
+    }
+    let root_git_opt: Option<(str, str)> = if try_fast_git_dirs(canon_root) is .Some((top, _, common)) {
+        .Some((top, common))
+    } else if (try git_top_level_opt_checked(canon_root)).ok() is .Some(topt) && topt is .Some(top) {
+        match (try git_common_dir(canon_root)).ok() {
+            .Some(common) => .Some((canon_path(top), common)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let .Some((root_top, root_common)) = root_git_opt else {
+        return root.clone()
+    }
+    let wt_git_opt: Option<(str, str)> = if try_fast_git_dirs(canon_wt) is .Some((top, _, common)) {
+        .Some((top, common))
+    } else if (try git_top_level_opt_checked(canon_wt)).ok() is .Some(topt) && topt is .Some(top) {
+        match (try git_common_dir(canon_wt)).ok() {
+            .Some(common) => .Some((canon_path(top), common)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let .Some((wt_top, wt_common)) = wt_git_opt else {
+        return root.clone()
+    }
+    if root_common != wt_common {
+        return root.clone()
+    }
+    if canon_root == root_top {
+        return wt_top
+    }
+    let prefix = if root_top.ends_with("/") { root_top.clone() } else { "${root_top}/" }
+    let suffix_opt: Option<str> = try {
+        .Some(std.text.strip_prefix(canon_root, prefix)?)
+    } catch {
+        NotFound => .None
+    }
+    let .Some(suffix) = suffix_opt else {
+        return root.clone()
+    }
+    let candidate = std.path.join(wt_top, suffix)
+    if path_exists_quiet(candidate) {
+        canon_path(candidate)
+    } else {
+        root.clone()
+    }
+}
+
+/// Remap a list of workspace roots against `override_wt_path` when they share a Git repository.
+pub fn remap_roots_for_worktree(
+    roots: [str],
+    override_wt_path: str,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    if override_wt_path.trim().is_empty() {
+        return roots.to_vec()
+    }
+    let out: Vec<str> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() {
+        out.push(remap_root_for_worktree(roots[i], override_wt_path))
+    }
+    out
+}
+
+/// Resolve or create a Git worktree for `agent_run` / `agent_explore` `op=start` arguments:
+/// - `worktree_create=true` creates a worktree (`worktree_branch`, `worktree_base_ref`, `worktree_path`).
+/// - `worktree` / `worktree_id` resolves an existing worktree by path, branch, leaf name, or HEAD prefix.
+/// Returns `.Some(canonical_worktree_path)` when a selector/creation was requested, or `.None` otherwise.
+pub fn resolve_agent_worktree_arg(
+    roots: [str],
+    state_dir: str,
+    args: std.json.Value,
+) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { rp_core.RpError } {
+    let wt_create = rp_core.arg_opt_bool(args, "worktree_create") ?? false
+    let selector_opt: Option<str> = match rp_core.arg_opt_str(args, "worktree") {
+        .Some(s) => .Some(s),
+        .None => rp_core.arg_opt_str(args, "worktree_id"),
+    }
+    let has_create_fields = rp_core.arg_opt_str(args, "worktree_branch").is_some()
+        || rp_core.arg_opt_str(args, "worktree_base_ref").is_some()
+        || rp_core.arg_opt_str(args, "worktree_path").is_some()
+
+    if !wt_create && has_create_fields && selector_opt.is_none() {
+        fail rp_core.RpError.invalid_params(
+            "worktree_branch, worktree_base_ref, and worktree_path require worktree_create=true",
+        )
+    }
+    if !wt_create && selector_opt.is_none() {
+        return .None
+    }
+
+    let repo_arg: Option<str> = match rp_core.arg_opt_str(args, "worktree_repo_root") {
+        .Some(r) => .Some(r),
+        .None => extract_repo_arg(args),
+    }
+    let repo_root = resolve_repo_root(roots, repo_arg)?
+
+    if wt_create {
+        let create_obj = std.bytes.Bytes.new()
+        create_obj.push_byte('{')
+        rp_core.json_push_str_field(mut create_obj, "op", "create", true)
+        if rp_core.arg_opt_str(args, "worktree_branch") is .Some(br) {
+            rp_core.json_push_str_field(mut create_obj, "branch", br, false)
+        } else if selector_opt is .Some(sel) {
+            rp_core.json_push_str_field(mut create_obj, "name", sel, false)
+        }
+        if rp_core.arg_opt_str(args, "worktree_base_ref") is .Some(bref) {
+            rp_core.json_push_str_field(mut create_obj, "base_ref", bref, false)
+        }
+        if rp_core.arg_opt_str(args, "worktree_path") is .Some(wpath) {
+            rp_core.json_push_str_field(mut create_obj, "path", wpath, false)
+        }
+        create_obj.push_byte('}')
+        let create_args = try {
+            std.json.Value.parse(create_obj.into_str_lossy())?
+        } catch {
+            std.json.Bad { .. } => fail rp_core.RpError.internal("failed encoding worktree create args")
+        }
+        let created_raw = wt_op_create(repo_root, state_dir, create_args)?
+        let created_json = try {
+            std.json.Value.parse(created_raw)?
+        } catch {
+            std.json.Bad { .. } => fail rp_core.RpError.internal("failed parsing worktree create response")
+        }
+        let .Some(pv) = created_json.get_view("path") else {
+            fail rp_core.RpError.internal("worktree create returned no path")
+        }
+        let .Some(pstr) = pv.as_str() else {
+            fail rp_core.RpError.internal("worktree create path is not a string")
+        }
+        return .Some(pstr)
+    }
+
+    let .Some(selector) = selector_opt else {
+        return .None
+    }
+    let entries = list_worktrees_for_binding(repo_root)?
+    match find_worktree_entry(entries.view_of(), selector) {
+        .Some(e) => .Some(e.path),
+        .None => fail rp_core.RpError.not_found("worktree not found: ${selector}"),
+    }
+}
