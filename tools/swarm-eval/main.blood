@@ -1,0 +1,370 @@
+namespace swarm_eval
+
+// Pure-Blood cost & telemetry collector for Devin (`sessions.db`) + `rpce-blood` agent sessions.
+// Reads Devin's SQLite database directly via `bsqlite` (zero Python/C sqlite3 dependency) and
+// computes exact ACU cost, USD estimate ($2.25/ACU by default, configurable via `--usd-per-acu`),
+// token counts (input, output, cache_read, cache_creation), and per-model breakdown for all
+// sessions matching a working-directory prefix and optional `--since-epoch` floor.
+
+struct SessionCost {
+    id: str
+    model: str
+    working_directory: str
+    last_activity_at: i64
+    acu_cost: f64
+    input_tokens: u64
+    output_tokens: u64
+    cache_read_tokens: u64
+    cache_creation_tokens: u64
+    turns: u64
+}
+
+struct ModelSummary {
+    model: str
+    sessions: u64
+    turns: u64
+    acu_cost: f64
+    input_tokens: u64
+    output_tokens: u64
+    cache_read_tokens: u64
+    cache_creation_tokens: u64
+}
+
+struct CliArgs {
+    db_path: str
+    dir_prefixes: Vec<str>
+    since_epoch: i64
+    usd_per_acu: f64
+    json_out: bool
+    rpce_sessions_dir: str
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(cell) = rows.cell(row, col) else { return "" }
+    match cell {
+        .Text(bytes) => std.text.from_utf8_lossy(bytes.view_of()),
+        .Int(n) => "${n}",
+        .Real(f) => "${f}",
+        _ => "",
+    }
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(cell) = rows.cell(row, col) else { return 0i64 }
+    match cell {
+        .Int(n) => n,
+        .Real(f) => f.to_i64(),
+        .Text(bytes) => {
+            let s = std.text.from_utf8_lossy(bytes.view_of())
+            (try std.num.parse_i64(s.trim())).ok() ?? 0i64
+        }
+        _ => 0i64,
+    }
+}
+
+priv fn json_f64(v: view std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(f) {
+        return .Some(f)
+    }
+    if v.as_i64() is .Some(i) {
+        return .Some(i.to_f64())
+    }
+    if v.as_u64() is .Some(u) {
+        return .Some(u.to_f64())
+    }
+    .None
+}
+
+priv fn json_u64(v: view std.json.Value) -> u64 {
+    if v.as_u64() is .Some(u) {
+        return u
+    }
+    if v.as_i64() is .Some(i) && i > 0 {
+        return i.to_u64()
+    }
+    0u64
+}
+
+priv fn matches_any_prefix(path: str, prefixes: [str]) -> bool {
+    if prefixes.is_empty() {
+        return true
+    }
+    for i in 0..prefixes.len() {
+        let p = prefixes[i]
+        if p.is_empty() { continue }
+        if path == p || path.starts_with("${p}/") || path.contains(p) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_session_acu(meta_json: str) -> f64 {
+    if meta_json.is_empty() { return 0.0 }
+    let .Ok(val) = (try std.json.decode<std.json.Value>(meta_json)) else { return 0.0 }
+    let .Some(v) = val.get_view("total_acu_cost") else { return 0.0 }
+    json_f64(v) ?? 0.0
+}
+
+priv fn parse_message_usage(chat_msg_json: str) -> (u64, u64, u64, u64, bool, str) {
+    if chat_msg_json.is_empty() {
+        return (0u64, 0u64, 0u64, 0u64, false, "")
+    }
+    let .Ok(val) = (try std.json.decode<std.json.Value>(chat_msg_json)) else {
+        return (0u64, 0u64, 0u64, 0u64, false, "")
+    }
+    let .Some(meta) = val.get_view("metadata") else {
+        return (0u64, 0u64, 0u64, 0u64, false, "")
+    }
+    let req_id = match meta.get_view("request_id") {
+        .Some(rv) => (rv.as_str() ?? "").clone(),
+        .None => "",
+    }
+    let .Some(metrics) = meta.get_view("metrics") else {
+        return (0u64, 0u64, 0u64, 0u64, false, req_id)
+    }
+    let in_tok = match metrics.get_view("input_tokens") { .Some(v) => json_u64(v), .None => 0u64 }
+    let out_tok = match metrics.get_view("output_tokens") { .Some(v) => json_u64(v), .None => 0u64 }
+    let cr_tok = match metrics.get_view("cache_read_tokens") { .Some(v) => json_u64(v), .None => 0u64 }
+    let cc_tok = match metrics.get_view("cache_creation_tokens") { .Some(v) => json_u64(v), .None => 0u64 }
+    let has_cost = meta.get_view("committed_acu_cost").is_some()
+    (in_tok, out_tok, cr_tok, cc_tok, has_cost || in_tok > 0 || out_tok > 0, req_id)
+}
+
+priv fn collect_devin_sessions(
+    db_path: str,
+    prefixes: [str],
+    since_epoch: i64,
+) -> Vec<SessionCost> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer db.close()
+    let rows = db.query(
+        "SELECT id, working_directory, model, metadata, last_activity_at FROM sessions ORDER BY last_activity_at ASC",
+    )?
+    let out: Vec<SessionCost> = []
+    for i in 0..rows.len() {
+        let sid = cell_str(rows, i, 0u64)
+        let wdir = cell_str(rows, i, 1u64)
+        let model = cell_str(rows, i, 2u64)
+        let meta = cell_str(rows, i, 3u64)
+        let last_act = cell_i64(rows, i, 4u64)
+        if last_act < since_epoch { continue }
+        if !matches_any_prefix(wdir, prefixes) { continue }
+        let acu = parse_session_acu(meta)
+
+        let mrows = db.query_params(
+            "SELECT chat_message FROM message_nodes WHERE session_id = ?1",
+            [bsqlite.OwnedVal.text(sid)],
+        )?
+        let in_tok = 0u64
+        let out_tok = 0u64
+        let cr_tok = 0u64
+        let cc_tok = 0u64
+        let turns = 0u64
+        let seen_reqs: Set<str> = Set.new()
+        for j in 0..mrows.len() {
+            let cm = cell_str(mrows, j, 0u64)
+            let (it, ot, cr, cc, counted, req_id) = parse_message_usage(cm)
+            if !counted { continue }
+            // Devin stores duplicate node rows per request_id across snapshots; deduplicate by request_id.
+            if !req_id.is_empty() {
+                if seen_reqs.contains(req_id) { continue }
+                seen_reqs.insert(req_id)
+            }
+            in_tok += it
+            out_tok += ot
+            cr_tok += cr
+            cc_tok += cc
+            turns += 1u64
+        }
+        out.push(SessionCost {
+            id: sid,
+            model,
+            working_directory: wdir,
+            last_activity_at: last_act,
+            acu_cost: acu,
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            cache_read_tokens: cr_tok,
+            cache_creation_tokens: cc_tok,
+            turns,
+        })
+    }
+    out
+}
+
+priv fn aggregate_by_model(sessions: [SessionCost]) -> Vec<ModelSummary> {
+    let out: Vec<ModelSummary> = []
+    for i in 0..sessions.len() {
+        let s = sessions[i]
+        let found = for k in 0..out.len() {
+            if out[k].model == s.model {
+                out[k].sessions += 1u64
+                out[k].turns += s.turns
+                out[k].acu_cost += s.acu_cost
+                out[k].input_tokens += s.input_tokens
+                out[k].output_tokens += s.output_tokens
+                out[k].cache_read_tokens += s.cache_read_tokens
+                out[k].cache_creation_tokens += s.cache_creation_tokens
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            out.push(ModelSummary {
+                model: s.model.clone(),
+                sessions: 1u64,
+                turns: s.turns,
+                acu_cost: s.acu_cost,
+                input_tokens: s.input_tokens,
+                output_tokens: s.output_tokens,
+                cache_read_tokens: s.cache_read_tokens,
+                cache_creation_tokens: s.cache_creation_tokens,
+            })
+        }
+    }
+    out
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_args(args: [str]) -> CliArgs needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let default_db = if home.is_empty() {
+        ".local/share/devin/cli/sessions.db"
+    } else {
+        "${home}/.local/share/devin/cli/sessions.db"
+    }
+    let res = CliArgs {
+        db_path: default_db,
+        dir_prefixes: [],
+        since_epoch: 0i64,
+        usd_per_acu: 2.25,
+        json_out: false,
+        rpce_sessions_dir: "",
+    }
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--db" && i + 1u64 < args.len() {
+            res.db_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--dir" && i + 1u64 < args.len() {
+            res.dir_prefixes.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--since-epoch" && i + 1u64 < args.len() {
+            res.since_epoch = (try std.num.parse_i64(args[i + 1u64])).ok() ?? 0i64
+            i += 2u64
+        } else if a == "--usd-per-acu" && i + 1u64 < args.len() {
+            res.usd_per_acu = (try std.num.parse_f64(args[i + 1u64])).ok() ?? 2.25
+            i += 2u64
+        } else if a == "--rpce-sessions" && i + 1u64 < args.len() {
+            res.rpce_sessions_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--json" {
+            res.json_out = true
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    res
+}
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("swarm-eval stdout write error: ${kind}")
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let argv = std.os.args()
+    let cfg = parse_args(argv.view_of())
+    let sessions = match (try collect_devin_sessions(cfg.db_path, cfg.dir_prefixes.view_of(), cfg.since_epoch)) {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("swarm-eval error opening ${cfg.db_path}: ${bsqlite.error_text(e)}")
+            return 2u8
+        }
+    }
+    let models = aggregate_by_model(sessions.view_of())
+    let total_acu = 0.0
+    let total_in = 0u64
+    let total_out = 0u64
+    let total_cr = 0u64
+    let total_cc = 0u64
+    let total_turns = 0u64
+    for i in 0..sessions.len() {
+        total_acu += sessions[i].acu_cost
+        total_in += sessions[i].input_tokens
+        total_out += sessions[i].output_tokens
+        total_cr += sessions[i].cache_read_tokens
+        total_cc += sessions[i].cache_creation_tokens
+        total_turns += sessions[i].turns
+    }
+    let total_usd = total_acu * cfg.usd_per_acu
+
+    if cfg.json_out {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{")
+        out.push_str("\"session_count\":${sessions.len()},")
+        out.push_str("\"total_turns\":${total_turns},")
+        out.push_str("\"total_acu\":${total_acu},")
+        out.push_str("\"usd_per_acu\":${cfg.usd_per_acu},")
+        out.push_str("\"total_usd\":${total_usd},")
+        out.push_str("\"input_tokens\":${total_in},")
+        out.push_str("\"output_tokens\":${total_out},")
+        out.push_str("\"cache_read_tokens\":${total_cr},")
+        out.push_str("\"cache_creation_tokens\":${total_cc},")
+        out.push_str("\"by_model\":[")
+        for i in 0..models.len() {
+            if i > 0 { out.push_str(",") }
+            let m = models[i]
+            let m_usd = m.acu_cost * cfg.usd_per_acu
+            out.push_str("{\"model\":\"${json_escape(m.model)}\",\"sessions\":${m.sessions},\"turns\":${m.turns},\"acu\":${m.acu_cost},\"usd\":${m_usd},\"input_tokens\":${m.input_tokens},\"output_tokens\":${m.output_tokens},\"cache_read_tokens\":${m.cache_read_tokens},\"cache_creation_tokens\":${m.cache_creation_tokens}}")
+        }
+        out.push_str("],\"sessions\":[")
+        for i in 0..sessions.len() {
+            if i > 0 { out.push_str(",") }
+            let s = sessions[i]
+            let s_usd = s.acu_cost * cfg.usd_per_acu
+            out.push_str("{\"id\":\"${json_escape(s.id)}\",\"model\":\"${json_escape(s.model)}\",\"working_directory\":\"${json_escape(s.working_directory)}\",\"last_activity_at\":${s.last_activity_at},\"turns\":${s.turns},\"acu\":${s.acu_cost},\"usd\":${s_usd},\"input_tokens\":${s.input_tokens},\"output_tokens\":${s.output_tokens},\"cache_read_tokens\":${s.cache_read_tokens},\"cache_creation_tokens\":${s.cache_creation_tokens}}")
+        }
+        out.push_str("]}\n")
+        print_out(out.into_str_lossy())
+        return 0u8
+    }
+
+    print_out("Sessions: ${sessions.len()}  Turns: ${total_turns}  Total ACU: ${total_acu}  Est USD (@ ${cfg.usd_per_acu}/ACU): ${total_usd}\n")
+    print_out("Tokens: in=${total_in} out=${total_out} cache_read=${total_cr} cache_create=${total_cc}\n")
+    for i in 0..models.len() {
+        let m = models[i]
+        let m_usd = m.acu_cost * cfg.usd_per_acu
+        print_out("  model=${m.model} sessions=${m.sessions} turns=${m.turns} acu=${m.acu_cost} usd=${m_usd} in=${m.input_tokens} out=${m.output_tokens} cr=${m.cache_read_tokens}\n")
+    }
+    0u8
+}

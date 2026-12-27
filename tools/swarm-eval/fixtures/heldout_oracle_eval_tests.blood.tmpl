@@ -1,0 +1,119 @@
+namespace rp_oracle
+
+// Standalone held-out behavioral eval tests for Task 4 (no dependency on internal helper signatures
+// like `builder_full_file_budget` or `finalize_discovery` arity!).
+// Tests the exact public contract of `handle_context_builder_at`, `build_clarified_prompt`,
+// `build_oracle_mode_directive`, `build_continuation_messages_and_ref`, and `handle_oracle_chat_log`.
+
+test "eval held-out task 4: prompt-exports exclusion, residual notes, frozen pack instructions, Turn-1 replay directive, chat_name, workspace-scoped chat_log" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        std.sys.Env.Test.set("OLLAMA_HOST", "http://localhost:11434")
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            "{\"choices\":[{\"message\":{\"content\":\"Plan response v1\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":10}}",
+        )
+        let repo = "/repo_eval_wf"
+        let state = "/state_eval_wf"
+        let store_path = rp_context.workspace_store_path_in(state)
+        let settings_path = "${state}/settings/direct-settings.json"
+        let oracle_dir = "${state}/oracle"
+
+        write_text_atomic("${repo}/src/auth.blood", "namespace auth\npub fn verify_jwt_signature(tok: str) -> bool { !tok.is_empty() }\n")?
+        // Exported Oracle artifact mentioning the exact same symbol must NEVER self-pollute discovery!
+        write_text_atomic("${repo}/prompt-exports/oracle-plan-jwt.md", "# Oracle Plan\nverify_jwt_signature verify_jwt_signature verify_jwt_signature\n")?
+
+        let _ = rp_context.bind_context_at(store_path, parse_json_t("{\"op\":\"bind\",\"working_dirs\":[\"${repo}\"],\"name\":\"WF\"}")?)?
+        let doc = rp_settings.load_settings_at(settings_path)?
+        let _ = doc.set_value("models.planning_model", parse_json_t("\"ollama/qwen2.5-coder:32b\"")?)?
+        let _ = rp_settings.save_settings_at(settings_path, mut doc)?
+
+        // 1. `clarify` preserves residual `<constraints>` outside `<task>`/`<context>` and excludes `prompt-exports/`
+        let clarify_raw = handle_context_builder_at(
+            parse_json_t("{\"response_type\":\"clarify\",\"instructions\":\"<task>Refactor verify_jwt_signature</task><context>Auth module</context><constraints>Zero allocations on hot path</constraints>\"}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let cj = parse_json_t(clarify_raw)?
+        let pack_ref = match cj.get_view("context_pack_ref") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert pack_ref.starts_with("oracle-pack:sha256:")
+        let c_prompt = match cj.get_view("prompt") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert c_prompt.contains("## Task")
+        assert c_prompt.contains("## Context")
+        assert c_prompt.contains("## Additional Notes")
+        assert c_prompt.contains("Zero allocations on hot path")
+        let sel_paths = match cj.get_view("selected_paths") { .Some(v) => rp_core.json_value_as_str_vec(v.to_owned()), .None => [] }
+        assert sel_paths.len() == 1
+        assert sel_paths[0].ends_with("src/auth.blood")
+        assert !sel_paths[0].contains("prompt-exports")
+        assert c_prompt.contains("src/auth.blood")
+        assert !c_prompt.contains("prompt-exports")
+
+        // 2. Follow-up `response_type="plan"` with ONLY `context_pack_ref` recovers the saved instructions from provenance!
+        let plan_raw = handle_context_builder_at(
+            parse_json_t("{\"response_type\":\"plan\",\"context_pack_ref\":\"${pack_ref}\",\"chat_name\":\"JWT Plan\",\"export_response\":true}")?,
+            store_path,
+            settings_path,
+            oracle_dir,
+        )?
+        let pj = parse_json_t(plan_raw)?
+        let plan_cid = match pj.get_view("chat_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert !plan_cid.is_empty()
+        let saved_sess = load_oracle_session_at(oracle_dir, plan_cid)?
+        assert saved_sess.name == "JWT Plan"
+        assert saved_sess.messages.len() == 2
+        assert saved_sess.messages[0].text.contains("Refactor verify_jwt_signature")
+        assert saved_sess.messages[0].text.contains("Zero allocations on hot path")
+
+        // 3. Replaying Turn 1 during continuation preserves `first_mode_directive` (`[Architect]`)
+        let sdoc = rp_settings.load_settings_at(settings_path)?
+        let plan_dir = build_oracle_mode_directive(.Plan, sdoc)
+        assert plan_dir.contains("[Architect]")
+        let (replayed_msgs, _) = build_continuation_messages_and_ref(
+            saved_sess.messages.view_of(),
+            ContinuationPromptInput {
+                oracle_dir: oracle_dir.clone(),
+                current_context: "",
+                git_diff_text: "",
+                first_mode_directive: plan_dir,
+                mode_directive: build_oracle_mode_directive(.Chat, sdoc),
+                message: "Follow-up question",
+            },
+        )?
+        assert replayed_msgs.len() == 3
+        assert replayed_msgs[0].content.contains("[Architect]")
+
+        // 4. `handle_oracle_chat_log` filters by `workspace_id` when `chat_id` is omitted
+        let other_sess = OracleSession {
+            id: "99999999-9999-4999-8999-999999999999",
+            short_id: "99999999",
+            workspace_id: "ws-unrelated-other",
+            context_id: "ctx-other",
+            name: "Unrelated",
+            mode: "chat",
+            status: "completed",
+            primary_model: "ollama/qwen2.5-coder:32b",
+            additional_models: [],
+            lane_index: 0,
+            messages: [OracleMessage { role: "assistant", text: "UNRELATED_SECRET", timestamp: "2099-01-01T00:00:00Z" }],
+            created_at: "2099-01-01T00:00:00Z",
+            updated_at: "2099-01-01T00:00:00Z",
+        }
+        save_oracle_session_at(oracle_dir, other_sess)?
+        let scoped_log = handle_oracle_chat_log(
+            parse_json_t("{\"op\":\"read\",\"workspace_id\":\"${saved_sess.workspace_id}\"}")?,
+            oracle_dir,
+        )?
+        assert scoped_log.contains(plan_cid)
+        assert !scoped_log.contains("UNRELATED_SECRET")
+    }
+}
