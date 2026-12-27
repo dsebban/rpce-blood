@@ -185,6 +185,11 @@ pub struct AuthProxyConfig {
     pub proxy_token_env: Option<str>
     /// Optional hard cap on forwarded upstream requests (`0` = unlimited).
     pub max_requests: u64
+    /// Optional explicit allowlist of canonical CLI/ACP agent kinds for `POST /v1/agent/complete`
+    /// (for example `["devin", "claudeCode"]`). Empty disables the host-side agent broker endpoint.
+    pub allowed_agents: Vec<str>
+    /// Optional allowlisted model IDs for `POST /v1/agent/complete` (empty allows any model for allowed agents).
+    pub allowed_models: Vec<str>
     /// Maximum request body size in bytes.
     pub max_body_bytes: u64
     /// Maximum upstream response body size in bytes.
@@ -205,24 +210,32 @@ pub fn AuthProxyConfig.default() -> AuthProxyConfig {
         upstream_key_env: .None,
         proxy_token_env: .None,
         max_requests: 0u64,
+        allowed_agents: [],
+        allowed_models: [],
         max_body_bytes: AUTH_PROXY_MAX_BODY_BYTES,
         max_response_bytes: AUTH_PROXY_MAX_RESPONSE_BYTES,
         timeout_ms: AUTH_PROXY_TIMEOUT_MS,
     }
 }
 
-/// Resolved runtime secrets held only inside the proxy process.
-pub struct AuthProxySecrets {
-    pub upstream_key: str
-    pub proxy_token: Option<str>
-}
-
 /// Outcome of validating an incoming proxy request before contacting upstream.
 @derive(std.Eq, std.Show)
 pub enum AuthProxyDecision {
     Forward { path: str }
+    AgentBroker
     Health
     Reject { status: u16, message: str }
+}
+
+/// Parsed JSON body for `POST /v1/agent/complete`.
+@derive(std.Eq, std.Show)
+pub struct AgentBrokerRequest {
+    pub agent: str
+    pub model: str
+    pub prompt: str
+    pub system_prompt: str
+    pub reasoning_effort: str
+    pub timeout_sec: u64
 }
 
 /// Parse an IPv4 dotted quad string into host-byte-order `u32`.
@@ -360,10 +373,200 @@ pub fn extract_proxy_client_token(
     .None
 }
 
-/// Validate method, provider path allowlist, optional per-run client token, query allowlist,
-/// and optional request cap.
-pub fn evaluate_auth_proxy_request_for_provider(
+/// Resolved runtime secrets held only inside the proxy process.
+pub struct AuthProxySecrets {
+    pub upstream_key: str
+    pub proxy_token: Option<str>
+}
+
+/// Canonicalize a comma-separated list of CLI/ACP agent kinds for `--allow-agents`.
+pub fn parse_allow_agents_flag(raw: str) -> Vec<str> fails { rp_core.RpError } {
+    let out: Vec<str> = []
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if item.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(item)
+        let canon = if low == "claude" || low == "claudecode" {
+            "claudeCode"
+        } else if low == "claudecodeglm" || low == "glm" {
+            "claudeCodeGLM"
+        } else if low == "kimicode" || low == "kimi" {
+            "kimiCode"
+        } else if low == "customclaudecompatible" {
+            "customClaudeCompatible"
+        } else if low == "codex" || low == "codexexec" {
+            "codexExec"
+        } else if low == "opencode" {
+            "openCode"
+        } else if low == "cursor" {
+            "cursor"
+        } else if low == "grok" || low == "grokbuild" {
+            "grokBuild"
+        } else if low == "antigravity" {
+            "antigravity"
+        } else if low == "devin" {
+            "devin"
+        } else {
+            fail rp_core.RpError.invalid_params("unsupported agent '$item' in --allow-agents")
+        }
+        if !str_vec_contains(out.view_of(), canon) {
+            out.push(canon)
+        }
+    }
+    if out.len() == 0 {
+        fail rp_core.RpError.invalid_params("--allow-agents must list at least one agent kind")
+    }
+    out
+}
+
+/// Parse a comma-separated model allowlist for `--allow-models`.
+pub fn parse_allow_models_flag(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if !item.is_empty() && !str_vec_contains(out.view_of(), item) {
+            out.push(item)
+        }
+    }
+    out
+}
+
+/// Parse and validate a `POST /v1/agent/complete` JSON body.
+/// Explicitly rejects caller-supplied `cwd`, `sandbox`, `mcp_config_path`, or `sessions_dir`
+/// so untrusted containers can never escape host-enforced read-only isolation.
+pub fn parse_agent_broker_request(
+    raw_json: str,
+    allowed_agents: [str],
+    allowed_models: [str],
+    default_timeout_ms: u64,
+) -> AgentBrokerRequest fails { rp_core.RpError } {
+    let root = try {
+        rp_core.parse_json_repaired(raw_json)?
+    } catch {
+        std.json.Bad { .. } => fail rp_core.RpError.invalid_params("invalid JSON body for /v1/agent/complete"),
+    }
+    if root.get_view("cwd").is_some()
+        || root.get_view("sandbox").is_some()
+        || root.get_view("mcp_config_path").is_some()
+        || root.get_view("sessions_dir").is_some()
+        || root.get_view("resume_session_id").is_some() {
+        fail rp_core.RpError.denied("host agent broker forbids caller-supplied cwd, sandbox, mcp_config_path, sessions_dir, or resume_session_id")
+    }
+    let agent = match root.get_view("agent") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.trim(),
+            .None => "",
+        },
+        .None => "",
+    }
+    if agent.is_empty() {
+        fail rp_core.RpError.invalid_params("missing required field 'agent'")
+    }
+    if !str_vec_contains(allowed_agents, agent) {
+        fail rp_core.RpError.denied("agent '$agent' is not allowed by --allow-agents")
+    }
+    let model = match root.get_view("model") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.trim(),
+            .None => "",
+        },
+        .None => "",
+    }
+    if model.is_empty() {
+        fail rp_core.RpError.invalid_params("missing required field 'model'")
+    }
+    if allowed_models.len() > 0 && !str_vec_contains(allowed_models, model) {
+        fail rp_core.RpError.denied("model '$model' is not allowed by --allow-models")
+    }
+    let prompt = match root.get_view("prompt") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+    if prompt.trim().is_empty() {
+        fail rp_core.RpError.invalid_params("missing required field 'prompt'")
+    }
+    let system_prompt = match root.get_view("system_prompt") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let reasoning_effort = match root.get_view("reasoning_effort") {
+        .Some(v) => (v.as_str() ?? "").trim(),
+        .None => "",
+    }
+    let default_sec: u64 = if default_timeout_ms > 0u64 {
+        let s = default_timeout_ms / 1_000u64
+        if s > 0u64 { s } else { 1u64 }
+    } else {
+        120u64
+    }
+    let max_sec: u64 = default_sec
+    let timeout_sec: u64 = match root.get_view("timeout_sec") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => {
+                if n == 0u64 { default_sec } else if n > max_sec { max_sec } else { n }
+            },
+            .None => default_sec,
+        },
+        .None => default_sec,
+    }
+    AgentBrokerRequest {
+        agent: move agent,
+        model: move model,
+        prompt: move prompt,
+        system_prompt: move system_prompt,
+        reasoning_effort: move reasoning_effort,
+        timeout_sec,
+    }
+}
+
+/// Convert a validated broker request into a strictly sandboxed read-only `CliRunRequest`.
+/// Forces `sandbox: "read-only"`, `isolate_cwd: true`, empty `mcp_config_path`, and empty `sessions_dir`.
+pub fn build_isolated_agent_broker_cli_request(move req: AgentBrokerRequest) -> CliRunRequest {
+    CliRunRequest {
+        agent: req.agent,
+        model: req.model,
+        prompt: req.prompt,
+        system_prompt: req.system_prompt,
+        cwd: "",
+        sandbox: "read-only",
+        reasoning_effort: req.reasoning_effort,
+        mcp_config_path: "",
+        resume_session_id: "",
+        timeout_sec: req.timeout_sec,
+        isolate_cwd: true,
+        sessions_dir: "",
+    }
+}
+
+/// Serialize a brokered `CliRunResult` into JSON without leaking stderr secrets.
+priv fn encode_agent_broker_response_json(agent: str, model: str, res: CliRunResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "agent", agent, false)
+    rp_core.json_push_str_field(mut out, "model", model, false)
+    rp_core.json_push_str_field(mut out, "text", res.text, false)
+    rp_core.json_push_str_field(mut out, "stop_reason", res.stop_reason, false)
+    rp_core.json_push_u64_field(mut out, "input_tokens", res.input_tokens, false)
+    rp_core.json_push_u64_field(mut out, "output_tokens", res.output_tokens, false)
+    rp_core.json_push_u64_field(mut out, "cache_read_tokens", res.cache_read_tokens, false)
+    rp_core.json_push_u64_field(mut out, "cache_creation_tokens", res.cache_creation_tokens, false)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Validate method, path allowlist, optional per-run client token, query allowlist,
+/// and optional request cap (supporting both HTTP provider forwarding and the host agent broker).
+pub fn evaluate_auth_proxy_request_with_broker(
     spec: AuthProxyProviderSpec,
+    agent_broker_enabled: bool,
     method: http.Method,
     target: str,
     x_api_key: Option<str>,
@@ -389,6 +592,25 @@ pub fn evaluate_auth_proxy_request_for_provider(
     if path.contains("..") || path.contains("\\") || path.contains("%") {
         return AuthProxyDecision.Reject { status: 403u16, message: "path not allowed" }
     }
+    let is_broker = path == "/v1/agent/complete"
+    if is_broker {
+        if !agent_broker_enabled {
+            return AuthProxyDecision.Reject { status: 403u16, message: "endpoint not allowlisted" }
+        }
+        if target.len() > path.len() {
+            return AuthProxyDecision.Reject { status: 403u16, message: "query string not allowed" }
+        }
+        if expected_proxy_token is .Some(expected) {
+            let provided = extract_proxy_client_token(x_api_key, api_key, authorization) ?? ""
+            if !constant_time_eq_str(provided, expected) {
+                return AuthProxyDecision.Reject { status: 401u16, message: "invalid proxy token" }
+            }
+        }
+        if max_requests > 0u64 && forwarded_count >= max_requests {
+            return AuthProxyDecision.Reject { status: 429u16, message: "proxy max requests reached" }
+        }
+        return AuthProxyDecision.AgentBroker
+    }
     if !str_vec_contains(spec.allowed_paths.view_of(), path) {
         return AuthProxyDecision.Reject { status: 403u16, message: "endpoint not allowlisted" }
     }
@@ -410,6 +632,33 @@ pub fn evaluate_auth_proxy_request_for_provider(
         return AuthProxyDecision.Reject { status: 403u16, message: "query string not allowed" }
     }
     AuthProxyDecision.Forward { path }
+}
+
+/// Validate method, provider path allowlist, optional per-run client token, query allowlist,
+/// and optional request cap.
+pub fn evaluate_auth_proxy_request_for_provider(
+    spec: AuthProxyProviderSpec,
+    method: http.Method,
+    target: str,
+    x_api_key: Option<str>,
+    api_key: Option<str>,
+    authorization: Option<str>,
+    expected_proxy_token: Option<str>,
+    forwarded_count: u64,
+    max_requests: u64,
+) -> AuthProxyDecision {
+    evaluate_auth_proxy_request_with_broker(
+        spec,
+        false,
+        method,
+        target,
+        x_api_key,
+        api_key,
+        authorization,
+        expected_proxy_token,
+        forwarded_count,
+        max_requests,
+    )
 }
 
 /// Normalize `--auth-header` override to one of `bearer`, `x-api-key`, or `api-key`.
@@ -596,12 +845,12 @@ priv fn emit_auth_proxy_log(log_line: |str|, msg: str) {
 }
 
 /// Handle one accepted HTTP/1.1 connection synchronously, forwarding allowlisted
-/// provider requests through the caller-provided `http.Client`.
+/// provider requests or executing sandboxed host-side CLI/ACP broker completions.
 priv fn serve_one_auth_proxy_conn(
     move fd: std.os.Fd,
     mut state: AuthProxyState,
     on_log: |str|,
-) needs { http.Client, std.sys.Net } {
+) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     defer std.sys.Net.close_quiet(move fd)
     let rx = std.bytes.Bytes.with_capacity(4_096)
     let last_scan: u64 = 0u64
@@ -652,8 +901,11 @@ priv fn serve_one_auth_proxy_conn(
     let x_key = http.request_header(req, rx_view, "x-api-key")
     let a_key = http.request_header(req, rx_view, "api-key")
     let authz = http.request_header(req, rx_view, "authorization")
-    let decision = evaluate_auth_proxy_request_for_provider(
+    let broker_enabled = state.config.allowed_agents.len() > 0
+    let http_forward_enabled = !state.secrets.upstream_key.trim().is_empty() && !state.spec.upstream_base_url.trim().is_empty()
+    let decision = evaluate_auth_proxy_request_with_broker(
         state.spec,
+        broker_enabled,
         req.head.method,
         target,
         x_key,
@@ -669,6 +921,71 @@ priv fn serve_one_auth_proxy_conn(
         },
         AuthProxyDecision.Reject { status, message } => {
             write_proxy_json(mut tx, status, auth_proxy_error_json(message), date, true)
+        },
+        AuthProxyDecision.Forward { .. } if !http_forward_enabled => {
+            write_proxy_json(mut tx, 403u16, auth_proxy_error_json("http forwarding disabled (no upstream key configured)"), date, true)
+        },
+        AuthProxyDecision.AgentBroker => {
+            let off = req.body.off.to_u64()
+            let end = off + req.body.len.to_u64()
+            let raw_body = if end <= rx_view.len {
+                try {
+                    std.text.from_utf8_slice(rx_view[off..end])?
+                } catch {
+                    std.Malformed { .. } => {
+                        write_proxy_json(mut tx, 400u16, auth_proxy_error_json("request body must be UTF-8 JSON"), date, true)
+                        let _ = try std.sys.Net.send(fd, tx.view_of())
+                        return
+                    },
+                }
+            } else {
+                ""
+            }
+            let broker_req = match (try parse_agent_broker_request(
+                raw_body,
+                state.config.allowed_agents.view_of(),
+                state.config.allowed_models.view_of(),
+                state.config.timeout_ms,
+            )) {
+                .Ok(r) => r,
+                .Err(err) => {
+                    let st = if err.code == "denied" { 403u16 } else { 400u16 }
+                    write_proxy_json(mut tx, st, auth_proxy_error_json(err.message), date, true)
+                    let _ = try std.sys.Net.send(fd, tx.view_of())
+                    return
+                },
+            }
+            let agent_id = broker_req.agent.clone()
+            let model_id = broker_req.model.clone()
+            let cli_req = build_isolated_agent_broker_cli_request(move broker_req)
+            state.forwarded_count = state.forwarded_count + 1u64
+            let t0 = std.perf.now_ns()
+            let cli_res = try run_cli_agent(cli_req)
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            match cli_res {
+                .Ok(res) => {
+                    if res.stop_reason == "refusal" {
+                        emit_auth_proxy_log(on_log, "[auth-proxy] broker agent=$agent_id model=$model_id status=403 ms=$elapsed_ms req=${state.forwarded_count}")
+                        write_proxy_json(mut tx, 403u16, auth_proxy_error_json("agent refused request"), date, true)
+                    } else if res.exit_code != 0 && res.text.is_empty() {
+                        emit_auth_proxy_log(on_log, "[auth-proxy] broker agent=$agent_id model=$model_id status=502 ms=$elapsed_ms req=${state.forwarded_count}")
+                        write_proxy_json(mut tx, 502u16, auth_proxy_error_json(redact_secrets_in_text(res.stderr)), date, true)
+                    } else {
+                        let out_len = res.text.len()
+                        emit_auth_proxy_log(
+                            on_log,
+                            "[auth-proxy] broker agent=$agent_id model=$model_id status=200 ms=$elapsed_ms out_bytes=$out_len req=${state.forwarded_count}",
+                        )
+                        let body_json = encode_agent_broker_response_json(agent_id, model_id, res)
+                        write_proxy_json(mut tx, 200u16, move body_json, date, true)
+                    }
+                },
+                .Err(err) => {
+                    let desc = redact_secrets_in_text(err.message)
+                    emit_auth_proxy_log(on_log, "[auth-proxy] broker agent=$agent_id model=$model_id error ms=$elapsed_ms req=${state.forwarded_count}")
+                    write_proxy_json(mut tx, 502u16, auth_proxy_error_json(desc), date, true)
+                },
+            }
         },
         AuthProxyDecision.Forward { path } => {
             let off = req.body.off.to_u64()
@@ -742,12 +1059,14 @@ priv fn serve_one_auth_proxy_conn(
     let _ = try std.sys.Net.send(fd, tx.view_of())
 }
 
-/// Bind and run the provider credential-injecting loopback proxy until interrupted.
+/// Bind and run the provider credential-injecting loopback proxy (and optional
+/// host-side CLI/ACP agent broker) until interrupted.
 pub fn run_auth_proxy(
     config: AuthProxyConfig,
     on_ready: |str|,
     on_log: |str|,
-) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let broker_enabled = config.allowed_agents.len() > 0
     let spec = match (try resolve_auth_proxy_provider_spec(config.provider)) {
         .Ok(s) => s,
         .Err(err) => {
@@ -764,7 +1083,7 @@ pub fn run_auth_proxy(
             },
         }
     }
-    if spec.upstream_base_url.trim().is_empty() {
+    if !broker_enabled && spec.upstream_base_url.trim().is_empty() {
         emit_auth_proxy_log(
             on_log,
             "auth-proxy: ERROR: provider '${spec.provider_id}' requires --upstream-url https://...",
@@ -781,21 +1100,32 @@ pub fn run_auth_proxy(
         }
     }
 
-    let key_env = match config.upstream_key_env {
-        .Some(v) => v.trim(),
-        .None => spec.default_key_env.trim(),
+    let upstream_key = ""
+    let has_upstream_url = !spec.upstream_base_url.trim().is_empty()
+    let has_explicit_key_env = match config.upstream_key_env {
+        .Some(v) => !v.trim().is_empty(),
+        .None => false,
     }
-    if key_env.is_empty() {
-        emit_auth_proxy_log(on_log, "auth-proxy: ERROR: --upstream-key-env is required for provider '${spec.provider_id}'")
-        return 2u8
-    }
-    let upstream_key = match std.sys.Env.var(key_env) {
-        .Some(v) => v.trim(),
-        .None => "",
-    }
-    if upstream_key.is_empty() {
-        emit_auth_proxy_log(on_log, "auth-proxy: ERROR: environment variable '$key_env' is not set or empty")
-        return 1u8
+    if has_upstream_url && (!broker_enabled || has_explicit_key_env) {
+        let key_env = match config.upstream_key_env {
+            .Some(v) => v.trim(),
+            .None => spec.default_key_env.trim(),
+        }
+        if key_env.is_empty() {
+            if !broker_enabled {
+                emit_auth_proxy_log(on_log, "auth-proxy: ERROR: --upstream-key-env is required for provider '${spec.provider_id}'")
+                return 2u8
+            }
+        } else {
+            upstream_key = match std.sys.Env.var(key_env) {
+                .Some(v) => v.trim(),
+                .None => "",
+            }
+            if upstream_key.is_empty() && !broker_enabled {
+                emit_auth_proxy_log(on_log, "auth-proxy: ERROR: environment variable '$key_env' is not set or empty")
+                return 1u8
+            }
+        }
     }
     let proxy_token: Option<str> = match config.proxy_token_env {
         .Some(tok_env) => {
@@ -812,6 +1142,10 @@ pub fn run_auth_proxy(
             }
         },
         .None => .None,
+    }
+    if broker_enabled && proxy_token.is_none() {
+        emit_auth_proxy_log(on_log, "auth-proxy: ERROR: --allow-agents requires --proxy-token-env so only authorized clients can invoke host agents")
+        return 2u8
     }
 
     let listener = match (try http.listen_on(config.addr, config.port)) {
@@ -845,7 +1179,7 @@ pub fn run_auth_proxy(
     let tok_mode = if proxy_token.is_some() { "required" } else { "none" }
     emit_auth_proxy_log(
         on_log,
-        "[auth-proxy] provider=${spec.provider_id} listening=$listen_url upstream=${spec.upstream_base_url} auth=${spec.auth_header_mode} token=$tok_mode max_requests=${config.max_requests}",
+        "[auth-proxy] provider=${spec.provider_id} listening=$listen_url upstream=${spec.upstream_base_url} auth=${spec.auth_header_mode} broker=$broker_enabled token=$tok_mode max_requests=${config.max_requests}",
     )
 
     let state = AuthProxyState {
