@@ -1,10 +1,7 @@
 namespace swarm_eval
 
-// Pure-Blood cost & telemetry collector for Devin (`sessions.db`) + `rpce-blood` agent sessions.
-// Reads Devin's SQLite database directly via `bsqlite` (zero Python/C sqlite3 dependency) and
-// computes exact ACU cost, USD estimate ($2.25/ACU by default, configurable via `--usd-per-acu`),
-// token counts (input, output, cache_read, cache_creation), and per-model breakdown for all
-// sessions matching a working-directory prefix and optional `--since-epoch` floor.
+// Pure-Blood cost & phase-timing telemetry collector for Devin (`sessions.db`) + `rpce-blood`
+// agent sessions (`<state_dir>/agents/sessions/*.json`). Reads SQLite directly via `bsqlite`.
 
 struct SessionCost {
     id: str
@@ -12,11 +9,56 @@ struct SessionCost {
     working_directory: str
     last_activity_at: i64
     acu_cost: f64
+    summed_committed_acu: f64
     input_tokens: u64
     output_tokens: u64
     cache_read_tokens: u64
     cache_creation_tokens: u64
+    peak_context_tokens: u64
+    cache_hit_pct: f64
+    cache_misses: u64
+    max_idle_s: i64
     turns: u64
+    role: str
+}
+
+@derive(Copy)
+struct TurnUsage {
+    start_epoch: i64
+    end_epoch: i64
+    in_tok: u64
+    out_tok: u64
+    cr_tok: u64
+    cc_tok: u64
+    committed_acu: f64
+}
+
+struct RpceSessionMeta {
+    id: str
+    name: str
+    model_id: str
+    worktree_path: str
+    status: str
+    created_epoch: i64
+    ended_epoch: i64
+    duration_seconds: u64
+    turn_count: u64
+    provider_session_id: str
+    role: str
+}
+
+struct PhaseTiming {
+    run_start_epoch: i64
+    run_end_epoch: i64
+    time_to_first_worker_s: i64
+    workers_window_s: i64
+    max_impl_worker_s: u64
+    review_fix_s: i64
+    post_workers_s: i64
+    rpce_sessions_total: u64
+    rpce_sessions_matched: u64
+    review_sessions: u64
+    fix_sessions: u64
 }
 
 struct ModelSummary {
@@ -37,6 +79,10 @@ struct CliArgs {
     usd_per_acu: f64
     json_out: bool
     rpce_sessions_dir: str
+    devin_sessions_root: str
+    run_start_epoch: i64
+    run_end_epoch: i64
+    strict_match: bool
 }
 
 priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
@@ -63,40 +109,70 @@ priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
 }
 
 priv fn json_f64(v: view std.json.Value) -> Option<f64> {
-    if v.as_f64() is .Some(f) {
-        return .Some(f)
-    }
-    if v.as_i64() is .Some(i) {
-        return .Some(i.to_f64())
-    }
-    if v.as_u64() is .Some(u) {
-        return .Some(u.to_f64())
-    }
+    if v.as_f64() is .Some(f) { return .Some(f) }
+    if v.as_i64() is .Some(i) { return .Some(i.to_f64()) }
+    if v.as_u64() is .Some(u) { return .Some(u.to_f64()) }
     .None
 }
 
 priv fn json_u64(v: view std.json.Value) -> u64 {
-    if v.as_u64() is .Some(u) {
-        return u
-    }
-    if v.as_i64() is .Some(i) && i > 0 {
-        return i.to_u64()
-    }
+    if v.as_u64() is .Some(u) { return u }
+    if v.as_i64() is .Some(i) && i > 0 { return i.to_u64() }
     0u64
 }
 
-priv fn matches_any_prefix(path: str, prefixes: [str]) -> bool {
-    if prefixes.is_empty() {
-        return true
+priv fn strip_private_prefix(p: str) -> str {
+    if p.starts_with("/private/") {
+        return p[8u64..p.len()]
     }
+    p.clone()
+}
+
+priv fn trim_trailing_slash(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    p[0u64..end]
+}
+
+priv fn norm_path(p: str) -> str {
+    trim_trailing_slash(strip_private_prefix(p))
+}
+
+priv fn matches_any_prefix(path: str, prefixes: [str]) -> bool {
+    if prefixes.is_empty() { return true }
+    let np = norm_path(path)
     for i in 0..prefixes.len() {
-        let p = prefixes[i]
-        if p.is_empty() { continue }
-        if path == p || path.starts_with("${p}/") || path.contains(p) {
+        let raw = prefixes[i]
+        if raw.is_empty() { continue }
+        let p = norm_path(raw)
+        if np == p || np.starts_with("${p}/") {
             return true
         }
     }
     false
+}
+
+// Parse RFC3339 UTC timestamp "YYYY-MM-DDTHH:MM:SS..." into Unix epoch seconds.
+priv fn parse_rfc3339_epoch(s: str) -> i64 {
+    if s.len() < 19u64 { return 0i64 }
+    let y = (try std.num.parse_i64(s[0u64..4u64])).ok() ?? 0i64
+    let m = (try std.num.parse_i64(s[5u64..7u64])).ok() ?? 0i64
+    let d = (try std.num.parse_i64(s[8u64..10u64])).ok() ?? 0i64
+    let hh = (try std.num.parse_i64(s[11u64..13u64])).ok() ?? 0i64
+    let mm = (try std.num.parse_i64(s[14u64..16u64])).ok() ?? 0i64
+    let ss = (try std.num.parse_i64(s[17u64..19u64])).ok() ?? 0i64
+    if y < 1970i64 || m < 1i64 || m > 12i64 || d < 1i64 || d > 31i64 { return 0i64 }
+    // Howard Hinnant civil-from-days inverse (UTC days since 1970-01-01)
+    let yr = if m <= 2i64 { y - 1i64 } else { y }
+    let era = yr / 400i64
+    let yoe = yr - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days = era * 146097i64 + doe - 719468i64
+    days * 86400i64 + hh * 3600i64 + mm * 60i64 + ss
 }
 
 priv fn parse_session_acu(meta_json: str) -> f64 {
@@ -106,44 +182,84 @@ priv fn parse_session_acu(meta_json: str) -> f64 {
     json_f64(v) ?? 0.0
 }
 
-priv fn parse_message_usage(chat_msg_json: str) -> (u64, u64, u64, u64, bool, str) {
+priv fn parse_message_usage(chat_msg_json: str) -> (TurnUsage, bool, str) {
+    let zero = TurnUsage { start_epoch: 0i64, end_epoch: 0i64, in_tok: 0u64, out_tok: 0u64, cr_tok: 0u64, cc_tok: 0u64, committed_acu: 0.0 }
     if chat_msg_json.is_empty() {
-        return (0u64, 0u64, 0u64, 0u64, false, "")
+        return (zero, false, "")
     }
     let .Ok(val) = (try std.json.decode<std.json.Value>(chat_msg_json)) else {
-        return (0u64, 0u64, 0u64, 0u64, false, "")
+        return (zero, false, "")
     }
     let .Some(meta) = val.get_view("metadata") else {
-        return (0u64, 0u64, 0u64, 0u64, false, "")
+        return (zero, false, "")
     }
     let req_id = match meta.get_view("request_id") {
         .Some(rv) => (rv.as_str() ?? "").clone(),
         .None => "",
     }
+    let start_ep = match meta.get_view("started_generation_at") {
+        .Some(sv) => parse_rfc3339_epoch(sv.as_str() ?? ""),
+        .None => 0i64,
+    }
+    let end_ep = match meta.get_view("created_at") {
+        .Some(ev) => parse_rfc3339_epoch(ev.as_str() ?? ""),
+        .None => start_ep,
+    }
+    let committed = match meta.get_view("committed_acu_cost") {
+        .Some(cv) => json_f64(cv) ?? 0.0,
+        .None => 0.0,
+    }
+    let has_cost = meta.get_view("committed_acu_cost").is_some()
     let .Some(metrics) = meta.get_view("metrics") else {
-        return (0u64, 0u64, 0u64, 0u64, false, req_id)
+        let u = TurnUsage { start_epoch: start_ep, end_epoch: end_ep, in_tok: 0u64, out_tok: 0u64, cr_tok: 0u64, cc_tok: 0u64, committed_acu: committed }
+        return (u, has_cost, req_id)
     }
     let in_tok = match metrics.get_view("input_tokens") { .Some(v) => json_u64(v), .None => 0u64 }
     let out_tok = match metrics.get_view("output_tokens") { .Some(v) => json_u64(v), .None => 0u64 }
     let cr_tok = match metrics.get_view("cache_read_tokens") { .Some(v) => json_u64(v), .None => 0u64 }
     let cc_tok = match metrics.get_view("cache_creation_tokens") { .Some(v) => json_u64(v), .None => 0u64 }
-    let has_cost = meta.get_view("committed_acu_cost").is_some()
-    (in_tok, out_tok, cr_tok, cc_tok, has_cost || in_tok > 0 || out_tok > 0, req_id)
+    let u = TurnUsage {
+        start_epoch: start_ep,
+        end_epoch: if end_ep >= start_ep { end_ep } else { start_ep },
+        in_tok,
+        out_tok,
+        cr_tok,
+        cc_tok,
+        committed_acu: committed,
+    }
+    (u, has_cost || in_tok > 0 || out_tok > 0, req_id)
 }
 
-priv fn collect_devin_sessions(
+priv fn sort_turns_by_start(mut turns: Vec<TurnUsage>) {
+    // Simple insertion sort (sessions have <= 200 turns)
+    let i = 1u64
+    while i < turns.len() {
+        let cur = turns[i]
+        let j = i
+        while j > 0u64 && turns[j - 1u64].start_epoch > cur.start_epoch {
+            turns[j] = turns[j - 1u64]
+            j -= 1u64
+        }
+        turns[j] = cur
+        i += 1u64
+    }
+}
+
+priv fn collect_devin_db(
     db_path: str,
     prefixes: [str],
     since_epoch: i64,
-) -> Vec<SessionCost> needs { std.sys.Fs } fails { bsqlite.Error } {
+    mut seen_sids: Set<str>,
+    mut out: Vec<SessionCost>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(db_path)?
     defer db.close()
     let rows = db.query(
         "SELECT id, working_directory, model, metadata, last_activity_at FROM sessions ORDER BY last_activity_at ASC",
     )?
-    let out: Vec<SessionCost> = []
     for i in 0..rows.len() {
         let sid = cell_str(rows, i, 0u64)
+        if seen_sids.contains(sid) { continue }
         let wdir = cell_str(rows, i, 1u64)
         let model = cell_str(rows, i, 2u64)
         let meta = cell_str(rows, i, 3u64)
@@ -156,41 +272,222 @@ priv fn collect_devin_sessions(
             "SELECT chat_message FROM message_nodes WHERE session_id = ?1",
             [bsqlite.OwnedVal.text(sid)],
         )?
-        let in_tok = 0u64
-        let out_tok = 0u64
-        let cr_tok = 0u64
-        let cc_tok = 0u64
-        let turns = 0u64
+        let turn_list: Vec<TurnUsage> = []
         let seen_reqs: Set<str> = Set.new()
         for j in 0..mrows.len() {
             let cm = cell_str(mrows, j, 0u64)
-            let (it, ot, cr, cc, counted, req_id) = parse_message_usage(cm)
+            let (tu, counted, req_id) = parse_message_usage(cm)
             if !counted { continue }
-            // Devin stores duplicate node rows per request_id across snapshots; deduplicate by request_id.
             if !req_id.is_empty() {
                 if seen_reqs.contains(req_id) { continue }
                 seen_reqs.insert(req_id)
             }
-            in_tok += it
-            out_tok += ot
-            cr_tok += cr
-            cc_tok += cc
-            turns += 1u64
+            turn_list.push(tu)
         }
+        sort_turns_by_start(mut turn_list)
+
+        let in_tok = 0u64
+        let out_tok = 0u64
+        let cr_tok = 0u64
+        let cc_tok = 0u64
+        let peak_ctx = 0u64
+        let summed_acu = 0.0
+        let cache_misses = 0u64
+        let max_idle_s = 0i64
+        let prev_end = 0i64
+        let prev_ctx = 0u64
+        for j in 0..turn_list.len() {
+            let tu = turn_list[j]
+            in_tok += tu.in_tok
+            out_tok += tu.out_tok
+            cr_tok += tu.cr_tok
+            cc_tok += tu.cc_tok
+            let turn_ctx = tu.in_tok + tu.cr_tok + tu.cc_tok
+            if turn_ctx > peak_ctx { peak_ctx = turn_ctx }
+            summed_acu += tu.committed_acu
+            if j > 0u64 {
+                if prev_end > 0i64 && tu.start_epoch > prev_end {
+                    let gap = tu.start_epoch - prev_end
+                    if gap > max_idle_s { max_idle_s = gap }
+                }
+                // Provider cache miss on a warm turn: cache_read dropped below 50% of prior context
+                if prev_ctx > 0u64 && tu.cr_tok * 2u64 < prev_ctx {
+                    cache_misses += 1u64
+                }
+            }
+            prev_end = tu.end_epoch
+            prev_ctx = turn_ctx
+        }
+        let denom = in_tok + cr_tok + cc_tok
+        let hit_pct = if denom > 0u64 { (cr_tok.to_f64() * 100.0) / denom.to_f64() } else { 0.0 }
+        let eff_acu = if acu == 0.0 && summed_acu > 0.0 { summed_acu } else { acu }
+        seen_sids.insert(sid.clone())
         out.push(SessionCost {
             id: sid,
             model,
             working_directory: wdir,
             last_activity_at: last_act,
-            acu_cost: acu,
+            acu_cost: eff_acu,
+            summed_committed_acu: summed_acu,
             input_tokens: in_tok,
             output_tokens: out_tok,
             cache_read_tokens: cr_tok,
             cache_creation_tokens: cc_tok,
-            turns,
+            peak_context_tokens: peak_ctx,
+            cache_hit_pct: hit_pct,
+            cache_misses,
+            max_idle_s,
+            turns: turn_list.len(),
+            role: "worker",
         })
     }
+}
+
+priv fn classify_rpce_role(name: str, wt_path: str) -> str {
+    let low = std.text.ascii_lower_str(name)
+    let nw = norm_path(wt_path)
+    if low.starts_with("review") || low.contains("final review") || nw.ends_with("/main") {
+        return "reviewer"
+    }
+    if low.starts_with("fix") || low.contains("follow-up") || low.contains("followup") {
+        return "fix"
+    }
+    "worker"
+}
+
+priv fn load_rpce_sessions(dir: str) -> Vec<RpceSessionMeta> needs { std.sys.Fs } {
+    let out: Vec<RpceSessionMeta> = []
+    if dir.is_empty() { return out }
+    let entries = match (try std.sys.Fs.list(dir)) {
+        .Ok(es) => es,
+        .Err(_) => return out,
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.ends_with(".json") { continue }
+        let full = "${dir}/${name}"
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(full)
+        let .Some(txt) = txt_opt else { continue }
+        let .Ok(val) = (try std.json.decode<std.json.Value>(txt)) else { continue }
+        let sid = match val.get_view("id") { .Some(v) => (v.as_str() ?? "").clone(), .None => "" }
+        let sname = match val.get_view("name") { .Some(v) => (v.as_str() ?? "").clone(), .None => "" }
+        let mid = match val.get_view("model_id") { .Some(v) => (v.as_str() ?? "").clone(), .None => "" }
+        let wt = match val.get_view("worktree_path") { .Some(v) => (v.as_str() ?? "").clone(), .None => "" }
+        let st = match val.get_view("status") { .Some(v) => (v.as_str() ?? "").clone(), .None => "" }
+        let ca = match val.get_view("created_at") { .Some(v) => (v.as_str() ?? "").clone(), .None => "" }
+        let la = match val.get_view("last_activity_at") { .Some(v) => (v.as_str() ?? "").clone(), .None => "" }
+        let dur = match val.get_view("duration_seconds") { .Some(v) => json_u64(v), .None => 0u64 }
+        let tc = match val.get_view("turn_count") { .Some(v) => json_u64(v), .None => 0u64 }
+        let psid = match val.get_view("provider_session_id") { .Some(v) => (v.as_str() ?? "").clone(), .None => "" }
+        let c_ep = parse_rfc3339_epoch(ca)
+        let e_ep = parse_rfc3339_epoch(la)
+        let role = classify_rpce_role(sname, wt)
+        out.push(RpceSessionMeta {
+            id: sid,
+            name: sname,
+            model_id: mid,
+            worktree_path: wt,
+            status: st,
+            created_epoch: c_ep,
+            ended_epoch: if e_ep > c_ep { e_ep } else { c_ep + dur.to_i64() },
+            duration_seconds: dur,
+            turn_count: tc,
+            provider_session_id: psid,
+            role,
+        })
+    }
+    // Second pass: any non-reviewer session created AFTER a reviewer started is a fix session.
+    let first_rev_epoch = 0i64
+    for i in 0..out.len() {
+        if out[i].role == "reviewer" && out[i].created_epoch > 0i64 {
+            if first_rev_epoch == 0i64 || out[i].created_epoch < first_rev_epoch {
+                first_rev_epoch = out[i].created_epoch
+            }
+        }
+    }
+    if first_rev_epoch > 0i64 {
+        for i in 0..out.len() {
+            if out[i].role == "worker" && out[i].created_epoch >= first_rev_epoch {
+                out[i].role = "fix"
+            }
+        }
+    }
     out
+}
+
+priv fn compute_phase_timing_and_roles(
+    mut sessions: Vec<SessionCost>,
+    rpce: [RpceSessionMeta],
+    prefixes: [str],
+    run_start: i64,
+    run_end: i64,
+) -> PhaseTiming {
+    let repo_prefix = if !prefixes.is_empty() { norm_path(prefixes[0]) } else { "" }
+    // Tag brain session(s) matching prefixes[0] exact repo dir
+    for i in 0..sessions.len() {
+        let nw = norm_path(sessions[i].working_directory)
+        if !repo_prefix.is_empty() && nw == repo_prefix {
+            sessions[i].role = "brain"
+        }
+    }
+    let matched = 0u64
+    let review_n = 0u64
+    let fix_n = 0u64
+    let min_worker_start = 0i64
+    let max_impl_end = 0i64
+    let max_impl_dur = 0u64
+    let min_rf_start = 0i64
+    let max_rf_end = 0i64
+
+    for i in 0..rpce.len() {
+        let r = rpce[i]
+        if r.role == "reviewer" { review_n += 1u64 }
+        if r.role == "fix" { fix_n += 1u64 }
+        if r.role == "worker" {
+            if r.created_epoch > 0i64 && (min_worker_start == 0i64 || r.created_epoch < min_worker_start) {
+                min_worker_start = r.created_epoch
+            }
+            if r.ended_epoch > max_impl_end { max_impl_end = r.ended_epoch }
+            if r.duration_seconds > max_impl_dur { max_impl_dur = r.duration_seconds }
+        } else {
+            if r.created_epoch > 0i64 && (min_rf_start == 0i64 || r.created_epoch < min_rf_start) {
+                min_rf_start = r.created_epoch
+            }
+            if r.ended_epoch > max_rf_end { max_rf_end = r.ended_epoch }
+        }
+        let rwt = norm_path(r.worktree_path)
+        let is_matched = for k in 0..sessions.len() {
+            let swt = norm_path(sessions[k].working_directory)
+            let by_id = !r.provider_session_id.is_empty() && sessions[k].id == r.provider_session_id
+            let by_wt = !rwt.is_empty() && swt == rwt && sessions[k].role != "brain"
+            if by_id || by_wt {
+                sessions[k].role = r.role.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if is_matched { matched += 1u64 }
+    }
+
+    let ttfw = if run_start > 0i64 && min_worker_start >= run_start { min_worker_start - run_start } else { 0i64 }
+    let wwin = if min_worker_start > 0i64 && max_impl_end >= min_worker_start { max_impl_end - min_worker_start } else { 0i64 }
+    let rfs = if min_rf_start > 0i64 && max_rf_end >= min_rf_start { max_rf_end - min_rf_start } else { 0i64 }
+    let post = if run_end > 0i64 && max_impl_end > 0i64 && run_end >= max_impl_end { run_end - max_impl_end } else { 0i64 }
+
+    PhaseTiming {
+        run_start_epoch: run_start,
+        run_end_epoch: run_end,
+        time_to_first_worker_s: ttfw,
+        workers_window_s: wwin,
+        max_impl_worker_s: max_impl_dur,
+        review_fix_s: rfs,
+        post_workers_s: post,
+        rpce_sessions_total: rpce.len(),
+        rpce_sessions_matched: matched,
+        review_sessions: review_n,
+        fix_sessions: fix_n,
+    }
 }
 
 priv fn aggregate_by_model(sessions: [SessionCost]) -> Vec<ModelSummary> {
@@ -248,6 +545,10 @@ priv fn json_escape(s: str) -> str {
     out.into_str_lossy()
 }
 
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
 priv fn parse_args(args: [str]) -> CliArgs needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? ""
     let default_db = if home.is_empty() {
@@ -262,6 +563,10 @@ priv fn parse_args(args: [str]) -> CliArgs needs { std.sys.Env } {
         usd_per_acu: 2.25,
         json_out: false,
         rpce_sessions_dir: "",
+        devin_sessions_root: "",
+        run_start_epoch: 0i64,
+        run_end_epoch: 0i64,
+        strict_match: false,
     }
     let i = 0u64
     while i < args.len() {
@@ -275,12 +580,24 @@ priv fn parse_args(args: [str]) -> CliArgs needs { std.sys.Env } {
         } else if a == "--since-epoch" && i + 1u64 < args.len() {
             res.since_epoch = (try std.num.parse_i64(args[i + 1u64])).ok() ?? 0i64
             i += 2u64
+        } else if a == "--run-start-epoch" && i + 1u64 < args.len() {
+            res.run_start_epoch = (try std.num.parse_i64(args[i + 1u64])).ok() ?? 0i64
+            i += 2u64
+        } else if a == "--run-end-epoch" && i + 1u64 < args.len() {
+            res.run_end_epoch = (try std.num.parse_i64(args[i + 1u64])).ok() ?? 0i64
+            i += 2u64
         } else if a == "--usd-per-acu" && i + 1u64 < args.len() {
             res.usd_per_acu = (try std.num.parse_f64(args[i + 1u64])).ok() ?? 2.25
             i += 2u64
         } else if a == "--rpce-sessions" && i + 1u64 < args.len() {
             res.rpce_sessions_dir = args[i + 1u64].clone()
             i += 2u64
+        } else if a == "--devin-sessions-root" && i + 1u64 < args.len() {
+            res.devin_sessions_root = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--strict-match" {
+            res.strict_match = true
+            i += 1u64
         } else if a == "--json" {
             res.json_out = true
             i += 1u64
@@ -304,13 +621,33 @@ priv fn print_out(s: str) needs { std.sys.Stdio } {
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let argv = std.os.args()
     let cfg = parse_args(argv.view_of())
-    let sessions = match (try collect_devin_sessions(cfg.db_path, cfg.dir_prefixes.view_of(), cfg.since_epoch)) {
-        .Ok(s) => s,
+    let seen_sids: Set<str> = Set.new()
+    let sessions: Vec<SessionCost> = []
+    match (try collect_devin_db(cfg.db_path, cfg.dir_prefixes.view_of(), cfg.since_epoch, mut seen_sids, mut sessions)) {
+        .Ok(_) => {}
         .Err(e) => {
             std.sys.Stdio.eprintln("swarm-eval error opening ${cfg.db_path}: ${bsqlite.error_text(e)}")
             return 2u8
         }
     }
+    // Optional scan of isolated `<state_dir>/devin-sessions/*/cli/sessions.db`
+    if !cfg.devin_sessions_root.is_empty() {
+        if (try std.sys.Fs.list(cfg.devin_sessions_root)) is .Ok(entries) {
+            for i in 0..entries.len() {
+                let sub_db = "${cfg.devin_sessions_root}/${entries[i].name}/cli/sessions.db"
+                if (try std.sys.Fs.exists(sub_db)).ok() == .Some(true) {
+                    if (try collect_devin_db(sub_db, cfg.dir_prefixes.view_of(), cfg.since_epoch, mut seen_sids, mut sessions)) is .Err(e) {
+                        std.sys.Stdio.eprintln("swarm-eval warning reading ${sub_db}: ${bsqlite.error_text(e)}")
+                    }
+                }
+            }
+        }
+    }
+
+    let rpce = load_rpce_sessions(cfg.rpce_sessions_dir)
+    let eff_start = if cfg.run_start_epoch > 0i64 { cfg.run_start_epoch } else { cfg.since_epoch }
+    let pt = compute_phase_timing_and_roles(mut sessions, rpce.view_of(), cfg.dir_prefixes.view_of(), eff_start, cfg.run_end_epoch)
+
     let models = aggregate_by_model(sessions.view_of())
     let total_acu = 0.0
     let total_in = 0u64
@@ -318,14 +655,52 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let total_cr = 0u64
     let total_cc = 0u64
     let total_turns = 0u64
+    let brain_acu = 0.0
+    let brain_turns = 0u64
+    let brain_peak_ctx = 0u64
+    let brain_cache_hit_pct = 0.0
+    let brain_cache_misses = 0u64
+    let brain_max_idle_s = 0i64
+    let total_cache_misses = 0u64
+    let workers_max_idle_s = 0i64
+    let workers_acu = 0.0
+    let workers_turns = 0u64
+    let workers_count = 0u64
+    let review_fix_acu = 0.0
+    let review_fix_count = 0u64
+    let acu_disc_max = 0.0
+
     for i in 0..sessions.len() {
-        total_acu += sessions[i].acu_cost
-        total_in += sessions[i].input_tokens
-        total_out += sessions[i].output_tokens
-        total_cr += sessions[i].cache_read_tokens
-        total_cc += sessions[i].cache_creation_tokens
-        total_turns += sessions[i].turns
+        let s = sessions[i]
+        total_acu += s.acu_cost
+        total_in += s.input_tokens
+        total_out += s.output_tokens
+        total_cr += s.cache_read_tokens
+        total_cc += s.cache_creation_tokens
+        total_turns += s.turns
+        total_cache_misses += s.cache_misses
+        let disc = abs_f64(s.acu_cost - s.summed_committed_acu)
+        if disc > acu_disc_max { acu_disc_max = disc }
+        if s.role == "brain" {
+            brain_acu += s.acu_cost
+            brain_turns += s.turns
+            brain_cache_misses += s.cache_misses
+            brain_cache_hit_pct = s.cache_hit_pct
+            if s.max_idle_s > brain_max_idle_s { brain_max_idle_s = s.max_idle_s }
+            if s.peak_context_tokens > brain_peak_ctx { brain_peak_ctx = s.peak_context_tokens }
+        } else if s.role == "reviewer" || s.role == "fix" {
+            review_fix_acu += s.acu_cost
+            review_fix_count += 1u64
+            if s.max_idle_s > workers_max_idle_s { workers_max_idle_s = s.max_idle_s }
+        } else {
+            workers_acu += s.acu_cost
+            workers_turns += s.turns
+            workers_count += 1u64
+            if s.max_idle_s > workers_max_idle_s { workers_max_idle_s = s.max_idle_s }
+        }
     }
+    let total_denom = total_in + total_cr + total_cc
+    let overall_cache_hit_pct = if total_denom > 0u64 { (total_cr.to_f64() * 100.0) / total_denom.to_f64() } else { 0.0 }
     let total_usd = total_acu * cfg.usd_per_acu
 
     if cfg.json_out {
@@ -336,11 +711,36 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         out.push_str("\"total_acu\":${total_acu},")
         out.push_str("\"usd_per_acu\":${cfg.usd_per_acu},")
         out.push_str("\"total_usd\":${total_usd},")
+        out.push_str("\"brain_acu\":${brain_acu},")
+        out.push_str("\"brain_turns\":${brain_turns},")
+        out.push_str("\"brain_peak_context_tokens\":${brain_peak_ctx},")
+        out.push_str("\"brain_cache_hit_pct\":${brain_cache_hit_pct},")
+        out.push_str("\"brain_cache_misses\":${brain_cache_misses},")
+        out.push_str("\"brain_max_idle_s\":${brain_max_idle_s},")
+        out.push_str("\"overall_cache_hit_pct\":${overall_cache_hit_pct},")
+        out.push_str("\"total_cache_misses\":${total_cache_misses},")
+        out.push_str("\"workers_max_idle_s\":${workers_max_idle_s},")
+        out.push_str("\"workers_acu\":${workers_acu},")
+        out.push_str("\"workers_turns\":${workers_turns},")
+        out.push_str("\"workers_count\":${workers_count},")
+        out.push_str("\"review_fix_acu\":${review_fix_acu},")
+        out.push_str("\"review_fix_count\":${review_fix_count},")
+        out.push_str("\"acu_discrepancy_max\":${acu_disc_max},")
         out.push_str("\"input_tokens\":${total_in},")
         out.push_str("\"output_tokens\":${total_out},")
         out.push_str("\"cache_read_tokens\":${total_cr},")
         out.push_str("\"cache_creation_tokens\":${total_cc},")
-        out.push_str("\"by_model\":[")
+        out.push_str("\"phase_timing\":{")
+        out.push_str("\"time_to_first_worker_s\":${pt.time_to_first_worker_s},")
+        out.push_str("\"workers_window_s\":${pt.workers_window_s},")
+        out.push_str("\"max_impl_worker_s\":${pt.max_impl_worker_s},")
+        out.push_str("\"review_fix_s\":${pt.review_fix_s},")
+        out.push_str("\"post_workers_s\":${pt.post_workers_s},")
+        out.push_str("\"rpce_sessions_total\":${pt.rpce_sessions_total},")
+        out.push_str("\"rpce_sessions_matched\":${pt.rpce_sessions_matched},")
+        out.push_str("\"review_sessions\":${pt.review_sessions},")
+        out.push_str("\"fix_sessions\":${pt.fix_sessions}")
+        out.push_str("},\"by_model\":[")
         for i in 0..models.len() {
             if i > 0 { out.push_str(",") }
             let m = models[i]
@@ -352,14 +752,21 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             if i > 0 { out.push_str(",") }
             let s = sessions[i]
             let s_usd = s.acu_cost * cfg.usd_per_acu
-            out.push_str("{\"id\":\"${json_escape(s.id)}\",\"model\":\"${json_escape(s.model)}\",\"working_directory\":\"${json_escape(s.working_directory)}\",\"last_activity_at\":${s.last_activity_at},\"turns\":${s.turns},\"acu\":${s.acu_cost},\"usd\":${s_usd},\"input_tokens\":${s.input_tokens},\"output_tokens\":${s.output_tokens},\"cache_read_tokens\":${s.cache_read_tokens},\"cache_creation_tokens\":${s.cache_creation_tokens}}")
+            out.push_str("{\"id\":\"${json_escape(s.id)}\",\"role\":\"${json_escape(s.role)}\",\"model\":\"${json_escape(s.model)}\",\"working_directory\":\"${json_escape(s.working_directory)}\",\"last_activity_at\":${s.last_activity_at},\"turns\":${s.turns},\"acu\":${s.acu_cost},\"usd\":${s_usd},\"peak_context_tokens\":${s.peak_context_tokens},\"cache_hit_pct\":${s.cache_hit_pct},\"cache_misses\":${s.cache_misses},\"max_idle_s\":${s.max_idle_s},\"input_tokens\":${s.input_tokens},\"output_tokens\":${s.output_tokens},\"cache_read_tokens\":${s.cache_read_tokens},\"cache_creation_tokens\":${s.cache_creation_tokens}}")
         }
         out.push_str("]}\n")
         print_out(out.into_str_lossy())
+        if cfg.strict_match && pt.rpce_sessions_matched < pt.rpce_sessions_total {
+            std.sys.Stdio.eprintln("swarm-eval strict_match failed: matched=${pt.rpce_sessions_matched} < total=${pt.rpce_sessions_total}")
+            return 3u8
+        }
         return 0u8
     }
 
     print_out("Sessions: ${sessions.len()}  Turns: ${total_turns}  Total ACU: ${total_acu}  Est USD (@ ${cfg.usd_per_acu}/ACU): ${total_usd}\n")
+    print_out("Breakdown: brain=${brain_acu} ACU (${brain_turns}t, peak_ctx=${brain_peak_ctx}, cache=${brain_cache_hit_pct}%, misses=${brain_cache_misses}, max_idle=${brain_max_idle_s}s)  workers=${workers_acu} ACU (${workers_count}, max_idle=${workers_max_idle_s}s)  review+fix=${review_fix_acu} ACU (${review_fix_count})\n")
+    print_out("Provider Cache: overall_hit=${overall_cache_hit_pct}%  total_misses=${total_cache_misses}\n")
+    print_out("Phases: pre=${pt.time_to_first_worker_s}s  workers=${pt.workers_window_s}s (max=${pt.max_impl_worker_s}s)  review+fix=${pt.review_fix_s}s  post=${pt.post_workers_s}s  matched=${pt.rpce_sessions_matched}/${pt.rpce_sessions_total}\n")
     print_out("Tokens: in=${total_in} out=${total_out} cache_read=${total_cr} cache_create=${total_cc}\n")
     for i in 0..models.len() {
         let m = models[i]

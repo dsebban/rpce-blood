@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Head-to-head benchmark harness:
+# Head-to-head & rp-optimize benchmark harness for Swarm (`docs/swarm/swarm.md`).
 #   Arm A (Baseline): Single-agent `devin --model gemini-4-neon-high`
 #   Arm B (Swarm):    Brain `devin --model gemini-4-neon-high` orchestrating detached
-#                     `devin:claude-sonnet-5-6-medium` workers via `rpce-blood` + `git sap`
+#                     workers via `rpce-blood` + `git sap`
 #
 # Both arms start from identical clean Git snapshots of `repoprompt-blood @ ef5f082`
-# (Blood 0.0.24) and are scored against the exact same held-out test suite from `00e4f04`
-# (`cli/parser_tests.blood`, `pkg/workflows/workflows_tests.blood`,
-#  `pkg/context/context_tests.blood`, `pkg/context/mipmux_packet_tests.blood`,
-#  `pkg/oracle/verify_oracle_tests.blood`, `pkg/oracle/oracle_tests.blood`).
+# (Blood 0.0.24) and are scored against the exact same held-out test suite from `00e4f04`.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -19,6 +16,10 @@ BASE_COMMIT="${SWARM_EVAL_BASE_COMMIT:-ef5f082}"
 ORACLE_COMMIT="${SWARM_EVAL_ORACLE_COMMIT:-00e4f04}"
 BRAIN_MODEL="${SWARM_EVAL_BRAIN_MODEL:-gemini-4-neon-high}"
 WORKER_MODEL="${SWARM_EVAL_WORKER_MODEL:-devin:claude-sonnet-5-6-medium}"
+REVIEWER_MODEL="${SWARM_EVAL_REVIEWER_MODEL:-devin:claude-sonnet-5-6-medium}"
+WORKFLOW_FILE="${SWARM_EVAL_WORKFLOW_FILE:-${REPO_ROOT}/docs/swarm/swarm.md}"
+RUN_LABEL="${SWARM_EVAL_RUN_LABEL:-ad-hoc}"
+SCOREBOARD_PATH="${SWARM_EVAL_SCOREBOARD:-${REPO_ROOT}/prompt-exports/optimize-swarm-runs.md}"
 RPCE_BIN="${SWARM_EVAL_RPCE_BIN:-${HOME}/.local/bin/rpce-blood-debug}"
 EVAL_BIN="${SCRIPT_DIR}/swarm-eval"
 
@@ -92,7 +93,6 @@ score_repo() {
   rm -rf "${test_work}"
   cp -R "${repo_dir}" "${test_work}"
 
-  # Overlay the exact held-out test files from ORACLE_COMMIT (00e4f04) + standalone Task 4 behavioral test!
   local held_out_files=(
     "cli/parser_tests.blood"
     "pkg/workflows/workflows_tests.blood"
@@ -109,36 +109,70 @@ score_repo() {
   echo "=== Scoring ${repo_dir} against held-out tests from ${ORACLE_COMMIT} ==="
   local check_ok=0
   local test_ok=0
+  local ws_test_ok=0
   local lint_ok=0
-  (
-    cd "${test_work}"
-    if blood check > "${score_dir}/blood-check.log" 2>&1; then
-      echo "blood check: PASS"
-    else
-      echo "blood check: FAIL"
-      exit 1
-    fi
-  ) && check_ok=1 || check_ok=0
 
   (
     cd "${test_work}"
-    if blood test "${held_out_files[@]}" > "${score_dir}/held-out-tests.log" 2>&1; then
-      echo "held-out tests: PASS"
-    else
-      echo "held-out tests: FAIL"
-      exit 1
-    fi
+    blood check > "${score_dir}/blood-check.log" 2>&1
+  ) && check_ok=1 || check_ok=0
+  echo "blood check: $([ "${check_ok}" -eq 1 ] && echo PASS || echo FAIL)"
+
+  (
+    cd "${test_work}"
+    BLOOD_TEST_TIMEOUT_MS=120000 blood test "${held_out_files[@]}" > "${score_dir}/held-out-tests.log" 2>&1
   ) && test_ok=1 || test_ok=0
+  echo "held-out tests: $([ "${test_ok}" -eq 1 ] && echo PASS || echo FAIL)"
 
   (
     cd "${repo_dir}"
-    if blood lint cli pkg > "${score_dir}/blood-lint.log" 2>&1; then
-      echo "blood lint: PASS"
-    else
-      echo "blood lint: FAIL"
-      exit 1
-    fi
+    BLOOD_TEST_TIMEOUT_MS=120000 blood test > "${score_dir}/workspace-tests.log" 2>&1
+  ) && ws_test_ok=1 || ws_test_ok=0
+  echo "workspace tests: $([ "${ws_test_ok}" -eq 1 ] && echo PASS || echo FAIL)"
+
+  (
+    cd "${repo_dir}"
+    blood lint cli pkg > "${score_dir}/blood-lint.log" 2>&1
   ) && lint_ok=1 || lint_ok=0
+  echo "blood lint: $([ "${lint_ok}" -eq 1 ] && echo PASS || echo FAIL)"
+
+  local bandage_err=0
+  local bandage_warn=0
+  if command -v bandage >/dev/null 2>&1; then
+    (cd "${repo_dir}" && bandage --format human > "${score_dir}/bandage.log" 2>&1) || true
+    local bline
+    bline="$(grep -E '[0-9]+ errors?, [0-9]+ warnings?' "${score_dir}/bandage.log" | tail -n 1 || true)"
+    if [ -n "${bline}" ]; then
+      bandage_err="$(printf '%s' "${bline}" | sed -E 's/^([0-9]+) errors?, ([0-9]+) warnings?.*/\1/')"
+      bandage_warn="$(printf '%s' "${bline}" | sed -E 's/^([0-9]+) errors?, ([0-9]+) warnings?.*/\2/')"
+    fi
+  fi
+
+  local held_passed held_total ws_passed ws_total
+  held_passed="$(grep -oE 'passed=[0-9]+' "${score_dir}/held-out-tests.log" | tail -n 1 | cut -d= -f2 || echo 0)"
+  held_total="$(grep -oE 'picked=[0-9]+' "${score_dir}/held-out-tests.log" | tail -n 1 | cut -d= -f2 || echo 0)"
+  ws_passed="$(grep -oE 'passed=[0-9]+' "${score_dir}/workspace-tests.log" | tail -n 1 | cut -d= -f2 || echo 0)"
+  ws_total="$(grep -oE 'picked=[0-9]+' "${score_dir}/workspace-tests.log" | tail -n 1 | cut -d= -f2 || echo 0)"
+  held_passed="${held_passed:-0}"
+  held_total="${held_total:-0}"
+  ws_passed="${ws_passed:-0}"
+  ws_total="${ws_total:-0}"
+
+  local commits_since_base=0 leftover_worktrees=0 dirty_files=0
+  if [ -d "${repo_dir}/.git" ]; then
+    commits_since_base="$(git -C "${repo_dir}" rev-list --count HEAD 2>/dev/null || echo 1)"
+    commits_since_base=$((commits_since_base - 1))
+    local wt_count
+    wt_count="$(git -C "${repo_dir}" worktree list --porcelain 2>/dev/null | grep -c '^worktree ' || echo 1)"
+    leftover_worktrees=$((wt_count > 0 ? wt_count - 1 : 0))
+    dirty_files="$(git -C "${repo_dir}" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+  fi
+
+  # Diagnostic-only edge check: did Turn-1 replay preserve first_mode_directive on `.Empty` context?
+  local diag_empty_replay=0
+  if grep -A 12 '\.Empty =>' "${repo_dir}/pkg/oracle/runner.blood" 2>/dev/null | grep -q 'first_mode_directive'; then
+    diag_empty_replay=1
+  fi
 
   local summary_line
   summary_line="$(tail -n 3 "${score_dir}/held-out-tests.log" | tr '\n' ' ' | sed 's/"/\\"/g')"
@@ -146,11 +180,41 @@ score_repo() {
 {
   "blood_check_pass": ${check_ok},
   "held_out_tests_pass": ${test_ok},
+  "held_out_passed": ${held_passed},
+  "held_out_total": ${held_total},
+  "workspace_tests_pass": ${ws_test_ok},
+  "workspace_tests_passed": ${ws_passed},
+  "workspace_tests_total": ${ws_total},
   "blood_lint_pass": ${lint_ok},
+  "bandage_errors": ${bandage_err},
+  "bandage_warnings": ${bandage_warn},
+  "commits_since_base": ${commits_since_base},
+  "leftover_worktrees": ${leftover_worktrees},
+  "dirty_files": ${dirty_files},
+  "diag_empty_replay_fixed": ${diag_empty_replay},
   "held_out_summary": "${summary_line}"
 }
 EOF
   cat "${score_dir}/score.json"
+}
+
+record_scoreboard() {
+  local arm_dir="$1"
+  [ -n "${SCOREBOARD_PATH}" ] || return 0
+  [ -f "${SCOREBOARD_PATH}" ] || return 0
+
+  local row
+  row="$(jq -r \
+    --slurpfile m "${arm_dir}/meta.json" \
+    --slurpfile c "${arm_dir}/cost.json" \
+    --slurpfile s "${arm_dir}/score/score.json" \
+    '
+    def r1: (. * 10 | round) / 10;
+    def r2: (. * 100 | round) / 100;
+    def r3: (. * 1000 | round) / 1000;
+    "| `\($m[0].run_label)` | `\($m[0].workflow_sha256[0:8])` | `\($m[0].worker_model | sub("^devin:"; ""))` / `\($m[0].reviewer_model | sub("^devin:"; ""))` | \($m[0].wall_seconds) | \($c[0].phase_timing.time_to_first_worker_s) / \($c[0].phase_timing.workers_window_s) / \($c[0].phase_timing.post_workers_s) | \($c[0].total_acu | r3) ($\($c[0].total_usd | r2)) | \($c[0].brain_acu | r3) (\($c[0].brain_turns)t, \((($c[0].brain_peak_context_tokens / 1000) | round))K, \($c[0].brain_cache_hit_pct | r1)% / \($c[0].brain_cache_misses)m / \($c[0].brain_max_idle_s)s) | \($c[0].workers_acu | r3) (\($c[0].workers_count)) | \($c[0].review_fix_acu | r3) (\($c[0].review_fix_count)) | \($s[0].held_out_passed)/\($s[0].held_out_total) | \($s[0].workspace_tests_passed)/\($s[0].workspace_tests_total) | \(if $s[0].blood_lint_pass == 1 then "0w" else "FAIL" end) / \($s[0].bandage_errors)e,\($s[0].bandage_warnings)w | \($s[0].commits_since_base) / \($s[0].leftover_worktrees) | \(if $s[0].diag_empty_replay_fixed == 1 then "Yes" else "No" end) | PENDING |"
+    ' <<< '{}')"
+  printf '%s\n' "${row}" >> "${SCOREBOARD_PATH}"
 }
 
 run_baseline() {
@@ -182,12 +246,14 @@ EOF
   local elapsed=$((end_epoch - start_epoch))
   echo "[baseline] Finished (exit=${exit_code}, wall=${elapsed}s). Collecting cost & scoring..."
 
-  "${EVAL_BIN}" --dir "${repo_dir}" --since-epoch "${start_epoch}" --json > "${arm_dir}/cost.json"
+  "${EVAL_BIN}" --dir "${repo_dir}" --since-epoch "${start_epoch}" \
+    --run-start-epoch "${start_epoch}" --run-end-epoch "${end_epoch}" --json > "${arm_dir}/cost.json"
   score_repo "${repo_dir}" "${arm_dir}/score"
-  printf '{"arm":"baseline","exit_code":%d,"wall_seconds":%d,"start_epoch":%d,"end_epoch":%d}\n' \
-    "${exit_code}" "${elapsed}" "${start_epoch}" "${end_epoch}" > "${arm_dir}/meta.json"
+  printf '{"arm":"baseline","run_label":"%s","brain_model":"%s","exit_code":%d,"wall_seconds":%d,"start_epoch":%d,"end_epoch":%d}\n' \
+    "${RUN_LABEL}" "${BRAIN_MODEL}" "${exit_code}" "${elapsed}" "${start_epoch}" "${end_epoch}" > "${arm_dir}/meta.json"
   echo "[baseline] Cost summary:"
-  "${EVAL_BIN}" --dir "${repo_dir}" --since-epoch "${start_epoch}"
+  "${EVAL_BIN}" --dir "${repo_dir}" --since-epoch "${start_epoch}" \
+    --run-start-epoch "${start_epoch}" --run-end-epoch "${end_epoch}"
 }
 
 run_swarm() {
@@ -198,23 +264,26 @@ run_swarm() {
   mkdir -p "${state_dir}" "${wt_root}"
   setup_repo "${repo_dir}"
 
+  local wf_sha
+  wf_sha="$(shasum -a 256 "${WORKFLOW_FILE}" | awk '{print $1}')"
   local start_epoch
   start_epoch="$(date +%s)"
-  echo "[swarm] Starting Swarm (brain=${BRAIN_MODEL}, workers=${WORKER_MODEL}) in ${repo_dir} at epoch ${start_epoch}..."
+  echo "[swarm:${RUN_LABEL}] Starting Swarm (brain=${BRAIN_MODEL}, worker=${WORKER_MODEL}, reviewer=${REVIEWER_MODEL}) in ${repo_dir} at epoch ${start_epoch}..."
 
   local swarm_prompt="${arm_dir}/prompt.md"
   cat > "${swarm_prompt}" <<EOF
 You are the **Swarm Brain** operating in \`${repo_dir}\`.
-Follow the RepoPrompt Swarm workflow (\`${REPO_ROOT}/docs/swarm/swarm.md\`) strictly:
+Follow the RepoPrompt Swarm workflow (\`${WORKFLOW_FILE}\`) strictly.
 
-- Use \`${RPCE_BIN}\` with \`REPOPROMPT_STATE_DIR=${state_dir}\` for all RepoPrompt operations.
-- Create your worktree stack under \`S="${wt_root}/eval-stack"\` using \`git sap\` (with \`\$S/main\` as the integration branch worktree and \`\$S/1\`, \`\$S/2\`, ... for worker tasks — NEVER touch \`${repo_dir}\`'s \`main\` branch directly until you merge the completed integration branch back cleanly, or leave the finished verified changes on \`${repo_dir}\`'s \`main\` branch via fast-forward merge after verifying \`\$S/main\`, then tear down worktrees cleanly).
-  - IMPORTANT: For final scoring, the finished, verified commits MUST be fast-forward merged onto \`main\` inside \`${repo_dir}\` (clean working tree) after your integration review passes in \`\$S/main\`!
-- **Decompose the 4 workstreams into parallel/stacked worker tasks** and delegate all code edits to detached \`${WORKER_MODEL}\` workers via \`agent_run\` with \`"detach": true, "timeout": 3600\`.
-  - Since Task 1 (\`cli/parser.blood\`), Task 2 (\`pkg/workflows/prompts.blood\`), Task 3 (\`pkg/context/\`), and Task 4 (\`pkg/oracle/\`) touch disjoint packages, you can run them in parallel or stacked worktrees (up to 3-4 concurrent detached workers) via \`agent_run op=start detach=true\`, wait with multi-session \`agent_run op=wait\`, review every diff in \`\$S/<n>\`, rebase/merge cleanly onto \`\$S/main\`, run the full verification suite in \`\$S/main\`, fast-forward \`${repo_dir}\` \`main\` to the verified integration commit, and remove temporary \`git sap\` worktrees from inside \`\$S/main\`.
+### Harness Configuration
+- RepoPrompt CLI: \`${RPCE_BIN}\` with \`REPOPROMPT_STATE_DIR=${state_dir}\`
+- Worktree stack root: \`S="${wt_root}/eval-stack"\` (integration worktree \`\$S/main\`, worker worktrees \`\$S/1\`, \`\$S/2\`, ...)
+- Implementation worker model: \`${WORKER_MODEL}\` (pass exact \`model_id\` with \`"detach": true, "timeout": 3600\`)
+- Final review: owned directly by you (the brain) using the shared \`\$S/worklog.md\` + combined diff in \`\$S/main\` — do NOT spawn an extra reviewer worker thread.
+- Final delivery: once verified in \`\$S/main\`, fast-forward merge \`swarm/<slug>\` onto \`main\` in \`${repo_dir}\` and close all temporary \`git sap\` worktrees cleanly (zero leftover worktrees, clean working tree).
 - Workers MUST follow Blood 0.0.24 rules: no \`let mut\`, no \`/* */\` block comments, no parameter named \`self\`, dot-prefixed enum variants (\`.Some(x)\`, \`.None\`).
 
-Here is the specification to deliver:
+### Specification to Deliver
 
 $(cat "${PROMPT_FILE}")
 EOF
@@ -227,17 +296,52 @@ EOF
       -p --prompt-file "${swarm_prompt}" > "${arm_dir}/devin-stdout.log" 2> "${arm_dir}/devin-stderr.log"
   ) || exit_code=$?
 
+  # Auto-resume once if Devin hit a transient upstream connection error mid-run!
+  if [ "${exit_code}" -ne 0 ] && grep -qi 'Connection error' "${arm_dir}/devin-stderr.log" 2>/dev/null; then
+    echo "[swarm:${RUN_LABEL}] Transient Devin connection error detected; resuming session once with --continue..."
+    exit_code=0
+    (
+      cd "${repo_dir}"
+      REPOPROMPT_STATE_DIR="${state_dir}" \
+        devin --model "${BRAIN_MODEL}" --permission-mode dangerous --respect-workspace-trust false \
+        -c -p "Continue from where you left off. Check active worker sessions via agent_run op=poll / op=wait and complete the Swarm workflow." \
+        >> "${arm_dir}/devin-stdout.log" 2>> "${arm_dir}/devin-stderr.log"
+    ) || exit_code=$?
+  fi
+
   local end_epoch
   end_epoch="$(date +%s)"
   local elapsed=$((end_epoch - start_epoch))
-  echo "[swarm] Finished (exit=${exit_code}, wall=${elapsed}s). Collecting cost & scoring..."
+  echo "[swarm:${RUN_LABEL}] Finished (exit=${exit_code}, wall=${elapsed}s). Collecting cost & scoring..."
 
-  "${EVAL_BIN}" --dir "${repo_dir}" --dir "${wt_root}" --since-epoch "${start_epoch}" --json > "${arm_dir}/cost.json"
+  local eval_rc=0
+  "${EVAL_BIN}" \
+    --dir "${repo_dir}" \
+    --dir "${wt_root}" \
+    --since-epoch "${start_epoch}" \
+    --run-start-epoch "${start_epoch}" \
+    --run-end-epoch "${end_epoch}" \
+    --rpce-sessions "${state_dir}/agents/sessions" \
+    --devin-sessions-root "${state_dir}/devin-sessions" \
+    --strict-match \
+    --json > "${arm_dir}/cost.json" || eval_rc=$?
+  if [ "${eval_rc}" -ne 0 ]; then
+    echo "[swarm:${RUN_LABEL}] WARNING: swarm-eval returned exit ${eval_rc} (session match check)" >&2
+  fi
+
   score_repo "${repo_dir}" "${arm_dir}/score"
-  printf '{"arm":"swarm","exit_code":%d,"wall_seconds":%d,"start_epoch":%d,"end_epoch":%d}\n' \
-    "${exit_code}" "${elapsed}" "${start_epoch}" "${end_epoch}" > "${arm_dir}/meta.json"
-  echo "[swarm] Cost summary:"
-  "${EVAL_BIN}" --dir "${repo_dir}" --dir "${wt_root}" --since-epoch "${start_epoch}"
+  printf '{"arm":"swarm","run_label":"%s","workflow_file":"%s","workflow_sha256":"%s","brain_model":"%s","worker_model":"%s","reviewer_model":"%s","exit_code":%d,"wall_seconds":%d,"start_epoch":%d,"end_epoch":%d}\n' \
+    "${RUN_LABEL}" "${WORKFLOW_FILE}" "${wf_sha}" "${BRAIN_MODEL}" "${WORKER_MODEL}" "${REVIEWER_MODEL}" "${exit_code}" "${elapsed}" "${start_epoch}" "${end_epoch}" > "${arm_dir}/meta.json"
+  echo "[swarm:${RUN_LABEL}] Cost & phase summary:"
+  "${EVAL_BIN}" \
+    --dir "${repo_dir}" \
+    --dir "${wt_root}" \
+    --since-epoch "${start_epoch}" \
+    --run-start-epoch "${start_epoch}" \
+    --run-end-epoch "${end_epoch}" \
+    --rpce-sessions "${state_dir}/agents/sessions" \
+    --devin-sessions-root "${state_dir}/devin-sessions"
+  record_scoreboard "${arm_dir}"
 }
 
 MODE="${1:-both}"
@@ -292,6 +396,7 @@ if [ -f "${EVAL_ROOT}/arm-baseline/cost.json" ] && [ -f "${EVAL_ROOT}/arm-swarm/
         total_usd: $s_cost[0].total_usd,
         sessions: $s_cost[0].session_count,
         turns: $s_cost[0].total_turns,
+        phase_timing: $s_cost[0].phase_timing,
         score: $s_score[0],
         by_model: $s_cost[0].by_model
       }
