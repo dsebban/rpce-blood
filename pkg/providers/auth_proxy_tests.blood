@@ -1,0 +1,92 @@
+namespace rp_providers
+
+test "auth-proxy: parse_ipv4_host and parse_auth_proxy_listen validate addresses and ports" {
+    assert parse_ipv4_host("127.0.0.1") == .Some(http.LOOPBACK)
+    assert parse_ipv4_host("0.0.0.0") == .Some(0u32)
+    assert parse_ipv4_host("256.0.0.1").is_none()
+    assert parse_ipv4_host("01.0.0.1").is_none()
+    assert parse_ipv4_host("127.0.0").is_none()
+    assert parse_ipv4_host("not-an-ip").is_none()
+
+    let (a1, h1, p1) = parse_auth_proxy_listen("127.0.0.1:0")?
+    assert a1 == http.LOOPBACK && h1 == "127.0.0.1" && p1 == 0u16
+
+    let (a2, h2, p2) = parse_auth_proxy_listen("localhost:8088")?
+    assert a2 == http.LOOPBACK && h2 == "127.0.0.1" && p2 == 8088u16
+
+    assert (try parse_auth_proxy_listen("127.0.0.1")).is_err()
+    assert (try parse_auth_proxy_listen("127.0.0.1:70000")).is_err()
+    assert (try parse_auth_proxy_listen("example.com:8080")).is_err()
+}
+
+test "auth-proxy: constant_time_eq_str and extract_proxy_client_token" {
+    assert constant_time_eq_str("secret-123", "secret-123")
+    assert !constant_time_eq_str("secret-123", "secret-124")
+    assert !constant_time_eq_str("short", "longer")
+
+    assert extract_proxy_client_token(.Some("  tok-a  "), .Some("Bearer tok-b")) == .Some("tok-a")
+    assert extract_proxy_client_token(.None, .Some("bearer tok-b")) == .Some("tok-b")
+    assert extract_proxy_client_token(.None, .Some("Basic abc")) == .None
+    assert extract_proxy_client_token(.Some("   "), .None) == .None
+}
+
+test "auth-proxy: evaluate_auth_proxy_request enforces allowlist, token, query, and max_requests" {
+    assert evaluate_auth_proxy_request(http.Method.Get, "/healthz", .None, .None, .None, 0u64, 0u64) == AuthProxyDecision.Health
+    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages", .None, .None, .None, 0u64, 0u64)
+        == AuthProxyDecision.Forward { path: "/v1/messages" }
+    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages?beta=true", .None, .None, .None, 0u64, 0u64)
+        == AuthProxyDecision.Forward { path: "/v1/messages?beta=true" }
+    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages/count_tokens", .None, .None, .None, 0u64, 0u64)
+        == AuthProxyDecision.Forward { path: "/v1/messages/count_tokens" }
+
+    // Non-POST or disallowed paths / traversal / unexpected query strings fail closed.
+    assert evaluate_auth_proxy_request(http.Method.Get, "/v1/messages", .None, .None, .None, 0u64, 0u64)
+        == AuthProxyDecision.Reject { status: 405u16, message: "method not allowed" }
+    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/files", .None, .None, .None, 0u64, 0u64)
+        == AuthProxyDecision.Reject { status: 403u16, message: "endpoint not allowlisted" }
+    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages/../admin", .None, .None, .None, 0u64, 0u64)
+        == AuthProxyDecision.Reject { status: 403u16, message: "path not allowed" }
+    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages?foo=bar", .None, .None, .None, 0u64, 0u64)
+        == AuthProxyDecision.Reject { status: 403u16, message: "query string not allowed" }
+
+    // Per-run proxy token check accepts either x-api-key or Authorization: Bearer.
+    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages", .Some("wrong"), .None, .Some("good"), 0u64, 0u64)
+        == AuthProxyDecision.Reject { status: 401u16, message: "invalid proxy token" }
+    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages", .None, .Some("Bearer good"), .Some("good"), 0u64, 0u64)
+        == AuthProxyDecision.Forward { path: "/v1/messages" }
+
+    // Request cap stops forwarding once reached.
+    assert evaluate_auth_proxy_request(http.Method.Post, "/v1/messages", .None, .None, .None, 5u64, 5u64)
+        == AuthProxyDecision.Reject { status: 429u16, message: "proxy max requests reached" }
+}
+
+test "auth-proxy: build_auth_proxy_upstream_request injects host key and targets api.anthropic.com" {
+    let body: Vec<u8> = std.bytes.of_str("{\"model\":\"claude-sonnet-5-6\"}")
+    let req = build_auth_proxy_upstream_request(
+        "/v1/messages",
+        move body,
+        .Some("application/json"),
+        .Some("2023-06-01"),
+        .Some("prompt-caching-2024-07-31"),
+        "sk-ant-real-host-key",
+        1_024_000u64,
+        30_000u64,
+    )?
+    assert req.url == "https://api.anthropic.com/v1/messages"
+    assert req.headers.get("x-api-key") == .Some("sk-ant-real-host-key")
+    assert req.headers.get("anthropic-version") == .Some("2023-06-01")
+    assert req.headers.get("anthropic-beta") == .Some("prompt-caching-2024-07-31")
+    assert req.headers.get("authorization").is_none()
+
+    assert is_safe_proxy_response_header("request-id")
+    assert is_safe_proxy_response_header("anthropic-ratelimit-tokens-remaining")
+    assert !is_safe_proxy_response_header("set-cookie")
+}
+
+test "auth-proxy: write_auth_proxy_addr_file writes atomically" {
+    provide { std.sys.MemFs } {
+        write_auth_proxy_addr_file("/tmp/rpce-auth/proxy.addr", "http://127.0.0.1:43210")?
+        let got = std.sys.Fs.read_text("/tmp/rpce-auth/proxy.addr")?
+        assert got == "http://127.0.0.1:43210\n"
+    }
+}

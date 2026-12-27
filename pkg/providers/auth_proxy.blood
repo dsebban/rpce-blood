@@ -1,0 +1,629 @@
+namespace rp_providers
+
+/// Hardcoded upstream origin for Anthropic Messages API forwarding.
+pub const AUTH_PROXY_UPSTREAM_ORIGIN: str = "https://api.anthropic.com"
+
+/// Default maximum buffered request body size accepted by the proxy (32 MiB).
+pub const AUTH_PROXY_MAX_BODY_BYTES: u64 = 33_554_432
+
+/// Default maximum buffered response body size read from upstream (32 MiB).
+pub const AUTH_PROXY_MAX_RESPONSE_BYTES: u64 = 33_554_432
+
+/// Default upstream timeout in milliseconds (10 minutes).
+pub const AUTH_PROXY_TIMEOUT_MS: u64 = 600_000
+
+/// Configuration for `rpce-blood auth-proxy`.
+@derive(std.Eq, std.Show)
+pub struct AuthProxyConfig {
+    /// IPv4 address to bind (host byte order, default `http.LOOPBACK`).
+    pub addr: u32
+    /// Human-readable bind IP string printed in the listening address.
+    pub addr_text: str
+    /// Port to bind (`0` requests an ephemeral OS-assigned port).
+    pub port: u16
+    /// Optional path where `<url>\n` is written once bound (mode `0600`).
+    pub addr_file: Option<str>
+    /// Environment variable holding the upstream `ANTHROPIC_API_KEY`.
+    pub upstream_key_env: str
+    /// Optional environment variable holding a required per-run client proxy token.
+    pub proxy_token_env: Option<str>
+    /// Optional hard cap on forwarded upstream requests (`0` = unlimited).
+    pub max_requests: u64
+    /// Maximum request body size in bytes.
+    pub max_body_bytes: u64
+    /// Maximum upstream response body size in bytes.
+    pub max_response_bytes: u64
+    /// Upstream request timeout in milliseconds.
+    pub timeout_ms: u64
+}
+
+pub fn AuthProxyConfig.default() -> AuthProxyConfig {
+    AuthProxyConfig {
+        addr: http.LOOPBACK,
+        addr_text: "127.0.0.1",
+        port: 0u16,
+        addr_file: .None,
+        upstream_key_env: "ANTHROPIC_API_KEY",
+        proxy_token_env: .None,
+        max_requests: 0u64,
+        max_body_bytes: AUTH_PROXY_MAX_BODY_BYTES,
+        max_response_bytes: AUTH_PROXY_MAX_RESPONSE_BYTES,
+        timeout_ms: AUTH_PROXY_TIMEOUT_MS,
+    }
+}
+
+/// Resolved runtime secrets held only inside the proxy process.
+pub struct AuthProxySecrets {
+    pub upstream_key: str
+    pub proxy_token: Option<str>
+}
+
+/// Outcome of validating an incoming proxy request before contacting upstream.
+@derive(std.Eq, std.Show)
+pub enum AuthProxyDecision {
+    Forward { path: str }
+    Health
+    Reject { status: u16, message: str }
+}
+
+/// Parse an IPv4 dotted quad string into host-byte-order `u32`.
+pub fn parse_ipv4_host(raw: str) -> Option<u32> {
+    let trimmed = raw.trim()
+    let parts = trimmed.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let out: u32 = 0u32
+    for i in 0..4 {
+        let seg = parts[i]
+        if seg.is_empty() || seg.len() > 3 {
+            return .None
+        }
+        if seg.len() > 1 && seg.byte(0) == 48u8 {
+            return .None
+        }
+        let val: u32 = 0u32
+        for j in 0..seg.len() {
+            let b = seg.byte(j)
+            if b < 48u8 || b > 57u8 {
+                return .None
+            }
+            val = val * 10u32 + (b - 48u8).to_u32()
+        }
+        if val > 255u32 {
+            return .None
+        }
+        out = (out << 8u32) | val
+    }
+    .Some(out)
+}
+
+/// Parse `--listen <ip>:<port>` into `(host_u32, ip_text, port)`.
+pub fn parse_auth_proxy_listen(raw: str) -> (u32, str, u16) fails { rp_core.RpError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail rp_core.RpError.invalid_params("--listen must be <ipv4>:<port>")
+    }
+    let colon_opt: Option<u64> = try {
+        .Some(trimmed.rfind(":")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(colon_idx) = colon_opt else {
+        fail rp_core.RpError.invalid_params("--listen '$trimmed' must be <ipv4>:<port>")
+    }
+    let host_owned = {
+        let host_v: view str = trimmed[0..colon_idx]
+        host_v.to_owned().trim()
+    }
+    let port_owned = {
+        let port_v: view str = trimmed[(colon_idx + 1)..]
+        port_v.to_owned().trim()
+    }
+    let host_str = if host_owned.is_empty() { "127.0.0.1" } else { move host_owned }
+    let eff_host = if host_str == "localhost" { "127.0.0.1" } else { move host_str }
+    let .Some(addr) = parse_ipv4_host(eff_host) else {
+        fail rp_core.RpError.invalid_params("--listen host '$eff_host' must be an IPv4 address (or localhost)")
+    }
+    let port_str = port_owned
+    if port_str.is_empty() || port_str.len() > 5 {
+        fail rp_core.RpError.invalid_params("--listen port '$port_str' must be 0..65535")
+    }
+    let port_u64: u64 = 0u64
+    for i in 0..port_str.len() {
+        let b = port_str.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail rp_core.RpError.invalid_params("--listen port '$port_str' must be numeric")
+        }
+        port_u64 = port_u64 * 10u64 + (b - 48u8).to_u64()
+    }
+    if port_u64 > 65_535u64 {
+        fail rp_core.RpError.invalid_params("--listen port '$port_str' must be 0..65535")
+    }
+    (addr, eff_host.clone(), port_u64.to_u16())
+}
+
+/// Constant-time string comparison for proxy client tokens.
+pub fn constant_time_eq_str(a: str, b: str) -> bool {
+    let alen = a.len()
+    let blen = b.len()
+    let diff: u64 = alen ^ blen
+    let max_len = if alen > blen { alen } else { blen }
+    for i in 0..max_len {
+        let x: u8 = if i < alen { a.byte(i) } else { 0u8 }
+        let y: u8 = if i < blen { b.byte(i) } else { 0u8 }
+        diff = diff | (x ^ y).to_u64()
+    }
+    diff == 0u64
+}
+
+/// Return true only for allowlisted Anthropic Messages API paths.
+/// Rejects path traversal, query tricks, and arbitrary endpoints.
+pub fn is_allowed_anthropic_proxy_path(path: str) -> bool {
+    path == "/v1/messages" || path == "/v1/messages/count_tokens"
+}
+
+/// Extract a client bearer/API token from `x-api-key` or `Authorization: Bearer <tok>`.
+pub fn extract_proxy_client_token(
+    x_api_key: Option<str>,
+    authorization: Option<str>,
+) -> Option<str> {
+    if x_api_key is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    if authorization is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.len() >= 7 {
+            let prefix_v: view str = trimmed[0..7]
+            let prefix_owned = prefix_v.to_owned()
+            if std.text.ascii_lower_str(prefix_owned) == "bearer " {
+                let tok_v: view str = trimmed[7..]
+                let tok = tok_v.to_owned().trim()
+                if !tok.is_empty() {
+                    return .Some(tok)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Validate method, path, optional per-run client token, and optional request cap.
+pub fn evaluate_auth_proxy_request(
+    method: http.Method,
+    target: str,
+    x_api_key: Option<str>,
+    authorization: Option<str>,
+    expected_proxy_token: Option<str>,
+    forwarded_count: u64,
+    max_requests: u64,
+) -> AuthProxyDecision {
+    // Strip query string only for matching; forward only canonical allowlisted paths.
+    let path = match (try target.find("?")) {
+        .Ok(q_idx) => {
+            let pv: view str = target[0..q_idx]
+            pv.to_owned()
+        },
+        .Err(_) => target.clone(),
+    }
+    if method == http.Method.Get && path == "/healthz" {
+        return AuthProxyDecision.Health
+    }
+    if method != http.Method.Post {
+        return AuthProxyDecision.Reject { status: 405u16, message: "method not allowed" }
+    }
+    if path.contains("..") || path.contains("\\") || path.contains("%") {
+        return AuthProxyDecision.Reject { status: 403u16, message: "path not allowed" }
+    }
+    if !is_allowed_anthropic_proxy_path(path) {
+        return AuthProxyDecision.Reject { status: 403u16, message: "endpoint not allowlisted" }
+    }
+    if expected_proxy_token is .Some(expected) {
+        let provided = extract_proxy_client_token(x_api_key, authorization) ?? ""
+        if !constant_time_eq_str(provided, expected) {
+            return AuthProxyDecision.Reject { status: 401u16, message: "invalid proxy token" }
+        }
+    }
+    if max_requests > 0u64 && forwarded_count >= max_requests {
+        return AuthProxyDecision.Reject { status: 429u16, message: "proxy max requests reached" }
+    }
+    // Preserve ?beta=true if present; otherwise reject unexpected query strings.
+    if target.len() > path.len() {
+        let q_v: view str = target[(path.len() + 1)..]
+        if q_v == "beta=true" {
+            return AuthProxyDecision.Forward { path: "${path}?beta=true" }
+        }
+        return AuthProxyDecision.Reject { status: 403u16, message: "query string not allowed" }
+    }
+    AuthProxyDecision.Forward { path }
+}
+
+/// Build the sanitized upstream Anthropic `http.ClientRequest`, dropping any
+/// client-supplied auth headers and injecting only the host-held upstream key.
+pub fn build_auth_proxy_upstream_request(
+    path: str,
+    move body_bytes: Vec<u8>,
+    content_type: Option<str>,
+    anthropic_version: Option<str>,
+    anthropic_beta: Option<str>,
+    upstream_key: str,
+    max_response_bytes: u64,
+    timeout_ms: u64,
+) -> http.ClientRequest fails { rp_core.RpError } {
+    if upstream_key.trim().is_empty() {
+        fail rp_core.RpError.denied("upstream API key is empty")
+    }
+    let url = "${AUTH_PROXY_UPSTREAM_ORIGIN}${path}"
+    let eff_timeout = if timeout_ms > 0u64 { timeout_ms } else { AUTH_PROXY_TIMEOUT_MS }
+    let timeout = http.ClientTimeout {
+        connect_ms: if eff_timeout < 10_000u64 { eff_timeout } else { 10_000u64 },
+        headers_ms: eff_timeout,
+        total_ms: eff_timeout,
+        idle_ms: eff_timeout,
+    }
+    let req = http.ClientRequest.post(url)
+        .with_bytes_body(move body_bytes)
+        .with_max_response_bytes(max_response_bytes)
+        .with_timeout(timeout)
+
+    let ct = match content_type {
+        .Some(v) => if v.trim().is_empty() { "application/json" } else { v.trim() },
+        .None => "application/json",
+    }
+    let ver = match anthropic_version {
+        .Some(v) => if v.trim().is_empty() { "2023-06-01" } else { v.trim() },
+        .None => "2023-06-01",
+    }
+    try {
+        req = req.with_header("content-type", ct)?
+        req = req.with_header("x-api-key", upstream_key.trim())?
+        req = req.with_header("anthropic-version", ver)?
+        if anthropic_beta is .Some(beta) {
+            let b = beta.trim()
+            if !b.is_empty() {
+                req = req.with_header("anthropic-beta", b)?
+            }
+        }
+        req
+    } catch {
+        _ => fail rp_core.RpError.invalid_params("invalid HTTP header for upstream Anthropic request")
+    }
+}
+
+/// Serialize a JSON error response body for rejected proxy requests.
+priv fn auth_proxy_error_json(message: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"error\",\"error\":{\"type\":\"proxy_error\",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Write an HTTP response carrying a JSON body.
+priv fn write_proxy_json(
+    mut tx: std.bytes.Bytes,
+    status: u16,
+    move body_text: str,
+    date: [u8],
+    close: bool,
+) {
+    let resp = http.Response {
+        status,
+        content_type: "application/json",
+        headers: "",
+        body: http.Body.Text(body_text),
+    }
+    http.write_response(mut tx, move resp, date, close, http.BodyMode.Full)
+}
+
+/// Write the proxy listen URL to `path` atomically with mode `0600`.
+pub fn write_auth_proxy_addr_file(path: str, url: str) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let parent = std.path.parent(trimmed) ?? ""
+    if !parent.is_empty() && parent != "." {
+        if (try std.sys.Fs.make_dir_all(parent)).is_err() {
+            fail rp_core.RpError.io("failed to create addr-file directory '$parent'")
+        }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("auth-proxy.addr")
+    let tmp_path = "${trimmed}.tmp.${pid}.${nonce}"
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .CreateNew, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.io("failed to create addr file '$trimmed'")
+    }
+    let payload = "${url}\n"
+    let payload_bytes = std.bytes.of_str(payload)
+    let wr_ok = (try std.sys.Fs.write_all(fd, payload_bytes.view_of())).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    if !wr_ok {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        fail rp_core.RpError.io("failed to write addr file '$trimmed'")
+    }
+    if (try std.sys.Fs.rename(tmp_path, trimmed)).is_err() {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        fail rp_core.RpError.io("failed to commit addr file '$trimmed'")
+    }
+}
+
+/// Return true if a response header may be forwarded back to the proxy client.
+pub fn is_safe_proxy_response_header(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low == "request-id"
+        || low == "anthropic-ratelimit-requests-limit"
+        || low == "anthropic-ratelimit-requests-remaining"
+        || low == "anthropic-ratelimit-requests-reset"
+        || low == "anthropic-ratelimit-tokens-limit"
+        || low == "anthropic-ratelimit-tokens-remaining"
+        || low == "anthropic-ratelimit-tokens-reset"
+        || low == "anthropic-ratelimit-input-tokens-limit"
+        || low == "anthropic-ratelimit-input-tokens-remaining"
+        || low == "anthropic-ratelimit-input-tokens-reset"
+        || low == "anthropic-ratelimit-output-tokens-limit"
+        || low == "anthropic-ratelimit-output-tokens-remaining"
+        || low == "anthropic-ratelimit-output-tokens-reset"
+        || low == "retry-after"
+}
+
+/// Build an extra-header block containing only safe upstream response headers.
+priv fn format_safe_response_headers(headers: http.ClientHeaders) -> str {
+    let entries = headers.entries()
+    let out = std.bytes.Bytes.new()
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !is_safe_proxy_response_header(name) {
+            continue
+        }
+        let val_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(entries[i].value.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if val_opt is .Some(v) {
+            out.push_str(name)
+            out.push_str(": ")
+            out.push_str(v)
+            out.push_str("\r\n")
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Mutable runtime state for the single-threaded auth proxy loop.
+pub struct AuthProxyState {
+    pub config: AuthProxyConfig
+    pub secrets: AuthProxySecrets
+    pub forwarded_count: u64
+}
+
+/// Write a single diagnostic line via callback, never including secrets.
+priv fn emit_auth_proxy_log(log_line: |str|, msg: str) {
+    log_line(msg)
+}
+
+/// Handle one accepted HTTP/1.1 connection synchronously, forwarding allowlisted
+/// Anthropic requests through the caller-provided `http.Client`.
+priv fn serve_one_auth_proxy_conn(
+    move fd: std.os.Fd,
+    mut state: AuthProxyState,
+    on_log: |str|,
+) needs { http.Client, std.sys.Net } {
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.with_capacity(4_096)
+    let last_scan: u64 = 0u64
+    let limits = http.ConnLimits {
+        max_head: http.MAX_HEAD,
+        max_headers: http.MAX_HEADERS,
+        max_body: state.config.max_body_bytes,
+    }
+    let parsed_req: Option<http.WireRequest> = .None
+    let refuse_status: u16 = 0u16
+    loop {
+        match http.next_request_with_limits(rx.view_of(), mut last_scan, limits) {
+            http.Parsed.Whole { req } => {
+                parsed_req = .Some(req)
+                break
+            },
+            http.Parsed.Refused { status, .. } => {
+                refuse_status = status
+                break
+            },
+            http.Parsed.More => {
+                if rx.len() > state.config.max_body_bytes + http.MAX_HEAD {
+                    refuse_status = 413u16
+                    break
+                }
+                let got = match (try std.sys.Net.recv(fd, mut rx)) {
+                    .Ok(n) => n,
+                    .Err(_) => return,
+                }
+                if got == 0u64 {
+                    return
+                }
+            },
+        }
+    }
+
+    let date_buf = std.bytes.Bytes.new()
+    let date: [u8] = date_buf.view_of()
+    let tx = std.bytes.Bytes.with_capacity(4_096)
+    if refuse_status != 0u16 {
+        write_proxy_json(mut tx, refuse_status, auth_proxy_error_json("request rejected"), date, true)
+        let _ = try std.sys.Net.send(fd, tx.view_of())
+        return
+    }
+    let .Some(req) = parsed_req else { return }
+    let rx_view: [u8] = rx.view_of()
+    let target = http.target(rx_view, req.head)
+    let x_key = http.request_header(req, rx_view, "x-api-key")
+    let authz = http.request_header(req, rx_view, "authorization")
+    let decision = evaluate_auth_proxy_request(
+        req.head.method,
+        target,
+        x_key,
+        authz,
+        state.secrets.proxy_token,
+        state.forwarded_count,
+        state.config.max_requests,
+    )
+    match decision {
+        AuthProxyDecision.Health => {
+            write_proxy_json(mut tx, 200u16, "{\"ok\":true}", date, true)
+        },
+        AuthProxyDecision.Reject { status, message } => {
+            write_proxy_json(mut tx, status, auth_proxy_error_json(message), date, true)
+        },
+        AuthProxyDecision.Forward { path } => {
+            let off = req.body.off.to_u64()
+            let end = off + req.body.len.to_u64()
+            let body_vec: Vec<u8> = []
+            if end <= rx_view.len {
+                let body_slice: [u8] = rx_view[off..end]
+                for i in 0..body_slice.len {
+                    body_vec.push(body_slice[i])
+                }
+            }
+            let ct = http.request_header(req, rx_view, "content-type")
+            let ver = http.request_header(req, rx_view, "anthropic-version")
+            let beta = http.request_header(req, rx_view, "anthropic-beta")
+            let up_req_res = try build_auth_proxy_upstream_request(
+                path,
+                move body_vec,
+                ct,
+                ver,
+                beta,
+                state.secrets.upstream_key,
+                state.config.max_response_bytes,
+                state.config.timeout_ms,
+            )
+            let up_req = match up_req_res {
+                .Ok(r) => r,
+                .Err(err) => {
+                    write_proxy_json(mut tx, 400u16, auth_proxy_error_json(err.message), date, true)
+                    let _ = try std.sys.Net.send(fd, tx.view_of())
+                    return
+                },
+            }
+            state.forwarded_count = state.forwarded_count + 1u64
+            let t0 = std.perf.now_ns()
+            let up_res = try http.Client.execute(up_req)
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            match up_res {
+                .Ok(up_resp) => {
+                    let out_ct = up_resp.headers.get("content-type") ?? "application/json"
+                    let extra_hdrs = format_safe_response_headers(up_resp.headers)
+                    let status = up_resp.status
+                    let resp_len = up_resp.body.len()
+                    emit_auth_proxy_log(
+                        on_log,
+                        "[auth-proxy] POST $path status=$status ms=$elapsed_ms resp_bytes=$resp_len req=${state.forwarded_count}",
+                    )
+                    let resp = http.Response {
+                        status,
+                        content_type: out_ct,
+                        headers: extra_hdrs,
+                        body: http.Body.Bytes(up_resp.body),
+                    }
+                    http.write_response(mut tx, move resp, date, true, http.BodyMode.Full)
+                },
+                .Err(err) => {
+                    let desc = redact_secrets_in_text(err.describe())
+                    emit_auth_proxy_log(
+                        on_log,
+                        "[auth-proxy] POST $path upstream_error ms=$elapsed_ms req=${state.forwarded_count}",
+                    )
+                    write_proxy_json(mut tx, 502u16, auth_proxy_error_json(desc), date, true)
+                },
+            }
+        },
+    }
+    let _ = try std.sys.Net.send(fd, tx.view_of())
+}
+
+/// Bind and run the Anthropic credential-injecting loopback proxy until interrupted.
+pub fn run_auth_proxy(
+    config: AuthProxyConfig,
+    on_ready: |str|,
+    on_log: |str|,
+) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let key_env = config.upstream_key_env.trim()
+    let upstream_key = match std.sys.Env.var(key_env) {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    if upstream_key.is_empty() {
+        emit_auth_proxy_log(on_log, "auth-proxy: ERROR: environment variable '$key_env' is not set or empty")
+        return 1u8
+    }
+    let proxy_token: Option<str> = match config.proxy_token_env {
+        .Some(tok_env) => {
+            let trimmed_env = tok_env.trim()
+            if trimmed_env.is_empty() {
+                .None
+            } else {
+                let tok = (std.sys.Env.var(trimmed_env) ?? "").trim()
+                if tok.is_empty() {
+                    emit_auth_proxy_log(on_log, "auth-proxy: ERROR: --proxy-token-env '$trimmed_env' is not set or empty")
+                    return 1u8
+                }
+                .Some(tok)
+            }
+        },
+        .None => .None,
+    }
+
+    let listener = match (try http.listen_on(config.addr, config.port)) {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            emit_auth_proxy_log(on_log, "auth-proxy: ERROR: failed to bind listener")
+            return 1u8
+        },
+    }
+    let bound_port: u16 = if config.port == 0u16 {
+        match (try std.sys.Net.local_port(listener)) {
+            .Ok(p) => p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move listener)
+                emit_auth_proxy_log(on_log, "auth-proxy: ERROR: failed to read bound port")
+                return 1u8
+            },
+        }
+    } else {
+        config.port
+    }
+    let listen_url = "http://${config.addr_text}:$bound_port"
+    if config.addr_file is .Some(af) {
+        if (try write_auth_proxy_addr_file(af, listen_url)) is .Err(err) {
+            std.sys.Net.close_quiet(move listener)
+            emit_auth_proxy_log(on_log, "auth-proxy: ERROR: ${err.message}")
+            return 1u8
+        }
+    }
+    on_ready(listen_url)
+    let tok_mode = if proxy_token.is_some() { "required" } else { "none" }
+    emit_auth_proxy_log(
+        on_log,
+        "[auth-proxy] listening=$listen_url upstream=$AUTH_PROXY_UPSTREAM_ORIGIN token=$tok_mode max_requests=${config.max_requests}",
+    )
+
+    let state = AuthProxyState {
+        config: config.clone(),
+        secrets: AuthProxySecrets { upstream_key, proxy_token },
+        forwarded_count: 0u64,
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    while !std.tasks.scope_cancelled() {
+        let client_fd = match (try std.sys.Net.accept(listener)) {
+            .Ok(fd) => fd,
+            .Err(_) => continue,
+        }
+        serve_one_auth_proxy_conn(move client_fd, mut state, on_log)
+    }
+    0u8
+}
