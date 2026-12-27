@@ -178,6 +178,7 @@ Environment variables are checked **first** (in the exact order listed), falling
 | `gemini` | `google`, `google-gemini` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta/openai` |
 | `openrouter` | — | `OPENROUTER_API_KEY` | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` |
 | `deepseek` | — | `DEEPSEEK_API_KEY` | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` |
+| `opencode-go` | — | `OPENCODE_API_KEY` | `OPENCODE_GO_BASE_URL` | `https://opencode.ai/inference/go/openai/v1` |
 | `grok` | `xai`, `x.ai` | `GROK_API_KEY`, `XAI_API_KEY` | `GROK_BASE_URL` | `https://api.x.ai/v1` |
 | `groq` | — | `GROQ_API_KEY` | `GROQ_BASE_URL` | `https://api.groq.com/openai/v1` |
 | `fireworks` | — | `FIREWORKS_API_KEY` | `FIREWORKS_BASE_URL` | `https://api.fireworks.ai/inference/v1` |
