@@ -1,20 +1,23 @@
 # Handoff: bring the Swarm workflow to `rpce-blood`
 
-Written 2026-12-27 on branch `feat/swarm-workflow`, from `f07dc1c` (v0.6.0). No Blood code has changed yet.
+Written 2026-12-27 on branch `feat/swarm-workflow`, from `f07dc1c` (v0.6.0), and updated on `v0.7.0` (`d236685`) after shipping real detached turns, process-group cancellation, and `docs/swarm/swarm.md`.
 
 ## Summary
 
 **Swarm** is a workflow where a strong model (the **brain**) plans, decides, reviews and integrates. Cheap **workers** carry out scoped tasks and refer every significant decision back to the brain.
 
-- It exists as one custom workflow file for the RepoPrompt CE Mac app, and works there on toy projects. It has not been compared with a single strong model on real tasks.
-- **The Mac version does not run on `rpce-blood` as written.** It relies on detached agents, `ask_user` and `respond`, which only update the session record here. Workers never start.
-- **A turn-based version can work today.** The worker ends its turn with `STATUS: NEEDS_DECISION`, and the brain answers with `steer` and `wait: true`. I tested this with a real Sonnet 5.6 worker in a `sap` worktree.
-
-**Do this first:** write a turn-based `swarm.md` for `rpce-blood` ([step 1](#step-1-a-turn-based-workflow-no-runtime-changes)). Then fix detached runs ([step 2](#step-2-real-detached-runs)).
+- `docs/swarm/swarm.md` is now written and smoke-tested on `rpce-blood` `0.7.0-blood` with real detached `devin:claude-sonnet-5-6-medium` workers in `sap` worktrees:
+  - **Passed** a two-task stacked run on a toy Blood package (`calc`): detached `start`, `checkpoint` with `STATUS: NEEDS_DECISION` (zero edits before approval; worker caught a genuine negative-floor edge case, brain amended `P1` and steered with `wait: false` + `op=wait`), clean `git rebase --onto`, `merge --ff-only`, every worktree closed without `--force` / `-D`, `main` untouched.
+- **What `v0.7.0` fixed:**
+  - Real detached turns (`detach: true` on `start`, `wait: false` on `steer` and `respond`) run in detached `rpce-blood --internal-run-turn` processes so MCP stdio stays responsive and parallel workers overlap.
+  - Locked session load-modify-save (`update_session_locked_at`), turn-token fencing (`can_commit_turn_outcome`), dead-runner reconciliation on `poll`/`wait`, early `provider_session_id` sidecar capture, and process-group `-pgid` termination on `cancel` and timeout.
+  - Formal `pkg/verify` proofs (`cli/verify_dropin_tests.blood` for `rpce-cli` 1.10.0 drop-in conformance, `pkg/agents/verify_agents_tests.blood` for cancel-dominance + temporal liveness) and concurrent `tools/tear/detached-agent.tear.ts`.
+- **Still open for Step 3 / Eval:** mid-turn blocking `ask_user` + scoped MCP config for Devin workers (only if turn-based `NEEDS_DECISION` proves too expensive), per-session token/cost fields in `AgentSessionRecord`, and running the real-task Swarm vs. Neon High evaluation.
 
 | File | Contents |
 |---|---|
-| [`docs/swarm/swarm-mac.md`](docs/swarm/swarm-mac.md) | The Mac workflow, unchanged. The source for the Blood version. |
+| [`docs/swarm/swarm.md`](docs/swarm/swarm.md) | The `rpce-blood` v0.7.0+ Swarm workflow (detached turns + `NEEDS_DECISION` / `steer` checkpoints). |
+| [`docs/swarm/swarm-mac.md`](docs/swarm/swarm-mac.md) | The Mac workflow, unchanged. Reference source. |
 | [`docs/swarm/spec-mac.md`](docs/swarm/spec-mac.md) | The full spec: research links, test results, eval plan |
 
 ## What the user wants
