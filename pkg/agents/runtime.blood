@@ -331,9 +331,426 @@ pub fn write_ephemeral_claude_mcp_config(
     if wrote { .Some(cfg_path) } else { .None }
 }
 
-/// Execute a single turn synchronously against a CLI/ACP provider when `execute_now` is true
-/// and the backing CLI agent is available on the host. When `detach` is true, records the user
-/// turn and leaves the session in `Running` state for external polling/steering.
+/// Directory holding ephemeral detached turn runner specs & sidecar files:
+/// `<state_dir>/agents/turns`.
+priv fn turns_dir_at(state_dir: str) -> str {
+    std.path.join(agents_dir_at(state_dir), "turns")
+}
+
+/// Sidecar path where a running CLI/ACP provider writes its OS PID while executing a turn.
+priv fn turn_child_pid_path_at(state_dir: str, session_id: str, turn_token: str) -> str {
+    std.path.join(turns_dir_at(state_dir), "${session_id}-${turn_token}.child.pid")
+}
+
+/// Sidecar path where an ACP/CLI provider eagerly writes `provider_session_id` before prompt completion.
+priv fn turn_provider_sid_path_at(state_dir: str, session_id: str, turn_token: str) -> str {
+    std.path.join(turns_dir_at(state_dir), "${session_id}-${turn_token}.provider_sid")
+}
+
+/// Path to the JSON specification consumed by the detached background turn worker process.
+priv fn turn_spec_path_at(state_dir: str, session_id: str, turn_token: str) -> str {
+    std.path.join(turns_dir_at(state_dir), "${session_id}-${turn_token}.spec.json")
+}
+
+/// Persistent spec written for a detached turn worker launched via `--internal-run-turn <spec>`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DetachedTurnSpec {
+    pub state_dir: str
+    pub session_id: str
+    pub turn_token: str
+    pub turn_number: u64
+    pub prompt_text: str
+    pub cwd: str
+    pub sandbox: str
+    pub timeout_sec: u64
+}
+
+priv fn read_optional_sidecar_str(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    match raw_opt {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn read_optional_sidecar_u64(path: str) -> u64 needs { std.sys.Fs } {
+    let .Some(txt) = read_optional_sidecar_str(path) else { return 0u64 }
+    (try std.text.parse_u64(txt)).ok() ?? 0u64
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    if path.trim().is_empty() { return }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Probe whether OS process `pid` is currently alive (`kill(pid, 0)`).
+/// Returns `true` if `kill(pid, 0)` succeeds or fails with `EPERM`, `false` on `ESRCH` or `pid == 0`.
+pub fn is_process_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 { return false }
+    let res: Result<(), std.os.Errno> = try std.sys.Process.kill(pid, 0i32)
+    match res {
+        .Ok(_) => true,
+        .Err(err) => err.code == std.os.EPERM,
+    }
+}
+
+/// Send `sig_name` (`"TERM"` or `"KILL"`) to the POSIX process group `-pgid` via `kill -s <sig> -- -<pgid>`.
+/// Because both the detached runner (`detached: true` -> `POSIX_SPAWN_SETSID`) and its provider child
+/// (`own_group: true`) are process-group leaders (`pgid == pid`), signaling `-pgid` terminates the entire
+/// process tree including grandchildren (shell commands, builds, tests).
+priv fn signal_process_group_posix(pgid: u64, sig_name: str) needs { std.sys.Process } {
+    if pgid == 0u64 { return }
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    let cmd = std.sys.Command {
+        program: "/bin/kill",
+        args: ["-s", sig_name.clone(), "--", "-${pgid}"],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 2_000_000_000u64,
+    }
+    let _sig_ok = try {
+        let _out = std.sys.Process.run_status(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Terminate `pid` and its process group politely (`SIGTERM`), waiting briefly before escalating
+/// to `SIGKILL` so neither the leader nor any grandchild command survives cancellation.
+priv fn terminate_pid_best_effort(pid: u64) needs { std.sys.Process, std.sys.Clock } {
+    if pid == 0u64 { return }
+    // Signal the entire process group first (terminates grandchildren spawned by the worker).
+    signal_process_group_posix(pid, "TERM")
+    let _term_ok = try {
+        std.sys.Process.kill(pid, std.os.SIGTERM)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    std.time.sleep(std.time.Duration { ns: 150_000_000i64 })
+    signal_process_group_posix(pid, "KILL")
+    if is_process_alive(pid) {
+        let _kill_ok = try {
+            std.sys.Process.kill(pid, std.sys.SIGKILL)?
+            true
+        } catch {
+            std.os.Errno { .. } => false
+        }
+    }
+}
+
+/// Terminate any active detached runner process and provider child recorded for `rec` / `state_dir`.
+priv fn terminate_active_turn_processes(
+    state_dir: str,
+    session_id: str,
+    runner_pid: u64,
+    turn_token: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // Kill the provider child first (if recorded) so tool subprocesses stop immediately, then
+    // terminate the detached turn runner itself.
+    if !turn_token.is_empty() {
+        let child_pid_path = turn_child_pid_path_at(state_dir, session_id, turn_token)
+        let child_pid = read_optional_sidecar_u64(child_pid_path)
+        if child_pid > 0u64 && child_pid != runner_pid {
+            terminate_pid_best_effort(child_pid)
+        }
+        remove_file_quiet(child_pid_path)
+    }
+    if runner_pid > 0u64 {
+        terminate_pid_best_effort(runner_pid)
+    }
+}
+
+/// Pure turn-commit guard: decides whether a turn finishing with `turn_token` may overwrite
+/// the persisted session record `disk`.
+///
+/// Safety invariants:
+/// - A session already in `Cancelled` is NEVER overwritten back to `Completed` or `Failed`.
+/// - Only the currently active `turn_token` (or an empty legacy token) may commit a turn outcome,
+///   so a stale or superseded runner can never clobber a newer `steer` / `respond` / `cancel`.
+pub fn can_commit_turn_outcome(disk: AgentSessionRecord, turn_token: str) -> bool {
+    if disk.status == .Cancelled {
+        return false
+    }
+    if disk.status != .Running {
+        return false
+    }
+    if !disk.active_turn_token.is_empty() && disk.active_turn_token != turn_token {
+        return false
+    }
+    true
+}
+
+/// Check if a `Running` session with a recorded detached `active_runner_pid` has died unexpectedly
+/// without writing a final status. If so, atomically transitions it to `Failed` under the session
+/// lock (preserving any early `provider_session_id` written before the crash) so `poll`/`wait`
+/// never hang forever.
+priv fn reconcile_session_liveness(
+    state_dir: str,
+    rec: AgentSessionRecord,
+) -> AgentSessionRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { rp_core.RpError } {
+    if rec.status != .Running || rec.active_runner_pid == 0u64 {
+        return rec.clone()
+    }
+    if is_process_alive(rec.active_runner_pid) {
+        return rec.clone()
+    }
+    let expected_token = rec.active_turn_token.clone()
+    let expected_pid = rec.active_runner_pid
+    let early_sid = if !expected_token.is_empty() {
+        read_optional_sidecar_str(turn_provider_sid_path_at(state_dir, rec.id, expected_token)) ?? ""
+    } else {
+        ""
+    }
+    let now = rp_core.now_rfc3339()
+    let act_id = rp_core.new_uuid()
+    let updated = update_session_locked_at(state_dir, rec.id) { mut disk =>
+        if disk.status != .Running || disk.active_runner_pid != expected_pid || disk.active_turn_token != expected_token {
+            return false
+        }
+        if !early_sid.is_empty() && disk.provider_session_id.is_empty() {
+            disk.provider_session_id = early_sid.clone()
+        }
+        disk.append_activity(TranscriptActivity.new(
+            act_id.clone(),
+            disk.turn_count,
+            "error",
+            "Detached agent runner process (pid ${expected_pid}) exited unexpectedly before reporting completion.",
+            "",
+            "",
+            now.clone(),
+            true,
+        ))
+        disk.status = .Failed
+        disk.active_runner_pid = 0u64
+        disk.active_turn_token = ""
+        true
+    }?
+    if !expected_token.is_empty() {
+        remove_file_quiet(turn_child_pid_path_at(state_dir, rec.id, expected_token))
+        remove_file_quiet(turn_provider_sid_path_at(state_dir, rec.id, expected_token))
+        remove_file_quiet(turn_spec_path_at(state_dir, rec.id, expected_token))
+    }
+    updated ?? rec.clone()
+}
+
+/// Resolve the current executable path for spawning detached background turn runners.
+/// Uses `std.sys.Process.self_path()` (so it always launches the exact `rpce-blood` / `rpce-blood-debug`
+/// binary currently running), returning `.None` under `std.sys.Process.Test` or non-native test layers.
+priv fn resolve_self_binary_for_detached_turn() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let p_res: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    match p_res {
+        .Ok(p) => {
+            let trimmed = p.trim()
+            if trimmed.is_empty() {
+                .None
+            } else if (try std.sys.Fs.exists(trimmed)).ok() == .Some(true) {
+                .Some(trimmed)
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Execute the provider CLI/ACP turn described by `spec` and commit the outcome atomically under
+/// the session lock, preserving `Cancelled` status and any early `provider_session_id` captured
+/// before a timeout or failure.
+pub fn execute_recorded_turn(
+    spec: DetachedTurnSpec,
+) -> Option<AgentSessionRecord> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { rp_core.RpError } {
+    let .Some(rec) = load_session_at(spec.state_dir, spec.session_id)? else {
+        return .None
+    }
+    if !can_commit_turn_outcome(rec, spec.turn_token) {
+        return .Some(rec)
+    }
+
+    let model_segment = match (try rp_providers.parse_model_selection_id(rec.model_id)).ok() {
+        .Some(sel) => sel.model,
+        .None => rec.model_id.clone(),
+    }
+    let eff_timeout = if spec.timeout_sec == 0 { 1 } else { spec.timeout_sec }
+    if !rp_providers.is_canonical_agent_kind(rec.agent_kind) || !rp_providers.is_agent_available(rec.agent_kind) {
+        return .Some(rec)
+    }
+
+    let start_ns = std.time.wall_ns()
+    let eff_cwd = if !spec.cwd.trim().is_empty() {
+        spec.cwd.clone()
+    } else if !rec.worktree_path.is_empty() {
+        rec.worktree_path.clone()
+    } else {
+        "."
+    }
+    let mcp_cfg = if rp_providers.is_claude_cli_agent(rec.agent_kind) {
+        write_ephemeral_claude_mcp_config(spec.state_dir, rec.id, eff_cwd) ?? ""
+    } else {
+        ""
+    }
+    let devin_sess_dir = if rec.agent_kind == "devin" {
+        std.path.join(std.path.join(spec.state_dir, "devin-sessions"), rec.id)
+    } else {
+        ""
+    }
+
+    let tdir = turns_dir_at(spec.state_dir)
+    let _ = try { std.sys.Fs.make_dir_all(tdir)?; true } catch { std.sys.IoError { .. } => false }
+    let sid_file = turn_provider_sid_path_at(spec.state_dir, rec.id, spec.turn_token)
+    let child_pid_file = turn_child_pid_path_at(spec.state_dir, rec.id, spec.turn_token)
+
+    let cli_req = rp_providers.CliRunRequest {
+        agent: rec.agent_kind.clone(),
+        model: move model_segment,
+        prompt: spec.prompt_text.clone(),
+        system_prompt: "",
+        cwd: move eff_cwd,
+        sandbox: spec.sandbox.clone(),
+        reasoning_effort: "",
+        mcp_config_path: mcp_cfg.clone(),
+        resume_session_id: rec.provider_session_id.clone(),
+        timeout_sec: eff_timeout,
+        isolate_cwd: false,
+        sessions_dir: move devin_sess_dir,
+        session_id_file: sid_file.clone(),
+        child_pid_file: child_pid_file.clone(),
+    }
+    let cli_res: Result<rp_providers.CliRunResult, rp_core.RpError> = try rp_providers.run_cli_agent(cli_req)
+    if !mcp_cfg.is_empty() {
+        remove_file_quiet(mcp_cfg)
+    }
+    let early_sid = read_optional_sidecar_str(sid_file) ?? ""
+    remove_file_quiet(sid_file)
+    remove_file_quiet(child_pid_file)
+
+    let elapsed_ns = std.time.wall_ns() - start_ns
+    let elapsed_sec = if elapsed_ns > 0 { (elapsed_ns / 1_000_000_000i64).to_u64() } else { 0u64 }
+    let end_now = rp_core.now_rfc3339()
+
+    // Commit turn outcome atomically under the session lock, NEVER overwriting a `Cancelled`
+    // session or a newer turn's `active_turn_token`.
+    let committed = update_session_locked_at(spec.state_dir, spec.session_id) { mut disk =>
+        if !early_sid.is_empty() && disk.provider_session_id.is_empty() {
+            disk.provider_session_id = early_sid.clone()
+        }
+        if !can_commit_turn_outcome(disk, spec.turn_token) {
+            return !early_sid.is_empty()
+        }
+        disk.duration_seconds += elapsed_sec
+        record_cli_turn_outcome(mut disk, cli_res.clone(), spec.turn_number, end_now.clone())
+        disk.active_turn_token = ""
+        disk.active_runner_pid = 0u64
+        true
+    }?
+    committed
+}
+
+/// Entrypoint invoked by `rpce-blood --internal-run-turn <spec_path>` in a detached background
+/// process. Loads the spec, executes the turn, commits the final state under the session lock,
+/// and removes the temporary spec file.
+pub fn run_detached_turn_from_spec_file(
+    spec_path: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { rp_core.RpError } {
+    let raw = try {
+        std.sys.Fs.read_text(spec_path)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.io("failed to read detached turn spec '$spec_path'")
+        std.Malformed { .. } => fail rp_core.RpError.io("detached turn spec '$spec_path' is not valid UTF-8")
+    }
+    let spec = try {
+        std.json.decode<DetachedTurnSpec>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail rp_core.RpError.invalid_params("malformed detached turn spec JSON")
+    }
+    defer remove_file_quiet(spec_path)
+
+    // Record our actual OS PID in case the launcher raced before updating the session record.
+    let my_pid = std.sys.Process.pid().to_u64()
+    let _ = update_session_locked_at(spec.state_dir, spec.session_id) { mut disk =>
+        if disk.status == .Running && disk.active_turn_token == spec.turn_token && disk.active_runner_pid == 0u64 {
+            disk.active_runner_pid = my_pid
+            return true
+        }
+        false
+    }?
+
+    let _ = execute_recorded_turn(spec)?
+}
+
+/// Spawn a detached background `rpce-blood --internal-run-turn <spec_path>` worker process that
+/// outlives the caller, returning its OS PID (or `0` when running inside a mock/test process layer
+/// without a native self-binary).
+priv fn spawn_detached_turn_worker(
+    spec: DetachedTurnSpec,
+) -> u64 needs { std.sys.Fs, std.sys.Process } fails { rp_core.RpError } {
+    let .Some(self_bin) = resolve_self_binary_for_detached_turn() else {
+        return 0u64
+    }
+    let tdir = turns_dir_at(spec.state_dir)
+    let dir_ok = try { std.sys.Fs.make_dir_all(tdir)?; true } catch { std.sys.IoError { .. } => false }
+    if !dir_ok {
+        fail rp_core.RpError.io("failed to create turns directory '$tdir'")
+    }
+    let spec_path = turn_spec_path_at(spec.state_dir, spec.session_id, spec.turn_token)
+    let spec_bytes: [u8] = std.json.encode_pretty(spec)
+    try {
+        std.sys.Fs.write_atomic(spec_path, spec_bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.io("failed to write detached turn spec '$spec_path'")
+    }
+
+    let eff_cwd = if !spec.cwd.trim().is_empty() { spec.cwd.clone() } else { "." }
+    let cmd = std.sys.Command {
+        program: self_bin,
+        args: ["--internal-run-turn", spec_path.clone()],
+        cwd: eff_cwd,
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => {
+            remove_file_quiet(spec_path)
+            return 0u64
+        }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => pid.to_u64(),
+        .Err(err) => {
+            let std.sys.IoDetachError { child: err_child, .. } = move err
+            std.sys.IoChild.abort(move err_child)
+            remove_file_quiet(spec_path)
+            0u64
+        }
+    }
+}
+
+/// Execute a single turn synchronously against a CLI/ACP provider when `detach` is `false`, or
+/// launch a detached background worker process when `detach` is `true` and the backing CLI agent
+/// is available on the host.
 priv fn run_or_record_turn(
     mut rec: AgentSessionRecord,
     prompt_text: str,
@@ -343,8 +760,15 @@ priv fn run_or_record_turn(
     timeout_sec: u64,
     state_dir: str,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { rp_core.RpError } {
+    // If a prior turn runner is still alive on this session (e.g. steering a running session),
+    // terminate it cleanly before recording the new turn.
+    if rec.active_runner_pid > 0u64 || !rec.active_turn_token.is_empty() {
+        terminate_active_turn_processes(state_dir, rec.id, rec.active_runner_pid, rec.active_turn_token)
+    }
+
     let now = rp_core.now_rfc3339()
     let next_turn = rec.turn_count + 1
+    let turn_token = rp_core.new_uuid()
     let user_act = TranscriptActivity.new(
         rp_core.new_uuid(),
         next_turn,
@@ -358,65 +782,46 @@ priv fn run_or_record_turn(
     rec.append_activity(move user_act)
     rec.status = .Running
     rec.pending_interaction = .None
+    rec.active_turn_token = turn_token.clone()
+    rec.active_runner_pid = 0u64
     save_session_at(state_dir, rec)?
 
+    let spec = DetachedTurnSpec {
+        state_dir: state_dir.clone(),
+        session_id: rec.id.clone(),
+        turn_token: turn_token.clone(),
+        turn_number: next_turn,
+        prompt_text: prompt_text.clone(),
+        cwd: cwd.clone(),
+        sandbox: sandbox.clone(),
+        timeout_sec: timeout_sec,
+    }
+
     if detach {
+        if rp_providers.is_canonical_agent_kind(rec.agent_kind) && rp_providers.is_agent_available(rec.agent_kind) {
+            let pid = spawn_detached_turn_worker(spec)?
+            if pid > 0u64 {
+                let updated_opt = update_session_locked_at(state_dir, rec.id) { mut disk =>
+                    if disk.status == .Running && disk.active_turn_token == turn_token {
+                        disk.active_runner_pid = pid
+                        return true
+                    }
+                    false
+                }?
+                if updated_opt is .Some(updated) {
+                    rec = updated
+                }
+            }
+        }
         return
     }
 
-    // Attempt live CLI execution only when the selected agent kind is a canonical CLI/ACP agent
-    // whose binary is actually present on the host AND `timeout_sec > 0`.
-    let model_segment = match (try rp_providers.parse_model_selection_id(rec.model_id)).ok() {
-        .Some(sel) => sel.model,
-        .None => rec.model_id.clone(),
-    }
-
-    let eff_timeout = if timeout_sec == 0 { 1 } else { timeout_sec }
+    // Synchronous execution: run in-process with our PID recorded so out-of-band `cancel` from
+    // another CLI/MCP process can kill the child process and mark the session `Cancelled`.
     if rp_providers.is_canonical_agent_kind(rec.agent_kind) && rp_providers.is_agent_available(rec.agent_kind) {
-        let start_ns = std.time.wall_ns()
-        let eff_cwd = if !cwd.trim().is_empty() {
-            cwd.clone()
-        } else if !rec.worktree_path.is_empty() {
-            rec.worktree_path.clone()
-        } else {
-            "."
+        if execute_recorded_turn(spec)? is .Some(updated) {
+            rec = updated
         }
-        let mcp_cfg = if rp_providers.is_claude_cli_agent(rec.agent_kind) {
-            write_ephemeral_claude_mcp_config(state_dir, rec.id, eff_cwd) ?? ""
-        } else {
-            ""
-        }
-        let devin_sess_dir = if rec.agent_kind == "devin" {
-            std.path.join(std.path.join(state_dir, "devin-sessions"), rec.id)
-        } else {
-            ""
-        }
-        let cli_req = rp_providers.CliRunRequest {
-            agent: rec.agent_kind.clone(),
-            model: move model_segment,
-            prompt: prompt_text.clone(),
-            system_prompt: "",
-            cwd: move eff_cwd,
-            sandbox: sandbox.clone(),
-            reasoning_effort: "",
-            mcp_config_path: mcp_cfg.clone(),
-            resume_session_id: rec.provider_session_id.clone(),
-            timeout_sec: eff_timeout,
-            isolate_cwd: false,
-            sessions_dir: move devin_sess_dir,
-        }
-        let cli_res: Result<rp_providers.CliRunResult, rp_core.RpError> = try rp_providers.run_cli_agent(cli_req)
-        if !mcp_cfg.is_empty() {
-            let _rm = try { std.sys.Fs.remove(mcp_cfg)?; true } catch { std.sys.IoError { .. } => false }
-            let _ = _rm
-        }
-        let elapsed_ns = std.time.wall_ns() - start_ns
-        if elapsed_ns > 0 {
-            rec.duration_seconds += (elapsed_ns / 1_000_000_000i64).to_u64()
-        }
-        let end_now = rp_core.now_rfc3339()
-        record_cli_turn_outcome(mut rec, cli_res, next_turn, end_now)
-        save_session_at(state_dir, rec)?
     }
 }
 
@@ -485,13 +890,43 @@ priv fn cancel_session_and_encode(
     mut rec: AgentSessionRecord,
     op_name: str,
     state_dir: str,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { rp_core.RpError } {
     let now = rp_core.now_rfc3339()
-    rec.status = .Cancelled
-    rec.pending_interaction = .None
-    rec.updated_at = now.clone()
-    rec.last_activity_at = now
-    save_session_at(state_dir, rec)?
+    let sid = rec.id.clone()
+    let old_pid: u64 = rec.active_runner_pid
+    let old_token: str = rec.active_turn_token.clone()
+
+    // Atomically mark `Cancelled` and clear active turn ownership FIRST under the lock, so any
+    // concurrent turn finishing right now sees `Cancelled` and cannot overwrite it.
+    let updated = update_session_locked_at(state_dir, sid) { mut disk =>
+        if disk.active_runner_pid > 0u64 { old_pid = disk.active_runner_pid }
+        if !disk.active_turn_token.is_empty() { old_token = disk.active_turn_token.clone() }
+        disk.status = .Cancelled
+        disk.pending_interaction = .None
+        disk.active_runner_pid = 0u64
+        disk.active_turn_token = ""
+        disk.updated_at = now.clone()
+        disk.last_activity_at = now.clone()
+        true
+    }?
+    if updated is .Some(u) {
+        rec = u
+    } else {
+        rec.status = .Cancelled
+        rec.pending_interaction = .None
+        rec.active_runner_pid = 0u64
+        rec.active_turn_token = ""
+        rec.updated_at = now.clone()
+        rec.last_activity_at = now
+        save_session_at(state_dir, rec)?
+    }
+
+    // Terminate the detached runner and provider child process (if any).
+    terminate_active_turn_processes(state_dir, sid, old_pid, old_token)
+    if !old_token.is_empty() {
+        remove_file_quiet(turn_spec_path_at(state_dir, sid, old_token))
+    }
+
     encode_session_op_response(op_name, rec, true, false, .None, false)
 }
 
@@ -550,12 +985,13 @@ priv fn do_poll_sessions(
     multi: bool,
     op_name: str,
     state_dir: str,
-) -> str needs { std.sys.Fs } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { rp_core.RpError } {
     if !multi {
         let sid = ids[0].clone()
-        let .Some(rec) = load_session_at(state_dir, sid)? else {
+        let .Some(loaded_rec) = load_session_at(state_dir, sid)? else {
             fail rp_core.RpError.not_found("session '$sid' not found")
         }
+        let rec = reconcile_session_liveness(state_dir, loaded_rec)?
         return encode_session_op_response(op_name, rec, true, true, .None, true)
     }
 
@@ -569,7 +1005,8 @@ priv fn do_poll_sessions(
     let emitted: u64 = 0
     for i in 0..ids.len() {
         let loaded = load_session_at(state_dir, ids[i])?
-        if loaded is .Some(rec) {
+        if loaded is .Some(loaded_rec) {
+            let rec = reconcile_session_liveness(state_dir, loaded_rec)?
             if emitted > 0 { out.push_byte(',') }
             emitted += 1
             push_session_snapshot_json(mut out, rec)
@@ -593,7 +1030,7 @@ priv fn do_wait_sessions(
     multi: bool,
     timeout_sec: u64,
     state_dir: str,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { rp_core.RpError } {
     let deadline_ns: i64 = std.time.wall_ns() + (timeout_sec.to_i64() * 1_000_000_000i64)
     let triggered_id: Option<str> = .None
     let timed_out = false
@@ -603,7 +1040,8 @@ priv fn do_wait_sessions(
         let any_found = false
         for i in 0..ids.len() {
             let loaded = load_session_at(state_dir, ids[i])?
-            if loaded is .Some(rec) {
+            if loaded is .Some(loaded_rec) {
+                let rec = reconcile_session_liveness(state_dir, loaded_rec)?
                 any_found = true
                 if rec.status.is_interesting() {
                     found_interesting = .Some(rec.id.clone())
@@ -830,28 +1268,18 @@ pub fn handle_agent_run(
         }
 
         let (final_prompt, _) = apply_optional_workflow(args, state_dir, eff_text)?
-        let now = rp_core.now_rfc3339()
-        let act = TranscriptActivity.new(
-            rp_core.new_uuid(),
-            rec.turn_count + 1,
-            "user",
-            "[response:${interaction_id}] ${final_prompt}",
-            "",
-            "",
-            now,
-            false,
-        )
-        rec.append_activity(move act)
-        rec.pending_interaction = .None
-        rec.status = .Running
-        save_session_at(state_dir, rec)?
-
         let has_timeout = rp_core.arg_opt_u64(args, "timeout_seconds").is_some()
         let wait_flag = rp_core.arg_opt_bool(args, "wait") ?? has_timeout
+        let timeout_sec = rp_core.arg_opt_u64(args, "timeout_seconds") ?? DEFAULT_SUBAGENT_WAIT_SECONDS
+        let response_msg = "[response:${interaction_id}] ${final_prompt}"
+
+        // Record the response and resume the agent turn (detached unless wait=true).
+        run_or_record_turn(mut rec, response_msg, cwd, "workspace-write", !wait_flag, timeout_sec, state_dir)?
+
         if wait_flag {
-            let timeout_sec = rp_core.arg_opt_u64(args, "timeout_seconds") ?? 0
+            let wait_timeout = rp_core.arg_opt_u64(args, "timeout_seconds") ?? 0
             let wait_ids: Vec<str> = [rec.id.clone()]
-            return do_wait_sessions(wait_ids.view_of(), false, timeout_sec, state_dir)?
+            return do_wait_sessions(wait_ids.view_of(), false, wait_timeout, state_dir)?
         }
 
         let out = std.bytes.Bytes.with_capacity(512)

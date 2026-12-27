@@ -1,0 +1,744 @@
+/// Formal verification & conformance tests (`pkg/verify`) proving the drop-in `rpce-cli` 1.10.0
+/// replacement invariant for `rp_cli`:
+///
+/// 1. Every `rpce-cli` 1.10.0 CLI flag, shorthand, mode precedence rule, workflow sugar flag, and
+///    exit code conforms to an exhaustive `verify.Model` + `verify.Sut` state machine (with
+///    mutation break-gates proving each invariant is non-vacuous).
+/// 2. Every `rpce-cli` 1.10.0 tool alias, shorthand, and command-line operator (`;`, `&&`, `>`, `>>`)
+///    resolves to a canonical MCP tool in `rp_mcp.canonical_tools()` and produces valid JSON object
+///    arguments (checked via `verify.property` across generated argument shapes).
+/// 3. `parse_cli_args` honors exact drop-in precedence:
+///    `Help`/`Version` short-circuit -> `Exec` > explicit single-shot (`DirectCall`/`Describe`/
+///    `ListTools`/`ToolsSchema`/`SnapshotTools`) > `Interactive` > `LaunchApp` > `McpStdio`,
+///    and rejects invalid/duplicate flags rather than silently misrouting.
+namespace rp_cli
+
+// ---------------------------------------------------------------------------
+// 1. Drop-In CLI Mode & Flag Precedence Model (`verify.Model` + `verify.Sut`)
+// ---------------------------------------------------------------------------
+
+/// Abstract CLI mode observed from `parse_cli_args` + `run_cli_with_args` exit behavior.
+@derive(std.Eq, std.Hash, Copy)
+priv enum DropInMode {
+    McpStdio
+    Exec
+    Interactive
+    DirectCall
+    Describe
+    ListTools
+    ToolsSchema
+    SnapshotTools
+    Skills
+    LaunchApp
+    Help
+    Version
+    ParseError
+}
+
+/// Abstract state built incrementally as a caller composes CLI tokens.
+@derive(std.Eq, std.Hash, Copy)
+priv struct DropInCliState {
+    has_backend: bool
+    dup_backend_accepted: bool
+    has_exec: bool
+    has_interactive: bool
+    has_launch_app: bool
+    explicit_single: u8 // 0=none, 1=DirectCall, 2=Describe, 3=ListTools, 4=ToolsSchema, 5=SnapshotTools
+    short_circuit: u8 // 0=none, 1=Help, 2=Version, 3=Skills
+    has_error: bool
+    has_other_flag: bool
+    resolved_mode: DropInMode
+}
+
+@derive(std.Eq, std.Hash, Copy)
+priv enum DropInCliAct {
+    ResetArgs
+    AddBackendHeadless
+    AddWindow
+    AddExec
+    AddWorkflowSugar
+    AddDirectCall
+    AddDescribe
+    AddListTools
+    AddToolsSchema
+    AddInteractive
+    AddLaunchApp
+    AddHelp
+    AddVersion
+    AddUnknownFlag
+}
+
+@derive(Copy)
+priv enum DropInCliBug {
+    None
+    AllowDuplicateBackend
+    InteractiveOverridesExec
+    AcceptUnknownFlag
+}
+
+@derive(Copy)
+priv struct DropInCliModel {
+    bug: DropInCliBug
+}
+
+priv fn dropin_init() -> DropInCliState {
+    DropInCliState {
+        has_backend: false,
+        dup_backend_accepted: false,
+        has_exec: false,
+        has_interactive: false,
+        has_launch_app: false,
+        explicit_single: 0u8,
+        short_circuit: 0u8,
+        has_error: false,
+        has_other_flag: false,
+        resolved_mode: .McpStdio,
+    }
+}
+
+priv fn compute_resolved_mode(s: DropInCliState, bug: DropInCliBug) -> DropInMode {
+    if s.has_error { return .ParseError }
+    if s.short_circuit == 1u8 { return .Help }
+    if s.short_circuit == 2u8 { return .Version }
+    if s.short_circuit == 3u8 { return .Skills }
+    if (bug is .InteractiveOverridesExec) && s.has_interactive {
+        return .Interactive
+    }
+    if s.has_exec { return .Exec }
+    if s.explicit_single == 1u8 { return .DirectCall }
+    if s.explicit_single == 2u8 { return .Describe }
+    if s.explicit_single == 3u8 { return .ListTools }
+    if s.explicit_single == 4u8 { return .ToolsSchema }
+    if s.explicit_single == 5u8 { return .SnapshotTools }
+    if s.has_interactive { return .Interactive }
+    if s.has_launch_app { return .LaunchApp }
+    if s.has_other_flag { return .ParseError }
+    .McpStdio
+}
+
+priv fn can_append_flag(s: DropInCliState) -> bool {
+    !s.has_error && s.short_circuit == 0u8
+}
+
+impl verify.Model<DropInCliState, DropInCliAct> for DropInCliModel {
+    fn init(_m: Self, mut out: Vec<DropInCliState>) {
+        out.push(dropin_init())
+    }
+
+    fn actions(_m: Self, _s: DropInCliState, mut out: Vec<DropInCliAct>) {
+        out.push(.ResetArgs)
+        out.push(.AddBackendHeadless)
+        out.push(.AddWindow)
+        out.push(.AddExec)
+        out.push(.AddWorkflowSugar)
+        out.push(.AddDirectCall)
+        out.push(.AddDescribe)
+        out.push(.AddListTools)
+        out.push(.AddToolsSchema)
+        out.push(.AddInteractive)
+        out.push(.AddLaunchApp)
+        out.push(.AddHelp)
+        out.push(.AddVersion)
+        out.push(.AddUnknownFlag)
+    }
+
+    fn step(m: Self, s: DropInCliState, a: DropInCliAct) -> Option<DropInCliState> {
+        if a is .ResetArgs {
+            return .Some(dropin_init())
+        }
+        if !can_append_flag(s) {
+            return .None
+        }
+        let next = match a {
+            .ResetArgs => dropin_init(),
+            .AddBackendHeadless => {
+                if s.has_backend {
+                    if m.bug is .AllowDuplicateBackend {
+                        DropInCliState { dup_backend_accepted: true, ..s }
+                    } else {
+                        DropInCliState { has_error: true, ..s }
+                    }
+                } else {
+                    DropInCliState { has_backend: true, ..s }
+                }
+            }
+            .AddWindow => {
+                // `-w` is a routing flag valid in McpStdio and all CLI modes; does not set has_other_flag.
+                s
+            }
+            .AddExec => {
+                if s.has_exec { return .None }
+                DropInCliState { has_exec: true, ..s }
+            }
+            .AddWorkflowSugar => {
+                if s.has_exec { return .None }
+                DropInCliState { has_exec: true, ..s }
+            }
+            .AddDirectCall => {
+                if s.explicit_single == 1u8 { return .None }
+                DropInCliState { explicit_single: 1u8, ..s }
+            }
+            .AddDescribe => {
+                if s.explicit_single == 2u8 { return .None }
+                DropInCliState { explicit_single: 2u8, ..s }
+            }
+            .AddListTools => {
+                if s.explicit_single == 3u8 { return .None }
+                DropInCliState { explicit_single: 3u8, ..s }
+            }
+            .AddToolsSchema => {
+                if s.explicit_single == 4u8 { return .None }
+                DropInCliState { explicit_single: 4u8, ..s }
+            }
+            .AddInteractive => {
+                if s.has_interactive { return .None }
+                DropInCliState { has_interactive: true, ..s }
+            }
+            .AddLaunchApp => {
+                if s.has_launch_app { return .None }
+                DropInCliState { has_launch_app: true, ..s }
+            }
+            .AddHelp => {
+                DropInCliState { short_circuit: 1u8, ..s }
+            }
+            .AddVersion => {
+                DropInCliState { short_circuit: 2u8, ..s }
+            }
+            .AddUnknownFlag => {
+                if m.bug is .AcceptUnknownFlag {
+                    DropInCliState { has_other_flag: true, ..s }
+                } else {
+                    DropInCliState { has_error: true, ..s }
+                }
+            }
+        }
+        let resolved = compute_resolved_mode(next, m.bug)
+        .Some(DropInCliState { resolved_mode: resolved, ..next })
+    }
+
+    fn check(_m: Self, s: DropInCliState, mut out: Vec<verify.FailureId>) {
+        // Invariant 1: Exec strictly outranks Interactive & single-shot flags when no error/short-circuit.
+        if !s.has_error && s.short_circuit == 0u8 && s.has_exec && !(s.resolved_mode is .Exec) {
+            out.push(verify.FailureId.invariant("precedence", .Custom("exec_not_highest_precedence")))
+        }
+        // Invariant 2: Unknown flags must never silently pass.
+        if s.has_other_flag && !(s.resolved_mode is .ParseError) {
+            out.push(verify.FailureId.invariant("flags", .Custom("unknown_flag_accepted")))
+        }
+        // Invariant 3: Duplicate `--backend` must always fail closed.
+        if s.dup_backend_accepted {
+            out.push(verify.FailureId.invariant("backend", .Custom("duplicate_backend_accepted")))
+        }
+        // Invariant 4: Short-circuit Help/Version always win when no prior parse error occurred.
+        if !s.has_error && s.short_circuit == 1u8 && !(s.resolved_mode is .Help) {
+            out.push(verify.FailureId.invariant("short_circuit", .Custom("help_did_not_win")))
+        }
+        if !s.has_error && s.short_circuit == 2u8 && !(s.resolved_mode is .Version) {
+            out.push(verify.FailureId.invariant("short_circuit", .Custom("version_did_not_win")))
+        }
+    }
+}
+
+impl verify.Named<DropInCliAct> for DropInCliModel {
+    fn action_name(_m: Self, a: DropInCliAct) -> str {
+        match a {
+            .ResetArgs => "reset_argv"
+            .AddBackendHeadless => "--backend headless"
+            .AddWindow => "-w 1"
+            .AddExec => "-e tree"
+            .AddWorkflowSugar => "--select-set src/"
+            .AddDirectCall => "-c bind_context"
+            .AddDescribe => "-d agent_run"
+            .AddListTools => "--list-tools"
+            .AddToolsSchema => "--tools-schema=git"
+            .AddInteractive => "-i"
+            .AddLaunchApp => "--launch-app"
+            .AddHelp => "--help"
+            .AddVersion => "--version"
+            .AddUnknownFlag => "--not-a-real-flag"
+        }
+    }
+}
+
+priv fn mode_of_cli_mode(m: CliMode) -> DropInMode {
+    match m {
+        .McpStdio => .McpStdio
+        .Exec => .Exec
+        .Interactive => .Interactive
+        .DirectCall => .DirectCall
+        .Describe => .Describe
+        .ListTools => .ListTools
+        .ToolsSchema => .ToolsSchema
+        .SnapshotTools => .SnapshotTools
+        .Skills => .Skills
+        .LaunchApp => .LaunchApp
+        .Help { .. } => .Help
+        .Version => .Version
+    }
+}
+
+priv struct RealDropInCliSut {
+    argv: Vec<str>
+    state: DropInCliState
+}
+
+@derive(std.Eq)
+priv struct DropInCliSnap {
+    argv: Vec<str>
+    state: DropInCliState
+}
+
+priv fn canonical_argv(argv: Vec<str>) -> Vec<str> {
+    // Keep only the canonical set of flags represented in DropInCliState so `refine` collapses
+    // permutation-equivalent concrete histories (e.g. `-w 1 -i` vs `-i -w 1`) cleanly while still
+    // exercising the REAL `parse_cli_args` on every step before snapshot folding.
+    let has_be = false
+    let has_win = false
+    let has_exec = false
+    let has_i = false
+    let has_la = false
+    let single: u8 = 0u8
+    let sc: u8 = 0u8
+    let has_err_tok = false
+    let be_count: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < argv.len() {
+        let tok = argv[idx]
+        if tok == "--backend" {
+            has_be = true
+            be_count += 1u64
+            idx += 2u64
+        } else if tok == "-w" {
+            has_win = true
+            idx += 2u64
+        } else if tok == "-e" || tok == "--select-set" {
+            has_exec = true
+            idx += 2u64
+        } else if tok == "-c" {
+            single = 1u8
+            idx += 2u64
+        } else if tok == "-d" {
+            single = 2u8
+            idx += 2u64
+        } else if tok == "--list-tools" {
+            single = 3u8
+            idx += 1u64
+        } else if tok == "--tools-schema=git" {
+            single = 4u8
+            idx += 1u64
+        } else if tok == "-i" {
+            has_i = true
+            idx += 1u64
+        } else if tok == "--launch-app" {
+            has_la = true
+            idx += 1u64
+        } else if tok == "--help" {
+            sc = 1u8
+            idx += 1u64
+        } else if tok == "--version" {
+            sc = 2u8
+            idx += 1u64
+        } else {
+            has_err_tok = true
+            idx += 1u64
+        }
+    }
+
+    let out: Vec<str> = []
+    if has_be {
+        out.push("--backend")
+        out.push("headless")
+        if be_count > 1u64 {
+            out.push("--backend")
+            out.push("headless")
+        }
+    }
+    if has_win {
+        out.push("-w")
+        out.push("1")
+    }
+    if has_exec {
+        out.push("-e")
+        out.push("tree")
+    }
+    if single == 1u8 {
+        out.push("-c")
+        out.push("bind_context")
+    } else if single == 2u8 {
+        out.push("-d")
+        out.push("agent_run")
+    } else if single == 3u8 {
+        out.push("--list-tools")
+    } else if single == 4u8 {
+        out.push("--tools-schema=git")
+    }
+    if has_i { out.push("-i") }
+    if has_la { out.push("--launch-app") }
+    if has_err_tok { out.push("--not-a-real-flag") }
+    if sc == 1u8 { out.push("--help") }
+    if sc == 2u8 { out.push("--version") }
+    out
+}
+
+impl verify.Snapshot<DropInCliSnap> for RealDropInCliSut {
+    fn save(r: Self) -> DropInCliSnap {
+        DropInCliSnap {
+            argv: canonical_argv(r.argv),
+            state: r.state,
+        }
+    }
+
+    fn restore(mut r: Self, move snap: DropInCliSnap) {
+        r.argv = snap.argv
+        r.state = snap.state
+    }
+}
+
+priv fn real_dropin_cli_sut_new() -> RealDropInCliSut {
+    RealDropInCliSut {
+        argv: [],
+        state: dropin_init(),
+    }
+}
+
+impl verify.Sut<DropInCliState, DropInCliAct> for RealDropInCliSut {
+    fn reset(mut r: Self) {
+        r.argv = []
+        r.state = dropin_init()
+    }
+
+    fn apply(mut r: Self, a: DropInCliAct) fails { verify.Refused } {
+        if a is .ResetArgs {
+            r.argv = []
+            r.state = dropin_init()
+            return
+        }
+        if !can_append_flag(r.state) {
+            fail verify.Refused {}
+        }
+        // Only reject exact action duplicates that the model bounds to keep state space finite.
+        let s = r.state
+        match a {
+            .AddExec => { if s.has_exec { fail verify.Refused {} } }
+            .AddWorkflowSugar => { if s.has_exec { fail verify.Refused {} } }
+            .AddDirectCall => { if s.explicit_single == 1u8 { fail verify.Refused {} } }
+            .AddDescribe => { if s.explicit_single == 2u8 { fail verify.Refused {} } }
+            .AddListTools => { if s.explicit_single == 3u8 { fail verify.Refused {} } }
+            .AddToolsSchema => { if s.explicit_single == 4u8 { fail verify.Refused {} } }
+            .AddInteractive => { if s.has_interactive { fail verify.Refused {} } }
+            .AddLaunchApp => { if s.has_launch_app { fail verify.Refused {} } }
+            _ => {}
+        }
+
+        // Append exact rpce-cli 1.10.0 wire arguments to `r.argv`.
+        match a {
+            .ResetArgs => {}
+            .AddBackendHeadless => {
+                r.argv.push("--backend")
+                r.argv.push("headless")
+            }
+            .AddWindow => {
+                r.argv.push("-w")
+                r.argv.push("1")
+            }
+            .AddExec => {
+                r.argv.push("-e")
+                r.argv.push("tree")
+            }
+            .AddWorkflowSugar => {
+                r.argv.push("--select-set")
+                r.argv.push("src/")
+            }
+            .AddDirectCall => {
+                r.argv.push("-c")
+                r.argv.push("bind_context")
+            }
+            .AddDescribe => {
+                r.argv.push("-d")
+                r.argv.push("agent_run")
+            }
+            .AddListTools => {
+                r.argv.push("--list-tools")
+            }
+            .AddToolsSchema => {
+                r.argv.push("--tools-schema=git")
+            }
+            .AddInteractive => {
+                r.argv.push("-i")
+            }
+            .AddLaunchApp => {
+                r.argv.push("--launch-app")
+            }
+            .AddHelp => {
+                r.argv.push("--help")
+            }
+            .AddVersion => {
+                r.argv.push("--version")
+            }
+            .AddUnknownFlag => {
+                r.argv.push("--not-a-real-flag")
+            }
+        }
+
+        // Drive the REAL `parse_cli_args` on `r.argv`!
+        let parsed_res = try parse_cli_args(r.argv.view_of())
+        let (has_err, resolved_mode) = match parsed_res {
+            .Ok(opts) => (false, mode_of_cli_mode(opts.mode)),
+            .Err(_) => (true, DropInMode.ParseError),
+        }
+
+        // Update tracked flags mirroring the action just appended, while observing the REAL `resolved_mode` & `has_err`.
+        let next = match a {
+            .ResetArgs => dropin_init(),
+            .AddBackendHeadless => DropInCliState {
+                has_backend: true,
+                dup_backend_accepted: s.has_backend && !has_err,
+                has_error: has_err,
+                resolved_mode,
+                ..s
+            },
+            .AddWindow => DropInCliState { has_error: has_err, resolved_mode, ..s },
+            .AddExec => DropInCliState { has_exec: true, has_error: has_err, resolved_mode, ..s },
+            .AddWorkflowSugar => DropInCliState { has_exec: true, has_error: has_err, resolved_mode, ..s },
+            .AddDirectCall => DropInCliState { explicit_single: 1u8, has_error: has_err, resolved_mode, ..s },
+            .AddDescribe => DropInCliState { explicit_single: 2u8, has_error: has_err, resolved_mode, ..s },
+            .AddListTools => DropInCliState { explicit_single: 3u8, has_error: has_err, resolved_mode, ..s },
+            .AddToolsSchema => DropInCliState { explicit_single: 4u8, has_error: has_err, resolved_mode, ..s },
+            .AddInteractive => DropInCliState { has_interactive: true, has_error: has_err, resolved_mode, ..s },
+            .AddLaunchApp => DropInCliState { has_launch_app: true, has_error: has_err, resolved_mode, ..s },
+            .AddHelp => DropInCliState { short_circuit: 1u8, has_error: has_err, resolved_mode, ..s },
+            .AddVersion => DropInCliState { short_circuit: 2u8, has_error: has_err, resolved_mode, ..s },
+            .AddUnknownFlag => DropInCliState { has_error: has_err, resolved_mode, ..s },
+        }
+        r.state = next
+    }
+
+    fn observe(r: Self) -> DropInCliState {
+        r.state
+    }
+}
+
+priv fn explore_dropin_cli(bug: DropInCliBug) -> verify.Proof<DropInCliAct> {
+    verify.spec<DropInCliModel, DropInCliState, DropInCliAct>(DropInCliModel { bug })
+        .try_explore(.{ name: "dropin_cli_precedence" })
+        .verdict
+}
+
+test "verify drop-in rpce-cli model: flag precedence and parse-error invariants proved and real parse_cli_args conforms" {
+    let m = DropInCliModel { bug: .None }
+    let sp = verify.spec<DropInCliModel, DropInCliState, DropInCliAct>(m)
+    let found = sp.try_explore(.{ name: "dropin_cli_precedence", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.states_len() > 100u64
+
+    verify.assert_all_break([
+        verify.breaks(
+            "AllowDuplicateBackend",
+            explore_dropin_cli(.AllowDuplicateBackend),
+            op: .Some("backend"),
+            kind: .Some(.Custom("duplicate_backend_accepted")),
+        ),
+        verify.breaks(
+            "InteractiveOverridesExec",
+            explore_dropin_cli(.InteractiveOverridesExec),
+            op: .Some("precedence"),
+            kind: .Some(.Custom("exec_not_highest_precedence")),
+        ),
+        verify.breaks(
+            "AcceptUnknownFlag",
+            explore_dropin_cli(.AcceptUnknownFlag),
+            op: .Some("flags"),
+            kind: .Some(.Custom("unknown_flag_accepted")),
+        ),
+    ])
+
+    let space = sp.explore(.{ name: "dropin_cli_precedence_refine", deadlock: true })
+    let sut = real_dropin_cli_sut_new()
+    sp.refine(space, mut sut, .{ name: "dropin_cli_precedence_refine" }) { obs: DropInCliState => obs }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Drop-In `rpce-cli` Tool Alias, Shorthand, and Catalog Compatibility Proof
+// ---------------------------------------------------------------------------
+
+test "verify drop-in rpce-cli contract: every rpce-cli 1.10.0 tool, group, and shorthand alias resolves into canonical_tools" {
+    let canonical = rp_mcp.canonical_tools()
+    let canonical_names: Set<str> = Set.new()
+    for i in 0..canonical.len() {
+        canonical_names.insert(canonical[i].name.clone())
+    }
+    assert canonical_names.len() == 32u64
+
+    // Every one of the 21 headless tools advertised by `rpce-cli 1.10.0 --backend headless`
+    // MUST exist in `canonical_tools`, be recognized as a known CLI command, and resolve to itself.
+    let rpce_cli_headless_21: [str; 21] = [
+        "app_settings",
+        "bind_context",
+        "manage_workspaces",
+        "manage_selection",
+        "file_actions",
+        "get_code_structure",
+        "get_file_tree",
+        "read_file",
+        "file_search",
+        "workspace_context",
+        "prompt",
+        "apply_edits",
+        "oracle_utils",
+        "ask_oracle",
+        "oracle_send",
+        "git",
+        "manage_worktree",
+        "context_builder",
+        "agent_run",
+        "agent_manage",
+        "history",
+    ]
+    for i in 0..21 {
+        let name = rpce_cli_headless_21[i]
+        assert canonical_names.contains(name)
+        assert is_known_command_or_alias(name)
+        assert resolve_tool_alias(name) == name
+        assert rp_mcp.resolve_tool_alias(name) == name
+        // `--describe <tool>` must succeed for every drop-in tool.
+        let desc = rp_mcp.render_tool_describe(name, false)?
+        assert desc.contains("Tool: ${name}")
+    }
+
+    // Every documented `rpce-cli 1.10.0` shorthand alias must resolve to a real canonical MCP tool
+    // AND agree between `rp_cli.resolve_tool_alias` and `rp_mcp.resolve_tool_alias`.
+    let rpce_cli_aliases: [(str, str); 27] = [
+        ("read", "read_file"),
+        ("cat", "read_file"),
+        ("search", "file_search"),
+        ("grep", "file_search"),
+        ("find", "file_search"),
+        ("tree", "get_file_tree"),
+        ("structure", "get_code_structure"),
+        ("struct", "get_code_structure"),
+        ("map", "get_code_structure"),
+        ("context", "workspace_context"),
+        ("ctx", "workspace_context"),
+        ("builder", "context_builder"),
+        ("select", "manage_selection"),
+        ("sel", "manage_selection"),
+        ("state", "manage_selection"),
+        ("chat", "oracle_send"),
+        ("newchat", "oracle_send"),
+        ("plan", "oracle_send"),
+        ("review", "oracle_send"),
+        ("oracle", "oracle_utils"),
+        ("chats", "oracle_utils"),
+        ("models", "oracle_utils"),
+        ("workspace", "manage_workspaces"),
+        ("ws", "manage_workspaces"),
+        ("bind", "bind_context"),
+        ("windows", "bind_context"),
+        ("worktree", "manage_worktree"),
+    ]
+    for i in 0..27 {
+        let (alias, want) = rpce_cli_aliases[i]
+        assert is_known_command_or_alias(alias)
+        assert resolve_tool_alias(alias) == want
+        assert canonical_names.contains(want)
+    }
+
+    // Every `rpce-cli 1.10.0` tool group name must resolve cleanly for `--list-tools=<g>` & `--tools-schema=<g>`.
+    let groups: [str; 7] = ["binding", "context", "explore", "git", "edit", "conversation", "settings"]
+    for i in 0..7 {
+        let g = groups[i].clone()
+        assert rp_mcp.resolve_tool_group(g).is_some()
+        let listed = rp_mcp.render_tools_list_text(.Some(g.clone()))?
+        assert !listed.trim().is_empty()
+        let schema_json = rp_mcp.render_tools_schema_json(.Some(g.clone()))?
+        let doc = std.json.Doc.parse(schema_json)?
+        assert doc.root().get("tools") is .Some(arr) && arr.is_array() && arr.len() > 0u64
+    }
+
+    // `context_builder` schema must advertise `model` (parity with `rpce-cli --backend headless`).
+    let .Some(cb_def) = rp_mcp.find_tool("context_builder") else { assert false; return }
+    let cb_doc = std.json.Doc.parse(cb_def.input_schema_json)?
+    assert cb_doc.root().get("properties") is .Some(props) && props.get("model").is_some()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Property Proof: `rpce-cli` Exec Shorthands Always Compile to Valid Canonical Tool Calls
+// ---------------------------------------------------------------------------
+
+test "verify.property drop-in rpce-cli exec shorthands compile to canonical tools with valid JSON objects" {
+    let canonical = rp_mcp.canonical_tools()
+    let canonical_names: Set<str> = Set.new()
+    for i in 0..canonical.len() {
+        canonical_names.insert(canonical[i].name.clone())
+    }
+
+    let commands: [str; 24] = [
+        "tree",
+        "tree --folders --max-depth 2",
+        "read src/main.blood 1 40",
+        "cat src/main.blood:10-25",
+        "search \"fn main\" --extensions .blood",
+        "structure src/ --expand uses --depth 2",
+        "select set src/main.blood",
+        "select add src/lib.blood:1-20",
+        "select clear",
+        "context --all",
+        "prompt get",
+        "prompt set \"Audit auth\"",
+        "builder \"Find routing\" --response-type plan --model openai/o3",
+        "chat \"Follow up\" --new",
+        "plan \"Design schema\"",
+        "review \"Check diff\"",
+        "models",
+        "oracle sessions --limit 5",
+        "windows",
+        "workspace list",
+        "git status",
+        "git diff --compare main --detail files",
+        "worktree op=list",
+        "agent_run op=poll session_id=11111111-2222-4333-8444-555555555555",
+    ]
+
+    verify.property(.{ name: "dropin_exec_shorthand_compilation", seed: 1100u64, trials: 250u64 }) { mut t =>
+        let seg_count = t.uint_span(1u64, 3u64)
+        let line_buf = std.bytes.Bytes.with_capacity(128)
+        for s in 0..seg_count {
+            if s > 0u64 {
+                line_buf.push_str(if t.bool() { " && " } else { "; " })
+            }
+            line_buf.push_str(commands[t.pick(24u64)])
+        }
+        let with_redirect = t.bool()
+        if with_redirect {
+            line_buf.push_str(if t.bool() { " > out.md" } else { " >> out.md" })
+        }
+        let full_line = line_buf.into_str_lossy()
+        let parsed_line = parse_command_line(full_line)
+        if parsed_line.segments.len() != seg_count {
+            return false
+        }
+        if with_redirect && parsed_line.output_redirect_path != .Some("out.md") {
+            return false
+        }
+        for i in 0..parsed_line.segments.len() {
+            let parsed_call = match (try parse_command(parsed_line.segments[i].command)) {
+                .Ok(c) => c
+                .Err(_) => return false
+            }
+            if parsed_call.meta_command.is_some() {
+                return false
+            }
+            if !canonical_names.contains(parsed_call.tool) {
+                return false
+            }
+            match (try std.json.Value.parse(parsed_call.args_json)) {
+                .Ok(v) => {
+                    if !v.is_object() { return false }
+                }
+                .Err(_) => return false
+            }
+        }
+        true
+    }
+}

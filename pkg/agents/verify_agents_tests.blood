@@ -469,3 +469,333 @@ test "verify agents model: real handle_session_admin & cleanup_sessions conform 
     let sut = real_agents_sut_new()
     sp.refine(space, mut sut, .{ name: "agents_tree_cleanup_refine" }) { obs: AgentsState => obs }
 }
+
+// ---------------------------------------------------------------------------
+// Detached Turn Lifecycle Safety + Liveness (`verify.Model` + `verify.Temporal`)
+// & Real `can_commit_turn_outcome` / `cancel` / `reconcile_session_liveness` Conformance
+// ---------------------------------------------------------------------------
+
+/// Abstract session phase for detached turn execution:
+/// 0 = Running, 1 = Completed, 2 = Cancelled, 3 = Failed.
+@derive(std.Eq, std.Hash, Copy)
+priv struct DetachedTurnState {
+    phase: u8
+    active_gen: u8 // 0 = none, 1..2 = current active turn generation
+    inflight_gen: u8 // 0 = no background worker, 1..2 = worker holding this turn token
+    worker_dead: bool
+    has_provider_sid: bool
+    cancelled_clobbered: bool
+    stale_commit_breach: bool
+}
+
+@derive(std.Eq, std.Hash, Copy)
+priv enum DetachedTurnAct {
+    StartTurn
+    SteerNewTurn
+    Cancel
+    WorkerCrash
+    PollReconcile
+    WorkerCommit
+    ResetSession
+}
+
+@derive(Copy)
+priv enum DetachedTurnBug {
+    None
+    LateCommitClobbersCancel
+    StaleTokenCommits
+    IgnoreDeadWorkerOnPoll
+}
+
+@derive(Copy)
+priv struct DetachedTurnModel {
+    bug: DetachedTurnBug
+}
+
+@derive(Copy, std.Eq)
+priv enum DetachedTurnPred {
+    RunningWithDeadWorker
+    NotRunningWithDeadWorker
+}
+
+@derive(Copy, std.Eq)
+priv enum DetachedTurnLaw {
+    PollOrCancel
+}
+
+priv fn detached_turn_init() -> DetachedTurnState {
+    DetachedTurnState {
+        phase: 0u8,
+        active_gen: 1u8,
+        inflight_gen: 1u8,
+        worker_dead: false,
+        has_provider_sid: false,
+        cancelled_clobbered: false,
+        stale_commit_breach: false,
+    }
+}
+
+impl verify.Model<DetachedTurnState, DetachedTurnAct> for DetachedTurnModel {
+    fn init(_m: Self, mut out: Vec<DetachedTurnState>) {
+        out.push(detached_turn_init())
+    }
+
+    fn actions(_m: Self, _s: DetachedTurnState, mut out: Vec<DetachedTurnAct>) {
+        out.push(.StartTurn)
+        out.push(.SteerNewTurn)
+        out.push(.Cancel)
+        out.push(.WorkerCrash)
+        out.push(.PollReconcile)
+        out.push(.WorkerCommit)
+        out.push(.ResetSession)
+    }
+
+    fn step(m: Self, s: DetachedTurnState, a: DetachedTurnAct) -> Option<DetachedTurnState> {
+        match a {
+            .StartTurn => {
+                if s.phase == 0u8 || s.active_gen >= 2u8 { return .None }
+                let next_gen = s.active_gen + 1u8
+                .Some(DetachedTurnState {
+                    phase: 0u8,
+                    active_gen: next_gen,
+                    inflight_gen: next_gen,
+                    worker_dead: false,
+                    ..s
+                })
+            }
+            .SteerNewTurn => {
+                if s.active_gen >= 2u8 { return .None }
+                // Simulates steering while an earlier worker is still in flight (stale token remains inflight
+                // until it attempts to commit) or after completion/cancel.
+                let next_gen = s.active_gen + 1u8
+                .Some(DetachedTurnState {
+                    phase: 0u8,
+                    active_gen: next_gen,
+                    inflight_gen: if s.inflight_gen > 0u8 { s.inflight_gen } else { next_gen },
+                    worker_dead: false,
+                    ..s
+                })
+            }
+            .Cancel => {
+                if s.phase != 0u8 { return .None }
+                .Some(DetachedTurnState {
+                    phase: 2u8,
+                    active_gen: 0u8,
+                    worker_dead: false,
+                    ..s
+                })
+            }
+            .WorkerCrash => {
+                if s.phase != 0u8 || s.inflight_gen == 0u8 || s.worker_dead { return .None }
+                .Some(DetachedTurnState {
+                    worker_dead: true,
+                    has_provider_sid: true,
+                    ..s
+                })
+            }
+            .PollReconcile => {
+                if s.phase == 0u8 && s.worker_dead {
+                    if m.bug is .IgnoreDeadWorkerOnPoll {
+                        return .Some(s)
+                    }
+                    return .Some(DetachedTurnState {
+                        phase: 3u8,
+                        active_gen: 0u8,
+                        inflight_gen: 0u8,
+                        worker_dead: false,
+                        ..s
+                    })
+                }
+                .Some(s)
+            }
+            .WorkerCommit => {
+                if s.inflight_gen == 0u8 || s.worker_dead { return .None }
+                // Late commit after Cancel:
+                if s.phase == 2u8 {
+                    if m.bug is .LateCommitClobbersCancel {
+                        return .Some(DetachedTurnState {
+                            phase: 1u8,
+                            inflight_gen: 0u8,
+                            cancelled_clobbered: true,
+                            ..s
+                        })
+                    }
+                    return .Some(DetachedTurnState { inflight_gen: 0u8, ..s })
+                }
+                // Stale token after newer turn started:
+                if s.phase == 0u8 && s.inflight_gen != s.active_gen {
+                    if m.bug is .StaleTokenCommits {
+                        return .Some(DetachedTurnState {
+                            phase: 1u8,
+                            active_gen: 0u8,
+                            inflight_gen: 0u8,
+                            stale_commit_breach: true,
+                            ..s
+                        })
+                    }
+                    return .Some(DetachedTurnState { inflight_gen: 0u8, ..s })
+                }
+                if s.phase != 0u8 {
+                    return .Some(DetachedTurnState { inflight_gen: 0u8, ..s })
+                }
+                .Some(DetachedTurnState {
+                    phase: 1u8,
+                    active_gen: 0u8,
+                    inflight_gen: 0u8,
+                    has_provider_sid: true,
+                    ..s
+                })
+            }
+            .ResetSession => .Some(detached_turn_init()),
+        }
+    }
+
+    fn check(_m: Self, s: DetachedTurnState, mut out: Vec<verify.FailureId>) {
+        if s.cancelled_clobbered {
+            out.push(verify.FailureId.invariant("cancel", .Custom("late_commit_clobbered_cancel")))
+        }
+        if s.stale_commit_breach {
+            out.push(verify.FailureId.invariant("token", .Custom("stale_turn_token_committed")))
+        }
+    }
+}
+
+impl verify.Named<DetachedTurnAct> for DetachedTurnModel {
+    fn action_name(_m: Self, a: DetachedTurnAct) -> str {
+        match a {
+            .StartTurn => "start_turn"
+            .SteerNewTurn => "steer_new_turn"
+            .Cancel => "cancel"
+            .WorkerCrash => "worker_crash"
+            .PollReconcile => "poll_reconcile"
+            .WorkerCommit => "worker_commit"
+            .ResetSession => "reset_session"
+        }
+    }
+}
+
+impl verify.Temporal<DetachedTurnState, DetachedTurnAct, DetachedTurnPred, DetachedTurnLaw> for DetachedTurnModel {
+    fn holds(_m: Self, p: DetachedTurnPred, s: DetachedTurnState) -> bool {
+        match p {
+            .RunningWithDeadWorker => s.phase == 0u8 && s.worker_dead,
+            .NotRunningWithDeadWorker => !(s.phase == 0u8 && s.worker_dead),
+        }
+    }
+
+    fn law(_m: Self, a: DetachedTurnAct) -> Option<DetachedTurnLaw> {
+        match a {
+            .PollReconcile => .Some(.PollOrCancel),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, _law: DetachedTurnLaw) -> u8 { 0u8 }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<DetachedTurnPred>>, mut fair: Vec<verify.Fairness<DetachedTurnLaw>>) {
+        // Liveness theorem: if a detached worker dies while status is Running, fair polling ALWAYS
+        // reconciles the session out of the dead-worker Running state (never stays stuck Running).
+        props.push(.LeadsTo { trigger: .RunningWithDeadWorker, response: .NotRunningWithDeadWorker })
+        fair.push(.Weak { law: .PollOrCancel })
+    }
+}
+
+test "verify detached turn model: cancel-dominance, token-fencing safety & dead-worker liveness proved" {
+    let m = DetachedTurnModel { bug: .None }
+    let sp = verify.spec<DetachedTurnModel, DetachedTurnState, DetachedTurnAct>(m)
+    let found = sp.try_explore(.{ name: "detached_turn_lifecycle", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.states_len() >= 12u64
+
+    // Prove liveness: dead worker + weak fairness on polling => never stuck Running.
+    sp.liveness(found.space, .{ name: "detached_turn_liveness" })
+
+    // Mutation break-gates prove all 3 bugs (cancel clobber, stale token commit, stuck dead worker) are caught!
+    let p_cancel = verify.spec<DetachedTurnModel, DetachedTurnState, DetachedTurnAct>(
+        DetachedTurnModel { bug: .LateCommitClobbersCancel },
+    ).try_explore(.{ name: "detached_turn_cancel_bug" }).verdict
+    let p_stale = verify.spec<DetachedTurnModel, DetachedTurnState, DetachedTurnAct>(
+        DetachedTurnModel { bug: .StaleTokenCommits },
+    ).try_explore(.{ name: "detached_turn_stale_bug" }).verdict
+    verify.assert_all_break([
+        verify.breaks(
+            "LateCommitClobbersCancel",
+            p_cancel,
+            op: .Some("cancel"),
+            kind: .Some(.Custom("late_commit_clobbered_cancel")),
+        ),
+        verify.breaks(
+            "StaleTokenCommits",
+            p_stale,
+            op: .Some("token"),
+            kind: .Some(.Custom("stale_turn_token_committed")),
+        ),
+    ])
+
+    // Liveness break-gate: ignoring a dead worker on poll must fail the `LeadsTo` liveness check.
+    let m_dead = DetachedTurnModel { bug: .IgnoreDeadWorkerOnPoll }
+    let sp_dead = verify.spec<DetachedTurnModel, DetachedTurnState, DetachedTurnAct>(m_dead)
+    let space_dead = sp_dead.explore(.{ name: "detached_turn_dead_bug", deadlock: true })
+    let dead_live = sp_dead.try_liveness(space_dead, .{ name: "detached_turn_dead_liveness" })
+    dead_live.assert_violated()
+}
+
+test "verify detached turn runtime: real can_commit_turn_outcome, cancel, and dead-worker reconciliation preserve invariants" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.Process.Test,
+    } {
+        let state_dir = "/state-detached-verify"
+        let sid = "11111111-2222-4333-8444-555555555555"
+
+        // 1. Seed a Running session with a recorded dead PID (Process.Test reports ESRCH for any PID)
+        //    and an early provider_session_id sidecar file.
+        let rec = AgentSessionRecord.new(
+            sid,
+            "/repo",
+            "Worker 1",
+            "devin",
+            "devin:claude-sonnet-5-6-medium",
+            true,
+            "2026-12-27T00:00:00Z",
+        )
+        rec.status = .Running
+        rec.turn_count = 1
+        rec.active_turn_token = "tok-1"
+        rec.active_runner_pid = 999999u64
+        save_session_at(state_dir, rec)?
+
+        let tdir = turns_dir_at(state_dir)
+        std.sys.Fs.make_dir_all(tdir)?
+        let sid_bytes: [u8] = "prov-sess-early-42"
+        std.sys.Fs.write_atomic(turn_provider_sid_path_at(state_dir, sid, "tok-1"), sid_bytes)?
+
+        // Polling must reconcile the dead runner out of Running -> Failed AND preserve the early provider_session_id!
+        let poll_args = std.json.Value.parse("{\"op\":\"poll\",\"session_id\":\"${sid}\"}")?
+        let poll_out = handle_agent_run(poll_args, state_dir, "", "/repo")?
+        let poll_doc = std.json.Value.parse(poll_out)?
+        assert poll_doc.get_view("status") is .Some(sv) && sv.as_str() == .Some("failed")
+
+        let .Some(after_reconcile) = load_session_at(state_dir, sid)? else { assert false; return }
+        assert after_reconcile.status == .Failed
+        assert after_reconcile.active_runner_pid == 0u64
+        assert after_reconcile.active_turn_token == ""
+        assert after_reconcile.provider_session_id == "prov-sess-early-42"
+
+        // 2. Cancel-dominance and stale-token fencing check via real `can_commit_turn_outcome`:
+        let rec2 = after_reconcile.clone()
+        rec2.status = .Running
+        rec2.active_turn_token = "tok-2"
+        save_session_at(state_dir, rec2)?
+        assert can_commit_turn_outcome(rec2, "tok-2")
+        assert !can_commit_turn_outcome(rec2, "tok-1")
+
+        let cancel_args = std.json.Value.parse("{\"op\":\"cancel\",\"session_id\":\"${sid}\"}")?
+        let _ = handle_agent_run(cancel_args, state_dir, "", "/repo")?
+        let .Some(after_cancel) = load_session_at(state_dir, sid)? else { assert false; return }
+        assert after_cancel.status == .Cancelled
+        assert !can_commit_turn_outcome(after_cancel, "tok-2")
+    }
+}

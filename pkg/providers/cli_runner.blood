@@ -20,6 +20,14 @@ pub struct CliRunRequest {
     /// Optional persistent sessions directory (used by multi-turn `agent_run`/`agent_explore` sessions
     /// so `session/load` can resume across turns even after the ephemeral XDG overlay is cleaned up).
     pub sessions_dir: str = ""
+    /// Optional path where ACP/CLI runners eagerly persist the discovered `provider_session_id`
+    /// as soon as `session/new` / `session/load` succeeds, so a timed-out or interrupted turn can
+    /// still resume the conversation later.
+    pub session_id_file: str = ""
+    /// Optional path where CLI/ACP runners record the spawned child PID (`<pid>\n`) while the
+    /// provider process is alive, so out-of-band `agent_run op=cancel` can terminate the child's
+    /// process group cleanly on POSIX/Windows.
+    pub child_pid_file: str = ""
 }
 
 /// Output captured from a CLI or ACP agent invocation.
@@ -808,21 +816,44 @@ priv fn format_cli_failure_detail(stderr: str, parsed_text: str, raw_stdout: str
     "no diagnostic output"
 }
 
-/// Run a child command with stdin prompt piped via `std.sys.spawn_stdin`, returning captured `Output`.
-/// Ignores `SIGPIPE` before spawning and reaps the child even on `BrokenPipe` so real CLI exit codes
-/// and stderr diagnostics surface instead of killing the host process or hiding the error; fails closed
-/// if the child closed `stdin` early (`BrokenPipe`) yet still exited `0`.
+priv fn write_optional_sidecar_text(path: str, text: str) needs { std.sys.Fs } {
+    let p = path.trim()
+    if p.is_empty() || text.trim().is_empty() {
+        return
+    }
+    let b: [u8] = text
+    let _ = try { std.sys.Fs.write_atomic(p, b)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn remove_optional_sidecar_file(path: str) needs { std.sys.Fs } {
+    let p = path.trim()
+    if p.is_empty() {
+        return
+    }
+    let _ = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Run a child command with stdin prompt piped via `std.sys.spawn_io`, returning captured `Output`.
+/// Ignores `SIGPIPE` before spawning, records the child's OS PID to `child_pid_file` when provided,
+/// and reaps the child even on `BrokenPipe` so real CLI exit codes and stderr diagnostics surface
+/// instead of killing the host process or hiding the error; fails closed if the child closed `stdin`
+/// early (`BrokenPipe`) yet still exited `0`.
 priv fn run_with_stdin(
     cmd: std.sys.Command,
     stdin_text: str,
-) -> std.sys.Output needs { std.sys.Process } fails { rp_core.RpError } {
+    child_pid_file: str,
+) -> std.sys.Output needs { std.sys.Fs, std.sys.Process } fails { rp_core.RpError } {
     std.sys.Process.ignore_sigpipe()
     let child = try {
-        std.sys.spawn_stdin(cmd)?
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     } catch {
         std.sys.IoError { .. } => {
             fail rp_core.RpError.io("failed to spawn CLI process '${cmd.program}'")
         }
+    }
+    let cpid = child.pid()
+    if cpid > 0u32 {
+        write_optional_sidecar_text(child_pid_file, "${cpid}\n")
     }
     let stdin_bytes: [u8] = stdin_text
     let saw_broken_pipe = false
@@ -843,15 +874,18 @@ priv fn run_with_stdin(
     }
     if fatal_write_err is .Some(err_msg) {
         child.abort()
+        remove_optional_sidecar_file(child_pid_file)
         fail rp_core.RpError.io(err_msg)
     }
     let out = try {
         child.close()?
     } catch {
         std.sys.IoError { .. } => {
+            remove_optional_sidecar_file(child_pid_file)
             fail rp_core.RpError.io("CLI process '${cmd.program}' failed or timed out while closing")
         }
     }
+    remove_optional_sidecar_file(child_pid_file)
     if saw_broken_pipe && exit_to_i32(out.status) == 0 {
         fail rp_core.RpError.io("CLI process closed stdin early despite exit code 0")
     }
@@ -887,7 +921,7 @@ pub fn run_codex_cli(
         stderr: .Capture,
         timeout_ns,
     }
-    let out = match (try run_with_stdin(cmd, prompt_buf.into_str_lossy())) {
+    let out = match (try run_with_stdin(cmd, prompt_buf.into_str_lossy(), req.child_pid_file)) {
         .Ok(o) => o,
         .Err(err) => {
             let ms = (std.perf.now_ns() - t0) / 1_000_000u64
@@ -986,7 +1020,7 @@ pub fn run_claude_cli(
         stderr: .Capture,
         timeout_ns,
     }
-    let out = match (try run_with_stdin(cmd, req.prompt)) {
+    let out = match (try run_with_stdin(cmd, req.prompt, req.child_pid_file)) {
         .Ok(o) => o,
         .Err(err) => {
             let ms = (std.perf.now_ns() - t0) / 1_000_000u64
@@ -2036,6 +2070,10 @@ pub fn run_acp_cli(
             fail rp_core.RpError.io("failed to spawn ACP agent '${req.agent}'")
         }
     }
+    let acp_pid = child.pid()
+    if acp_pid > 0u32 {
+        write_optional_sidecar_text(req.child_pid_file, "${acp_pid}\n")
+    }
 
     let pending = std.bytes.Bytes.new()
     let transcript = std.bytes.Bytes.new()
@@ -2064,6 +2102,9 @@ pub fn run_acp_cli(
             mut child, eff_req, r1, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
         )?
         active_sid = session_id.clone()
+        if !active_sid.is_empty() {
+            write_optional_sidecar_text(req.session_id_file, active_sid)
+        }
 
         apply_acp_session_configuration(
             mut child, eff_req, session_id, sess_resp, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
@@ -2099,6 +2140,7 @@ pub fn run_acp_cli(
 
     if step_err is .Some(err) {
         child.abort()
+        remove_optional_sidecar_file(req.child_pid_file)
         cleanup_devin_isolated_sandbox(devin_root)
         let ms = (std.perf.now_ns() - t0) / 1_000_000u64
         emit_provider_debug("acp.exit", "agent=${sanitize_debug_token(req.agent, 32)} ok=false elapsed_ms=${ms} reason=${sanitize_debug_token(err.code, 32)}")
@@ -2120,6 +2162,7 @@ pub fn run_acp_cli(
             0
         },
     }
+    remove_optional_sidecar_file(req.child_pid_file)
     cleanup_devin_isolated_sandbox(devin_root)
 
     if !pending.is_empty() {
