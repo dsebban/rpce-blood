@@ -12,7 +12,7 @@ Use this guide to install, configure models/providers, register as an MCP server
 
 ### Option A — One-Command Verified Installer (Linux & macOS, Recommended)
 
-`install.sh` automatically selects a writable directory already on `$PATH` (or `~/.local/bin`, appending `export PATH="$HOME/.local/bin:$PATH"` to your shell profile if missing), verifies SHA-256 digests strictly on Linux release tarballs (or builds from the signed tag on macOS `arm64`), installs `rpce-blood` + drop-in `rpce-cli -> rpce-blood` symlink, and optionally installs all 9 managed RepoPrompt workflow skills:
+`install.sh` automatically selects a writable directory already on `$PATH` (or `~/.local/bin`, appending `export PATH="$HOME/.local/bin:$PATH"` to your shell profile if missing), verifies SHA-256 digests strictly on Linux release tarballs (or builds from the signed tag on macOS `arm64`), installs `rpce-blood` + drop-in `rpce-cli -> rpce-blood` symlink, and optionally installs all 10 managed RepoPrompt workflow skills:
 
 ```sh
 # Install rpce-blood + drop-in rpce-cli symlink + global skills directly onto PATH
@@ -370,9 +370,9 @@ rpce-blood --tools-schema=explore
 rpce-blood -s tools-snapshot.json
 ```
 
-### Installing & Managing RepoPrompt Workflow Skills (`skillsVersion = 65`)
+### Installing & Managing RepoPrompt Workflow Skills (`skillsVersion = 66`)
 
-`rpce-blood` bundles all 9 official RepoPrompt workflow skills (`rp-orchestrate`, `rp-deep-plan`, `rp-optimize`, `rp-build`, `rp-review`, `rp-refactor`, `rp-investigate`, `rp-oracle-export`, `rp-reminder`) in both **MCP** (`/rp-build`) and **CLI** (`/rp-build-cli`) variants:
+`rpce-blood` bundles all 10 RepoPrompt workflow skills (`rp-orchestrate`, `rp-swarm`, `rp-deep-plan`, `rp-optimize`, `rp-build`, `rp-review`, `rp-refactor`, `rp-investigate`, `rp-oracle-export`, `rp-reminder`) in both **MCP** (`/rp-swarm`, `/rp-build`) and **CLI** (`/rp-swarm-cli`, `/rp-build-cli`) variants:
 
 ```sh
 # Install MCP skills globally into ~/.agents/skills (works across Codex, Pi, OpenCode, Cursor, Claude)

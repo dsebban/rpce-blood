@@ -808,10 +808,10 @@ def compare_runs(blood: dict[str, Any], ref: dict[str, Any] | None) -> list[Chec
         r_ar_ok = (not r_ars_err) and (not r_arw_err) and ("SHIM_INITIAL_OK" in r_arw_txt) and bool(r_sid)
         r_am_ok = (not r_amw_err) and ("builtin-orchestrate" in r_amw_txt) and (not r_aml_err) and (r_sid.upper() in r_aml_txt.upper())
         results.append(CheckResult("agent_run", b_ar_ok and r_ar_ok, "start+wait completed", "start+wait completed", "subagent turn lifecycle"))
-        results.append(CheckResult("agent_manage", b_am_ok and r_am_ok, "workflows+sessions ok", "workflows+sessions ok", "8 workflows + session list"))
+        results.append(CheckResult("agent_manage", b_am_ok and r_am_ok, "workflows+sessions ok", "workflows+sessions ok", "9 built-in workflows + session list"))
     else:
         results.append(CheckResult("agent_run", b_ar_ok, "start+wait completed", "N/A", "subagent turn lifecycle"))
-        results.append(CheckResult("agent_manage", b_am_ok, "workflows+sessions ok", "N/A", "8 workflows + session list"))
+        results.append(CheckResult("agent_manage", b_am_ok, "workflows+sessions ok", "N/A", "9 built-in workflows + session list"))
 
     # Tool 21: history
     b_hi_err, b_hi_txt = blood["history"]

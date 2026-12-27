@@ -511,6 +511,7 @@ pub fn render_workflow(
         .Refactor => render_refactor(variant, housekeeping)
         .Orchestrate => render_orchestrate(variant, housekeeping)
         .Optimize => render_optimize(variant, housekeeping)
+        .Swarm => render_swarm(variant, housekeeping)
     }
 }
 
@@ -3076,6 +3077,299 @@ priv fn render_optimize(variant: WorkflowVariant, housekeeping: HousekeepingOpti
     )
     let pre = cli_preamble(variant)
     let core = render_optimize_core(variant, housekeeping)
+    "$fm\n\n# $title$suffix\n\nRaw request: $$ARGUMENTS\n\n$pre$core"
+}
+
+// MARK: - 10. Swarm (rp-swarm)
+
+priv fn render_swarm_core(variant: WorkflowVariant, housekeeping: HousekeepingOptions) -> str {
+    let hk_block = if housekeeping.enabled {
+        let cleanup_note = if housekeeping.includes_session_cleanup() {
+            "\nOnce a finished worker's worktree is closed and its changes are verified in `$$S/main`, you may optionally clean up finished sessions with `agent_manage op=cleanup_sessions`."
+        } else {
+            ""
+        }
+        "\n\n### Housekeeping\n\nVerify durable inputs (worktree bindings, clean git status, `list_agents`) before paid worker dispatches. Never finish while a worker is still active — cancel active workers via `agent_run op=cancel` before stopping early.$cleanup_note"
+    } else {
+        ""
+    }
+
+    let ex_scout = example(
+        variant,
+        """
+        ```json
+        {"tool":"agent_run","args":{"op":"start","model_id":"explore","session_name":"Scout: <area>","message":"<one question>. Report facts with file paths and line numbers. Do not propose a design or edit files.","detach":true,"timeout":600}}
+        ```
+        """,
+        """
+        ```bash
+        rpce-cli -c agent_run -j '{"op":"start","model_id":"explore","session_name":"Scout: <area>","message":"<one question>. Report facts with file paths and line numbers. Do not propose a design or edit files.","detach":true,"timeout":600}' --raw-json
+        ```
+        """
+    )
+
+    let ex_start = example(
+        variant,
+        """
+        ```json
+        {"tool":"agent_run","args":{"op":"start","model_id":"devin:claude-sonnet-5-6-medium","session_name":"Swarm <n>: <outcome>","message":"<filled brief>","detach":true,"timeout":3600,"worktree":"<absolute path of $$S/<n>>"}}
+        ```
+        """,
+        """
+        ```bash
+        rpce-cli -c agent_run -j @start-<n>.json --raw-json
+        ```
+        """
+    )
+
+    let ex_wait = example(
+        variant,
+        """
+        ```json
+        {"tool":"agent_run","args":{"op":"wait","session_ids":["<id1>","<id2>"],"timeout":180}}
+        ```
+        """,
+        """
+        ```bash
+        rpce-cli -c agent_run -j '{"op":"wait","session_ids":["<id1>","<id2>"],"timeout":180}' --raw-json
+        ```
+        """
+    )
+
+    let ex_steer = example(
+        variant,
+        """
+        ```json
+        {"tool":"agent_run","args":{"op":"steer","session_id":"<id>","message":"DECISION: <choice>. WHY: <reason>. CONTINUE WITH: <next step, MODE: execute>.","wait":false,"timeout_seconds":3600}}
+        ```
+        """,
+        """
+        ```bash
+        rpce-cli -c agent_run -j '{"op":"steer","session_id":"<id>","message":"DECISION: <choice>. WHY: <reason>. CONTINUE WITH: <next step, MODE: execute>.","wait":false,"timeout_seconds":3600}' --raw-json
+        ```
+        """
+    )
+
+    let list_agents_hint = match variant {
+        .Cli => "`rpce-cli -c agent_manage -j '{\"op\":\"list_agents\"}' --raw-json`"
+        .Mcp | .Agent => "`agent_manage op=list_agents`"
+    }
+
+    let phase0 = workspace_verification_block(
+        variant,
+        "## Phase 0: Workspace Verification (REQUIRED)",
+        "Before starting the swarm",
+        "proceed to Phase 1"
+    )
+    let phase0_sec = if phase0.is_empty() { "" } else { "$phase0\n\n---\n\n" }
+
+    """
+    You are the **brain**. You own the plan, the decisions, the branches and the final code. **Workers** implement. You never edit product code, and workers never make significant decisions.
+
+    $phase0_sec## Settings
+
+    | Setting | Value |
+    |---|---|
+    | Worker model | `devin:claude-sonnet-5-6-medium` |
+    | Scout role | `explore` (read-only — check what it resolves to before dispatching) |
+    | Writers at once | 1 by default, at most 4 |
+    | Questions per task | 3, not counting the checkpoint |
+    | Fix rounds per task | 2, then one fresh worker, then stop |
+    | Turn timeout | `timeout: 3600` on `start`, `timeout_seconds: 3600` on `steer` |
+    | Wait heartbeat (KV cache keepalive) | `timeout: 180` (3 min) on `agent_run op=wait` — **never idle > 4 min** |
+
+    If the user names another worker model or limit, use that. Always pass the worker model as an exact `model_id`; the `engineer`, `pair` and `design` roles may resolve to an expensive model. Before the first dispatch, call $list_agents_hint:
+
+    - Check that the worker model is listed (if an `agents` list is returned without it, ask the user which to use; if no `agents` list is returned, carry on with the exact `model_id`).
+    - Check `roles` (or `task_labels` on app-backed servers) to verify what `explore` resolves to; never substitute a model silently.
+
+    ## How `rpce-blood` Runs Workers
+
+    - **Start detached:** pass `"detach": true` and `"timeout": 3600` on `agent_run op=start`. `start` returns immediately with `session_id` while the worker runs in its own detached process.
+    - **Monitor with `wait` (≤ 180 s heartbeat for provider KV-cache warmth):** call `agent_run op=wait` with `session_ids: [...]` and `timeout: 180` (3 minutes — **never > 240 s**). Provider prompt caches expire around ~5 minutes of inactivity; a 180 s wait returns immediately when any worker completes, and if all workers are still running, lets the brain read live progress from `$$S/worklog.md` / `git -C "$$S/<n>" status -s` in a cheap heartbeat turn so the brain's KV cache stays 95%+ hot instead of suffering a full-context cache miss.
+    - **Checkpoint & questions (turn-based):** Devin ACP workers run in an isolated sandbox without RepoPrompt MCP tools. Workers end their turn cleanly with `STATUS: NEEDS_DECISION` when blocked or at a checkpoint, and you continue the same warm session with `agent_run op=steer`.
+    - **Cancel:** `agent_run op=cancel` marks the session `cancelled` atomically and terminates the worker's process group (`-pgid`). After cancelling, never integrate that branch; abandon its worktree.
+    - **Brain owns Final Review:** Do NOT spawn a separate reviewer worker thread. Workers record their changes, edge cases, and assumptions in the shared `$$S/worklog.md`, and you (the brain) cross-check `$$S/worklog.md` + the combined diff against `P1..Pn` directly while your context is warm.
+
+    ---
+
+    ## Phase 1: Understand and write the plan
+
+    **Keep the brain context lean (critical for speed and cost).** Your job is contracts and coordination, not reading every implementation file upfront — workers read the files they own in their own fresh context windows. Every file you read stays in your KV prefix for the entire run.
+
+    1. Restate the request as one **done predicate**: what must be true, and the command or observation that proves it.
+    2. **Pre-dispatch orientation budget (≤ 3 tool turns, ≤ 45 s when targets are clear):**
+       - If the request already names target files/modules and concrete requirements, do **one** compound orientation pass (`list_agents` + `grep` for exact symbol signatures / line ranges across the named files) and **never read full implementation bodies of files that workers will own**.
+       - **Dispatch fast (< 90 s):** Define the shared worker protocol **once** in a `$$RULES` shell variable and assemble all `start-$$n.json` payloads + `$$S/ledger.md` + `$$S/worklog.md` + worktrees in **1–2 turns** via one script (using `jq --arg task ... --arg rules "$$RULES"`). Never duplicate boilerplate across 4 heredocs.
+       - Only read full source files yourself when an architectural decision or cross-module interface is genuinely ambiguous in the request.
+       - For large unfamiliar areas, start detached read-only scouts, each with one narrow question:
+
+    $ex_scout
+
+    3. Settle only the significant decisions: cross-module interfaces, data shapes, error behaviour, and what is out of scope.
+    4. Ask the user only about product choices or risks the repository cannot answer.
+
+    **Write a concise, contract-level plan before any worker starts.** Put it at the top of `$$S/ledger.md` as numbered items (`P1`, `P2`, ... — 1–2 lines each — plus `OUT`). Never rewrite an item to match what a worker produced; add an amendment with the reason if you change your mind.
+
+    ## Phase 2: Cut tasks
+
+    Prefer **few, broad tasks** (1–4 independent tasks for disjoint modules). Give each task:
+
+    - **Outcome** and the **plan items** it delivers
+    - **May edit** / **must not edit** paths
+    - **Acceptance criteria**, and the narrowest exact **verify** command
+    - **Parent**: the integration branch, or the task it is stacked on
+    - **Mode**: default to `execute` whenever the public interface and acceptance criteria are unambiguous; reserve `checkpoint` strictly for genuinely open design choices, risky persistence/security/concurrency changes, or cross-module interface changes not settled by the spec.
+
+    Never attach `Swarm`, `Orchestrate`, `Optimize`, `Refactor`, `Deep Plan`, or `Investigate` to a worker. Workers never start other agents.
+
+    ## Phase 3: Own the worktrees
+
+    Every writer gets its own worktree, even when only one runs. You alone open, rebase, integrate and close worktrees under `swarm/<slug>` branches you create in this run; never rebase, reset or remove any other branch or worktree, and never push.
+
+    ### Set up, Ledger & Shared Worklog
+
+    ```bash
+    REPO=$$(dirname "$$(git rev-parse --path-format=absolute --git-common-dir)")
+    S="$$(dirname "$$REPO")/.repoprompt-worktrees/$$(basename "$$REPO")/swarm-<slug>"
+    mkdir -p "$$S"
+    BASE=$$(git rev-parse HEAD)
+    if command -v git-sap >/dev/null 2>&1; then
+      SAP_TRACE=1 git sap new -b swarm/<slug> "$$S/main" "$$BASE"
+    else
+      git worktree add -b swarm/<slug> "$$S/main" "$$BASE"
+    fi
+    printf '# Swarm Worklog\\n\\n' > "$$S/worklog.md"
+    ```
+
+    - `$$S/ledger.md` (brain-only): the plan (`P1..Pn`, `OUT`), then one row per attempt (task, parent, branch, worktree, base commit, tip commit, mode, session ID, status, questions, fix rounds, verify result, concern dispositions). Update in batches.
+    - `$$S/worklog.md` (shared by all workers + brain): append-only execution log initialized with `# Swarm Worklog` and the `P1..Pn` checklist. Every worker appends a 1-line `- [WIP Task <n>] <status>` heartbeat once editing/testing, and a concise completion entry (`<= 15` lines) on finish.
+
+    ### Open (batched)
+
+    ```bash
+    if command -v git-sap >/dev/null 2>&1; then
+      (cd "$$S/main" && for n in 1 2 3 4; do SAP_TRACE=1 git sap new -b swarm/<slug>-$$n "$$S/$$n" <parent tip>; done)
+    else
+      for n in 1 2 3 4; do git -C "$$S/main" worktree add -b swarm/<slug>-$$n "$$S/$$n" <parent tip>; done
+    fi
+    ```
+
+    ### Rebase & Close
+
+    ```bash
+    git -C "$$S/<n>" rebase --onto <new parent tip> <old base> swarm/<slug>-<n>
+    ```
+
+    - **Clean & disjoint:** if the rebase applied cleanly with zero conflicts and touches only its own `MAY EDIT` paths, record the new base/tip and defer full verification to the single authoritative verification pass in `$$S/main`. If it shares files/interfaces with what moved under it, rerun its verify command before merging.
+    - **Conflict:** run `git -C "$$S/<n>" rebase --abort`, decide what the result must do, and steer that task's worker with the exact rebase command and conflict decisions.
+    - **Close (batched after Final Review passes):** keep integrated worktrees open until Final Review passes so warm worker sessions stay steerable, then close all in one command (never use `--force` or `-D`):
+
+    ```bash
+    for n in <integrated task numbers>; do
+      git -C "$$S/main" merge-base --is-ancestor "swarm/<slug>-$$n" "swarm/<slug>" || continue
+      if command -v git-sap >/dev/null 2>&1; then
+        (cd "$$S/main" && git sap remove "$$S/$$n")
+      else
+        git -C "$$S/main" worktree remove "$$S/$$n"
+      fi
+      git -C "$$S/main" branch -d "swarm/<slug>-$$n"
+    done
+    ```
+
+    ## Phase 4: Dispatch
+
+    **Deduplicate the static protocol**: define `RULES` **once** in a shell variable and combine it with a **tight 15–25 line per-task payload** using `jq --arg task ... --arg rules "$$RULES"`.
+
+    Per-task payload (15–25 lines — concrete contracts + exact paths/symbols, zero prose essays):
+
+    ```text
+    TASK: <one-line outcome>
+    PLAN ITEMS: <P-ids + 1-line contract/invariant bullets>
+    OUT OF SCOPE: <what not to touch>
+    MAY EDIT: <paths> | MUST NOT EDIT: <paths> (siblings: <1-line summary or "none">)
+    START FROM: <exact file paths & symbol names>
+    ACCEPTANCE:
+    - <crisp verifiable bullet>
+    VERIFY: <exact narrowest package-scoped command>
+    WORKLOG: <absolute path to $$S/worklog.md>
+    MODE: <execute | checkpoint>
+    ```
+
+    Shared `$$RULES` footer (defined **once** and appended to every task message):
+
+    ```text
+    You are a WORKER; the brain owns the plan and decisions.
+    STOP AND REFER TO BRAIN (end turn with final line `STATUS: NEEDS_DECISION`, zero further edits) only if:
+    - MODE is checkpoint (stop BEFORE your first edit with approach + questions), OR
+    - code contradicts this brief, OR you need to edit outside MAY EDIT / change an unlisted interface, OR two approaches behave differently, OR the same check failed twice, OR acceptance would weaken a test. Never guess; never ask about naming/formatting.
+    RULES: Work only in your current Git worktree/branch; commit cleanly; never switch branches, push, open/remove worktrees, or start other agents. Keep VERIFY scoped strictly to your task's test files. Append a 1-line `- [WIP Task <n>] <status>` line to WORKLOG once editing/testing, and before finishing append <=15 lines (`## Task <n>: <title>`, plan items, files/symbols, edge cases, verify command+counts, concerns/assumptions).
+    REPORT (last lines):
+    STATUS: DONE | NEEDS_DECISION | BLOCKED
+    CHANGED: <files, branch, tip commit>
+    VERIFIED: <command, exit code, tests passed>
+    DEVIATIONS: <differences from brief, or "none">
+    CONCERNS: <risks/edge cases, or "none">
+    ```
+
+    Dispatch all ready independent workers back-to-back:
+
+    $ex_start
+
+    ## Phase 5: Monitor and steer (Cache-Warm Streaming Integration)
+
+    Wait on **all** active sessions in one call with **`timeout: 180`** (3 minutes — **never > 240 s**, so the brain never goes idle past the ~5-minute provider KV-cache TTL):
+
+    $ex_wait
+
+    - **Stream as workers finish:** whenever `wait` returns a completed worker, immediately review its diff, triage its `$$S/worklog.md` concerns, steer any fix right away (while its own KV cache is < 3 min old), or rebase & fast-forward merge it into `$$S/main` while slower siblings keep running.
+    - **180 s heartbeat on timeout:** if `wait` returns `timed_out: true` with workers still `running`, do a lightweight 1-turn check (`tail -n 30 "$$S/worklog.md"` + `agent_run op=poll` or `git -C "$$S/<n>" status -s`), then resume `wait` (`timeout: 180`). Never tight-loop `poll` every few seconds.
+    - **Answering `NEEDS_DECISION` / fixes:** steer the same warm session:
+
+    $ex_steer
+
+    ## Phase 6: Review against the plan, then integrate
+
+    **You (the brain) read every diff yourself**; do not spawn a separate reviewer thread:
+
+    1. **Stream reviews as workers finish:** inspect clean status, diff (`git -C "$$S/<n>" status --porcelain && git -C "$$S/<n>" diff <base>..swarm/<slug>-<n>`), and the task's `$$S/worklog.md` entry in one compound command. Confirm `MAY EDIT` is respected and no cross-task files overlap.
+    2. **Check contracts & edge cases:** verify `P1..Pn`, `OUT` boundaries, empty/legacy/error edge cases, and test strength. Open surrounding lines only where the diff alone does not settle an edge case.
+    3. **Mandatory Worklog Concern triage (before merging `$$S/<n>`):** treat **every** non-`"none"` item in the worker's `CONCERNS:` line or `$$S/worklog.md` entry as an open review finding requiring an explicit disposition:
+       - **`FIX (steer warm)`** — if it indicates a missing edge case, partial contract coverage, legacy/empty gap, or unintended behavior relative to `P1..Pn`. Immediately `steer` that task's **warm** worker session (`wait: false`, `timeout_seconds: 3600`).
+       - **`ACCEPT (<file:line> — <1-line reason>)`** — allowed **only** after reading the cited lines yourself and confirming the item is `OUT` of scope or strictly satisfies the contract. Passing tests alone is never a valid reason to `ACCEPT`.
+    4. **Record verdicts & concern dispositions in `$$S/ledger.md`** (batched). After two failed fix rounds on a task, find the root cause yourself and open a fresh attempt.
+    5. **Rebase & fast-forward without redundant per-branch full test runs:** for clean disjoint branches with resolved concerns and passing package-scoped `VERIFY`, rebase onto `swarm/<slug>` and `git -C "$$S/main" merge --ff-only swarm/<slug>-<n>`.
+
+    ### Final review (Brain-owned + Shared Worklog)
+
+    1. **Worklog completeness audit + combined diff:** read the full `$$S/worklog.md` alongside `git -C "$$S/main" diff --stat <BASE>..swarm/<slug>`. Confirm 100% of `P1..Pn` are met, no `OUT` boundary was crossed, and every non-`"none"` worker concern has a `FIX` (merged) or `ACCEPT (<file:line> — <reason>)` disposition.
+    2. **Single authoritative verification pass in `$$S/main`:** run the full done-predicate verification command **once** in `$$S/main`.
+    3. **Warm-session fix routing:** if final review or verification uncovers a real defect confined to one task, `steer` that task's still-open warm worker session (or open one fresh fix branch off `$$S/main` if cross-cutting), merge, and re-verify in `$$S/main`.
+    4. **Zero-retest fast-forward & batched cleanup:** if delivering to the user's branch (`main`), run `git -C "$$REPO" merge --ff-only swarm/<slug>`, confirm `git -C "$$REPO" rev-parse HEAD^{tree}` equals `$$S/main`'s verified tree SHA, and close all temporary worktrees in one batched command.$hk_block
+
+    ## Final report
+
+    - What was done and evidence for the done predicate
+    - Plan review: each `P1..Pn` verdict, any amendments, and the `FIX`/`ACCEPT` disposition of all worker-flagged `$$S/worklog.md` concerns
+    - Decisions made, anything unverified/failed/deferred, counts (tasks, workers, questions, fix rounds, rebases), and branch/worktree status
+    """
+}
+
+priv fn render_swarm(variant: WorkflowVariant, housekeeping: HousekeepingOptions) -> str {
+    let suffix = if variant == .Cli { " (CLI)" } else { "" }
+    let title = match variant {
+        .Cli => "CLI Swarm"
+        .Agent => "Swarm"
+        .Mcp => "MCP Swarm"
+    }
+    let tool_desc = if variant == .Cli { "rpce-cli" } else { "RepoPrompt MCP tools" }
+    let fm = yaml_frontmatter(
+        "rp-swarm",
+        "Brain-and-workers coding swarm using $tool_desc: strong brain plans, reviews via a shared worklog with mandatory concern triage, and verifies; parallel detached workers implement tightly scoped tasks in isolated git worktrees",
+        variant
+    )
+    let pre = cli_preamble(variant)
+    let core = render_swarm_core(variant, housekeeping)
     "$fm\n\n# $title$suffix\n\nRaw request: $$ARGUMENTS\n\n$pre$core"
 }
 
