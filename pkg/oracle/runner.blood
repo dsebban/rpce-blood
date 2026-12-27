@@ -560,15 +560,16 @@ priv fn resolve_builder_turn_context(
 
 priv fn find_live_pinned_ws_and_tab(
     store: rp_context.WorkspaceStore,
+    state_dir: str,
     workspace_id: str,
     context_id: str,
-) -> Option<(rp_context.WorkspaceRecord, Option<rp_context.ComposeTab>)> {
+) -> Option<(rp_context.WorkspaceRecord, Option<rp_context.ComposeTab>)> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if workspace_id.is_empty() {
         return .None
     }
     for wi in 0..store.workspaces.len() {
         if store.workspaces[wi].id == workspace_id {
-            let ws = store.workspaces[wi].clone()
+            let ws = rp_context.apply_worktree_overlay_to_workspace(state_dir, store.workspaces[wi])
             if context_id.is_empty() {
                 return .Some((ws.clone(), ws.active_tab()))
             }
@@ -613,16 +614,17 @@ priv fn verify_live_ws_matches_pack_prov(
 
 priv fn resolve_pinned_continuation_target(
     store: rp_context.WorkspaceStore,
+    state_dir: str,
     existing: OracleSession,
     oracle_dir: str,
     has_compare_override: bool,
-) -> (Option<BuilderTurnContext>, Option<(rp_context.WorkspaceRecord, Option<rp_context.ComposeTab>)>) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
+) -> (Option<BuilderTurnContext>, Option<(rp_context.WorkspaceRecord, Option<rp_context.ComposeTab>)>) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { rp_core.RpError } {
     let pack_opt = load_first_turn_verified_pack(existing.messages.view_of(), oracle_dir)
 
     // Case 1: Session originated from a provenance-bound `context_pack_ref`: ALWAYS verify `(dev, inode)`
     // + repository identity before allowing live workspace updates!
     if pack_opt is .Some((pref, body, .Some(prov))) {
-        if find_live_pinned_ws_and_tab(store, existing.workspace_id, existing.context_id) is .Some((ws, tab_opt)) {
+        if find_live_pinned_ws_and_tab(store, state_dir, existing.workspace_id, existing.context_id) is .Some((ws, tab_opt)) {
             verify_live_ws_matches_pack_prov(ws, prov)?
             return (.None, .Some((move ws, move tab_opt)))
         }
@@ -642,7 +644,7 @@ priv fn resolve_pinned_continuation_target(
 
     // Case 2: Session is bound to `(workspace_id, context_id)`:
     if !existing.workspace_id.is_empty() || !existing.context_id.is_empty() {
-        let .Some(live_pair) = find_live_pinned_ws_and_tab(store, existing.workspace_id, existing.context_id) else {
+        let .Some(live_pair) = find_live_pinned_ws_and_tab(store, state_dir, existing.workspace_id, existing.context_id) else {
             fail rp_core.RpError.conflict("continued oracle session's pinned workspace or tab is no longer available")
         }
         return (.None, .Some(move live_pair))
@@ -695,7 +697,7 @@ priv fn package_active_workspace_context(
     let store = rp_context.load_workspace_store_at(store_path, true)?
     let pinned_ws_tab_opt: Option<(rp_context.WorkspaceRecord, Option<rp_context.ComposeTab>)> = if continue_session_opt is .Some(existing) {
         let has_cmp = compare_override is .Some(cr) && !cr.trim().is_empty()
-        let (frozen_bctx_opt, live_pair_opt) = resolve_pinned_continuation_target(store, existing, oracle_dir, has_cmp)?
+        let (frozen_bctx_opt, live_pair_opt) = resolve_pinned_continuation_target(store, state_dir, existing, oracle_dir, has_cmp)?
         if frozen_bctx_opt is .Some(fbctx) {
             return resolve_builder_turn_context(fbctx, state_dir, oracle_dir, settings, mode, compare_override)?
         }
@@ -713,7 +715,8 @@ priv fn package_active_workspace_context(
             (ws.id, cid, ws.folders, tab)
         }
         .None => match store.active_workspace() {
-            .Some(ws) => {
+            .Some(raw_ws) => {
+                let ws = rp_context.apply_worktree_overlay_to_workspace(state_dir, raw_ws)
                 let tab = ws.active_tab()
                 let cid = match tab {
                     .Some(t) => t.id.clone(),
@@ -771,7 +774,6 @@ priv fn package_active_workspace_context(
     let sorted_tab = tab.clone()
     sorted_tab.selection.selected_paths.sort()
     sorted_tab.selection.manual_codemap_paths.sort()
-    sorted_tab.meta_prompts = []
     // Omit per-task tab prompt_text from the shared repository prefix; the turn's user query is appended after `</workspace_context>`.
     sorted_tab.prompt_text = ""
 
@@ -1266,6 +1268,8 @@ priv fn prepare_lane(
             mcp_config_path: "",
             resume_session_id: "",
             timeout_sec: cli_timeout_sec,
+            isolate_cwd: true,
+            sessions_dir: "",
         }
         return PreparedLane {
             lane_index,
@@ -1340,7 +1344,29 @@ priv fn execute_cli_lane(lane: PreparedLane) -> OracleGroupLaneResult needs { st
     let res = try rp_providers.run_cli_agent(creq)
     match res {
         .Ok { value } => {
-            if value.exit_code != 0 && value.text.is_empty() {
+            if value.stop_reason == "refusal" {
+                lane_result_from_prepared(
+                    lane,
+                    "failed",
+                    "",
+                    "ACP agent '${lane.provider_id}' refused to continue this turn",
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            } else if value.stop_reason == "cancelled" {
+                lane_result_from_prepared(
+                    lane,
+                    "failed",
+                    "",
+                    "ACP agent '${lane.provider_id}' cancelled the turn",
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            } else if value.exit_code != 0 && value.text.is_empty() {
                 let clean_stderr = rp_providers.redact_secrets_in_text(value.stderr)
                 lane_result_from_prepared(
                     lane,

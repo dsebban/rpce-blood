@@ -13,6 +13,13 @@ pub struct CliRunRequest {
     pub mcp_config_path: str
     pub resume_session_id: str
     pub timeout_sec: u64
+    /// When `true` (used by inline-context Oracle turns), launches Devin inside an empty `0700`
+    /// `work/` directory instead of `cwd` so the model relies solely on the packaged context.
+    /// Read-only repository inspection (`context_builder` discovery, `agent_explore`) leaves this `false`.
+    pub isolate_cwd: bool = false
+    /// Optional persistent sessions directory (used by multi-turn `agent_run`/`agent_explore` sessions
+    /// so `session/load` can resume across turns even after the ephemeral XDG overlay is cleaned up).
+    pub sessions_dir: str = ""
 }
 
 /// Output captured from a CLI or ACP agent invocation.
@@ -181,7 +188,7 @@ pub fn acp_launch_args(agent: str) -> Vec<str> {
         return ["acp"]
     }
     if agent == "devin" {
-        return ["acp"]
+        return ["acp", "--process-model", "in-process"]
     }
     ["acp"]
 }
@@ -441,16 +448,49 @@ pub fn build_child_env(
     .Some(entries)
 }
 
+priv fn is_scrubbed_agent_carrier_var(name: str) -> bool {
+    name == "REPOPROMPT_DEBUG_LOG"
+        || name == "REPOPROMPT_SESSION_ID"
+        || name == "REPOPROMPT_SESSION_WORKTREE"
+        || name == "REPOPROMPT_WORKTREE_OVERLAY_DISABLED"
+}
+
+priv fn parent_has_scrubbed_agent_carrier_vars() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("REPOPROMPT_DEBUG_LOG").is_some()
+        || std.sys.Env.var("REPOPROMPT_SESSION_ID").is_some()
+        || std.sys.Env.var("REPOPROMPT_SESSION_WORKTREE").is_some()
+        || std.sys.Env.var("REPOPROMPT_WORKTREE_OVERLAY_DISABLED").is_some()
+}
+
 priv fn build_isolated_agent_env(overrides: [(str, str)]) -> Option<Vec<str>> needs { std.sys.Env } {
-    if overrides.is_empty() && std.sys.Env.var("REPOPROMPT_DEBUG_LOG").is_none() {
+    if overrides.is_empty() && !parent_has_scrubbed_agent_carrier_vars() {
         return .None
     }
-    let eff: Vec<(str, str)> = Vec.with_capacity(overrides.len() + 1u64)
-    for i in 0..overrides.len() {
-        eff.push(overrides[i].clone())
+    let vars = std.sys.Env.vars()
+    let entries: Vec<str> = []
+    for i in 0..vars.len() {
+        let (k, v) = vars[i].clone()
+        if k.is_empty() || is_scrubbed_agent_carrier_var(k) {
+            continue
+        }
+        let overridden = for j in 0..overrides.len() {
+            if overrides[j].0 == k {
+                break true
+            }
+        } else {
+            false
+        }
+        if !overridden {
+            entries.push("${k}=${v}")
+        }
     }
-    eff.push(("REPOPROMPT_DEBUG_LOG", ""))
-    build_child_env(eff.view_of())
+    for j in 0..overrides.len() {
+        let (k, v) = overrides[j].clone()
+        if !k.is_empty() {
+            entries.push("${k}=${v}")
+        }
+    }
+    .Some(entries)
 }
 
 priv fn parse_codex_usage(raw: str) -> CliTokenUsage {
@@ -996,7 +1036,7 @@ pub fn encode_acp_initialize_request(id: u64) -> str {
     rp_core.json_push_key(mut out, "clientInfo", false)
     out.push_byte('{')
     rp_core.json_push_str_field(mut out, "name", "repoprompt-blood", true)
-    rp_core.json_push_str_field(mut out, "version", "0.5.0", false)
+    rp_core.json_push_str_field(mut out, "version", "0.6.0", false)
     out.push_byte('}')
     out.push_byte('}')
     out.push_byte('}')
@@ -1099,24 +1139,75 @@ priv fn match_acp_select_choice(values: [str], req_trim: str) -> str {
     ci_match
 }
 
-priv fn is_acp_model_select_option(opt: std.json.Value) -> Option<str> {
+/// Strip a trailing effort suffix (`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-none`)
+/// from a Devin-style effort-encoded model ID (`gemini-4-neon-high` -> `("gemini-4-neon", "high")`).
+/// Non-expanding prefixes (`fusion-`, `swe-1-`) return `(raw, "")` unchanged, matching RepoPrompt CE's
+/// `DevinModelCatalog.swift`.
+pub fn split_devin_hyphen_effort(raw_model: str) -> (str, str) {
+    let trimmed = raw_model.trim()
+    let low = std.text.ascii_lower_str(trimmed)
+    if low.starts_with("fusion-") || low.starts_with("swe-1-") {
+        return (move trimmed, "")
+    }
+    let suffixes: [str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "none"]
+    for i in 0..suffixes.len() {
+        let suf = suffixes[i]
+        let dash_suf = "-${suf}"
+        if low.ends_with(dash_suf) && trimmed.len() > dash_suf.len() {
+            let stem_len = trimmed.len() - dash_suf.len()
+            let stem_v: view str = trimmed[0..stem_len]
+            return (stem_v.to_owned(), suf.clone())
+        }
+    }
+    (move trimmed, "")
+}
+
+priv fn match_acp_model_family_choice(values: [str], req_stem_low: str) -> str {
+    if req_stem_low.is_empty() || req_stem_low.starts_with("fusion-") || req_stem_low.starts_with("swe-1-") {
+        return ""
+    }
+    for j in 0..values.len() {
+        let (cand_stem, cand_eff) = split_devin_hyphen_effort(values[j])
+        if !cand_eff.is_empty() && std.text.ascii_lower_str(cand_stem) == req_stem_low {
+            return values[j].clone()
+        }
+    }
+    ""
+}
+
+priv fn acp_select_option_category(opt: std.json.Value) -> Option<(str, str)> {
     let opt_type = match opt.get_view("type") { .Some(v) => std.text.ascii_lower_str(v.as_str() ?? ""), .None => "" }
     if opt_type != "select" { return .None }
     let opt_id = match opt.get_view("id") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
     if opt_id.is_empty() { return .None }
-    let cat = match opt.get_view("category") { .Some(v) => std.text.ascii_lower_str((v.as_str() ?? "").trim()), .None => "" }
-    let is_model = if !cat.is_empty() { cat == "model" } else { std.text.ascii_lower_str(opt_id) == "model" }
-    if is_model { .Some(move opt_id) } else { .None }
+    let cat_raw = match opt.get_view("category") { .Some(v) => std.text.ascii_lower_str((v.as_str() ?? "").trim()), .None => "" }
+    let cat = if !cat_raw.is_empty() { move cat_raw } else { std.text.ascii_lower_str(opt_id) }
+    .Some((move opt_id, move cat))
 }
 
-/// Inspect an ACP `session/new` or `session/load` response's `result.configOptions` for a `model`
-/// select option matching `requested_model`. Returns `.Some((config_id, canonical_value))` when
-/// `session/set_config_option` should be sent (skipping when `currentValue` already matches).
-pub fn resolve_acp_model_config_mutation(session_resp: std.json.Value, requested_model: str) -> Option<(str, str)> {
-    let req_trim = requested_model.trim()
-    if req_trim.is_empty() || std.text.ascii_lower_str(req_trim) == "default" {
-        return .None
+priv fn is_acp_model_select_option(opt: std.json.Value) -> Option<str> {
+    let .Some((opt_id, cat)) = acp_select_option_category(opt) else { return .None }
+    if cat == "model" { .Some(move opt_id) } else { .None }
+}
+
+priv fn is_acp_thinking_select_option(opt: std.json.Value) -> Option<str> {
+    let .Some((opt_id, cat)) = acp_select_option_category(opt) else { return .None }
+    if cat == "thought_level" || cat == "effort" || cat == "reasoning_effort" || cat == "thinking" {
+        .Some(move opt_id)
+    } else {
+        .None
     }
+}
+
+priv fn is_acp_mode_select_option(opt: std.json.Value) -> Option<str> {
+    let .Some((opt_id, cat)) = acp_select_option_category(opt) else { return .None }
+    if cat == "mode" { .Some(move opt_id) } else { .None }
+}
+
+priv fn acp_config_select_snapshot(
+    session_resp: std.json.Value,
+    target_kind: str,
+) -> Option<(str, str, Vec<str>)> {
     let .Some(res) = session_resp.get_view("result") else { return .None }
     let .Some(cfg_opts) = res.get_view("configOptions") else { return .None }
     if !cfg_opts.is_array() { return .None }
@@ -1124,19 +1215,89 @@ pub fn resolve_acp_model_config_mutation(session_resp: std.json.Value, requested
     for i in 0..cfg_opts.len() {
         let .Some(opt_v) = cfg_opts.at_view(i) else { continue }
         let opt = opt_v.to_owned()
-        let .Some(opt_id) = is_acp_model_select_option(opt) else { continue }
+        let matched_id: Option<str> = if target_kind == "model" {
+            is_acp_model_select_option(opt)
+        } else if target_kind == "thinking" {
+            is_acp_thinking_select_option(opt)
+        } else {
+            is_acp_mode_select_option(opt)
+        }
+        let .Some(opt_id) = matched_id else { continue }
         let cur_val = match opt.get_view("currentValue") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
         let values: Vec<str> = []
         if opt.get_view("options") is .Some(raw_choices) {
             flatten_acp_select_option_values(raw_choices.to_owned(), mut values)
         }
-        let matched_val = match_acp_select_choice(values.view_of(), req_trim)
-        if matched_val.is_empty() || cur_val == matched_val {
-            return .None
-        }
-        return .Some((move opt_id, move matched_val))
+        return .Some((move opt_id, move cur_val, move values))
     }
     .None
+}
+
+/// Inspect an ACP `session/new` or `session/load` response's `result.configOptions` for a `model`
+/// select option matching `requested_model` (directly or via Devin family-stem fallback such as
+/// `claude-sonnet-5-6` / `claude-sonnet-5-6-high` -> advertised `claude-sonnet-5-6-medium`).
+/// Returns `.Some((config_id, canonical_value))` when `session/set_config_option` should be sent
+/// (skipping when `currentValue` already matches).
+pub fn resolve_acp_model_config_mutation(session_resp: std.json.Value, requested_model: str) -> Option<(str, str)> {
+    let req_trim = requested_model.trim()
+    if req_trim.is_empty() || std.text.ascii_lower_str(req_trim) == "default" {
+        return .None
+    }
+    let .Some((opt_id, cur_val, values)) = acp_config_select_snapshot(session_resp, "model") else { return .None }
+    let direct = match_acp_select_choice(values.view_of(), req_trim)
+    let matched_val = if !direct.is_empty() {
+        move direct
+    } else {
+        let (req_stem, _) = split_devin_hyphen_effort(req_trim)
+        match_acp_model_family_choice(values.view_of(), std.text.ascii_lower_str(req_stem))
+    }
+    if matched_val.is_empty() || cur_val == matched_val {
+        return .None
+    }
+    .Some((move opt_id, move matched_val))
+}
+
+/// Inspect an ACP session response's `result.configOptions` for a thinking/effort select option
+/// (`thought_level` | `effort` | `reasoning_effort`) matching `requested_effort` (falling back from
+/// `"max"` to `"xhigh"` when `"max"` is unadvertised). Skips when `currentValue` already matches.
+pub fn resolve_acp_thinking_config_mutation(session_resp: std.json.Value, requested_effort: str) -> Option<(str, str)> {
+    let req_trim = requested_effort.trim()
+    if req_trim.is_empty() {
+        return .None
+    }
+    let .Some((opt_id, cur_val, values)) = acp_config_select_snapshot(session_resp, "thinking") else { return .None }
+    let direct = match_acp_select_choice(values.view_of(), req_trim)
+    let matched_val = if !direct.is_empty() {
+        move direct
+    } else if std.text.ascii_lower_str(req_trim) == "max" {
+        match_acp_select_choice(values.view_of(), "xhigh")
+    } else {
+        ""
+    }
+    if matched_val.is_empty() || cur_val == matched_val {
+        return .None
+    }
+    .Some((move opt_id, move matched_val))
+}
+
+/// Inspect an ACP session response's `result.configOptions` for a `mode` select option when
+/// `sandbox` is read-only, preferring `"plan"` then `"ask"` so read-only Oracle/explore sessions
+/// cannot modify workspace files.
+pub fn resolve_acp_readonly_mode_mutation(session_resp: std.json.Value, sandbox: str) -> Option<(str, str)> {
+    if normalize_codex_sandbox(sandbox) != "read-only" {
+        return .None
+    }
+    let .Some((opt_id, cur_val, values)) = acp_config_select_snapshot(session_resp, "mode") else { return .None }
+    let plan_val = match_acp_select_choice(values.view_of(), "plan")
+    let matched_val = if !plan_val.is_empty() {
+        move plan_val
+    } else {
+        match_acp_select_choice(values.view_of(), "ask")
+    }
+    if matched_val.is_empty() || cur_val == matched_val {
+        return .None
+    }
+    .Some((move opt_id, move matched_val))
 }
 
 /// Extract `result.stopReason` (normalized lowercase, e.g. `"end_turn"`, `"max_tokens"`,
@@ -1610,6 +1771,227 @@ priv fn open_or_load_acp_session(
     (move sid, move r2)
 }
 
+priv fn apply_acp_config_mutation(
+    mut child: std.sys.IoChild,
+    agent: str,
+    session_id: str,
+    mutation: (str, str),
+    mut next_id: u64,
+    mut pending: std.bytes.Bytes,
+    mut transcript: std.bytes.Bytes,
+    mut stderr_buf: std.bytes.Bytes,
+    timeout_ns: u64,
+) -> std.json.Value fails { rp_core.RpError } {
+    let (cfg_id, cfg_val) = mutation
+    let rpc_id = next_id
+    next_id += 1
+    let cfg_bytes: [u8] = encode_acp_set_config_option_request(rpc_id, session_id, cfg_id, cfg_val)
+    let write_err = try { child.write_all(cfg_bytes)?; false } catch { std.sys.IoError { .. } => true }
+    if write_err {
+        fail rp_core.RpError.io("ACP stdio write failed for '$agent'")
+    }
+    let resp_opt = acp_read_until_id(mut child, rpc_id, mut pending, mut transcript, mut stderr_buf, timeout_ns)?
+    let .Some(resp) = resp_opt else {
+        fail rp_core.RpError.io("ACP agent '$agent' timed out or closed before session/set_config_option response")
+    }
+    if acp_jsonrpc_error_message(resp) is .Some(emsg) {
+        fail rp_core.RpError.internal("ACP session/set_config_option ($cfg_id=$cfg_val) failed for '$agent': $emsg")
+    }
+    resp
+}
+
+priv fn devin_readonly_mode_confirmed(session_resp: std.json.Value) -> bool {
+    let .Some((_, cur_val, values)) = acp_config_select_snapshot(session_resp, "mode") else {
+        return false
+    }
+    let low_cur = std.text.ascii_lower_str(cur_val)
+    if low_cur == "plan" || low_cur == "ask" {
+        return true
+    }
+    !match_acp_select_choice(values.view_of(), "plan").is_empty()
+        || !match_acp_select_choice(values.view_of(), "ask").is_empty()
+}
+
+priv fn apply_acp_session_configuration(
+    mut child: std.sys.IoChild,
+    req: CliRunRequest,
+    session_id: str,
+    sess_resp: std.json.Value,
+    mut next_id: u64,
+    mut pending: std.bytes.Bytes,
+    mut transcript: std.bytes.Bytes,
+    mut stderr_buf: std.bytes.Bytes,
+    timeout_ns: u64,
+) fails { rp_core.RpError } {
+    let cur_resp = sess_resp.clone()
+    if req.agent == "devin" && !req.isolate_cwd && normalize_codex_sandbox(req.sandbox) == "read-only" {
+        if !devin_readonly_mode_confirmed(cur_resp) {
+            fail rp_core.RpError.denied("Devin ACP session did not advertise a read-only mode ('plan' or 'ask')")
+        }
+    }
+    if resolve_acp_readonly_mode_mutation(cur_resp, req.sandbox) is .Some(mode_mut) {
+        let r = apply_acp_config_mutation(
+            mut child, req.agent, session_id, mode_mut, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
+        )?
+        if r.get_view("result") is .Some(rv) && rv.get_view("configOptions").is_some() {
+            cur_resp = move r
+        }
+    }
+    let (clean_model, colon_eff) = split_model_effort(req.model)
+    let (_, hyphen_eff) = split_devin_hyphen_effort(clean_model)
+    let eff_effort = if !req.reasoning_effort.trim().is_empty() {
+        req.reasoning_effort.trim()
+    } else if !colon_eff.is_empty() {
+        move colon_eff
+    } else {
+        move hyphen_eff
+    }
+    if resolve_acp_model_config_mutation(cur_resp, clean_model) is .Some(model_mut) {
+        let r = apply_acp_config_mutation(
+            mut child, req.agent, session_id, model_mut, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
+        )?
+        if r.get_view("result") is .Some(rv) && rv.get_view("configOptions").is_some() {
+            cur_resp = move r
+        }
+    }
+    if resolve_acp_thinking_config_mutation(cur_resp, eff_effort) is .Some(think_mut) {
+        let _ = apply_acp_config_mutation(
+            mut child, req.agent, session_id, think_mut, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
+        )?
+    }
+}
+
+priv fn merge_isolated_devin_config_json(source_cfg_path: str) -> str needs { std.sys.Fs } {
+    let existing_opt: Option<std.json.Value> = try {
+        let txt = std.sys.Fs.read_text(source_cfg_path)?
+        .Some(rp_core.parse_json_repaired(txt)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    let wrote = 0u64
+    if existing_opt is .Some(doc) {
+        if doc is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if keys[i] == "read_config_from" {
+                    continue
+                }
+                rp_core.json_push_key(mut out, keys[i], wrote == 0)
+                out.push_str(values[i].clone().encode())
+                wrote += 1
+            }
+        }
+    }
+    rp_core.json_push_key(mut out, "read_config_from", wrote == 0)
+    out.push_str("{\"claude\":false,\"cursor\":false}}")
+    out.into_str_lossy()
+}
+
+priv fn copy_or_symlink_devin_config_entries(src_devin: str, dst_devin: str) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(src_devin)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name == "mcp_config.json" || name == "config.json" || name.is_empty() {
+            continue
+        }
+        let target = std.path.join(src_devin, name)
+        let link = std.path.join(dst_devin, name)
+        let _ = try { std.sys.Fs.symlink(target, link)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Prepare a disposable isolated Devin configuration root when running `devin acp` without an
+/// injected MCP server, matching RepoPrompt CE's `DevinCLIProvider` / `DevinIntegrationConfiguration`:
+/// - suppresses foreign Claude/Cursor MCP imports (`read_config_from: {claude:false, cursor:false}`)
+/// - writes an empty `mcp_config.json` (`{"mcpServers":{}}`) so global MCP servers (including a live
+///   RepoPrompt instance!) are never spawned during Oracle or read-only discovery turns
+/// - isolates `DEVIN_SESSIONS_DIR` (using persistent `req.sessions_dir` when set for multi-turn
+///   agent sessions, or an ephemeral `sessions/` subdir for stateless Oracle/discovery turns)
+/// - isolates `cwd` to an empty `work/` subdir ONLY when `req.isolate_cwd` is `true` (Oracle turns),
+///   keeping `eff_cwd` for repository discovery and `agent_explore` turns!
+priv fn prepare_devin_isolated_sandbox(
+    req: CliRunRequest,
+) -> (Option<str>, str, Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs } fails { rp_core.RpError } {
+    let eff_cwd = if req.cwd.trim().is_empty() { "." } else { req.cwd.trim() }
+    if req.agent != "devin" {
+        return (.None, eff_cwd, [])
+    }
+    let mcp_path = req.mcp_config_path.trim()
+    if !mcp_path.is_empty() {
+        return (.None, eff_cwd, [])
+    }
+    let tmp_base = std.sys.temp_dir()
+    let (pid, seed) = std.sys.Fs.temp_seed("rpce-devin-acp")
+    let root = std.os.temp_name(tmp_base, "rpce-devin-acp", pid, seed)
+    let xdg_dir = std.path.join(root, "xdg")
+    let devin_dir = std.path.join(xdg_dir, "devin")
+    let custom_sess = req.sessions_dir.trim()
+    let sessions_dir = if !custom_sess.is_empty() {
+        custom_sess
+    } else {
+        std.path.join(root, "sessions")
+    }
+    let work_dir = std.path.join(root, "work")
+
+    let setup_ok = try {
+        std.sys.Fs.create_dir_mode(root, 0o700u32)?
+        std.sys.Fs.make_dir_all(devin_dir)?
+        std.sys.Fs.make_dir_all(sessions_dir)?
+        std.sys.Fs.make_dir_all(work_dir)?
+
+        let home = (std.sys.Env.var("HOME") ?? "").trim()
+        let src_xdg_env = (std.sys.Env.var("XDG_CONFIG_HOME") ?? "").trim()
+        let src_xdg = if !src_xdg_env.is_empty() {
+            src_xdg_env
+        } else if !home.is_empty() {
+            std.path.join(home, ".config")
+        } else {
+            ""
+        }
+        if !src_xdg.is_empty() {
+            let src_devin = std.path.join(src_xdg, "devin")
+            copy_or_symlink_devin_config_entries(src_devin, devin_dir)
+            let cfg_json: [u8] = merge_isolated_devin_config_json(std.path.join(src_devin, "config.json"))
+            std.sys.Fs.write_atomic(std.path.join(devin_dir, "config.json"), cfg_json)?
+        } else {
+            let cfg_json: [u8] = "{\"read_config_from\":{\"claude\":false,\"cursor\":false}}"
+            std.sys.Fs.write_atomic(std.path.join(devin_dir, "config.json"), cfg_json)?
+        }
+        let mcp_json: [u8] = "{\"mcpServers\":{}}"
+        std.sys.Fs.write_atomic(std.path.join(devin_dir, "mcp_config.json"), mcp_json)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !setup_ok {
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+        fail rp_core.RpError.io("failed to prepare isolated Devin ACP sandbox")
+    }
+    let launch_cwd = if req.isolate_cwd {
+        work_dir
+    } else {
+        eff_cwd
+    }
+    let env_ov: Vec<(str, str)> = [
+        ("XDG_CONFIG_HOME", xdg_dir),
+        ("DEVIN_SESSIONS_DIR", sessions_dir),
+    ]
+    (.Some(root), launch_cwd, move env_ov)
+}
+
+priv fn cleanup_devin_isolated_sandbox(sandbox_root: Option<str>) needs { std.sys.Fs } {
+    if sandbox_root is .Some(root) {
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
 /// Run an ACP JSON-RPC 2.0 stdio agent (`initialize` -> `session/load` or `session/new` ->
 /// optional `session/set_config_option` -> `session/prompt`) over `std.sys.IoChild`.
 pub fn run_acp_cli(
@@ -1621,20 +2003,36 @@ pub fn run_acp_cli(
     }
 
     let timeout_ns = if req.timeout_sec > 0 { req.timeout_sec * 1_000_000_000u64 } else { 120_000_000_000u64 }
-    let child_env = build_isolated_agent_env([])
+    let (devin_root, launch_cwd, env_ov) = prepare_devin_isolated_sandbox(req)?
+    let eff_req = CliRunRequest {
+        agent: req.agent.clone(),
+        model: req.model.clone(),
+        prompt: req.prompt.clone(),
+        system_prompt: req.system_prompt.clone(),
+        cwd: launch_cwd.clone(),
+        sandbox: req.sandbox.clone(),
+        reasoning_effort: req.reasoning_effort.clone(),
+        mcp_config_path: req.mcp_config_path.clone(),
+        resume_session_id: req.resume_session_id.clone(),
+        timeout_sec: req.timeout_sec,
+        isolate_cwd: req.isolate_cwd,
+        sessions_dir: req.sessions_dir.clone(),
+    }
+    let child_env = build_isolated_agent_env(env_ov.view_of())
     let cmd = std.sys.Command {
         program: bin,
         args: acp_launch_args(req.agent),
-        cwd: req.cwd.clone(),
+        cwd: move launch_cwd,
         env: move child_env,
         stdout: .Capture,
         stderr: .Capture,
         timeout_ns,
     }
-    let child = try {
-        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-    } catch {
-        std.sys.IoError { .. } => {
+    let child_res = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    let child = match child_res {
+        .Ok(c) => c,
+        .Err(_) => {
+            cleanup_devin_isolated_sandbox(devin_root)
             fail rp_core.RpError.io("failed to spawn ACP agent '${req.agent}'")
         }
     }
@@ -1645,6 +2043,8 @@ pub fn run_acp_cli(
     let active_sid = ""
     let stop_reason = ""
     let acp_usage = CliTokenUsage { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 }
+    let t0 = std.perf.now_ns()
+    emit_provider_debug("acp.spawn", "agent=${sanitize_debug_token(req.agent, 32)} model=${sanitize_model_id_for_debug(req.model)} sandbox=${normalize_codex_sandbox(req.sandbox)}")
 
     // 1. initialize (id = 1)
     let init_line = encode_acp_initialize_request(1)
@@ -1661,18 +2061,13 @@ pub fn run_acp_cli(
 
         let next_id: u64 = 2
         let (session_id, sess_resp) = open_or_load_acp_session(
-            mut child, req, r1, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
+            mut child, eff_req, r1, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
         )?
         active_sid = session_id.clone()
 
-        let (clean_model, _) = split_model_effort(req.model)
-        if resolve_acp_model_config_mutation(sess_resp, clean_model) is .Some((cfg_id, cfg_val)) {
-            let cfg_rpc_id = next_id
-            next_id += 1
-            let cfg_bytes: [u8] = encode_acp_set_config_option_request(cfg_rpc_id, session_id, cfg_id, cfg_val)
-            child.write_all(cfg_bytes)?
-            let _ = acp_read_until_id(mut child, cfg_rpc_id, mut pending, mut transcript, mut stderr_buf, timeout_ns)?
-        }
+        apply_acp_session_configuration(
+            mut child, eff_req, session_id, sess_resp, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
+        )?
 
         // session/prompt
         let full_prompt = if !req.system_prompt.trim().is_empty() {
@@ -1704,6 +2099,9 @@ pub fn run_acp_cli(
 
     if step_err is .Some(err) {
         child.abort()
+        cleanup_devin_isolated_sandbox(devin_root)
+        let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        emit_provider_debug("acp.exit", "agent=${sanitize_debug_token(req.agent, 32)} ok=false elapsed_ms=${ms} reason=${sanitize_debug_token(err.code, 32)}")
         fail err
     }
 
@@ -1722,12 +2120,15 @@ pub fn run_acp_cli(
             0
         },
     }
+    cleanup_devin_isolated_sandbox(devin_root)
 
     if !pending.is_empty() {
         transcript.push_bytes(pending.view_of())
     }
     let (text, parsed_sid, ev_count) = parse_acp_ndjson(transcript.into_str_lossy())
     let eff_sid = if !active_sid.is_empty() { active_sid } else { parsed_sid }
+    let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    emit_provider_debug("acp.exit", "agent=${sanitize_debug_token(req.agent, 32)} ok=true code=${exit_code} elapsed_ms=${ms} events=${ev_count} in_tok=${acp_usage.input_tokens} out_tok=${acp_usage.output_tokens}")
     CliRunResult {
         text: move text,
         session_id: move eff_sid,
@@ -1828,17 +2229,20 @@ priv fn dispatch_cli_completion(
     } else {
         120
     }
+    let eff_sandbox = if sandbox.trim().is_empty() { "read-only" } else { sandbox.trim() }
     let cli_req = CliRunRequest {
         agent: eff_provider.clone(),
         model: clean_model.clone(),
         prompt: move prompt,
         system_prompt: req.system_prompt.clone(),
         cwd: cwd.clone(),
-        sandbox: if sandbox.trim().is_empty() { "read-only" } else { sandbox.trim() },
+        sandbox: eff_sandbox.clone(),
         reasoning_effort: eff_effort.clone(),
         mcp_config_path: "",
         resume_session_id: "",
         timeout_sec,
+        isolate_cwd: normalize_codex_sandbox(eff_sandbox) == "read-only",
+        sessions_dir: "",
     }
     let res = run_cli_agent(cli_req)?
     if res.stop_reason == "refusal" {

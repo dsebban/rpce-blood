@@ -1437,11 +1437,13 @@ priv fn is_readonly_enforced_discovery_agent(agent: str) -> bool {
         || agent == "claudeCodeGLM"
         || agent == "kimiCode"
         || agent == "customClaudeCompatible"
+        || agent == "devin"
 }
 
 /// `.Some` when `context_builder.agent != "builtin"` and `context_builder.model` names a CLI agent
-/// whose runner enforces read-only sandboxing (`codexExec` `--sandbox read-only` or Claude `--permission-mode plan`).
-/// ACP runners lack CLI read-only sandbox flags and therefore fall back to heuristic discovery.
+/// whose runner enforces read-only sandboxing (`codexExec` `--sandbox read-only`, Claude
+/// `--permission-mode plan`, or `devin` ACP `mode = "plan"` + isolated tool/MCP sandbox).
+/// Other ACP runners fall back to heuristic discovery.
 priv fn resolve_discovery_agent_target(settings: rp_settings.SettingsDocument) -> Option<DiscoveryAgentTarget> {
     let agent_setting = settings.get_opt_str("context_builder.agent") ?? "auto"
     if std.text.ascii_lower_str(agent_setting.trim()) == "builtin" {
@@ -1825,6 +1827,7 @@ priv fn write_builder_selection(
     target_ws_id: str,
     target_tab_id: str,
     expected_roots: [str],
+    overlaid_roots: [str],
     disc: ContextDiscoveryResult,
     response_type: ContextBuilderResponseType,
     sanitized_instructions: str,
@@ -1840,7 +1843,13 @@ priv fn write_builder_selection(
     if fresh_roots != expected_roots.to_vec() {
         fail rp_core.RpError.conflict("target workspace '${target_ws_id}' roots changed during context discovery")
     }
-    out.pack_roots = fresh_roots
+    out.pack_roots = overlaid_roots.to_vec()
+    let overlaid_sel = builder_selection(disc)
+    let canon_sel = rp_context.remap_stored_selection_roots(
+        overlaid_sel,
+        overlaid_roots,
+        expected_roots,
+    )
     let now = rp_core.now_rfc3339()
     if new_tab {
         let tab_id = rp_core.new_uuid()
@@ -1853,14 +1862,15 @@ priv fn write_builder_selection(
             sanitized_instructions,
         )
         let isolated_tab = rp_context.ComposeTab.new(tab_id, tab_label, now)
-        isolated_tab.selection = builder_selection(disc)
+        isolated_tab.selection = move canon_sel
         isolated_tab.prompt_text = disc.clarified_prompt.clone()
-        let saved_tab = isolated_tab.clone()
+        let pack_tab = isolated_tab.clone()
+        pack_tab.selection = move overlaid_sel
         fresh_store.workspaces[ws_idx].tabs.push(move isolated_tab)
         fresh_store.workspaces[ws_idx].updated_at = now
         rp_context.save_workspace_store_at(store_path, fresh_store)?
         out.created_tab_id = .Some(tab_id)
-        out.tab = .Some(saved_tab)
+        out.tab = .Some(pack_tab)
         return
     }
     if target_tab_id.is_empty() {
@@ -1869,11 +1879,12 @@ priv fn write_builder_selection(
     let .Some(tab_idx) = find_tab_index_by_exact_id(fresh_store.workspaces[ws_idx], target_tab_id) else {
         fail rp_core.RpError.conflict("target tab '${target_tab_id}' was deleted during context discovery")
     }
-    fresh_store.workspaces[ws_idx].tabs[tab_idx].selection = builder_selection(disc)
+    fresh_store.workspaces[ws_idx].tabs[tab_idx].selection = move canon_sel
     fresh_store.workspaces[ws_idx].tabs[tab_idx].prompt_text = disc.clarified_prompt.clone()
     fresh_store.workspaces[ws_idx].tabs[tab_idx].updated_at = now.clone()
     fresh_store.workspaces[ws_idx].updated_at = now
     let updated_tab = fresh_store.workspaces[ws_idx].tabs[tab_idx].clone()
+    updated_tab.selection = move overlaid_sel
     rp_context.save_workspace_store_at(store_path, fresh_store)?
     out.tab = .Some(updated_tab)
 }
@@ -1885,15 +1896,16 @@ priv fn persist_builder_selection(
     target_ws_id: str,
     target_tab_id: str,
     roots: [str],
+    overlaid_roots: [str],
     disc: ContextDiscoveryResult,
     response_type: ContextBuilderResponseType,
     sanitized_instructions: str,
     new_tab: bool,
 ) -> PersistedBuilderSelection needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
-    let out = PersistedBuilderSelection { pack_roots: roots.to_vec(), tab: .None, custom_presets: [], created_tab_id: .None }
+    let out = PersistedBuilderSelection { pack_roots: overlaid_roots.to_vec(), tab: .None, custom_presets: [], created_tab_id: .None }
     let store_lock = rp_context.acquire_store_lock(store_path)?
     let written = try {
-        write_builder_selection(store_path, target_ws_id, target_tab_id, roots, disc, response_type, sanitized_instructions, new_tab, mut out)?
+        write_builder_selection(store_path, target_ws_id, target_tab_id, roots, overlaid_roots, disc, response_type, sanitized_instructions, new_tab, mut out)?
     }
     rp_context.release_store_lock(move store_lock)
     written?
@@ -1926,7 +1938,6 @@ priv fn package_builder_prefix(
     let prefix_tab = pack_tab.clone()
     prefix_tab.selection.selected_paths.sort()
     prefix_tab.selection.manual_codemap_paths.sort()
-    prefix_tab.meta_prompts = []
     prefix_tab.prompt_text = ""
     // Reuse the single walk and codemap pass unless the store's roots changed meanwhile.
     let same_roots = pack_roots.to_vec() == roots.to_vec()
@@ -2166,10 +2177,11 @@ pub fn handle_context_builder_at(
     let store = rp_context.load_workspace_store_at(store_path, true)?
     let state_dir = (try std.path.parent(oracle_dir)).ok() ?? oracle_dir.clone()
 
-    let active_folders: Vec<str> = match store.active_workspace_index() {
+    let raw_active_folders: Vec<str> = match store.active_workspace_index() {
         .Some(idx) => store.workspaces[idx].folders.clone()
         .None => []
     }
+    let (active_folders, _) = rp_context.apply_worktree_overlay_roots(state_dir, raw_active_folders.view_of())
 
     // Branch 1: Explicit `context_pack_ref` resolves and cryptographically verifies both the frozen
     // blob and its bound provenance in ONE operation before running any workspace git checks!
@@ -2274,6 +2286,7 @@ pub fn handle_context_builder_at(
             target_ws_id,
             target_tab_id,
             roots.view_of(),
+            canon_roots.view_of(),
             found.disc,
             response_type,
             sanitized_instructions,

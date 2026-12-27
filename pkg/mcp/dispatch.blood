@@ -75,19 +75,47 @@ priv fn load_settings_safe(
     }
 }
 
-priv fn resolve_bound_worktree_override(
+@derive(std.Eq, std.Show)
+priv enum SessionWorktreeBinding {
+    Override { path: str }
+    ExplicitNone
+    Unbound
+}
+
+priv fn resolve_session_worktree_binding(
     state_dir: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+) -> SessionWorktreeBinding needs { std.sys.Fs, std.sys.Env } {
     if std.sys.Env.var("REPOPROMPT_SESSION_ID") is .Some(sid_raw) {
         let sid = sid_raw.trim()
         if !sid.is_empty() {
             if (try rp_agents.load_session_at(state_dir, sid)).ok() is .Some(sopt) && sopt is .Some(rec) {
                 let wp = rec.worktree_path.trim()
                 if !wp.is_empty() {
-                    return .Some(wp)
+                    return .Override { path: wp }
                 }
+                return .ExplicitNone
             }
         }
+    }
+    if std.sys.Env.var("REPOPROMPT_WORKTREE_OVERLAY_DISABLED") is .Some(dis) && dis.trim() == "1" {
+        return .ExplicitNone
+    }
+    if std.sys.Env.var("REPOPROMPT_SESSION_WORKTREE") is .Some(env_wt) {
+        let trimmed = env_wt.trim()
+        if !trimmed.is_empty() {
+            return .Override { path: trimmed }
+        }
+    }
+    .Unbound
+}
+
+priv fn resolve_bound_worktree_override(
+    state_dir: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match resolve_session_worktree_binding(state_dir) {
+        .Override { path } => return .Some(path),
+        .ExplicitNone => return .None,
+        .Unbound => {},
     }
     if (try rp_vcs.load_worktree_state(state_dir)).ok() is .Some(wt_state) {
         let sel_wt = wt_state.selected_worktree.trim()
@@ -98,19 +126,9 @@ priv fn resolve_bound_worktree_override(
     .None
 }
 
-priv fn apply_worktree_overlay_to_roots(
-    state_dir: str,
-    roots: Vec<str>,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    match resolve_bound_worktree_override(state_dir) {
-        .Some(wt_path) => rp_vcs.remap_roots_for_worktree(roots.view_of(), wt_path),
-        .None => roots,
-    }
-}
-
-priv fn load_active_workspace_state(
+priv fn load_unremapped_workspace_state(
     ctx: RuntimeContext,
-) -> (Vec<str>, rp_context.StoredSelection) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
+) -> (Vec<str>, rp_context.StoredSelection) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
     let exists = try {
         std.sys.Fs.exists(ctx.store_path)?
     } catch {
@@ -122,8 +140,7 @@ priv fn load_active_workspace_state(
             .None => false,
         }
         if !has_env_dirs {
-            let base_roots: Vec<str> = [ctx.cwd.clone()]
-            return (apply_worktree_overlay_to_roots(ctx.state_dir, base_roots), rp_context.StoredSelection.empty())
+            return ([ctx.cwd.clone()], rp_context.StoredSelection.empty())
         }
     }
     let store = rp_context.load_workspace_store_at(ctx.store_path, true)?
@@ -133,10 +150,25 @@ priv fn load_active_workspace_state(
             .Some(tab) => tab.selection.clone()
             .None => rp_context.StoredSelection.empty()
         }
-        return (apply_worktree_overlay_to_roots(ctx.state_dir, roots), sel)
+        return (roots, sel)
     }
-    let fallback_roots: Vec<str> = [ctx.cwd.clone()]
-    (apply_worktree_overlay_to_roots(ctx.state_dir, fallback_roots), rp_context.StoredSelection.empty())
+    ([ctx.cwd.clone()], rp_context.StoredSelection.empty())
+}
+
+priv fn load_active_workspace_state(
+    ctx: RuntimeContext,
+) -> (Vec<str>, rp_context.StoredSelection) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
+    let (base_roots, base_sel) = load_unremapped_workspace_state(ctx)?
+    let .Some(wt_path) = resolve_bound_worktree_override(ctx.state_dir) else {
+        return (base_roots, base_sel)
+    }
+    let eff_roots = rp_vcs.remap_roots_for_worktree(base_roots.view_of(), wt_path)
+    let eff_sel = rp_context.remap_stored_selection_roots(
+        base_sel,
+        base_roots.view_of(),
+        eff_roots.view_of(),
+    )
+    (move eff_roots, move eff_sel)
 }
 
 priv fn resolve_active_roots(
@@ -336,39 +368,74 @@ priv fn resolve_active_workspace_id(
     }
 }
 
+priv fn resolve_session_launch_cwd_for_id(
+    state_dir: str,
+    base_cwd: str,
+    session_id: str,
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    if (try rp_agents.load_session_at(state_dir, session_id)).ok() is .Some(sopt) && sopt is .Some(rec) {
+        let wp = rec.worktree_path.trim()
+        if !wp.is_empty() {
+            if rp_vcs.worktree_shares_repo_with_root(base_cwd, wp) {
+                return rp_vcs.remap_root_for_worktree(base_cwd, wp)
+            }
+            return wp
+        }
+    }
+    base_cwd.clone()
+}
+
+priv fn validate_explore_fanout_worktree_args(
+    args: std.json.Value,
+    is_explore: bool,
+) fails { rp_core.RpError } {
+    if !is_explore {
+        return
+    }
+    if args.get_view("messages") is .Some(mv) && mv.is_array() && mv.len() > 1 {
+        if rp_core.arg_opt_str(args, "worktree_branch").is_some() || rp_core.arg_opt_str(args, "worktree_path").is_some() {
+            fail rp_core.RpError.invalid_params("agent_explore start: multi-message fan-out rejects a shared explicit worktree_branch or worktree_path")
+        }
+    }
+}
+
 priv fn prepare_agent_launch_args_and_cwd(
     ctx: RuntimeContext,
     args: std.json.Value,
     is_explore: bool,
 ) -> (std.json.Value, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
-    let active_cwd = resolve_active_cwd(ctx)?
+    let (base_roots, _) = load_unremapped_workspace_state(ctx)?
+    let base_cwd = if !base_roots.is_empty() && !base_roots[0].trim().is_empty() {
+        base_roots[0].clone()
+    } else {
+        ctx.cwd.clone()
+    }
     let op_low = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "op") ?? "")
     if op_low != "start" {
-        return (args.clone(), active_cwd)
-    }
-    // Preserve `agent_explore` multi-message fan-out guard on explicit shared `worktree_branch`/`worktree_path`.
-    if is_explore {
-        if args.get_view("messages") is .Some(mv) && mv.is_array() && mv.len() > 1 {
-            if rp_core.arg_opt_str(args, "worktree_branch").is_some() || rp_core.arg_opt_str(args, "worktree_path").is_some() {
-                fail rp_core.RpError.invalid_params("agent_explore start: multi-message fan-out rejects a shared explicit worktree_branch or worktree_path")
-            }
+        if (op_low == "steer" || op_low == "respond") && rp_core.arg_opt_str(args, "session_id") is .Some(sid) {
+            return (args.clone(), resolve_session_launch_cwd_for_id(ctx.state_dir, base_cwd, sid))
         }
+        return (args.clone(), resolve_active_cwd(ctx)?)
     }
-    let roots = resolve_active_roots(ctx)?
-    if rp_vcs.resolve_agent_worktree_arg(roots.view_of(), ctx.state_dir, args)? is .Some(wt_path) {
-        let remapped_cwd = rp_vcs.remap_root_for_worktree(active_cwd, wt_path)
-        let eff_cwd = if !remapped_cwd.trim().is_empty() { remapped_cwd } else { wt_path.clone() }
+    validate_explore_fanout_worktree_args(args, is_explore)?
+    if rp_vcs.resolve_agent_worktree_arg(base_roots.view_of(), ctx.state_dir, args)? is .Some(wt_path) {
+        let eff_cwd = if rp_vcs.worktree_shares_repo_with_root(base_cwd, wt_path) {
+            rp_vcs.remap_root_for_worktree(base_cwd, wt_path)
+        } else {
+            wt_path.clone()
+        }
         let norm = json_with_set_str_field(args, "worktree_path", wt_path)
         return (norm, eff_cwd)
     }
     let inherit = rp_core.arg_opt_bool(args, "inherit_worktree") ?? true
-    if inherit {
-        if resolve_bound_worktree_override(ctx.state_dir) is .Some(bound_wt) {
+    if inherit && resolve_bound_worktree_override(ctx.state_dir) is .Some(bound_wt) {
+        if rp_vcs.worktree_shares_repo_with_root(base_cwd, bound_wt) {
+            let eff_cwd = rp_vcs.remap_root_for_worktree(base_cwd, bound_wt)
             let norm = json_with_default_str_field(args, "worktree_path", bound_wt)
-            return (norm, active_cwd)
+            return (norm, eff_cwd)
         }
     }
-    (args.clone(), active_cwd)
+    (args.clone(), base_cwd)
 }
 
 priv fn dispatch_oracle_utils(
@@ -443,7 +510,7 @@ priv fn dispatch_app_settings(
 priv fn dispatch_manage_selection(
     ctx: RuntimeContext,
     args: std.json.Value,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     let settings = load_settings_safe(ctx.settings_path)
     let ignore = rp_context.ignore_settings_from_doc(settings)
     let result = rp_context.manage_selection_at(
@@ -1468,6 +1535,29 @@ priv fn output_json_indicates_error(out: str) -> bool {
     }
 }
 
+priv fn build_session_worktree_env_patch(state_dir: str) -> Option<std.sys.EnvPatch> needs { std.sys.Fs, std.sys.Env } {
+    match resolve_session_worktree_binding(state_dir) {
+        .Override { path } => {
+            if std.sys.Env.var("REPOPROMPT_SESSION_WORKTREE") is .Some(cur) && cur.trim() == path {
+                return .None
+            }
+            let patch = std.sys.EnvPatch.new().unset("REPOPROMPT_WORKTREE_OVERLAY_DISABLED")
+            patch = (try patch.clone().set("REPOPROMPT_SESSION_WORKTREE", path)).ok() ?? patch
+            .Some(move patch)
+        },
+        .ExplicitNone => {
+            if std.sys.Env.var("REPOPROMPT_WORKTREE_OVERLAY_DISABLED") is .Some(cur) && cur.trim() == "1"
+                && std.sys.Env.var("REPOPROMPT_SESSION_WORKTREE").is_none() {
+                return .None
+            }
+            let patch = std.sys.EnvPatch.new().unset("REPOPROMPT_SESSION_WORKTREE")
+            patch = (try patch.clone().set("REPOPROMPT_WORKTREE_OVERLAY_DISABLED", "1")).ok() ?? patch
+            .Some(move patch)
+        },
+        .Unbound => .None,
+    }
+}
+
 /// Dispatch any of the 32 canonical RepoPrompt MCP tools (or CLI/legacy wire aliases).
 /// Catches `RpError` and returns a structured `ToolCallOutcome` with `is_error`, `text`, and `elapsed_ms`.
 pub fn dispatch_tool_call(
@@ -1489,8 +1579,15 @@ pub fn dispatch_tool_call(
         args
     }
 
+    let wt_patch_opt = build_session_worktree_env_patch(ctx.state_dir)
     let (is_err, text) = try {
-        let out = dispatch_canonical_inner(ctx, canonical, effective_args)?
+        let out = if wt_patch_opt is .Some(patch) {
+            provide { std.sys.Env = std.sys.Env.Overlay(move patch) } {
+                dispatch_canonical_inner(ctx, canonical, effective_args)?
+            }
+        } else {
+            dispatch_canonical_inner(ctx, canonical, effective_args)?
+        }
         let err_flag = output_json_indicates_error(out)
         (err_flag, out)
     } catch {

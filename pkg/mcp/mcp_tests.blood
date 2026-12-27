@@ -1315,3 +1315,137 @@ test "mcp REPOPROMPT_MCP_WORKING_DIRS auto-bootstraps multi-root workspace for g
         assert t_roots.contains("/mr_two")
     }
 }
+
+priv fn init_committed_repo(
+    repo_dir: str,
+    hello: str,
+) needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(repo_dir)?
+    std.sys.Fs.write(std.path.join(repo_dir, "hello.txt"), std.bytes.of_str(hello))?
+    let _ = rp_vcs.run_git_checked(repo_dir, ["init", "-b", "main"], 10)?
+    let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.email", "test@example.com"], 10)?
+    let _ = rp_vcs.run_git_checked(repo_dir, ["config", "user.name", "Tester"], 10)?
+    let _ = rp_vcs.run_git_checked(repo_dir, ["add", "."], 10)?
+    let _ = rp_vcs.run_git_checked(repo_dir, ["commit", "-m", "init"], 10)?
+}
+
+priv fn dispatch_ok(
+    ctx: RuntimeContext,
+    tool_name: str,
+    args_json: str,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { std.json.Bad } {
+    let out = dispatch_tool_call(ctx, tool_name, parse_json_t(args_json)?)
+    assert !out.is_error
+    out.text.clone()
+}
+
+/// Start a detached `agent_run` and return `(session_id, worktree_path)`.
+priv fn detached_run_session_and_worktree(
+    ctx: RuntimeContext,
+    extra_fields: str,
+) -> (str, str) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { std.json.Bad } {
+    let out = dispatch_ok(ctx, "agent_run", "{\"op\":\"start\",\"message\":\"probe\",\"detach\":true${extra_fields}}")?
+    let doc = parse_json_t(out)?
+    let sid = match doc.get_view("session_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let .Some(session) = doc.get_view("session") else { return (sid, "<missing session>") }
+    let .Some(path) = session.get_view("worktree_path") else { return (sid, "<missing worktree_path>") }
+    (sid, path.as_str() ?? "<non-string worktree_path>")
+}
+
+priv fn assert_opted_out_session_ignores_selected_worktree(
+    ctx: RuntimeContext,
+    opted_out_sid: str,
+) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { std.Malformed, std.json.Bad } {
+    let patch = std.sys.EnvPatch.new().set("REPOPROMPT_SESSION_ID", opted_out_sid)?
+    provide { std.sys.Env = std.sys.Env.Overlay(move patch) } {
+        let rf = dispatch_ok(ctx, "read_file", "{\"path\":\"hello.txt\"}")?
+        assert rf.contains("MAIN_ORIGINAL") && !rf.contains("WORKTREE_EDIT")
+        let wc = dispatch_ok(ctx, "workspace_context", "{\"op\":\"export\"}")?
+        assert wc.contains("MAIN_ORIGINAL") && !wc.contains("WORKTREE_EDIT")
+    }
+}
+
+/// Run `context_builder` clarify, then replay its frozen pack to expose the packaged file contents.
+priv fn assert_context_builder_packs_worktree(
+    ctx: RuntimeContext,
+    wt_hello: str,
+) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { std.json.Bad } {
+    let built = dispatch_ok(ctx, "context_builder", "{\"response_type\":\"clarify\",\"instructions\":\"check hello\"}")?
+    assert built.contains(wt_hello)
+    let doc = parse_json_t(built)?
+    let .Some(ref_value) = doc.get_view("context_pack_ref") else {
+        assert false
+        return
+    }
+    let pack_ref = ref_value.as_str() ?? ""
+    let replay = dispatch_ok(ctx, "context_builder", "{\"response_type\":\"clarify\",\"context_pack_ref\":\"${pack_ref}\"}")?
+    assert replay.contains("WORKTREE_EDIT")
+    assert !replay.contains("MAIN_ORIGINAL")
+}
+
+priv fn assert_store_keeps_canonical_paths(
+    ctx: RuntimeContext,
+    repo_hello: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let stored = std.sys.Fs.read_text(ctx.store_path)?
+    assert stored.contains(repo_hello)
+    assert !stored.contains("/wt-a")
+}
+
+test "mcp worktree overlay reaches selection, context export, context_builder; agent_run never inherits opted-out or foreign-repo worktrees" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.test.TempDir.with_prefix("rp-mcp-overlay-isolation")?
+        let raw_base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(raw_base)?
+
+        let repo_a = std.path.join(base, "repo_a")
+        let repo_b = std.path.join(base, "repo_b")
+        init_committed_repo(repo_a, "MAIN_ORIGINAL\n")?
+        init_committed_repo(repo_b, "REPO_B\n")?
+        let wt_dir = std.path.join(base, "wt-a")
+        let _ = rp_vcs.run_git_checked(repo_a, ["worktree", "add", "-b", "wt-a", wt_dir.clone()], 10)?
+        let wt_a = std.sys.Fs.resolve(wt_dir)?
+        let wt_hello = std.path.join(wt_a, "hello.txt")
+        let repo_hello = std.path.join(repo_a, "hello.txt")
+        std.sys.Fs.write(wt_hello, std.bytes.of_str("WORKTREE_EDIT\n"))?
+
+        let ctx = runtime_context_in_dir(std.path.join(base, "state"), repo_a)
+        // Heuristic discovery only: never launch a host CLI agent from this test.
+        let _ = dispatch_ok(ctx, "app_settings", "{\"op\":\"set\",\"key\":\"context_builder.agent\",\"value\":\"builtin\"}")?
+        let _ = dispatch_ok(ctx, "manage_workspaces", "{\"action\":\"create\",\"name\":\"RepoA\",\"folder_path\":\"${repo_a}\",\"switch_to_created\":true}")?
+        let _ = dispatch_ok(ctx, "manage_worktree", "{\"op\":\"select\",\"worktree\":\"wt-a\"}")?
+
+        // 1. Selection, export, and context_builder read the worktree copy; the store stays canonical.
+        let selected = dispatch_ok(ctx, "manage_selection", "{\"op\":\"set\",\"paths\":[\"hello.txt\"],\"view\":\"content\"}")?
+        assert selected.contains("WORKTREE_EDIT")
+        assert_store_keeps_canonical_paths(ctx, repo_hello)?
+        let exported = dispatch_ok(ctx, "workspace_context", "{\"op\":\"export\"}")?
+        assert exported.contains("WORKTREE_EDIT")
+        assert_context_builder_packs_worktree(ctx, wt_hello)?
+        assert_store_keeps_canonical_paths(ctx, repo_hello)?
+
+        let _ = dispatch_ok(ctx, "manage_worktree", "{\"op\":\"unbind\",\"all\":true}")?
+        let fallback = dispatch_ok(ctx, "workspace_context", "{\"op\":\"export\"}")?
+        assert fallback.contains("MAIN_ORIGINAL")
+        assert !fallback.contains("WORKTREE_EDIT")
+
+        // 2. `inherit_worktree: false` opts out; the default inherit is the positive control.
+        let _ = dispatch_ok(ctx, "manage_worktree", "{\"op\":\"select\",\"worktree\":\"wt-a\"}")?
+        let (_, inh_wt) = detached_run_session_and_worktree(ctx, "")?
+        assert inh_wt == wt_a
+        let (opt_out_sid, opt_out_wt) = detached_run_session_and_worktree(ctx, ",\"inherit_worktree\":false")?
+        assert opt_out_wt == ""
+        // MCP calls bearing `REPOPROMPT_SESSION_ID` for an opted-out session MUST NOT fall through to global `selected_worktree`!
+        assert_opted_out_session_ignores_selected_worktree(ctx, opt_out_sid)?
+
+        // 3. Repo A's selected worktree must not leak into a Repo B launch.
+        let _ = dispatch_ok(ctx, "manage_workspaces", "{\"action\":\"create\",\"name\":\"RepoB\",\"folder_path\":\"${repo_b}\",\"switch_to_created\":true}")?
+        let (_, repo_b_wt) = detached_run_session_and_worktree(ctx, "")?
+        assert repo_b_wt == ""
+    }
+}

@@ -36,6 +36,137 @@ pub fn StoredSelection.empty() -> StoredSelection {
     }
 }
 
+/// Remap an absolute path from `src_roots` onto the parallel `dst_roots` when `path` lies inside
+/// `src_roots[i]` and `src_roots[i] != dst_roots[i]`. Returns `path` unchanged otherwise.
+pub fn remap_path_across_roots(
+    path: str,
+    src_roots: [str],
+    dst_roots: [str],
+) -> str {
+    let n = if src_roots.len() < dst_roots.len() { src_roots.len() } else { dst_roots.len() }
+    for i in 0..n {
+        let src = src_roots[i]
+        let dst = dst_roots[i]
+        if src == dst || src.is_empty() || dst.is_empty() {
+            continue
+        }
+        if path == src {
+            return dst.clone()
+        }
+        let prefix = if src.ends_with("/") { src.clone() } else { "${src}/" }
+        let suffix_opt: Option<str> = try {
+            .Some(std.text.strip_prefix(path, prefix)?)
+        } catch {
+            NotFound => .None
+        }
+        if suffix_opt is .Some(suffix) {
+            return std.path.join(dst, suffix)
+        }
+    }
+    path.clone()
+}
+
+/// Remap all paths (`selected_paths`, `manual_codemap_paths`, and `slices` keys) in `sel`
+/// from `src_roots` onto `dst_roots`.
+pub fn remap_stored_selection_roots(
+    sel: StoredSelection,
+    src_roots: [str],
+    dst_roots: [str],
+) -> StoredSelection {
+    if src_roots == dst_roots {
+        return sel.clone()
+    }
+    let next_selected: Vec<str> = Vec.with_capacity(sel.selected_paths.len())
+    for i in 0..sel.selected_paths.len() {
+        let mapped = remap_path_across_roots(sel.selected_paths[i], src_roots, dst_roots)
+        if !next_selected.contains(mapped) {
+            next_selected.push(move mapped)
+        }
+    }
+    let next_codemaps: Vec<str> = Vec.with_capacity(sel.manual_codemap_paths.len())
+    for i in 0..sel.manual_codemap_paths.len() {
+        let mapped = remap_path_across_roots(sel.manual_codemap_paths[i], src_roots, dst_roots)
+        if !next_codemaps.contains(mapped) {
+            next_codemaps.push(move mapped)
+        }
+    }
+    let next_slices: Map<str, Vec<LineRange>> = Map.with_capacity(sel.slices.len())
+    let slice_entries = sel.slices.entries()
+    for i in 0..slice_entries.len() {
+        let (k, v) = slice_entries[i].clone()
+        let mapped_k = remap_path_across_roots(k, src_roots, dst_roots)
+        next_slices.insert(move mapped_k, move v)
+    }
+    StoredSelection {
+        selected_paths: move next_selected,
+        manual_codemap_paths: move next_codemaps,
+        slices: move next_slices,
+        codemap_auto_enabled: sel.codemap_auto_enabled,
+    }
+}
+
+/// Resolve the active worktree override path for `state_dir`:
+/// 1. `REPOPROMPT_WORKTREE_OVERLAY_DISABLED == "1"` -> `.None` (explicitly unbound session)
+/// 2. `REPOPROMPT_SESSION_WORKTREE` env var (set for worktree-bound subagents)
+/// 3. `<state_dir>/worktrees/state.json` `selected_worktree`
+pub fn resolve_worktree_override_path(
+    state_dir: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("REPOPROMPT_WORKTREE_OVERLAY_DISABLED") is .Some(dis) && dis.trim() == "1" {
+        return .None
+    }
+    if std.sys.Env.var("REPOPROMPT_SESSION_WORKTREE") is .Some(env_wt) {
+        let trimmed = env_wt.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    if (try rp_vcs.load_worktree_state(state_dir)).ok() is .Some(wt_state) {
+        let sel_wt = wt_state.selected_worktree.trim()
+        if !sel_wt.is_empty() {
+            return .Some(sel_wt)
+        }
+    }
+    .None
+}
+
+/// Apply any active worktree override in `state_dir` to `roots`, returning `(remapped_roots, changed)`.
+pub fn apply_worktree_overlay_roots(
+    state_dir: str,
+    roots: [str],
+) -> (Vec<str>, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let base = roots.to_vec()
+    let .Some(wt_path) = resolve_worktree_override_path(state_dir) else {
+        return (base, false)
+    }
+    let remapped = rp_vcs.remap_roots_for_worktree(roots, wt_path)
+    let changed = remapped != base
+    (move remapped, changed)
+}
+
+/// Return a shallow overlay view of `ws` with `folders` and tab `StoredSelection` paths remapped
+/// onto the active worktree when `state_dir` has a matching worktree override.
+pub fn apply_worktree_overlay_to_workspace(
+    state_dir: str,
+    ws: WorkspaceRecord,
+) -> WorkspaceRecord needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (eff_roots, changed) = apply_worktree_overlay_roots(state_dir, ws.folders.view_of())
+    if !changed {
+        return ws.clone()
+    }
+    let out = ws.clone()
+    let orig_roots = ws.folders.clone()
+    out.folders = eff_roots.clone()
+    for i in 0..out.tabs.len() {
+        out.tabs[i].selection = remap_stored_selection_roots(
+            out.tabs[i].selection,
+            orig_roots.view_of(),
+            eff_roots.view_of(),
+        )
+    }
+    out
+}
+
 /// Parsed user path entry with optional inline ranges (`path#L10-20,40` or `path:10-20`).
 @derive(std.Eq, std.Show)
 pub struct ParsedPathSpec {
@@ -980,12 +1111,29 @@ pub fn manage_selection_at(
     fallback_cwd: str,
     ignore: rp_fs.IgnoreSettings,
     args: std.json.Value,
-) -> ManageSelectionResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { rp_core.RpError } {
+) -> ManageSelectionResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     let lock = acquire_store_lock(store_path)?
     defer release_store_lock(move lock)
-    let (store, ws_idx, ws, roots, tab_idx_opt, sel) = load_active_selection_context_at(store_path, fallback_cwd)?
-    let result = manage_selection(roots.view_of(), state_dir, ignore, mut sel, args)?
-    persist_selection_result_at(store_path, mut store, ws_idx, move ws, tab_idx_opt, result)?
+    let (store, ws_idx, ws, canon_roots, tab_idx_opt, canon_sel) = load_active_selection_context_at(store_path, fallback_cwd)?
+    let (eff_roots, overlaid) = apply_worktree_overlay_roots(state_dir, canon_roots.view_of())
+    let work_sel = if overlaid {
+        remap_stored_selection_roots(canon_sel, canon_roots.view_of(), eff_roots.view_of())
+    } else {
+        canon_sel
+    }
+    let result = manage_selection(eff_roots.view_of(), state_dir, ignore, mut work_sel, args)?
+    let persisted_res = if overlaid {
+        ManageSelectionResult {
+            op: result.op.clone(),
+            selection: remap_stored_selection_roots(result.selection, eff_roots.view_of(), canon_roots.view_of()),
+            changed: result.changed,
+            warnings: result.warnings.clone(),
+            output: result.output.clone(),
+        }
+    } else {
+        result.clone()
+    }
+    persist_selection_result_at(store_path, mut store, ws_idx, move ws, tab_idx_opt, persisted_res)?
     result
 }
 
