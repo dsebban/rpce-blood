@@ -2364,7 +2364,15 @@ priv fn broker_test_request(agent: str, cwd: str) -> CliRunRequest {
         resume_session_id: "",
         timeout_sec: 10,
         isolate_cwd: true,
+        broker_isolated: true,
     }
+}
+
+/// A normal Oracle turn: isolated `cwd`, but not brokered.
+priv fn oracle_test_request(agent: str, cwd: str) -> CliRunRequest {
+    let req = broker_test_request(agent, cwd)
+    req.broker_isolated = false
+    req
 }
 
 test "broker isolation: env allowlist, Claude zero-tool args, and no Cursor MCP auto-approval" {
@@ -2378,11 +2386,17 @@ test "broker isolation: env allowlist, Claude zero-tool args, and no Cursor MCP 
     assert std.text.join(args.clone(), "|").contains("--permission-mode|dontAsk|--tools||--disallowedTools|mcp__*|--strict-mcp-config")
     assert !args.contains("plan")
 
+    let oracle_args = build_claude_args(oracle_test_request("claudeCode", "/repo"))
+    assert std.text.join(oracle_args.clone(), "|").contains("--permission-mode|plan")
+    assert !oracle_args.contains("dontAsk")
+    assert !oracle_args.contains("--tools")
+    assert !oracle_args.contains("--strict-mcp-config")
+
     assert acp_launch_args("cursor", true) == ["acp"]
     assert acp_launch_args("cursor", false) == ["--approve-mcps", "acp"]
 }
 
-test "broker isolation: run_cli_agent uses an empty cwd and ACP refuses without a read-only mode" {
+test "broker isolation: only brokered runs get an empty cwd, filtered env, and ACP refusal" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("rp-prov-broker-")?
         let dir = td.path()
@@ -2394,7 +2408,8 @@ test "broker isolation: run_cli_agent uses an empty cwd and ACP refuses without 
             cat >/dev/null
             mcp=""
             while [ $$# -gt 0 ]; do [ "$$1" = "--mcp-config" ] && mcp="$$(cat "$$2")"; shift; done
-            printf 'wd=%s|files=%s|key=%s|mcp=%s|' "$$(basename "$$PWD")" "$$(ls -A | wc -l | tr -d ' ')" "$${ANTHROPIC_API_KEY:-unset}" "$$mcp"
+            printf 'wd=%s|key=%s|url=%s|proxy=%s|mcp=%s|' "$$(basename "$$PWD")" "$${ANTHROPIC_API_KEY:-unset}" "$${ANTHROPIC_BASE_URL:-unset}" "$${HTTPS_PROXY:-unset}" "$$mcp"
+            if [ "$$(basename "$$PWD")" = work ]; then printf 'files=%s|' "$$(ls -A | wc -l | tr -d ' ')"; fi
             """)?
         let fake_cursor = std.path.join(dir, "fake-cursor.sh")
         std.sys.write_text(fake_cursor, """
@@ -2404,7 +2419,7 @@ test "broker isolation: run_cli_agent uses an empty cwd and ACP refuses without 
               id="$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9]*\\).*/\\1/p')"
               case "$$line" in
                 *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"c-1"}}\\n' "$$id" ;;
-                *'"method":"session/prompt"'*) : > "$0.prompted" ;;
+                *'"method":"session/prompt"'*) : > "$0.prompted"; printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$$id"; exit 0 ;;
                 *) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\\n' "$$id" ;;
               esac
             done
@@ -2424,11 +2439,18 @@ test "broker isolation: run_cli_agent uses an empty cwd and ACP refuses without 
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
             std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-host-secret")
+            std.sys.Env.Test.set("ANTHROPIC_BASE_URL", "https://gw.example")
+            std.sys.Env.Test.set("HTTPS_PROXY", "http://proxy.example")
             std.sys.Env.Test.set("REPOPROMPT_CLAUDE_COMMAND", fake_claude)
             std.sys.Env.Test.set("REPOPROMPT_CURSOR_COMMAND", fake_cursor)
+            // A carrier var makes non-brokered runs build the child env from this test env.
+            std.sys.Env.Test.set("REPOPROMPT_SESSION_ID", "s-1")
 
             let claude = run_cli_agent(broker_test_request("claudeCode", dir))?
-            assert claude.text.contains("wd=work|files=0|key=unset|mcp={\"mcpServers\":{}}|")
+            assert claude.text.contains("wd=work|key=unset|url=unset|proxy=unset|mcp={\"mcpServers\":{}}|files=0|")
+            let oracle = run_cli_agent(oracle_test_request("claudeCode", dir))?
+            assert !oracle.text.contains("wd=work|")
+            assert oracle.text.contains("|key=sk-host-secret|url=https://gw.example|proxy=http://proxy.example|mcp=|")
 
             match (try run_cli_agent(broker_test_request("cursor", dir))) {
                 .Ok { .. } => assert false,
@@ -2436,6 +2458,11 @@ test "broker isolation: run_cli_agent uses an empty cwd and ACP refuses without 
             }
             assert std.sys.Fs.read_text("${fake_cursor}.args")? == "acp"
             assert !std.sys.Fs.exists("${fake_cursor}.prompted")?
+
+            // A non-brokered Oracle turn still prompts an agent that advertises no mode.
+            let _ = run_cli_agent(oracle_test_request("cursor", dir))?
+            assert std.sys.Fs.read_text("${fake_cursor}.args")? == "--approve-mcps acp"
+            assert std.sys.Fs.exists("${fake_cursor}.prompted")?
         }
     }
 }

@@ -28,6 +28,9 @@ pub struct CliRunRequest {
     /// provider process is alive, so out-of-band `agent_run op=cancel` can terminate the child's
     /// process group cleanly on POSIX/Windows.
     pub child_pid_file: str = ""
+    /// Set only by the host agent broker, whose callers are untrusted: allowlisted environment,
+    /// ephemeral empty `cwd`, no tools or MCP servers, and a confirmed read-only ACP mode.
+    pub broker_isolated: bool = false
 }
 
 /// Output captured from a CLI or ACP agent invocation.
@@ -157,8 +160,8 @@ pub fn build_claude_args(req: CliRunRequest) -> Vec<str> {
         "stream-json",
         "--verbose",
     ]
-    if req.isolate_cwd {
-        // Isolated turns run with no built-in tools and no MCP servers.
+    if req.broker_isolated {
+        // Brokered turns run with no built-in tools and no MCP servers.
         for flag in ["--permission-mode", "dontAsk", "--tools", "", "--disallowedTools", "mcp__*", "--strict-mcp-config"] {
             args.push(flag.clone())
         }
@@ -181,7 +184,7 @@ pub fn build_claude_args(req: CliRunRequest) -> Vec<str> {
     if !req.mcp_config_path.trim().is_empty() {
         args.push("--mcp-config")
         args.push(req.mcp_config_path.trim())
-        if !req.isolate_cwd {
+        if !req.broker_isolated {
             args.push("--strict-mcp-config")
         }
     }
@@ -189,13 +192,13 @@ pub fn build_claude_args(req: CliRunRequest) -> Vec<str> {
 }
 
 /// Build `(program_default, args)` for ACP JSON-RPC 2.0 stdio agents.
-/// `isolated` turns never auto-approve MCP servers.
-pub fn acp_launch_args(agent: str, isolated: bool) -> Vec<str> {
+/// Brokered turns never auto-approve MCP servers.
+pub fn acp_launch_args(agent: str, broker_isolated: bool) -> Vec<str> {
     if agent == "openCode" {
         return ["acp"]
     }
     if agent == "cursor" {
-        return if isolated { ["acp"] } else { ["--approve-mcps", "acp"] }
+        return if broker_isolated { ["acp"] } else { ["--approve-mcps", "acp"] }
     }
     if agent == "grokBuild" {
         return ["agent", "--no-leader", "stdio"]
@@ -491,7 +494,8 @@ priv fn build_isolated_agent_env(overrides: [(str, str)]) -> Option<Vec<str>> ne
     .Some(merge_env_entries(std.sys.Env.vars().view_of(), overrides, |k: str| !is_scrubbed_agent_carrier_var(k)))
 }
 
-/// The only host variables an isolated child inherits.
+/// The only host variables a brokered child inherits. `HOME` and `XDG_*` stay because the host
+/// CLIs read their own logins from there.
 priv fn is_broker_safe_env_var(name: str) -> bool {
     let safe: [str; 14] = [
         "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TERM", "SSL_CERT_FILE", "SSL_CERT_DIR",
@@ -505,14 +509,14 @@ priv fn is_broker_safe_env_var(name: str) -> bool {
     false
 }
 
-/// Allowlisted environment for isolated children: safe base variables plus explicit per-agent
+/// Allowlisted environment for brokered children: safe base variables plus explicit per-agent
 /// `overrides`. Host API keys, tokens and other secrets are never inherited.
 pub fn filter_broker_env(vars: [(str, str)], overrides: [(str, str)]) -> Vec<str> {
     merge_env_entries(vars, overrides, |k: str| is_broker_safe_env_var(k))
 }
 
-priv fn build_agent_env(isolated: bool, overrides: [(str, str)]) -> Option<Vec<str>> needs { std.sys.Env } {
-    if isolated {
+priv fn build_agent_env(broker_isolated: bool, overrides: [(str, str)]) -> Option<Vec<str>> needs { std.sys.Env } {
+    if broker_isolated {
         return .Some(filter_broker_env(std.sys.Env.vars().view_of(), overrides))
     }
     build_isolated_agent_env(overrides)
@@ -932,7 +936,7 @@ pub fn run_codex_cli(
     }
     prompt_buf.push_str(req.prompt)
     let timeout_ns = if req.timeout_sec > 0 { req.timeout_sec * 1_000_000_000u64 } else { 120_000_000_000u64 }
-    let child_env = build_agent_env(req.isolate_cwd, [])
+    let child_env = build_agent_env(req.broker_isolated, [])
     let cmd = std.sys.Command {
         program: bin,
         args: build_codex_args(req),
@@ -1030,7 +1034,7 @@ pub fn run_claude_cli(
     emit_provider_debug("claude.spawn", "agent=${sanitize_debug_token(req.agent, 32)} model=${dbg_model} effort=${sanitize_debug_token(eff, 16)}")
     let t0 = std.perf.now_ns()
     let overrides = claude_env_overrides(req)
-    let child_env = build_agent_env(req.isolate_cwd, overrides.view_of())
+    let child_env = build_agent_env(req.broker_isolated, overrides.view_of())
     let timeout_ns = if req.timeout_sec > 0 { req.timeout_sec * 1_000_000_000u64 } else { 120_000_000_000u64 }
     let cmd = std.sys.Command {
         program: bin,
@@ -1891,7 +1895,7 @@ priv fn apply_acp_session_configuration(
             fail rp_core.RpError.denied("Devin ACP session did not advertise a read-only mode ('plan' or 'ask')")
         }
     }
-    let mode_sandbox = if req.isolate_cwd { "read-only" } else { req.sandbox.clone() }
+    let mode_sandbox = if req.broker_isolated { "read-only" } else { req.sandbox.clone() }
     if resolve_acp_readonly_mode_mutation(cur_resp, mode_sandbox) is .Some(mode_mut) {
         let r = apply_acp_config_mutation(
             mut child, req.agent, session_id, mode_mut, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
@@ -1917,8 +1921,8 @@ priv fn apply_acp_session_configuration(
             cur_resp = move r
         }
     }
-    // Isolated turns fail closed unless the agent reports an active read-only mode.
-    if req.isolate_cwd && !acp_readonly_mode_active(cur_resp) {
+    // Brokered turns fail closed unless the agent reports an active read-only mode.
+    if req.broker_isolated && !acp_readonly_mode_active(cur_resp) {
         fail rp_core.RpError.denied("ACP agent '${req.agent}' did not advertise a read-only mode ('plan' or 'ask') that could be confirmed")
     }
     if resolve_acp_thinking_config_mutation(cur_resp, eff_effort) is .Some(think_mut) {
@@ -2084,11 +2088,12 @@ pub fn run_acp_cli(
         timeout_sec: req.timeout_sec,
         isolate_cwd: req.isolate_cwd,
         sessions_dir: req.sessions_dir.clone(),
+        broker_isolated: req.broker_isolated,
     }
-    let child_env = build_agent_env(req.isolate_cwd, env_ov.view_of())
+    let child_env = build_agent_env(req.broker_isolated, env_ov.view_of())
     let cmd = std.sys.Command {
         program: bin,
-        args: acp_launch_args(req.agent, req.isolate_cwd),
+        args: acp_launch_args(req.agent, req.broker_isolated),
         cwd: move launch_cwd,
         env: move child_env,
         stdout: .Capture,
@@ -2378,7 +2383,7 @@ pub fn run_fx_blood_cli(
     let eff = if !req.reasoning_effort.trim().is_empty() { req.reasoning_effort.trim() } else { move split_eff }
     emit_provider_debug("fx_blood.spawn", "model=${sanitize_model_id_for_debug(clean_model)} effort=${sanitize_debug_token(eff, 16)}")
     let t0 = std.perf.now_ns()
-    let child_env = build_agent_env(req.isolate_cwd, overrides.view_of())
+    let child_env = build_agent_env(req.broker_isolated, overrides.view_of())
     let timeout_ns = if req.timeout_sec > 0 { req.timeout_sec * 1_000_000_000u64 } else { 180_000_000_000u64 }
     let eff_cwd = if req.cwd.trim().is_empty() { "." } else { req.cwd.trim() }
     let cmd = std.sys.Command {
@@ -2440,12 +2445,12 @@ priv fn create_ephemeral_isolated_workdir() -> str needs { std.sys.Env, std.sys.
     root
 }
 
-/// Run any canonical CLI or ACP agent via `CliRunRequest`. With `isolate_cwd`, the agent runs
+/// Run any canonical CLI or ACP agent via `CliRunRequest`. With `broker_isolated`, the agent runs
 /// in an ephemeral empty directory instead of the host process's working directory.
 pub fn run_cli_agent(
     req: CliRunRequest,
 ) -> CliRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { rp_core.RpError } {
-    if !req.isolate_cwd {
+    if !req.broker_isolated {
         return run_cli_runner(req)?
     }
     let root = create_ephemeral_isolated_workdir()?
