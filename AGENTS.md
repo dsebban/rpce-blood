@@ -164,13 +164,13 @@ When invoked via `rpce-blood-debug` (or `REPOPROMPT_BLOOD_FLAVOR=debug`), `rpce-
 4. `$HOME/.local/share/repoprompt-ce`
 5. `${TMPDIR:-/tmp}/repoprompt-ce-state-<user>` (fallback when `XDG_DATA_HOME` and `HOME` are unset)
 
-`<config_dir>` holds the files you edit. It is `~/.rpce-blood` for the default state directory (`~/.rpce-blood-debug` for the debug flavor, `profiles/<slug>` below it for a named profile). When you choose a state directory with (1), (2) or `--state-dir`, `<config_dir>` is that directory.
+`<config_dir>` holds the files you edit. It is `~/.rpce-blood` for the default state directory (`~/.rpce-blood-debug` for the debug flavor, `profiles/<slug>` below it for a named profile). When you choose a different state directory with (1), (2) or `--state-dir`, `<config_dir>` is that directory. Naming the default path explicitly still uses `~/.rpce-blood`, so one state directory never has two configs.
 
 - `<config_dir>/models.json` — Oracle, context builder and role models, provider endpoints and headers, CLI paths
 - `<config_dir>/credentials.json` — optional stored API keys, `chmod 600` (`<state_dir>/credentials.json` is still read)
 - `<state_dir>/settings/direct-settings.json` — every other `app_settings` value
 
-Older versions kept models in `direct-settings.json` and `providers.json`. The first run copies them to `models.json` and leaves the old files alone; after that they are ignored, even if you delete `models.json`.
+Older versions kept models in `direct-settings.json` and `providers.json`. The first run copies them to `models.json` and leaves the old files alone; after that they are ignored, even if you delete `models.json`. The debug flavor starts without models: it never copies them from the release setup.
 
 ### Step 2: Configure API Keys (Env Vars or `credentials.json`)
 
