@@ -28,7 +28,7 @@ You are the **brain**. You own the plan, the decisions, the branches and the fin
 If the user names another worker model or limit, use that. Always pass the worker model as an exact `model_id`; the `engineer`, `pair` and `design` roles may resolve to an expensive model. Before the first dispatch, call `agent_manage op=list_agents`:
 
 - Check that the worker model is listed (if an `agents` list is returned without it, ask the user which to use; if no `agents` list is returned, carry on with the exact `model_id`).
-- Check `roles` (or `task_labels` on app-backed servers) to verify what `explore` resolves to (`rpce-blood` uses `context_builder.model` and has no built-in default); if you want Devin scouts instead, pin a cheap Devin model explicitly.
+- Check `roles` (or `task_labels` on app-backed servers) to verify what `explore` resolves to (`rpce-blood` uses `roles.explore` from `models.json` and has no built-in default); if you want Devin scouts instead, pin a cheap Devin model explicitly.
 - Never substitute a model silently.
 
 ## How `rpce-blood` Runs Workers

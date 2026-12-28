@@ -39,10 +39,10 @@ test "resolve_role_or_model resolves canonical roles, overrides, compound IDs, a
 
     // Unset roles fail and name the setting to fix; no built-in model is substituted.
     let unset: [(str, str); 4] = [
-        ("explore", "context_builder.model"),
-        ("engineer", "models.preferred_compose_model"),
-        ("pair", "models.preferred_compose_model"),
-        ("design", "models.planning_model"),
+        ("explore", "roles.explore"),
+        ("engineer", "roles.engineer"),
+        ("pair", "roles.pair"),
+        ("design", "roles.design"),
     ]
     for i in 0..unset.len() {
         match (try resolve_role_or_model(unset[i].0, doc)) {
@@ -51,8 +51,10 @@ test "resolve_role_or_model resolves canonical roles, overrides, compound IDs, a
         }
     }
 
-    // Settings override for planning_model redirects `design` role.
-    let _ = doc.set_value("models.planning_model", std.json.Value.Str { value: "codexExec:gpt-5.3-codex" })?
+    // Each role has its own setting; the Oracle model does not leak into `design`.
+    let _ = doc.set_value("models.planning_model", std.json.Value.Str { value: "openai/o3" })?
+    assert (try resolve_role_or_model("design", doc)).is_err()
+    let _ = doc.set_value("roles.design", std.json.Value.Str { value: "codexExec:gpt-5.3-codex" })?
     let design_ov = resolve_role_or_model("design", doc)?
     assert design_ov.agent == "codexExec"
     assert design_ov.model == "gpt-5.3-codex"
@@ -2023,6 +2025,12 @@ test "codex_stream_error and ACP session/load + configOptions + stopReason helpe
     assert resolve_acp_model_config_mutation(sess_resp, "claude-sonnet-4-6").is_none()
     assert resolve_acp_model_config_mutation(sess_resp, "CLAUDE-OPUS-4-7") == .Some(("model_selector", "claude-opus-4-7"))
     assert resolve_acp_model_config_mutation(sess_resp, "unknown-model").is_none()
+    // An unknown model is reported, not silently replaced by the agent's current one.
+    assert acp_unadvertised_model(sess_resp, "unknown-model") is .Some(advertised) && !advertised.is_empty()
+    assert acp_unadvertised_model(sess_resp, "claude-sonnet-4-6").is_none()
+    assert acp_unadvertised_model(sess_resp, "CLAUDE-OPUS-4-7").is_none()
+    assert acp_unadvertised_model(sess_resp, "default").is_none()
+    assert acp_unadvertised_model(std.json.Value.parse("{\"result\":{\"sessionId\":\"s\"}}")?, "unknown-model").is_none()
 
     let cfg_wire = encode_acp_set_config_option_request(3, "sess-prev", "model_selector", "claude-opus-4-7")
     let cfg_doc = std.json.Value.parse(cfg_wire.trim())?
@@ -2215,6 +2223,8 @@ test "Devin ACP family-stem model resolution, thought_level, read-only plan mode
     // Non-advertised effort sibling `gemini-4-neon-low` resolves to advertised `gemini-4-neon-high`
     // while bare family `claude-sonnet-5-6` resolves to advertised `claude-sonnet-5-6-medium`.
     assert resolve_acp_model_config_mutation(devin_sess, "gemini-4-neon-low") == .Some(("model", "gemini-4-neon-high"))
+    assert acp_unadvertised_model(devin_sess, "gemini-4-neon-low").is_none()
+    assert acp_unadvertised_model(devin_sess, "claude-sonnet-5-6").is_none()
     assert resolve_acp_model_config_mutation(devin_sess, "claude-sonnet-5-6") == .Some(("model", "claude-sonnet-5-6-medium"))
     assert resolve_acp_readonly_mode_mutation(devin_sess, "read-only") == .Some(("mode", "plan"))
     assert resolve_acp_readonly_mode_mutation(devin_sess, "workspace-write").is_none()
@@ -2493,5 +2503,66 @@ test "broker isolation: only brokered runs are Claude-only, with an empty cwd an
             assert std.sys.Fs.read_text("${fake_cursor}.args")? == "--approve-mcps acp"
             assert std.sys.Fs.exists("${fake_cursor}.prompted")?
         }
+    }
+}
+
+test "opencode_models lists real ids, caches them, and refreshes when the config changes" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("rp-opencode-models-")?
+            defer { std.r#test.TempDir.close_quiet(move tmp) }
+            let dir = tmp.path()
+            let fake = std.path.join(dir, "opencode.sh")
+            let script = """
+                #!/bin/sh
+                echo run >> "$$(dirname "$$0")/calls"
+                echo "vendor/model-a"
+                echo "some log line"
+                echo "vendor/model-b"
+                """
+            let bytes: [u8] = script
+            std.sys.Fs.write_atomic(fake, bytes)?
+            let _ = std.sys.Process.run(std.sys.Command {
+                program: "/bin/chmod", args: ["+x", fake.clone()], cwd: dir.clone(), env: .None,
+                stdout: .Null, stderr: .Null, timeout_ns: 5_000_000_000u64,
+            })?
+            std.sys.Env.Test.set("HOME", dir)
+            std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", std.path.join(dir, "state"))
+            std.sys.Env.Test.set("REPOPROMPT_OPENCODE_COMMAND", fake)
+            assert opencode_models() == ["vendor/model-a", "vendor/model-b"]
+            assert opencode_models() == ["vendor/model-a", "vendor/model-b"]
+            assert std.sys.Fs.read_text(std.path.join(dir, "calls"))? == "run\n"
+
+            std.sys.Fs.make_dir_all(std.path.join(dir, ".config/opencode"))?
+            std.sys.Fs.write_atomic(std.path.join(dir, ".config/opencode/opencode.json"), b"{}")?
+            assert opencode_models().len() == 2
+            assert std.sys.Fs.read_text(std.path.join(dir, "calls"))? == "run\nrun\n"
+        }
+    }
+}
+
+test "provider config and credentials come from the config directory, and a broken models.json stops a run" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("REPOPROMPT_BLOOD_FLAVOR", "release")
+        std.sys.Fs.make_dir_all("/home/u/.rpce-blood")?
+        std.sys.Fs.make_dir_all("/home/u/.local/share/repoprompt-ce")?
+        std.sys.Fs.write_atomic("/home/u/.rpce-blood/models.json", b"{\"providers\":{\"xai\":{\"base_url\":\"http://x/v1\",\"headers\":{\"X-A\":\"b\"}}},\"cli\":{\"claude\":\"/c\"}}")?
+        let cfg = load_provider_config_checked()?
+        assert cfg.base_urls.get_cloned_str("grok") == .Some("http://x/v1")
+        assert cfg.custom_headers.get("grok")?.len() == 1
+        assert cfg.cli_overrides.get_cloned_str("claude") == .Some("/c")
+
+        std.sys.Fs.write_atomic("/home/u/.local/share/repoprompt-ce/credentials.json", b"{\"api_keys\":{\"groq\":\"old\"}}")?
+        assert resolve_api_key("groq") == .Some("old")
+        std.sys.Fs.write_atomic("/home/u/.rpce-blood/credentials.json", b"{\"api_keys\":{\"groq\":\"new\"}}")?
+        assert resolve_api_key("groq") == .Some("new")
+
+        std.sys.Fs.write_atomic("/home/u/.rpce-blood/models.json", b"{\"providers\":{\"custom\":{\"base_url\":7}}}")?
+        match (try load_provider_config_checked()) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.message.contains("/home/u/.rpce-blood/models.json") && e.message.contains("providers.custom.base_url") }
+        }
+        assert load_provider_config().base_urls.is_empty()
     }
 }

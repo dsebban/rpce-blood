@@ -377,6 +377,7 @@ def run_21_shared_tools(
         client.call_tool(
             "app_settings", {"op": "set", "key": "context_builder.model", "value": "codexExec:gpt-5.3-codex"}
         )
+        client.call_tool("app_settings", {"op": "set", "key": "roles.explore", "value": "codexExec:gpt-5.3-codex"})
         s_set = client.call_tool("app_settings", {"op": "set", "key": "code_maps.globally_disabled", "value": True})
         s_get = client.call_tool("app_settings", {"op": "get", "key": "code_maps.globally_disabled"})
         client.call_tool("app_settings", {"op": "set", "key": "code_maps.globally_disabled", "value": False})
@@ -488,7 +489,7 @@ def run_21_shared_tools(
                 "oracle_chat_log", {"chat_id": chat_id, "limit": 10, "include_user": True}
             )
 
-            # 23. agent_explore (uses explore role -> context_builder.model = codexExec:gpt-5.3-codex)
+            # 23. agent_explore (uses roles.explore = codexExec:gpt-5.3-codex)
             data["agent_explore"] = client.call_tool(
                 "agent_explore",
                 {"op": "start", "message": "Summarize src/greeter.py"},

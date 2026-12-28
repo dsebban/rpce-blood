@@ -25,7 +25,7 @@ Flags: `--version v0.8.2`, `--bin-dir /custom/bin`, `--no-cli-symlink` (keep an 
 
 ### Copy-Paste Zero-Touch Agent Self-Bootstrap Playbook
 
-An AI coding agent can install, configure models/providers, install workflow skills, and self-verify end-to-end in 4 commands:
+An AI coding agent can install, configure models/providers, install workflow skills, and self-verify end-to-end:
 
 ```sh
 # 1. Install rpce-blood (+ drop-in rpce-cli & global ~/.agents/skills) onto PATH
@@ -33,9 +33,11 @@ curl -fsSL https://raw.githubusercontent.com/dsebban/rpce-blood/main/install.sh 
 export PATH="$HOME/.local/bin:$PATH"
 
 # 2. Configure your primary Oracle / planning model (uses ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY,
-#    or a local proxy via providers.json — see Section 3 below)
+#    or a local proxy via ~/.rpce-blood/models.json — see Section 3 below)
 rpce-blood -c app_settings -j '{"op":"set","key":"models.planning_model","value":"anthropic/claude-opus-4-6"}'
-rpce-blood -c app_settings -j '{"op":"set","key":"models.preferred_compose_model","value":"anthropic/claude-sonnet-4-6"}'
+rpce-blood -c app_settings -j '{"op":"set","key":"models.preferred_compose_model","value":"claudeCode:claude-sonnet-4-6"}'
+rpce-blood -c app_settings -j '{"op":"set","key":"roles.explore","value":"claudeCode:claude-haiku-4-5"}'
+rpce-blood -c app_settings -j '{"op":"set","key":"roles.design","value":"claudeCode:claude-opus-4-6"}'
 
 # 3. Verify binary version, available models, and installed skills
 rpce-blood --version
@@ -162,14 +164,17 @@ When invoked via `rpce-blood-debug` (or `REPOPROMPT_BLOOD_FLAVOR=debug`), `rpce-
 4. `$HOME/.local/share/repoprompt-ce`
 5. `${TMPDIR:-/tmp}/repoprompt-ce-state-<user>` (fallback when `XDG_DATA_HOME` and `HOME` are unset)
 
-Key files inside `<state_dir>`:
-- `<state_dir>/credentials.json` — optional stored API keys (zero Keychain dependencies)
-- `<state_dir>/providers.json` — base URL overrides, custom HTTP headers, CLI binary overrides
-- `<state_dir>/settings/direct-settings.json` — `app_settings` store (managed atomically via `rpce-blood -c app_settings`)
+`<config_dir>` holds the files you edit. It is `~/.rpce-blood` for the default state directory (`~/.rpce-blood-debug` for the debug flavor, `profiles/<slug>` below it for a named profile). When you choose a state directory with (1), (2) or `--state-dir`, `<config_dir>` is that directory.
+
+- `<config_dir>/models.json` — Oracle, context builder and role models, provider endpoints and headers, CLI paths
+- `<config_dir>/credentials.json` — optional stored API keys, `chmod 600` (`<state_dir>/credentials.json` is still read)
+- `<state_dir>/settings/direct-settings.json` — every other `app_settings` value
+
+Older versions kept models in `direct-settings.json` and `providers.json`. The first run copies them to `models.json` and leaves the old files alone; after that they are ignored, even if you delete `models.json`.
 
 ### Step 2: Configure API Keys (Env Vars or `credentials.json`)
 
-Environment variables are checked **first** (in the exact order listed), falling back to `<state_dir>/credentials.json`.
+Environment variables are checked **first** (in the exact order listed), falling back to `<config_dir>/credentials.json`.
 
 | Canonical Provider | Aliases Accepted | API Key Env Vars (Priority Order) | Base URL Override Env Var | Default Base URL |
 | :--- | :--- | :--- | :--- | :--- |
@@ -188,7 +193,7 @@ Environment variables are checked **first** (in the exact order listed), falling
 | `ollama` | — | `OLLAMA_HOST`, `OLLAMA_API_KEY` | `OLLAMA_HOST` | `http://127.0.0.1:11434/v1` |
 | `custom` | — | `REPOPROMPT_CUSTOM_API_KEY` | `REPOPROMPT_CUSTOM_BASE_URL` | *(required)* |
 
-If storing keys on disk instead of env vars, create `<state_dir>/credentials.json` (`chmod 600`):
+If storing keys on disk instead of env vars, create `<config_dir>/credentials.json` (`chmod 600`):
 
 ```json
 {
@@ -205,24 +210,15 @@ If storing keys on disk instead of env vars, create `<state_dir>/credentials.jso
 
 ### Step 3: Custom / Local OpenAI-Compatible Gateways (LiteLLM, Ollama, vLLM, Proxies)
 
-Base URL resolution precedence: explicit override > `<state_dir>/providers.json` `base_urls` > provider env var > built-in default.
+Base URL resolution precedence: explicit override > `models.json` `providers.<id>.base_url` > provider env var > built-in default.
 
-Create `<state_dir>/providers.json`:
+Add the gateway to `<config_dir>/models.json` (full example in Step 4):
 
 ```json
 {
-  "base_urls": {
-    "custom": "http://localhost:8787/v1",
-    "ollama": "http://localhost:11434/v1"
-  },
-  "custom_headers": {
-    "custom": {
-      "X-Workspace": "agent-ci"
-    }
-  },
-  "cli_overrides": {
-    "claude": "/usr/local/bin/claude",
-    "codex": "/usr/local/bin/codex"
+  "providers": {
+    "custom": { "base_url": "http://localhost:8787/v1", "headers": { "X-Workspace": "agent-ci" } },
+    "ollama": { "base_url": "http://localhost:11434/v1" }
   }
 }
 ```
@@ -236,7 +232,26 @@ export REPOPROMPT_CUSTOM_API_KEY="sk-local-proxy"
 
 Note: for `ollama`, if `OLLAMA_HOST` omits `/v1` (e.g. `127.0.0.1:11434`), `rpce-blood` automatically appends `/v1`.
 
-### Step 4: Set Oracle & Multi-Oracle Models via CLI (`app_settings`)
+### Step 4: Choose Models (`models.json` or `app_settings`)
+
+```json
+{
+  "oracle": { "primary": "devin:gemini-4-neon-high", "additional": ["custom/my-model"] },
+  "context_builder": "claudeCode:claude-sonnet-5-6:low",
+  "roles": {
+    "pair": "fxBlood:claude-opus-5-6:low",
+    "engineer": "claudeCode:claude-sonnet-5-6",
+    "explore": "claudeCode:claude-haiku-4-5",
+    "design": "devin:gemini-4-neon-high"
+  },
+  "providers": { "custom": { "base_url": "http://localhost:8787/v1" } },
+  "cli": { "claude": "/usr/local/bin/claude" }
+}
+```
+
+Every key is optional, and nothing has a built-in model: using an unset role or Oracle is an error that names the key. `pair` is the default for `agent_run`. A mistake in the file is reported with its path and field. Do not put API keys here; `api_key` fields are refused.
+
+`app_settings` edits the same file and keeps fields it does not know.
 
 Model identifiers use `<provider>/<model>` for HTTP providers (e.g. `anthropic/claude-opus-4-6`, `openai/o3`, `gemini/gemini-2.5-pro`, `google/gemini-2.5-pro`, `ollama/qwen2.5-coder:32b`, `custom/my-model`) and `<agent>:<model>` for CLI agent runners (e.g. `claudeCode:claude-opus-4-6`, `codexExec:gpt-5.3-codex`).
 
@@ -257,14 +272,14 @@ rpce-blood -c app_settings -j '{"op":"get","group":"models"}'
 ```
 
 Useful related keys in `app_settings`:
-- `models.preferred_compose_model` — model for the `engineer` and `pair` roles (`pair` is the `agent_run` default), and the Oracle fallback when `models.planning_model` is `null`
-- Roles have no built-in models: `explore` uses `context_builder.model` and `design` uses `models.planning_model`. An unset key is an error that names the setting
+- `roles.pair`, `roles.engineer`, `roles.explore`, `roles.design` — one role each (accepted by `get` and `set`, not shown by `list`)
+- `models.preferred_compose_model` — sets `roles.pair` and `roles.engineer` together; reads `null` when they differ
 - `models.custom_planning_prompt` — extra system prompt appended in `plan` mode
 - `context_builder.agent` (`auto` | `codex` | `claude` | `gemini` | `builtin`) and `context_builder.model`
 
 ### Step 5: CLI Provider Binary Overrides
 
-When using CLI agent backends (`claudeCode`, `codexExec`, `openCode`, `cursor`, `grokBuild`, `antigravity`, `devin`), override binary paths via environment variables (or `cli_overrides` in `providers.json`):
+When using CLI agent backends (`claudeCode`, `codexExec`, `openCode`, `cursor`, `grokBuild`, `antigravity`, `devin`), override binary paths via environment variables (or `cli` in `models.json`):
 
 | Agent Kind | Default Binary | Env Var Override |
 | :--- | :--- | :--- |

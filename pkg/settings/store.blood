@@ -14,6 +14,12 @@ pub struct SettingsDocument {
     pub values: Map<str, str>
     pub unknown_fields: Map<str, str>
     pub source_sha256: Option<str>
+    /// Parsed `models.json`; model keys live here and never in `values`.
+    pub models_root: std.json.Value
+    /// `models.json` path, empty until `load_settings_at` has read it.
+    pub models_path: str
+    pub models_sha256: Option<str>
+    pub models_dirty: bool
 }
 
 /// Construct a fresh default settings document populated with all catalog defaults.
@@ -28,6 +34,10 @@ pub fn SettingsDocument.default_for_profile(profile: str, updated_at: str) -> Se
         values: move values,
         unknown_fields: Map.new(),
         source_sha256: .None,
+        models_root: empty_json_object(),
+        models_path: "",
+        models_sha256: .None,
+        models_dirty: false,
     }
 }
 
@@ -45,6 +55,15 @@ pub fn direct_settings_path() -> str needs { std.sys.Env } {
 
 /// Return raw JSON string for `key` (stored value or catalog default).
 pub fn SettingsDocument.get_raw_json(doc: SettingsDocument, key: str) -> Option<str> {
+    if is_model_key(key) {
+        if model_value_json(doc.models_root, key) is .Some(v) {
+            return .Some(v)
+        }
+        // Once models.json is loaded, a leftover legacy value must never come back.
+        if !doc.models_path.is_empty() {
+            return .Some(default_json_for_key(key) ?? "null")
+        }
+    }
     if doc.values.get_cloned_str(key) is .Some(v) {
         return .Some(v)
     }
@@ -118,7 +137,11 @@ pub fn SettingsDocument.set_value(
     val: std.json.Value,
 ) -> str fails { rp_core.RpError } {
     let canonical = validate_setting_value(key, val)?
-    doc.values.insert(key.clone(), canonical.clone())
+    if is_model_key(key) {
+        set_model_value(mut doc, key, canonical)
+    } else {
+        doc.values.insert(key.clone(), canonical.clone())
+    }
     canonical
 }
 
@@ -138,6 +161,9 @@ pub fn serialize_settings_document(doc: SettingsDocument) -> str {
     let emitted: Set<str> = Set.new()
     for i in 0..SETTING_KEY_DEFAULTS.len() {
         let (k, def_json) = SETTING_KEY_DEFAULTS[i]
+        if is_model_key(k) && doc.values.get_cloned_str(k).is_none() {
+            continue
+        }
         let v = doc.values.get_cloned_str(k) ?? def_json.clone()
         rp_core.json_push_key(mut out, k, first_val)
         out.push_str(v)
@@ -268,8 +294,19 @@ pub fn parse_settings_document(
     doc
 }
 
-/// Load settings from an explicit path. Returns defaults (`source_sha256: .None`) if the file does not exist.
+/// Load settings plus `models.json`. A malformed or invalid file is an error, never defaults.
 pub fn load_settings_at(path: str) -> SettingsDocument needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { rp_core.RpError } {
+    let doc = load_base_settings_at(path)?
+    let file = load_models_file(path, true)?
+    doc.models_root = file.root
+    doc.models_path = file.path
+    doc.models_sha256 = file.sha256
+    doc
+}
+
+/// Load only `direct-settings.json`, for tools that use no models, so a typo in `models.json`
+/// cannot break them. Returns defaults (`source_sha256: .None`) if the file does not exist.
+pub fn load_base_settings_at(path: str) -> SettingsDocument needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { rp_core.RpError } {
     let profile = rp_core.profile_name()
     let now = rp_core.now_rfc3339()
     let raw = try {
@@ -295,7 +332,10 @@ pub fn load_settings_at(path: str) -> SettingsDocument needs { std.sys.Fs, std.s
 pub fn save_settings_at(
     path: str,
     mut doc: SettingsDocument,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { rp_core.RpError } {
+    if doc.models_dirty {
+        let _ = save_models_file(path, mut doc)?
+    }
     // Compare-and-swap check against current on-disk SHA-256.
     let current_disk: Option<str> = try {
         let bytes = std.sys.Fs.read(path)?
@@ -389,7 +429,7 @@ priv fn execute_app_settings_set_locked(
         rp_core.RpError { code, message } => return push_error_json(code, message),
     }
     let sha = try {
-        save_settings_at(path, mut fresh_doc)?
+        if is_model_key(desc.key) { save_models_file(path, mut fresh_doc)? } else { save_settings_at(path, mut fresh_doc)? }
     } catch {
         rp_core.RpError { code, message } => return push_error_json(code, message),
     }

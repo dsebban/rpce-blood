@@ -46,7 +46,7 @@ docker run -i --rm \
   ghcr.io/dsebban/rpce-blood:latest --backend headless
 ```
 
-See [`AGENTS.md`](AGENTS.md) for manual tarball SHA-256 verification, MCP client JSON snippets (`claude`, `codex`, `cursor`, `pi`, `opencode`), API key / local gateway setup (`credentials.json`, `providers.json`), and Oracle model configuration.
+See [`AGENTS.md`](AGENTS.md) for manual tarball SHA-256 verification, MCP client JSON snippets (`claude`, `codex`, `cursor`, `pi`, `opencode`), API key / local gateway setup (`~/.rpce-blood/models.json`, `credentials.json`), and Oracle model configuration.
 
 ### Build from Source
 

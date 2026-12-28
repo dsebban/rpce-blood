@@ -34,7 +34,7 @@ When porting or auditing a surface, verify exact parity on:
    - All 32 canonical MCP tool names, parameter names, defaults, required arrays, and error codes (`invalid_params`, `not_found`, `conflict`, `denied`, `unsupported`).
    - All 9 workflow IDs (`build`, `investigate`, `deepPlan`, `reminder`, `oracleExport`, `review`, `refactor`, `orchestrate`, `optimize`), `SKILLS_VERSION` (`65`), `WorkflowPromptCatalog` primary/fallback argument extraction, CLI skill `-cli` naming, and `agents/openai.yaml` implicit-invocation policy (`true` only for MCP `rp-reminder`).
 2. **Cross-Platform Intentional Adaptations**:
-   - Replace macOS Keychain / `UserDefaults` with XDG-aware `<state_dir>/credentials.json`, `<state_dir>/providers.json`, and `<state_dir>/settings/direct-settings.json`.
+   - Replace macOS Keychain / `UserDefaults` with `~/.rpce-blood/models.json`, `~/.rpce-blood/credentials.json` and XDG-aware `<state_dir>/settings/direct-settings.json` (upstream model settings map to `models.json`).
    - Support both `<state_dir>/workflows/*.md` and `<state_dir>/Workflows/*.md` on case-sensitive Linux filesystems without double-loading on case-insensitive macOS APFS.
    - Preserve atomic file publication (`std.sys.Fs.write_atomic`) and strict workspace path confinement.
 

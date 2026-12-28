@@ -1031,7 +1031,7 @@ priv fn preflight_claude_variant(agent: str) needs { std.sys.Env, std.sys.Fs } f
     if agent == "customClaudeCompatible" {
         let cfg = load_provider_config()
         if resolve_base_url("custom", "", cfg).is_empty() {
-            fail rp_core.RpError.invalid_params("missing REPOPROMPT_CUSTOM_BASE_URL (or providers.json base_urls.custom) for customClaudeCompatible")
+            fail rp_core.RpError.invalid_params("missing REPOPROMPT_CUSTOM_BASE_URL (or providers.custom.base_url in models.json) for customClaudeCompatible")
         }
     }
 }
@@ -1319,17 +1319,104 @@ pub fn resolve_acp_model_config_mutation(session_resp: std.json.Value, requested
         return .None
     }
     let .Some((opt_id, cur_val, values)) = acp_config_select_snapshot(session_resp, "model") else { return .None }
-    let direct = match_acp_select_choice(values.view_of(), req_trim)
-    let matched_val = if !direct.is_empty() {
-        move direct
-    } else {
-        let (req_stem, _) = split_devin_hyphen_effort(req_trim)
-        match_acp_model_family_choice(values.view_of(), std.text.ascii_lower_str(req_stem))
-    }
+    let matched_val = match_acp_model_value(values.view_of(), req_trim)
     if matched_val.is_empty() || cur_val == matched_val {
         return .None
     }
     .Some((move opt_id, move matched_val))
+}
+
+/// Advertised value for a requested model: an exact match, else its Devin effort family.
+priv fn match_acp_model_value(values: [str], req_trim: str) -> str {
+    let direct = match_acp_select_choice(values, req_trim)
+    if !direct.is_empty() { return direct }
+    let (req_stem, _) = split_devin_hyphen_effort(req_trim)
+    match_acp_model_family_choice(values, std.text.ascii_lower_str(req_stem))
+}
+
+/// The agent's advertised models when it lists some and `requested_model` is not among them.
+/// `.None` for the default model and for agents that advertise no model list.
+pub fn acp_unadvertised_model(session_resp: std.json.Value, requested_model: str) -> Option<Vec<str>> {
+    let req_trim = requested_model.trim()
+    if req_trim.is_empty() || std.text.ascii_lower_str(req_trim) == "default" { return .None }
+    let .Some((_, cur_val, values)) = acp_config_select_snapshot(session_resp, "model") else { return .None }
+    if values.is_empty() || std.text.ascii_lower_str(cur_val) == std.text.ascii_lower_str(req_trim) { return .None }
+    if !match_acp_model_value(values.view_of(), req_trim).is_empty() { return .None }
+    .Some(move values)
+}
+
+priv fn format_model_sample(models: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..models.len() {
+        if i == 20 {
+            out.push_str(", and ${models.len() - 20} more")
+            break
+        }
+        if i > 0 { out.push_str(", ") }
+        out.push_str(models[i])
+    }
+    out.into_str_lossy()
+}
+
+/// Model ids printed by `opencode models`, cached in the state root until the OpenCode binary or
+/// its config or login changes. Empty when OpenCode cannot list them.
+pub fn opencode_models() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(bin) = detect_cli_binary("opencode", "REPOPROMPT_OPENCODE_COMMAND") else { return [] }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let cfg_dir = std.path.join(std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config"), "opencode")
+    let data_dir = std.path.join(std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share"), "opencode")
+    let inputs: [str; 5] = [
+        bin.clone(),
+        std.path.join(cfg_dir, "opencode.json"),
+        std.path.join(cfg_dir, "opencode.jsonc"),
+        std.path.join(cfg_dir, "config.json"),
+        std.path.join(data_dir, "auth.json"),
+    ]
+    let stamp = std.bytes.Bytes.new()
+    for i in 0..inputs.len() {
+        stamp.push_str(inputs[i])
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(inputs[i]))).ok() is .Some(st) {
+            stamp.push_str(":${st.len}:${st.modified.ns}")
+        }
+        stamp.push_byte('\n')
+    }
+    let fingerprint = rp_core.sha256_hex(stamp.view_of())
+    let cache_dir = std.path.join(rp_core.state_root_dir(), "cache")
+    let cache_path = std.path.join(cache_dir, "opencode-models.json")
+    if (try std.sys.Fs.read_text(cache_path)).ok() is .Some(raw) {
+        if (try std.json.Value.parse(raw)).ok() is .Some(doc) {
+            if doc.get_view("fingerprint") is .Some(f) && f.as_str() == .Some(fingerprint.clone()) {
+                if doc.get_view("models") is .Some(m) { return rp_core.json_value_as_str_vec(m.to_owned()) }
+            }
+        }
+    }
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command {
+        program: bin,
+        args: ["models"],
+        cwd: ".",
+        env: build_isolated_agent_env([]),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 10_000_000_000u64,
+    })
+    let .Some(out) = ran else { return [] }
+    if exit_to_i32(out.status) != 0 { return [] }
+    let models: Vec<str> = []
+    let lines = out.stdout.lines()
+    for i in 0..lines.len() {
+        let id = lines[i].trim()
+        if id.contains("/") && !id.contains(" ") { models.push(move id) }
+    }
+    if !models.is_empty() && (try std.sys.Fs.make_dir_all(cache_dir)).is_ok() {
+        let buf = std.bytes.Bytes.with_capacity(1024)
+        buf.push_byte('{')
+        rp_core.json_push_str_field(mut buf, "fingerprint", fingerprint, true)
+        rp_core.json_push_key(mut buf, "models", false)
+        rp_core.json_push_str_list(mut buf, models.view_of())
+        buf.push_str("}\n")
+        let _ = try std.sys.Fs.write_atomic(cache_path, buf.view_of())
+    }
+    models
 }
 
 /// Inspect an ACP session response's `result.configOptions` for a thinking/effort select option
@@ -1929,6 +2016,9 @@ priv fn apply_acp_session_configuration(
     } else {
         move hyphen_eff
     }
+    if acp_unadvertised_model(cur_resp, clean_model) is .Some(advertised) {
+        fail rp_core.RpError.invalid_params("${req.agent} does not offer model '${clean_model}'; available: ${format_model_sample(advertised.view_of())}")
+    }
     if resolve_acp_model_config_mutation(cur_resp, clean_model) is .Some(model_mut) {
         let r = apply_acp_config_mutation(
             mut child, req.agent, session_id, model_mut, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
@@ -2499,6 +2589,7 @@ pub fn run_cli_agent(
 priv fn run_cli_runner(
     req: CliRunRequest,
 ) -> CliRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { rp_core.RpError } {
+    let _ = load_provider_config_checked()?
     if req.agent == "codexExec" {
         return run_codex_cli(req)?
     }
