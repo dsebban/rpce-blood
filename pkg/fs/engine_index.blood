@@ -1,0 +1,262 @@
+namespace rp_fs
+
+// In-memory negative filter for the RepoPrompt CE app engine. It only proves that an unchanged file
+// cannot contain an ASCII needle; the app still reads and matches every file that is not ruled out.
+
+/// Files changed this close to being indexed are re-read next time (racy timestamps).
+priv const ENGINE_RACY_WINDOW_NS: i64 = 2_000_000_000
+priv const ENGINE_WORKERS: u64 = 8
+priv const ENGINE_BATCH: u64 = 32
+
+/// Trigram filter for one file. `opaque` files are always candidates.
+priv struct EngineEntry {
+    pub dev: u64
+    pub inode: u64
+    pub size: u64
+    pub mtime_ns: i64
+    pub ctime_ns: i64
+    pub trusted: bool
+    pub opaque: bool
+    pub bits: Vec<u64>
+}
+
+/// Filters for every path the app has listed, shared by all of its file lists so that adding a file
+/// or narrowing a search never re-reads the rest.
+pub struct EngineIndex {
+    priv slots: Map<str, u64>
+    priv paths: Vec<str>
+    priv entries: Vec<Option<EngineEntry>>
+}
+
+pub fn EngineIndex.new() -> EngineIndex {
+    EngineIndex { slots: Map.new(), paths: [], entries: [] }
+}
+
+/// Number of paths held, used by the caller to decide when to start over.
+pub fn EngineIndex.len(index: EngineIndex) -> u64 {
+    index.paths.len()
+}
+
+/// Number of distinct `paths` not held yet, which is how much `intern` would add.
+pub fn EngineIndex.unseen(index: EngineIndex, paths: [str]) -> u64 {
+    let added: Map<str, bool> = Map.new()
+    for i in 0..paths.len() {
+        if !index.slots.contains(paths[i]) { added.insert(paths[i].clone(), true) }
+    }
+    added.len()
+}
+
+/// Slots for `paths`, in order, adding the ones not seen before.
+pub fn EngineIndex.intern(mut index: EngineIndex, paths: [str]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() {
+        if index.slots.lookup(paths[i]) is .Some(slot) {
+            out.push(slot)
+            continue
+        }
+        let slot = index.paths.len()
+        index.slots.insert(paths[i].clone(), slot)
+        index.paths.push(paths[i].clone())
+        index.entries.push(.None)
+        out.push(slot)
+    }
+    out
+}
+
+/// Non-ASCII scalars known never to satisfy an ASCII needle under Foundation's case-insensitive
+/// search. Anything else (digits in other scripts, ligatures, U+017F, U+212A) makes a file opaque.
+priv fn is_inert_scalar(c: u32) -> bool {
+    if c < 0x80u32 { return true }
+    if c <= 0x17Eu32 { return c != 0xB2u32 && c != 0xB3u32 && c != 0xB9u32 && c != 0xDFu32 }
+    if c >= 0x2000u32 && c <= 0x206Fu32 { return true }
+    if c >= 0x20A0u32 && c <= 0x245Fu32 { return c != 0x212Au32 && c != 0x2185u32 }
+    if c >= 0x2500u32 && c <= 0x2775u32 { return true }
+    c == 0xFE0Fu32 || (c >= 0x1F300u32 && c <= 0x1FAFFu32)
+}
+
+@inline
+priv fn trigram_slot(a: u8, b: u8, c: u8, mask: u64) -> u64 {
+    let key = (a.to_u64() << 16u64) | (b.to_u64() << 8u64) | c.to_u64()
+    ((key * 0x9E3779B1u64) >> 11u64) & mask
+}
+
+/// Files at or above this size take the app's streamed decoder, whose charset guess is not modelled here.
+priv const ENGINE_MAX_INDEXED_BYTES: u64 = 2_000_000
+priv const ENGINE_MIN_NEEDLE_BYTES: u64 = 3
+
+/// Decode the scalar at `at` of valid UTF-8 `raw` as `(scalar, byte length)`.
+priv fn scalar_at(raw: [u8], at: u64) -> (u32, u64) {
+    let b = raw[at].to_u32()
+    if b < 0x80u32 { return (b, 1u64) }
+    if b < 0xE0u32 {
+        return (((b & 0x1Fu32) << 6u32) | (raw[at + 1].to_u32() & 0x3Fu32), 2u64)
+    }
+    if b < 0xF0u32 {
+        return (((b & 0x0Fu32) << 12u32) | ((raw[at + 1].to_u32() & 0x3Fu32) << 6u32) | (raw[at + 2].to_u32() & 0x3Fu32), 3u64)
+    }
+    (((b & 0x07u32) << 18u32) | ((raw[at + 1].to_u32() & 0x3Fu32) << 12u32)
+        | ((raw[at + 2].to_u32() & 0x3Fu32) << 6u32) | (raw[at + 3].to_u32() & 0x3Fu32), 4u64)
+}
+
+/// True when byte trigrams decide ASCII matches: valid UTF-8, no unusual controls, only inert scalars.
+priv fn is_filterable_text(raw: [u8]) -> bool {
+    let valid = try {
+        std.bytes.validate_utf8(raw)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if !valid { return false }
+    let at: u64 = 0
+    while at < raw.len() {
+        let c = raw[at]
+        if c < 0x80u8 {
+            if c < 0x20u8 && c != '\t' && c != '\n' && c != '\r' { return false }
+            at += 1
+            continue
+        }
+        let (scalar, width) = scalar_at(raw, at)
+        if !is_inert_scalar(scalar) { return false }
+        at += width
+    }
+    true
+}
+
+/// ASCII-folded trigram filter with about one bit per file byte (512 to 262,144 bits).
+priv fn build_trigram_bits(raw: [u8]) -> Vec<u64> {
+    let slots: u64 = 512
+    while slots < raw.len() && slots < 262_144u64 { slots = slots * 2 }
+    let bits: Vec<u64> = Vec.with_capacity(slots / 64)
+    for _ in 0..(slots / 64) { bits.push(0u64) }
+    let i: u64 = 2
+    while i < raw.len() {
+        let slot = trigram_slot(
+            std.text.ascii_lower(raw[i - 2]),
+            std.text.ascii_lower(raw[i - 1]),
+            std.text.ascii_lower(raw[i]),
+            slots - 1,
+        )
+        bits[slot >> 6u64] = bits[slot >> 6u64] | (1u64 << (slot & 63u64))
+        i += 1
+    }
+    bits
+}
+
+priv fn trigrams_may_contain(bits: [u64], needle: [u8]) -> bool {
+    if bits.is_empty() { return true }
+    let mask = bits.len() * 64 - 1
+    let i: u64 = 2
+    while i < needle.len() {
+        let slot = trigram_slot(
+            std.text.ascii_lower(needle[i - 2]),
+            std.text.ascii_lower(needle[i - 1]),
+            std.text.ascii_lower(needle[i]),
+            mask,
+        )
+        if (bits[slot >> 6u64] & (1u64 << (slot & 63u64))) == 0u64 { return false }
+        i += 1
+    }
+    true
+}
+
+/// Only printable ASCII needles of three or more bytes can rule a file out.
+priv fn is_filterable_needle(needle: str) -> bool {
+    let b: [u8] = needle
+    if b.len() < ENGINE_MIN_NEEDLE_BYTES { return false }
+    for i in 0..b.len() {
+        if b[i] <= 0x20u8 || b[i] >= 0x7Fu8 { return false }
+    }
+    true
+}
+
+/// Fresh entry for `path`, or `.None` when `known` is still current or the file cannot be inspected.
+priv fn refresh_entry(
+    path: str,
+    known: Option<EngineEntry>,
+    now_ns: i64,
+    mut scratch: std.bytes.Bytes,
+) -> (bool, Option<EngineEntry>) needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if known is .Some(e) {
+            if e.trusted && e.dev == st.dev && e.inode == st.inode && e.size == st.len
+                && e.mtime_ns == st.modified.ns && e.ctime_ns == st.changed.ns {
+                return (false, .None)
+            }
+        }
+        let settled = st.inode != 0u64 && st.changed.ns > 0 && st.modified.ns > 0
+            && st.changed.ns < now_ns - ENGINE_RACY_WINDOW_NS && st.modified.ns < now_ns - ENGINE_RACY_WINDOW_NS
+        let readable = st.kind == std.sys.FileKind.File && st.len < ENGINE_MAX_INDEXED_BYTES
+            && read_regular_into_buf(path, ENGINE_MAX_INDEXED_BYTES, mut scratch) == 2u8
+        let after = std.sys.Fs.stat(path)?
+        let stable = after.inode == st.inode && after.len == st.len
+            && after.modified.ns == st.modified.ns && after.changed.ns == st.changed.ns
+        let usable = readable && stable && scratch.len() == st.len && is_filterable_text(scratch.view_of())
+        let bits: Vec<u64> = if usable { build_trigram_bits(scratch.view_of()) } else { [] }
+        (true, .Some(EngineEntry {
+            dev: st.dev,
+            inode: st.inode,
+            size: st.len,
+            mtime_ns: st.modified.ns,
+            ctime_ns: st.changed.ns,
+            trusted: settled && stable,
+            opaque: !usable,
+            bits: move bits,
+        }))
+    } catch {
+        std.sys.IoError { .. } => (true, .None)
+    }
+}
+
+/// Re-stat the files in `slots` and re-read only the changed ones. Returns how many were re-read.
+pub fn EngineIndex.refresh(mut index: EngineIndex, slots: [u64]) -> u64 needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let total = slots.len()
+    let now_ns = std.time.wall_ns()
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let paths = index.paths.view_of()
+    let entries = index.entries.view_of()
+    let per_worker = std.tasks.run_workers(ENGINE_WORKERS, |_w: u64| -> Vec<(u64, Option<EngineEntry>)> {
+        let out: Vec<(u64, Option<EngineEntry>)> = []
+        let scratch = std.bytes.Bytes.with_capacity(65_536)
+        loop {
+            let lo = next.fetch_add(ENGINE_BATCH, std.sync.Ordering.Relaxed)
+            if lo >= total { break }
+            for i in lo..std.num.min(lo + ENGINE_BATCH, total) {
+                let slot = slots[i]
+                let (changed, entry) = refresh_entry(paths[slot], entries[slot], now_ns, mut scratch)
+                if changed { out.push((slot, move entry)) }
+            }
+        }
+        out
+    })
+    let reread: u64 = 0
+    for updates in move per_worker {
+        for update in move updates {
+            let (i, entry) = move update
+            index.entries[i] = move entry
+            reread += 1
+        }
+    }
+    reread
+}
+
+/// Positions in `slots` of files that may contain every needle. Needles that cannot filter are ignored, and any
+/// file that is missing, unreadable or opaque stays a candidate, so absence is only ever proven.
+pub fn EngineIndex.candidates(index: EngineIndex, slots: [u64], needles: [str]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..slots.len() {
+        let keep = true
+        if index.entries[slots[i]] is .Some(e) {
+            if !e.opaque {
+                for n in 0..needles.len() {
+                    if is_filterable_needle(needles[n]) && !trigrams_may_contain(e.bits.view_of(), needles[n]) {
+                        keep = false
+                        break
+                    }
+                }
+            }
+        }
+        if keep { out.push(i) }
+    }
+    out
+}
