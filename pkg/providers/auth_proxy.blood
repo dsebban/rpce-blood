@@ -1107,8 +1107,15 @@ priv fn serve_one_auth_proxy_conn(
 }
 
 /// `std.sys.Env` cannot cross into a task, so each connection worker reads an immutable copy
-/// of the caller's environment taken before the workers start.
-priv layer CapturedEnv(entries: Vec<(str, str)>): std.sys.Env {
+/// of the caller's environment taken before the workers start. `argv0` is kept because it
+/// selects the debug flavor and so the state directory.
+pub layer CapturedEnv(entries: Vec<(str, str)>, argv0: Option<Vec<u8>>): std.sys.Env {
+    fn arg0_bytes() -> Option<std.bytes.Bytes> {
+        let .Some(raw) = argv0 else { return .None }
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(raw.view_of())
+        .Some(out)
+    }
     fn var(name: str) -> Option<str> {
         for i in 0..entries.len() {
             if entries[i].0 == name {
@@ -1153,16 +1160,17 @@ priv layer CapturedEnv(entries: Vec<(str, str)>): std.sys.Env {
 priv fn run_auth_proxy_worker(
     listener: std.os.Fd,
     env: [(str, str)],
+    argv0: Option<Vec<u8>>,
     state: AuthProxyState,
     logs: std.sync.Channel<str>,
 ) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
-    while !std.tasks.scope_cancelled() {
-        match (try std.sys.Net.accept(listener)) {
-            .Ok(client_fd) => provide { CapturedEnv(env.to_vec()) } {
-                serve_one_auth_proxy_conn(move client_fd, state, logs)
-            },
-            // Back off so a persistent accept error (e.g. fd exhaustion) cannot spin.
-            .Err(_) => if !io_poll_pause() { return },
+    provide { CapturedEnv(env.to_vec(), argv0.clone()) } {
+        while !std.tasks.scope_cancelled() {
+            match (try std.sys.Net.accept(listener)) {
+                .Ok(client_fd) => serve_one_auth_proxy_conn(move client_fd, state, logs),
+                // Back off so a persistent accept error (e.g. fd exhaustion) cannot spin.
+                .Err(_) => if !io_poll_pause() { return },
+            }
         }
     }
 }
@@ -1302,12 +1310,16 @@ pub fn run_auth_proxy(
     }
     defer std.sys.Net.close_quiet(move listener)
     let env = std.sys.Env.vars()
+    let argv0: Option<Vec<u8>> = match std.os.argv0_bytes() {
+        .Some(b) => .Some(std.bytes.Bytes.into_vec(move b)),
+        .None => .None,
+    }
     let logs = std.sync.Channel.new<str>(0u64)
     defer std.sync.Channel.release(move logs)
     scope {
         let workers = fork {
             let _ = std.tasks.for_n_bounded<u64>(AUTH_PROXY_WORKERS, AUTH_PROXY_WORKERS, |worker: u64| {
-                run_auth_proxy_worker(listener, env.view_of(), state, logs)
+                run_auth_proxy_worker(listener, env.view_of(), argv0, state, logs)
                 worker
             })
         }
