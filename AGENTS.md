@@ -257,7 +257,8 @@ rpce-blood -c app_settings -j '{"op":"get","group":"models"}'
 ```
 
 Useful related keys in `app_settings`:
-- `models.preferred_compose_model` — fallback model when `models.planning_model` is `null`
+- `models.preferred_compose_model` — model for the `engineer` and `pair` roles (`pair` is the `agent_run` default), and the Oracle fallback when `models.planning_model` is `null`
+- Roles have no built-in models: `explore` uses `context_builder.model` and `design` uses `models.planning_model`. An unset key is an error that names the setting
 - `models.custom_planning_prompt` — extra system prompt appended in `plan` mode
 - `context_builder.agent` (`auto` | `codex` | `claude` | `gemini` | `builtin`) and `context_builder.model`
 

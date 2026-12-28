@@ -59,6 +59,8 @@ setup_workspace() {
     printf 'namespace demo\n\npub fn add(a: u64, b: u64) -> u64 {\n    a.wrapping_add(b)\n}\n' >src/math.blood
     git -c user.name=dogfood -c user.email=dogfood@example.invalid commit -qam 'use wrapping_add'
     tool bind_context "$(jq -nc --arg d "$repo" '{op:"bind", working_dirs:[$d]}')"
+    # Roles have no built-in model; `pair` is the default for sessions started below.
+    tool app_settings '{"op":"set","key":"models.preferred_compose_model","value":"claudeCode:claude-sonnet-4-6"}'
 }
 
 workflow_overseer_mesh() {
