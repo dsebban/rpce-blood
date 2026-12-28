@@ -109,3 +109,221 @@ test "verify providers theorem 2: model/effort splitting law across standard pro
         om == tagged && oe.is_empty() && cm == tagged && ce.is_empty()
     }
 }
+
+priv fn gen_ascii_chars(mut t: std.Tape, alphabet: str, min_len: u64, max_len: u64) -> str {
+    let n = t.uint_span(min_len, max_len)
+    let ab: [u8] = alphabet
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        out.push_byte(ab[t.pick(ab.len())])
+    }
+    out.into_str_lossy()
+}
+
+test "verify providers theorem 3: auth-proxy constant_time_eq_str agrees with exact equality" {
+    verify.property(.{ name: "auth_proxy_constant_time_eq_exact", seed: 3103u64, trials: 400u64 }) { mut t =>
+        let a = gen_ascii_chars(mut t, "abcXYZ012._-/", 0u64, 32u64)
+        let b = if t.pick(3u64) == 0u64 {
+            a.clone()
+        } else {
+            gen_ascii_chars(mut t, "abcXYZ012._-/", 0u64, 32u64)
+        }
+        constant_time_eq_str(a, b) == (a == b)
+    }
+}
+
+test "verify providers theorem 4: auth-proxy request gate fails closed on traversal, wrong method, bad token, and cap" {
+    verify.property(.{ name: "auth_proxy_request_gate_safety", seed: 3104u64, trials: 400u64 }) { mut t =>
+        let provs: [str; 12] = [
+            "anthropic", "openai", "gemini", "openrouter", "deepseek",
+            "grok", "groq", "fireworks", "zai", "kimi", "azure", "custom",
+        ]
+        let spec = match (try resolve_auth_proxy_provider_spec(provs[t.pick(12u64)])) {
+            .Ok(s) => s,
+            .Err(_) => return false,
+        }
+        let expected_tok = gen_secret_token(mut t)
+        let wrong_tok = "${expected_tok}X"
+        let broker_on = t.pick(2u64) == 0u64
+        let suffix = gen_ascii_chars(mut t, "abcd0123_-", 1u64, 12u64)
+        let kind = t.pick(7u64)
+
+        if kind == 0u64 {
+            // Traversal / backslash / percent-encoding must ALWAYS be rejected (403).
+            let seps: [str; 3] = ["..", "\\", "%2f"]
+            let bad = "/v1/messages/${seps[t.pick(3u64)]}/${suffix}"
+            match evaluate_auth_proxy_request_with_broker(spec, broker_on, http.Method.Post, bad, .Some(expected_tok.clone()), .None, .None, .Some(expected_tok), 0u64, 0u64) {
+                AuthProxyDecision.Reject { status, .. } => status == 403u16,
+                _ => false,
+            }
+        } else if kind == 1u64 {
+            // Non-POST on non-/healthz targets must ALWAYS return 405.
+            let methods: [http.Method; 4] = [http.Method.Get, http.Method.Put, http.Method.Delete, http.Method.Head]
+            let m = methods[t.pick(4u64)]
+            let target = spec.allowed_paths[t.pick(spec.allowed_paths.len())].clone()
+            match evaluate_auth_proxy_request_with_broker(spec, broker_on, m, target, .Some(expected_tok.clone()), .None, .None, .Some(expected_tok), 0u64, 0u64) {
+                AuthProxyDecision.Reject { status, .. } => status == 405u16,
+                _ => false,
+            }
+        } else if kind == 2u64 {
+            // Invalid client token must ALWAYS return 401 on any allowlisted endpoint.
+            let target = spec.allowed_paths[t.pick(spec.allowed_paths.len())].clone()
+            match evaluate_auth_proxy_request_with_broker(spec, broker_on, http.Method.Post, target, .Some(wrong_tok), .None, .None, .Some(expected_tok), 0u64, 0u64) {
+                AuthProxyDecision.Reject { status, .. } => status == 401u16,
+                _ => false,
+            }
+        } else if kind == 3u64 {
+            // Once forwarded_count >= max_requests (>0), requests must return 429.
+            let max_r = t.uint_span(1u64, 25u64)
+            let cur = max_r + t.pick(5u64)
+            let target = spec.allowed_paths[t.pick(spec.allowed_paths.len())].clone()
+            match evaluate_auth_proxy_request_with_broker(spec, broker_on, http.Method.Post, target, .Some(expected_tok.clone()), .None, .None, .Some(expected_tok), cur, max_r) {
+                AuthProxyDecision.Reject { status, .. } => status == 429u16,
+                _ => false,
+            }
+        } else if kind == 4u64 {
+            // Arbitrary query strings must ALWAYS return 403.
+            let target = "${spec.allowed_paths[t.pick(spec.allowed_paths.len())]}?k=${suffix}"
+            match evaluate_auth_proxy_request_with_broker(spec, broker_on, http.Method.Post, target, .Some(expected_tok.clone()), .None, .None, .Some(expected_tok), 0u64, 0u64) {
+                AuthProxyDecision.Reject { status, .. } => status == 403u16,
+                _ => false,
+            }
+        } else if kind == 5u64 {
+            // /v1/agent/complete obeys broker_on and rejects wrong tokens.
+            let d_ok = evaluate_auth_proxy_request_with_broker(spec, broker_on, http.Method.Post, "/v1/agent/complete", .None, .None, .Some("Bearer ${expected_tok}"), .Some(expected_tok.clone()), 0u64, 0u64)
+            let d_bad = evaluate_auth_proxy_request_with_broker(spec, true, http.Method.Post, "/v1/agent/complete", .None, .None, .Some("Bearer ${wrong_tok}"), .Some(expected_tok), 0u64, 0u64)
+            let ok_branch = if broker_on { d_ok == AuthProxyDecision.AgentBroker } else { match d_ok { AuthProxyDecision.Reject { status, .. } => status == 403u16, _ => false } }
+            let bad_branch = match d_bad { AuthProxyDecision.Reject { status, .. } => status == 401u16, _ => false }
+            ok_branch && bad_branch
+        } else {
+            // Valid POST with exact token and headroom forwards only an allowlisted path.
+            let target = spec.allowed_paths[t.pick(spec.allowed_paths.len())].clone()
+            match evaluate_auth_proxy_request_with_broker(spec, broker_on, http.Method.Post, target.clone(), .Some(expected_tok.clone()), .None, .None, .Some(expected_tok), 0u64, 10u64) {
+                AuthProxyDecision.Forward { path } => path == target,
+                _ => false,
+            }
+        }
+    }
+}
+
+test "verify providers theorem 5: auth-proxy upstream URL validator rejects insecure/userinfo/query/fragment and prevents prefix duplication" {
+    verify.property(.{ name: "auth_proxy_upstream_url_safety", seed: 3105u64, trials: 350u64 }) { mut t =>
+        let host = gen_ascii_chars(mut t, "abcdefghijklmnopqrstuvwxyz0123456789-", 3u64, 14u64)
+        let seg = gen_ascii_chars(mut t, "abcdefghijklmnopqrstuvwxyz0123456789_-", 2u64, 10u64)
+        let kind = t.pick(5u64)
+        if kind == 0u64 {
+            (try validate_auth_proxy_upstream_url("http://${host}.example.com/${seg}")).is_err()
+        } else if kind == 1u64 {
+            (try validate_auth_proxy_upstream_url("https://user:${seg}@${host}.example.com")).is_err()
+        } else if kind == 2u64 {
+            (try validate_auth_proxy_upstream_url("https://${host}.example.com/${seg}?a=1")).is_err()
+        } else if kind == 3u64 {
+            (try validate_auth_proxy_upstream_url("https://${host}.example.com/${seg}#frag")).is_err()
+        } else {
+            let joined = join_auth_proxy_upstream_url("https://${host}.example.com/v1/", "/v1/${seg}")
+            let joined_g = join_auth_proxy_upstream_url("https://${host}.example.com/v1beta/openai/", "/v1/${seg}")
+            joined == "https://${host}.example.com/v1/${seg}"
+                && !joined.contains("/v1/v1/")
+                && joined_g == "https://${host}.example.com/v1beta/openai/${seg}"
+                && !joined_g.contains("/v1beta/openai/v1/")
+        }
+    }
+}
+
+test "verify providers theorem 6: auth-proxy upstream builder injects ONLY host key and drops unallowlisted headers" {
+    verify.property(.{ name: "auth_proxy_header_injection_isolation", seed: 3106u64, trials: 300u64 }) { mut t =>
+        let provs: [str; 10] = [
+            "anthropic", "openai", "gemini", "openrouter", "deepseek",
+            "grok", "groq", "fireworks", "zai", "kimi",
+        ]
+        let spec = match (try resolve_auth_proxy_provider_spec(provs[t.pick(10u64)])) {
+            .Ok(s) => s,
+            .Err(_) => return false,
+        }
+        let host_key = gen_secret_token(mut t)
+        let client_evil = gen_secret_token(mut t)
+        let path = spec.allowed_paths[t.pick(spec.allowed_paths.len())]
+        let body: Vec<u8> = std.bytes.of_str("{}")
+        let req = match (try build_auth_proxy_upstream_request(
+            spec,
+            path,
+            move body,
+            .Some("application/json"),
+            [("authorization", "Bearer ${client_evil}"), ("x-api-key", client_evil.clone()), ("api-key", client_evil.clone()), ("cookie", "sid=${client_evil}"), ("x-evil", client_evil.clone())],
+            host_key,
+            65_536u64,
+            10_000u64,
+        )) {
+            .Ok(r) => r,
+            .Err(_) => return false,
+        }
+        if !req.url.starts_with("https://") { return false }
+        if req.headers.get("cookie").is_some() || req.headers.get("x-evil").is_some() { return false }
+        if spec.auth_header_mode == "x-api-key" {
+            req.headers.get("x-api-key") == .Some(host_key)
+                && req.headers.get("authorization").is_none()
+                && req.headers.get("api-key").is_none()
+        } else if spec.auth_header_mode == "api-key" {
+            req.headers.get("api-key") == .Some(host_key)
+                && req.headers.get("authorization").is_none()
+                && req.headers.get("x-api-key").is_none()
+        } else {
+            req.headers.get("authorization") == .Some("Bearer ${host_key}")
+                && req.headers.get("x-api-key").is_none()
+                && req.headers.get("api-key").is_none()
+        }
+    }
+}
+
+test "verify providers theorem 7: host agent broker rejects all escape fields and always forces read-only isolation" {
+    verify.property(.{ name: "auth_proxy_broker_isolation_law", seed: 3107u64, trials: 300u64 }) { mut t =>
+        let agents: [str; 10] = [
+            "devin", "claudeCode", "claudeCodeGLM", "kimiCode", "customClaudeCompatible",
+            "codexExec", "openCode", "cursor", "grokBuild", "antigravity",
+        ]
+        let chosen = agents[t.pick(10u64)].clone()
+        if (try parse_allow_agents_flag(chosen)).is_ok() != is_claude_cli_agent(chosen) {
+            return false
+        }
+        let model = gen_model_stem(mut t)
+        let prompt = gen_ascii_chars(mut t, "abcXYZ 0123", 4u64, 24u64)
+        let host_timeout_ms = t.uint_span(1_000u64, 300_000u64)
+        let host_max_sec = host_timeout_ms / 1_000u64
+        let req_timeout = t.uint_span(0u64, 1_000u64)
+
+        let forbidden: [str; 5] = ["cwd", "sandbox", "mcp_config_path", "sessions_dir", "resume_session_id"]
+        let bad_key = forbidden[t.pick(5u64)]
+        let bad_json = "{\"agent\":\"${chosen}\",\"model\":\"${model}\",\"prompt\":\"${prompt}\",\"${bad_key}\":\"escape\"}"
+        let allowed_list: Vec<str> = [chosen.clone()]
+        if (try parse_agent_broker_request(bad_json, allowed_list.view_of(), [], host_timeout_ms)).is_ok() {
+            return false
+        }
+
+        let good_json = "{\"agent\":\"${chosen}\",\"model\":\"${model}\",\"prompt\":\"${prompt}\",\"timeout_sec\":${req_timeout}}"
+        let parsed = match (try parse_agent_broker_request(good_json, allowed_list.view_of(), [], host_timeout_ms)) {
+            .Ok(r) => r,
+            .Err(_) => return false,
+        }
+        if parsed.timeout_sec == 0u64 || parsed.timeout_sec > host_max_sec {
+            return false
+        }
+        let cli_req = build_isolated_agent_broker_cli_request(move parsed)
+        cli_req.sandbox == "read-only"
+            && cli_req.isolate_cwd == true
+            && cli_req.broker_isolated == true
+            && cli_req.cwd == ""
+            && cli_req.mcp_config_path == ""
+            && cli_req.sessions_dir == ""
+            && cli_req.resume_session_id == ""
+    }
+}
+
+test "verify providers theorem 8: isolated child env never inherits non-allowlisted host variables" {
+    verify.property(.{ name: "broker_env_allowlist", seed: 3108u64, trials: 300u64 }) { mut t =>
+        let stem = gen_ascii_chars(mut t, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", 1u64, 12u64)
+        let value = gen_secret_token(mut t)
+        let suffixes: [str; 3] = ["_API_KEY", "_TOKEN", "_SECRET"]
+        let secret_name = "${stem}${suffixes[t.pick(3u64)]}"
+        filter_broker_env([(secret_name, value.clone()), ("PATH", "/bin")], []) == ["PATH=/bin"]
+    }
+}

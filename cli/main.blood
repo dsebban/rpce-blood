@@ -1402,6 +1402,143 @@ priv fn run_interactive_repl(
     last_code
 }
 
+/// Render help text for `rpce-blood auth-proxy`.
+priv fn render_auth_proxy_help() -> str {
+    r#"RepoPrompt Blood CLI — Provider Credential-Injecting Proxy (`auth-proxy`)
+
+USAGE:
+    rpce-blood auth-proxy [flags]
+
+Runs on the trusted host (holding provider API keys) and listens on a local
+socket so untrusted containers can call LLM providers without receiving keys.
+
+Supported providers (--provider):
+    anthropic (default), openai, gemini, openrouter, deepseek, grok, groq,
+    fireworks, zai, kimi, azure (--upstream-url required), custom (--upstream-url required)
+
+All providers enforce HTTPS upstream only, block private/loopback upstream IPs,
+strip client auth headers, and allowlist only inference POST endpoints plus GET /healthz.
+
+FLAGS:
+    --provider <id>             Provider profile (default: anthropic)
+    --upstream-url <https-url>  Override upstream base URL (required for azure/custom)
+    --auth-header <mode>        Override upstream auth header: bearer|x-api-key|api-key
+    --allow-agents <list>       Enable POST /v1/agent/complete for host-side Claude CLI agents
+                                (e.g. claudeCode), run with zero tools and no MCP servers;
+                                requires --proxy-token-env
+    --allow-models <list>       Optional model allowlist for POST /v1/agent/complete
+    --listen <ip>:<port>        Bind IPv4 address and port (default: 127.0.0.1:0);
+                                non-loopback addresses require --proxy-token-env
+    --addr-file <path>          Write bound URL atomically with mode 0600
+    --upstream-key-env <name>   Env var holding upstream API key (default: provider env var);
+                                with --allow-agents the default is optional
+    --proxy-token-env <name>    Optional env var holding required per-run client token
+    --max-requests <n>          Hard cap on forwarded requests (default: 0 = unlimited)
+    --max-body-bytes <n>        Max request body size in bytes (default: 33554432)
+    --timeout-ms <n>            Upstream request timeout in ms (default: 600000)
+    -h, --help                  Show this help
+"#
+}
+
+/// Parse a decimal u64 CLI flag value.
+priv fn parse_u64_flag(flag: str, raw: str) -> u64 fails { rp_core.RpError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail rp_core.RpError.invalid_params("$flag requires a non-negative integer")
+    }
+    let val: u64 = 0u64
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail rp_core.RpError.invalid_params("$flag value '$trimmed' must be numeric")
+        }
+        val = val * 10u64 + (b - 48u8).to_u64()
+    }
+    val
+}
+
+priv fn is_auth_proxy_value_flag(flag: str) -> bool {
+    flag == "--provider" || flag == "--upstream-url" || flag == "--auth-header"
+        || flag == "--allow-agents" || flag == "--allow-models"
+        || flag == "--listen" || flag == "--addr-file" || flag == "--upstream-key-env"
+        || flag == "--proxy-token-env" || flag == "--max-requests" || flag == "--max-body-bytes"
+        || flag == "--timeout-ms"
+}
+
+priv fn apply_auth_proxy_flag(
+    mut cfg: rp_providers.AuthProxyConfig,
+    flag: str,
+    val: str,
+) fails { rp_core.RpError } {
+    if flag == "--provider" {
+        cfg.provider = val.clone()
+    } else if flag == "--upstream-url" {
+        cfg.upstream_url_override = .Some(val.clone())
+    } else if flag == "--auth-header" {
+        cfg.auth_header_override = .Some(val.clone())
+    } else if flag == "--allow-agents" {
+        cfg.allowed_agents = rp_providers.parse_allow_agents_flag(val)?
+    } else if flag == "--allow-models" {
+        cfg.allowed_models = rp_providers.parse_allow_models_flag(val)?
+    } else if flag == "--listen" {
+        let (addr, addr_text, port) = rp_providers.parse_auth_proxy_listen(val)?
+        cfg.addr = addr
+        cfg.addr_text = addr_text
+        cfg.port = port
+    } else if flag == "--addr-file" {
+        cfg.addr_file = .Some(val.clone())
+    } else if flag == "--upstream-key-env" {
+        cfg.upstream_key_env = .Some(val.clone())
+    } else if flag == "--proxy-token-env" {
+        cfg.proxy_token_env = .Some(val.clone())
+    } else if flag == "--max-requests" {
+        cfg.max_requests = parse_u64_flag(flag, val)?
+    } else if flag == "--max-body-bytes" {
+        cfg.max_body_bytes = parse_u64_flag(flag, val)?
+    } else if flag == "--timeout-ms" {
+        cfg.timeout_ms = parse_u64_flag(flag, val)?
+    }
+}
+
+/// Parse and run `rpce-blood auth-proxy [flags]`.
+priv fn run_auth_proxy_cli(
+    args: [str],
+) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let cfg = rp_providers.AuthProxyConfig.default()
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            write_stdout_line_quiet(render_auth_proxy_help())
+            return 0u8
+        }
+        if !is_auth_proxy_value_flag(a) {
+            // Echo only the flag name: a `--flag=value` form may carry a secret.
+            let flag_name = a.split("=")[0].clone()
+            write_error_stderr("auth-proxy: unknown flag '$flag_name' (pass --help for usage)")
+            return 2u8
+        }
+        if i + 1u64 >= args.len() {
+            write_error_stderr("$a requires a value")
+            return 2u8
+        }
+        match (try apply_auth_proxy_flag(mut cfg, a, args[i + 1u64])) {
+            .Ok(_) => {},
+            .Err(err) => {
+                write_error_stderr(err.message)
+                return 2u8
+            },
+        }
+        i = i + 2u64
+    }
+
+    rp_providers.run_auth_proxy(
+        cfg,
+        |url: str| { write_stdout_line_quiet(url) },
+        |line: str| { std.sys.Stdio.eprintln(line) },
+    )
+}
+
 /// Core CLI entrypoint (testable without process argv).
 pub fn run_cli_with_args(
     args: [str],
@@ -1694,6 +1831,22 @@ priv fn run_app_engine_mode() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.S
 }
 
 pub fn main() -> u8 {
+    let is_auth_proxy = provide { std.sys.Host } {
+        let a = std.os.args()
+        a.len() >= 1 && a[0] == "auth-proxy"
+    }
+    if is_auth_proxy {
+        // Strict upstream policy for auth-proxy: HTTPS only, no private/loopback upstream IPs (prevents SSRF).
+        let proxy_fetch_cfg = http.ClientFetchConfig {
+            allow_http: false,
+            allow_private_ips: false,
+        }
+        return provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client = http.ClientFetch(proxy_fetch_cfg) } {
+            std.sys.Process.ignore_sigpipe()
+            let args = std.os.args()
+            run_auth_proxy_cli(args)
+        }
+    }
     let fetch_cfg = http.ClientFetchConfig {
         allow_http: true,
         allow_private_ips: true,
