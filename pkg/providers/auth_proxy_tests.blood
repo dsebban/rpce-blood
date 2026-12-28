@@ -209,7 +209,7 @@ test "auth-proxy: host agent broker parses flags, enforces isolation, and gates 
     assert (try parse_allow_agents_flag("unknownAgent")).is_err()
     assert (try parse_allow_agents_flag("  ,  ")).is_err()
 
-    let models = parse_allow_models_flag("claude-sonnet-5-6, devin:claude-sonnet-5-6-medium, claude-sonnet-5-6")
+    let models = parse_allow_models_flag("claude-sonnet-5-6, devin:claude-sonnet-5-6-medium, claude-sonnet-5-6")?
     assert models == ["claude-sonnet-5-6", "devin:claude-sonnet-5-6-medium"]
 
     let ant = resolve_auth_proxy_provider_spec("anthropic")?
@@ -255,5 +255,159 @@ test "auth-proxy: write_auth_proxy_addr_file writes atomically" {
         write_auth_proxy_addr_file("/tmp/rpce-auth/proxy.addr", "http://127.0.0.1:43210")?
         let got = std.sys.Fs.read_text("/tmp/rpce-auth/proxy.addr")?
         assert got == "http://127.0.0.1:43210\n"
+    }
+}
+
+test "auth-proxy: bearer parsing is byte-safe for multi-byte and mixed-case headers" {
+    assert extract_proxy_client_token(.None, .None, .Some("abcdefé")) == .None
+    assert extract_proxy_client_token(.None, .None, .Some("béarer tok")) == .None
+    assert extract_proxy_client_token(.None, .None, .Some("Bearer")) == .None
+    assert extract_proxy_client_token(.None, .None, .Some("")) == .None
+    assert extract_proxy_client_token(.None, .None, .Some("bEaReR tok")) == .Some("tok")
+}
+
+test "auth-proxy: empty model allowlists fail closed and URL errors never echo secrets" {
+    assert (try parse_allow_models_flag("")).is_err()
+    assert (try parse_allow_models_flag(" , ")).is_err()
+
+    for raw in ["https://user:pass@host.example/v1?k=secret", "http://user:pass@host.example/v1?k=secret"] {
+        match (try validate_auth_proxy_upstream_url(raw)) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert !error.message.contains("user:")
+                assert !error.message.contains("pass")
+                assert !error.message.contains("secret")
+            },
+        }
+    }
+}
+
+priv fn proxy_test_config() -> AuthProxyConfig {
+    let cfg = AuthProxyConfig.default()
+    cfg.provider = "openai"
+    cfg.client_io_timeout_ms = 1_500u64
+    cfg
+}
+
+/// Run the proxy with a private test environment until the enclosing scope is cancelled.
+priv fn run_test_proxy(
+    config: AuthProxyConfig,
+    env: [(str, str)],
+    ready: std.sync.Channel<str>,
+) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    provide { std.sys.Env.Test } {
+        for i in 0..env.len() {
+            std.sys.Env.Test.set(env[i].0, env[i].1)
+        }
+        run_auth_proxy(
+            config,
+            |url: str| { let _ = ready.try_send(url.clone()) },
+            |_line: str| {},
+        )
+    }
+}
+
+priv fn proxy_test_port(url: str) -> u16 fails { std.Malformed, std.Overflow } {
+    let parts = url.split(":")
+    std.num.parse_u64(parts[parts.len() - 1])?.to_u16()
+}
+
+priv fn proxy_test_connect(port: u16, payload: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let fd = std.sys.Net.connect(addr, .None)?
+    let bytes: [u8] = payload
+    if (try std.sys.Net.send(fd, bytes)) is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail err
+    }
+    fd
+}
+
+priv fn proxy_test_drain(move fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    while ((try std.sys.Net.recv(fd, mut rx)).ok() ?? 0u64) > 0u64 {}
+    std.sys.Net.close_quiet(move fd)
+    rx.into_str_lossy()
+}
+
+/// Send `payload` and read the whole response; empty if the connection failed.
+priv fn proxy_test_exchange(port: u16, payload: str) -> str needs { std.sys.Net } {
+    match (try proxy_test_connect(port, payload)) {
+        .Ok(fd) => proxy_test_drain(move fd),
+        .Err(_) => "",
+    }
+}
+
+priv fn proxy_test_post(port: u16, path: str) -> str needs { std.sys.Net } {
+    let req = "POST $path HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\nContent-Length: 2\r\n\r\n{}"
+    proxy_test_exchange(port, req)
+}
+
+test "auth-proxy: a stalled client neither blocks /healthz nor outlives the read deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let ready = std.sync.Channel.new<str>(1u64)
+        defer std.sync.Channel.release(move ready)
+        let cfg = proxy_test_config()
+        scope {
+            let server = fork { run_test_proxy(cfg.clone(), [("OPENAI_API_KEY", "sk-test")], ready) }
+            defer std.tasks.Task.cancel(move server)
+            let port = proxy_test_port(ready.recv()?)?
+
+            let stalled = proxy_test_connect(port, "POST /v1/messages HTTP/1.1\r\n")?
+            let t0 = std.perf.now_ns()
+            let health = proxy_test_exchange(port, "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert health.contains("200")
+            assert health.contains("{\"ok\":true}")
+            assert (std.perf.now_ns() - t0) / 1_000_000u64 < cfg.client_io_timeout_ms
+
+            assert proxy_test_drain(move stalled).contains("408")
+        }
+    }
+}
+
+priv fn assert_proxy_post_status(config: AuthProxyConfig, env: [(str, str)], status: str) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { std.Malformed, std.Overflow, std.sync.ChannelClosed } {
+    let ready = std.sync.Channel.new<str>(1u64)
+    defer std.sync.Channel.release(move ready)
+    scope {
+        let server = fork { run_test_proxy(config.clone(), env, ready) }
+        defer std.tasks.Task.cancel(move server)
+        let port = proxy_test_port(ready.recv()?)?
+        assert proxy_test_post(port, "/v1/chat/completions").starts_with("HTTP/1.1 $status")
+    }
+}
+
+test "auth-proxy: broker mode resolves the default upstream key opportunistically" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let cfg = proxy_test_config()
+        cfg.allowed_agents = ["devin"]
+        cfg.proxy_token_env = .Some("PROXY_TOKEN")
+
+        // Default key set: HTTP forwarding is on (the empty stub upstream then answers 502).
+        assert_proxy_post_status(cfg.clone(), [("PROXY_TOKEN", "tok"), ("OPENAI_API_KEY", "sk-test")], "502")?
+        // Default key unset: broker-only.
+        assert_proxy_post_status(cfg.clone(), [("PROXY_TOKEN", "tok")], "403")?
+
+        // An explicit --upstream-key-env must resolve, even in broker mode.
+        cfg.upstream_key_env = .Some("MISSING_KEY")
+        let ready = std.sync.Channel.new<str>(1u64)
+        defer std.sync.Channel.release(move ready)
+        assert run_test_proxy(cfg, [("PROXY_TOKEN", "tok"), ("OPENAI_API_KEY", "sk-test")], ready) == 1u8
+    }
+}
+
+test "auth-proxy: non-loopback binds require a proxy token" {
+    assert is_loopback_ipv4(http.LOOPBACK)
+    assert is_loopback_ipv4(0x7FFF_FFFEu32)
+    assert !is_loopback_ipv4(0u32)
+    assert !is_loopback_ipv4(0x0A00_0001u32)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let ready = std.sync.Channel.new<str>(1u64)
+        defer std.sync.Channel.release(move ready)
+        let cfg = proxy_test_config()
+        cfg.addr = 0u32
+        cfg.addr_text = "0.0.0.0"
+        assert run_test_proxy(cfg, [("OPENAI_API_KEY", "sk-test")], ready) == 2u8
+        assert ready.try_recv().is_err()
     }
 }

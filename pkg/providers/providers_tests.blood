@@ -2191,7 +2191,7 @@ test "Devin ACP family-stem model resolution, thought_level, read-only plan mode
     assert split_devin_hyphen_effort("claude-sonnet-5-6") == ("claude-sonnet-5-6", "")
     assert split_devin_hyphen_effort("fusion-gemini-4-neon-high-sidekick-swe-2-medium") == ("fusion-gemini-4-neon-high-sidekick-swe-2-medium", "")
     assert split_devin_hyphen_effort("swe-1-7-medium") == ("swe-1-7-medium", "")
-    assert acp_launch_args("devin") == ["acp", "--process-model", "in-process"]
+    assert acp_launch_args("devin", false) == ["acp", "--process-model", "in-process"]
 
     let devin_sess = std.json.Value.parse("""
         {"jsonrpc":"2.0","id":2,"result":{"sessionId":"devin-s1","configOptions":[
@@ -2347,6 +2347,95 @@ test "fxBlood CLI runner configures FX_HOME with ANTHROPIC_API_KEY, passes args,
             assert res.output_tokens == 82u64
             assert res.cache_read_tokens == 18620u64
             assert res.cache_creation_tokens == 9310u64
+        }
+    }
+}
+
+priv fn broker_test_request(agent: str, cwd: str) -> CliRunRequest {
+    CliRunRequest {
+        agent: agent.clone(),
+        model: "default",
+        prompt: "review",
+        system_prompt: "",
+        cwd: cwd.clone(),
+        sandbox: "read-only",
+        reasoning_effort: "",
+        mcp_config_path: "",
+        resume_session_id: "",
+        timeout_sec: 10,
+        isolate_cwd: true,
+    }
+}
+
+test "broker isolation: env allowlist, Claude zero-tool args, and no Cursor MCP auto-approval" {
+    let env = filter_broker_env(
+        [("PATH", "/bin"), ("HOME", "/h"), ("OPENAI_API_KEY", "a"), ("ANTHROPIC_API_KEY", "b"), ("PROXY_TOKEN", "c"), ("MY_SECRET", "d")],
+        [("DEVIN_SESSIONS_DIR", "/s")],
+    )
+    assert env == ["PATH=/bin", "HOME=/h", "DEVIN_SESSIONS_DIR=/s"]
+
+    let args = build_claude_args(broker_test_request("claudeCode", "/repo"))
+    assert std.text.join(args.clone(), "|").contains("--permission-mode|dontAsk|--tools||--disallowedTools|mcp__*|--strict-mcp-config")
+    assert !args.contains("plan")
+
+    assert acp_launch_args("cursor", true) == ["acp"]
+    assert acp_launch_args("cursor", false) == ["--approve-mcps", "acp"]
+}
+
+test "broker isolation: run_cli_agent uses an empty cwd and ACP refuses without a read-only mode" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("rp-prov-broker-")?
+        let dir = td.path()
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let fake_claude = std.path.join(dir, "fake-claude.sh")
+        std.sys.write_text(fake_claude, """
+            #!/bin/sh
+            cat >/dev/null
+            mcp=""
+            while [ $$# -gt 0 ]; do [ "$$1" = "--mcp-config" ] && mcp="$$(cat "$$2")"; shift; done
+            printf 'wd=%s|files=%s|key=%s|mcp=%s|' "$$(basename "$$PWD")" "$$(ls -A | wc -l | tr -d ' ')" "$${ANTHROPIC_API_KEY:-unset}" "$$mcp"
+            """)?
+        let fake_cursor = std.path.join(dir, "fake-cursor.sh")
+        std.sys.write_text(fake_cursor, """
+            #!/bin/sh
+            printf '%s' "$$*" > "$0.args"
+            while IFS= read -r line; do
+              id="$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9]*\\).*/\\1/p')"
+              case "$$line" in
+                *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"c-1"}}\\n' "$$id" ;;
+                *'"method":"session/prompt"'*) : > "$0.prompted" ;;
+                *) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\\n' "$$id" ;;
+              esac
+            done
+            """)?
+        for script in [fake_claude.clone(), fake_cursor.clone()] {
+            let _ = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/chmod",
+                args: ["+x", script.clone()],
+                cwd: dir.clone(),
+                env: .None,
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 5_000_000_000u64,
+            })?
+        }
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-host-secret")
+            std.sys.Env.Test.set("REPOPROMPT_CLAUDE_COMMAND", fake_claude)
+            std.sys.Env.Test.set("REPOPROMPT_CURSOR_COMMAND", fake_cursor)
+
+            let claude = run_cli_agent(broker_test_request("claudeCode", dir))?
+            assert claude.text.contains("wd=work|files=0|key=unset|mcp={\"mcpServers\":{}}|")
+
+            match (try run_cli_agent(broker_test_request("cursor", dir))) {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error.message.contains("did not advertise a read-only mode"),
+            }
+            assert std.sys.Fs.read_text("${fake_cursor}.args")? == "acp"
+            assert !std.sys.Fs.exists("${fake_cursor}.prompted")?
         }
     }
 }

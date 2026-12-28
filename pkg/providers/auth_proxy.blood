@@ -9,6 +9,12 @@ pub const AUTH_PROXY_MAX_RESPONSE_BYTES: u64 = 33_554_432
 /// Default upstream timeout in milliseconds (10 minutes).
 pub const AUTH_PROXY_TIMEOUT_MS: u64 = 600_000
 
+/// Default deadline for reading a client request or writing its response (30 seconds).
+pub const AUTH_PROXY_CLIENT_IO_TIMEOUT_MS: u64 = 30_000
+
+/// Maximum number of client connections served concurrently.
+priv const AUTH_PROXY_WORKERS: u64 = 32
+
 /// Built-in provider profile governing upstream base URL, credential injection,
 /// and allowlisted inference paths.
 @derive(std.Eq, std.Show)
@@ -133,12 +139,13 @@ pub fn validate_auth_proxy_upstream_url(raw: str) -> str fails { rp_core.RpError
     if trimmed.is_empty() {
         fail rp_core.RpError.invalid_params("upstream base URL must not be empty")
     }
+    // Never echo the URL: it may carry userinfo or query secrets.
     let low = std.text.ascii_lower_str(trimmed)
     if !low.starts_with("https://") {
-        fail rp_core.RpError.invalid_params("upstream base URL '$trimmed' must use https://")
+        fail rp_core.RpError.invalid_params("upstream base URL must use https://")
     }
     if trimmed.contains("?") || trimmed.contains("#") || trimmed.contains("@") || trimmed.contains("\\") {
-        fail rp_core.RpError.invalid_params("upstream base URL '$trimmed' must not contain userinfo, query, fragment, or backslash")
+        fail rp_core.RpError.invalid_params("upstream base URL must not contain userinfo, query, fragment, or backslash")
     }
     trimmed
 }
@@ -196,6 +203,8 @@ pub struct AuthProxyConfig {
     pub max_response_bytes: u64
     /// Upstream request timeout in milliseconds.
     pub timeout_ms: u64
+    /// Deadline for reading a client request, and separately for writing its response.
+    pub client_io_timeout_ms: u64
 }
 
 pub fn AuthProxyConfig.default() -> AuthProxyConfig {
@@ -215,6 +224,7 @@ pub fn AuthProxyConfig.default() -> AuthProxyConfig {
         max_body_bytes: AUTH_PROXY_MAX_BODY_BYTES,
         max_response_bytes: AUTH_PROXY_MAX_RESPONSE_BYTES,
         timeout_ms: AUTH_PROXY_TIMEOUT_MS,
+        client_io_timeout_ms: AUTH_PROXY_CLIENT_IO_TIMEOUT_MS,
     }
 }
 
@@ -268,6 +278,11 @@ pub fn parse_ipv4_host(raw: str) -> Option<u32> {
         out = (out << 8u32) | val
     }
     .Some(out)
+}
+
+/// Return true if `addr` (host byte order) is in `127.0.0.0/8`.
+pub fn is_loopback_ipv4(addr: u32) -> bool {
+    (addr & 0xFF00_0000u32) == 0x7F00_0000u32
 }
 
 /// Parse `--listen <ip>:<port>` into `(host_u32, ip_text, port)`.
@@ -357,20 +372,29 @@ pub fn extract_proxy_client_token(
         }
     }
     if authorization is .Some(raw) {
-        let trimmed = raw.trim()
-        if trimmed.len() >= 7 {
-            let prefix_v: view str = trimmed[0..7]
-            let prefix_owned = prefix_v.to_owned()
-            if std.text.ascii_lower_str(prefix_owned) == "bearer " {
-                let tok_v: view str = trimmed[7..]
-                let tok = tok_v.to_owned().trim()
-                if !tok.is_empty() {
-                    return .Some(tok)
-                }
-            }
-        }
+        return extract_bearer_token(raw)
     }
     .None
+}
+
+/// Parse `Bearer <tok>` (case-insensitive scheme). The raw bytes are checked before slicing so
+/// a multi-byte character can never split a UTF-8 boundary.
+priv fn extract_bearer_token(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let b: [u8] = trimmed
+    if b.len() < 7 || b[6] != ' ' {
+        return .None
+    }
+    let scheme: [u8] = "bearer"
+    for i in 0..6u64 {
+        // Setting bit 0x20 lowercases ASCII letters and cannot turn a non-letter into one.
+        if (b[i] | 0x20u8) != scheme[i] {
+            return .None
+        }
+    }
+    let tok_v: view str = trimmed[7..]
+    let tok = tok_v.to_owned().trim()
+    if tok.is_empty() { .None } else { .Some(tok) }
 }
 
 /// Resolved runtime secrets held only inside the proxy process.
@@ -423,7 +447,7 @@ pub fn parse_allow_agents_flag(raw: str) -> Vec<str> fails { rp_core.RpError } {
 }
 
 /// Parse a comma-separated model allowlist for `--allow-models`.
-pub fn parse_allow_models_flag(raw: str) -> Vec<str> {
+pub fn parse_allow_models_flag(raw: str) -> Vec<str> fails { rp_core.RpError } {
     let out: Vec<str> = []
     let parts = raw.split(",")
     for i in 0..parts.len() {
@@ -431,6 +455,10 @@ pub fn parse_allow_models_flag(raw: str) -> Vec<str> {
         if !item.is_empty() && !str_vec_contains(out.view_of(), item) {
             out.push(item)
         }
+    }
+    // An empty allowlist would mean "any model", so an empty flag value is an error.
+    if out.len() == 0 {
+        fail rp_core.RpError.invalid_params("--allow-models must list at least one model")
     }
     out
 }
@@ -792,24 +820,72 @@ priv fn format_safe_response_headers(headers: http.ClientHeaders) -> str {
     out.into_str_lossy()
 }
 
-/// Mutable runtime state for the single-threaded auth proxy loop.
-pub struct AuthProxyState {
-    pub config: AuthProxyConfig
-    pub spec: AuthProxyProviderSpec
-    pub secrets: AuthProxySecrets
-    pub forwarded_count: u64
+/// Runtime state shared by the auth proxy connection workers.
+priv struct AuthProxyState {
+    config: AuthProxyConfig
+    spec: AuthProxyProviderSpec
+    secrets: AuthProxySecrets
+    forwarded_count: std.sync.Atomic<u64>
 }
 
-/// Write a single diagnostic line via callback, never including secrets.
-priv fn emit_auth_proxy_log(log_line: |str|, msg: str) {
-    log_line(msg)
+/// Atomically claim one upstream request slot, returning its 1-based number, or `.None` once
+/// `max_requests` is used up.
+priv fn reserve_request_slot(state: AuthProxyState) -> Option<u64> {
+    let prior = state.forwarded_count.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    if state.config.max_requests > 0u64 && prior >= state.config.max_requests {
+        return .None
+    }
+    .Some(prior + 1u64)
 }
 
+priv fn write_cap_reached(mut tx: std.bytes.Bytes, date: [u8]) {
+    write_proxy_json(mut tx, 429u16, auth_proxy_error_json("proxy max requests reached"), date, true)
+}
+
+/// Wait briefly between nonblocking I/O attempts; false once the scope is cancelled.
+priv fn io_poll_pause() -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.Duration { ns: 5_000_000 })?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false
+    }
+}
+
+priv fn io_deadline_ns(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + timeout_ms * 1_000_000u64
+}
+
+/// Write all of `tx` to a nonblocking socket, giving up at the deadline.
+priv fn send_within(fd: std.os.Fd, tx: std.bytes.Bytes, timeout_ms: u64) needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let deadline = io_deadline_ns(timeout_ms)
+    let sent: u64 = 0u64
+    while sent < tx.len() {
+        match (try std.sys.Net.send_from(fd, tx, sent)) {
+            .Ok(n) => sent = sent + n,
+            .Err(err) => if err.kind != .WouldBlock { return },
+        }
+        if sent < tx.len() && (std.sys.Clock.now() >= deadline || !io_poll_pause()) {
+            return
+        }
+    }
+}
+
+/// Queue a diagnostic line (never including secrets) from a connection worker. The caller's
+/// thread drains the queue, because its log callback cannot cross into a task.
+priv fn emit_auth_proxy_log(logs: std.sync.Channel<str>, msg: str) {
+    let _ = logs.try_send(msg.clone())
+}
+
+/// Read one request from a nonblocking socket. `timeout_ms` bounds the whole head and body,
+/// so a client that trickles bytes cannot extend it.
 priv fn read_one_wire_request(
     fd: std.os.Fd,
     max_body_bytes: u64,
+    timeout_ms: u64,
     mut rx: std.bytes.Bytes,
-) -> (Option<http.WireRequest>, u16) needs { std.sys.Net } {
+) -> (Option<http.WireRequest>, u16) needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    let deadline = io_deadline_ns(timeout_ms)
     let last_scan: u64 = 0u64
     let limits = http.ConnLimits {
         max_head: http.MAX_HEAD,
@@ -824,12 +900,12 @@ priv fn read_one_wire_request(
                 if rx.len() > max_body_bytes + http.MAX_HEAD {
                     return (.None, 413u16)
                 }
-                let got = match (try std.sys.Net.recv(fd, mut rx)) {
-                    .Ok(n) => n,
-                    .Err(_) => return (.None, 0u16),
+                if std.sys.Clock.now() >= deadline {
+                    return (.None, 408u16)
                 }
-                if got == 0u64 {
-                    return (.None, 0u16)
+                match (try std.sys.Net.recv(fd, mut rx)) {
+                    .Ok(n) => if n == 0u64 { return (.None, 0u16) },
+                    .Err(err) => if err.kind != .WouldBlock || !io_poll_pause() { return (.None, 0u16) },
                 }
             },
         }
@@ -839,10 +915,10 @@ priv fn read_one_wire_request(
 priv fn handle_agent_broker_request(
     req: http.WireRequest,
     rx_view: [u8],
-    mut state: AuthProxyState,
+    state: AuthProxyState,
     date: [u8],
     mut tx: std.bytes.Bytes,
-    on_log: |str|,
+    logs: std.sync.Channel<str>,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let off = req.body.off.to_u64()
     let end = off + req.body.len.to_u64()
@@ -874,23 +950,26 @@ priv fn handle_agent_broker_request(
     let agent_id = broker_req.agent.clone()
     let model_id = broker_req.model.clone()
     let cli_req = build_isolated_agent_broker_cli_request(move broker_req)
-    state.forwarded_count = state.forwarded_count + 1u64
+    let .Some(req_no) = reserve_request_slot(state) else {
+        write_cap_reached(mut tx, date)
+        return
+    }
     let t0 = std.perf.now_ns()
     let cli_res = try run_cli_agent(cli_req)
     let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
     match cli_res {
         .Ok(res) => {
             if res.stop_reason == "refusal" {
-                emit_auth_proxy_log(on_log, "[auth-proxy] broker agent=$agent_id model=$model_id status=403 ms=$elapsed_ms req=${state.forwarded_count}")
+                emit_auth_proxy_log(logs, "[auth-proxy] broker agent=$agent_id model=$model_id status=403 ms=$elapsed_ms req=$req_no")
                 write_proxy_json(mut tx, 403u16, auth_proxy_error_json("agent refused request"), date, true)
             } else if res.exit_code != 0 && res.text.is_empty() {
-                emit_auth_proxy_log(on_log, "[auth-proxy] broker agent=$agent_id model=$model_id status=502 ms=$elapsed_ms req=${state.forwarded_count}")
+                emit_auth_proxy_log(logs, "[auth-proxy] broker agent=$agent_id model=$model_id status=502 ms=$elapsed_ms req=$req_no")
                 write_proxy_json(mut tx, 502u16, auth_proxy_error_json(redact_secrets_in_text(res.stderr)), date, true)
             } else {
                 let out_len = res.text.len()
                 emit_auth_proxy_log(
-                    on_log,
-                    "[auth-proxy] broker agent=$agent_id model=$model_id status=200 ms=$elapsed_ms out_bytes=$out_len req=${state.forwarded_count}",
+                    logs,
+                    "[auth-proxy] broker agent=$agent_id model=$model_id status=200 ms=$elapsed_ms out_bytes=$out_len req=$req_no",
                 )
                 let body_json = encode_agent_broker_response_json(agent_id, model_id, res)
                 write_proxy_json(mut tx, 200u16, move body_json, date, true)
@@ -898,7 +977,7 @@ priv fn handle_agent_broker_request(
         },
         .Err(err) => {
             let desc = redact_secrets_in_text(err.message)
-            emit_auth_proxy_log(on_log, "[auth-proxy] broker agent=$agent_id model=$model_id error ms=$elapsed_ms req=${state.forwarded_count}")
+            emit_auth_proxy_log(logs, "[auth-proxy] broker agent=$agent_id model=$model_id error ms=$elapsed_ms req=$req_no")
             write_proxy_json(mut tx, 502u16, auth_proxy_error_json(desc), date, true)
         },
     }
@@ -908,10 +987,10 @@ priv fn handle_http_forward_request(
     req: http.WireRequest,
     rx_view: [u8],
     path: str,
-    mut state: AuthProxyState,
+    state: AuthProxyState,
     date: [u8],
     mut tx: std.bytes.Bytes,
-    on_log: |str|,
+    logs: std.sync.Channel<str>,
 ) needs { http.Client } {
     let off = req.body.off.to_u64()
     let end = off + req.body.len.to_u64()
@@ -946,7 +1025,10 @@ priv fn handle_http_forward_request(
             return
         },
     }
-    state.forwarded_count = state.forwarded_count + 1u64
+    let .Some(req_no) = reserve_request_slot(state) else {
+        write_cap_reached(mut tx, date)
+        return
+    }
     let t0 = std.perf.now_ns()
     let up_res = try http.Client.execute(up_req)
     let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
@@ -957,8 +1039,8 @@ priv fn handle_http_forward_request(
             let status = up_resp.status
             let resp_len = up_resp.body.len()
             emit_auth_proxy_log(
-                on_log,
-                "[auth-proxy] provider=${state.spec.provider_id} POST $path status=$status ms=$elapsed_ms resp_bytes=$resp_len req=${state.forwarded_count}",
+                logs,
+                "[auth-proxy] provider=${state.spec.provider_id} POST $path status=$status ms=$elapsed_ms resp_bytes=$resp_len req=$req_no",
             )
             let resp = http.Response {
                 status,
@@ -971,30 +1053,34 @@ priv fn handle_http_forward_request(
         .Err(err) => {
             let desc = redact_secrets_in_text(err.describe())
             emit_auth_proxy_log(
-                on_log,
-                "[auth-proxy] provider=${state.spec.provider_id} POST $path upstream_error ms=$elapsed_ms req=${state.forwarded_count}",
+                logs,
+                "[auth-proxy] provider=${state.spec.provider_id} POST $path upstream_error ms=$elapsed_ms req=$req_no",
             )
             write_proxy_json(mut tx, 502u16, auth_proxy_error_json(desc), date, true)
         },
     }
 }
 
-/// Handle one accepted HTTP/1.1 connection synchronously, forwarding allowlisted
+/// Handle one accepted HTTP/1.1 connection, forwarding allowlisted
 /// provider requests or executing sandboxed host-side CLI/ACP broker completions.
 priv fn serve_one_auth_proxy_conn(
     move fd: std.os.Fd,
-    mut state: AuthProxyState,
-    on_log: |str|,
-) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    state: AuthProxyState,
+    logs: std.sync.Channel<str>,
+) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        return
+    }
+    let io_timeout_ms = state.config.client_io_timeout_ms
     let rx = std.bytes.Bytes.with_capacity(4_096)
-    let (parsed_req, refuse_status) = read_one_wire_request(fd, state.config.max_body_bytes, mut rx)
+    let (parsed_req, refuse_status) = read_one_wire_request(fd, state.config.max_body_bytes, io_timeout_ms, mut rx)
     let date_buf = std.bytes.Bytes.new()
     let date: [u8] = date_buf.view_of()
     let tx = std.bytes.Bytes.with_capacity(4_096)
     if refuse_status != 0u16 {
         write_proxy_json(mut tx, refuse_status, auth_proxy_error_json("request rejected"), date, true)
-        let _ = try std.sys.Net.send(fd, tx.view_of())
+        send_within(fd, tx, io_timeout_ms)
         return
     }
     let .Some(req) = parsed_req else { return }
@@ -1011,7 +1097,7 @@ priv fn serve_one_auth_proxy_conn(
         http.request_header(req, rx_view, "api-key"),
         http.request_header(req, rx_view, "authorization"),
         state.secrets.proxy_token,
-        state.forwarded_count,
+        state.forwarded_count.load(std.sync.Ordering.Relaxed),
         state.config.max_requests,
     )
     match decision {
@@ -1020,10 +1106,71 @@ priv fn serve_one_auth_proxy_conn(
         AuthProxyDecision.Forward { .. } if !http_forward_enabled => {
             write_proxy_json(mut tx, 403u16, auth_proxy_error_json("http forwarding disabled (no upstream key configured)"), date, true)
         },
-        AuthProxyDecision.AgentBroker => handle_agent_broker_request(req, rx_view, mut state, date, mut tx, on_log),
-        AuthProxyDecision.Forward { path } => handle_http_forward_request(req, rx_view, path, mut state, date, mut tx, on_log),
+        AuthProxyDecision.AgentBroker => handle_agent_broker_request(req, rx_view, state, date, mut tx, logs),
+        AuthProxyDecision.Forward { path } => handle_http_forward_request(req, rx_view, path, state, date, mut tx, logs),
     }
-    let _ = try std.sys.Net.send(fd, tx.view_of())
+    send_within(fd, tx, io_timeout_ms)
+}
+
+/// `std.sys.Env` cannot cross into a task, so each connection worker reads an immutable copy
+/// of the caller's environment taken before the workers start.
+priv layer CapturedEnv(entries: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for i in 0..entries.len() {
+            if entries[i].0 == name {
+                return .Some(entries[i].1.clone())
+            }
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for i in 0..entries.len() {
+            if entries[i].0 == name {
+                let out = std.bytes.Bytes.new()
+                out.push_str(entries[i].1)
+                return .Some(out)
+            }
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let out: Vec<std.sys.EnvEntryBytes> = []
+        for i in 0..entries.len() {
+            let key = std.bytes.Bytes.new()
+            key.push_str(entries[i].0)
+            let value = std.bytes.Bytes.new()
+            value.push_str(entries[i].1)
+            out.push(std.sys.EnvEntryBytes { key: move key, value: move value })
+        }
+        out
+    }
+    fn arg(i: u64) -> Option<str> {
+        .None
+    }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> {
+        .None
+    }
+    fn hostname() -> str fails { std.sys.IoError } {
+        ""
+    }
+}
+
+/// Accept and serve connections until the enclosing scope is cancelled.
+priv fn run_auth_proxy_worker(
+    listener: std.os.Fd,
+    env: [(str, str)],
+    state: AuthProxyState,
+    logs: std.sync.Channel<str>,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(client_fd) => provide { CapturedEnv(env.to_vec()) } {
+                serve_one_auth_proxy_conn(move client_fd, state, logs)
+            },
+            // Back off so a persistent accept error (e.g. fd exhaustion) cannot spin.
+            .Err(_) => if !io_poll_pause() { return },
+        }
+    }
 }
 
 priv fn prepare_auth_proxy_spec(config: AuthProxyConfig, broker_enabled: bool) -> AuthProxyProviderSpec fails { rp_core.RpError } {
@@ -1040,77 +1187,90 @@ priv fn prepare_auth_proxy_spec(config: AuthProxyConfig, broker_enabled: bool) -
     spec
 }
 
+/// Resolve the upstream API key as `(key, exit_code, error)`. An explicit `--upstream-key-env`
+/// must always resolve. Otherwise the provider's default variable is used when set, and may
+/// only be absent in broker mode.
+priv fn resolve_auth_proxy_upstream_key(
+    config: AuthProxyConfig,
+    spec: AuthProxyProviderSpec,
+    broker_enabled: bool,
+) -> (str, u8, str) needs { std.sys.Env } {
+    let explicit = config.upstream_key_env.is_some()
+    if !explicit && spec.upstream_base_url.trim().is_empty() {
+        return ("", 0u8, "")
+    }
+    let key_env = (config.upstream_key_env ?? spec.default_key_env.clone()).trim()
+    let required = explicit || !broker_enabled
+    if key_env.is_empty() {
+        let code: u8 = if required { 2u8 } else { 0u8 }
+        return ("", code, "--upstream-key-env is required for provider '${spec.provider_id}'")
+    }
+    let key = (std.sys.Env.var(key_env) ?? "").trim()
+    if key.is_empty() && required {
+        return ("", 1u8, "environment variable '$key_env' is not set or empty")
+    }
+    (move key, 0u8, "")
+}
+
+/// Resolve the optional per-run client token as `(token, exit_code, error)`.
+priv fn resolve_auth_proxy_token(
+    config: AuthProxyConfig,
+    broker_enabled: bool,
+) -> (Option<str>, u8, str) needs { std.sys.Env } {
+    let tok_env = (config.proxy_token_env ?? "").trim()
+    if tok_env.is_empty() {
+        if broker_enabled {
+            return (.None, 2u8, "--allow-agents requires --proxy-token-env so only authorized clients can invoke host agents")
+        }
+        if !is_loopback_ipv4(config.addr) {
+            return (.None, 2u8, "--listen on a non-loopback address requires --proxy-token-env")
+        }
+        return (.None, 0u8, "")
+    }
+    let tok = (std.sys.Env.var(tok_env) ?? "").trim()
+    if tok.is_empty() {
+        return (.None, 1u8, "--proxy-token-env '$tok_env' is not set or empty")
+    }
+    (.Some(tok), 0u8, "")
+}
+
 priv fn resolve_auth_proxy_secrets(
     config: AuthProxyConfig,
     spec: AuthProxyProviderSpec,
     broker_enabled: bool,
 ) -> (AuthProxySecrets, u8, str) needs { std.sys.Env } {
-    let upstream_key = ""
-    let has_upstream_url = !spec.upstream_base_url.trim().is_empty()
-    let has_explicit_key_env = match config.upstream_key_env {
-        .Some(v) => !v.trim().is_empty(),
-        .None => false,
+    let (upstream_key, key_code, key_err) = resolve_auth_proxy_upstream_key(config, spec, broker_enabled)
+    if key_code != 0u8 {
+        return (AuthProxySecrets { upstream_key: "", proxy_token: .None }, key_code, key_err)
     }
-    if has_upstream_url && (!broker_enabled || has_explicit_key_env) {
-        let key_env = match config.upstream_key_env {
-            .Some(v) => v.trim(),
-            .None => spec.default_key_env.trim(),
-        }
-        if key_env.is_empty() && !broker_enabled {
-            return (AuthProxySecrets { upstream_key: "", proxy_token: .None }, 2u8, "--upstream-key-env is required for provider '${spec.provider_id}'")
-        }
-        if !key_env.is_empty() {
-            upstream_key = (std.sys.Env.var(key_env) ?? "").trim()
-            if upstream_key.is_empty() && !broker_enabled {
-                return (AuthProxySecrets { upstream_key: "", proxy_token: .None }, 1u8, "environment variable '$key_env' is not set or empty")
-            }
-        }
-    }
-    let proxy_token: Option<str> = match config.proxy_token_env {
-        .Some(tok_env) => {
-            let trimmed_env = tok_env.trim()
-            if trimmed_env.is_empty() {
-                .None
-            } else {
-                let tok = (std.sys.Env.var(trimmed_env) ?? "").trim()
-                if tok.is_empty() {
-                    return (AuthProxySecrets { upstream_key: "", proxy_token: .None }, 1u8, "--proxy-token-env '$trimmed_env' is not set or empty")
-                }
-                .Some(tok)
-            }
-        },
-        .None => .None,
-    }
-    if broker_enabled && proxy_token.is_none() {
-        return (AuthProxySecrets { upstream_key: "", proxy_token: .None }, 2u8, "--allow-agents requires --proxy-token-env so only authorized clients can invoke host agents")
-    }
-    (AuthProxySecrets { upstream_key, proxy_token }, 0u8, "")
+    let (proxy_token, tok_code, tok_err) = resolve_auth_proxy_token(config, broker_enabled)
+    (AuthProxySecrets { upstream_key, proxy_token }, tok_code, tok_err)
 }
 
 /// Bind and run the provider credential-injecting loopback proxy (and optional
-/// host-side CLI/ACP agent broker) until interrupted.
+/// host-side CLI/ACP agent broker) until interrupted or the enclosing scope is cancelled.
 pub fn run_auth_proxy(
     config: AuthProxyConfig,
     on_ready: |str|,
     on_log: |str|,
-) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
     let broker_enabled = config.allowed_agents.len() > 0
     let spec = match (try prepare_auth_proxy_spec(config, broker_enabled)) {
         .Ok(s) => s,
         .Err(err) => {
-            emit_auth_proxy_log(on_log, "auth-proxy: ERROR: ${err.message}")
+            on_log("auth-proxy: ERROR: ${err.message}")
             return 2u8
         },
     }
     let (secrets, sec_code, sec_err) = resolve_auth_proxy_secrets(config, spec, broker_enabled)
     if sec_code != 0u8 {
-        emit_auth_proxy_log(on_log, "auth-proxy: ERROR: $sec_err")
+        on_log("auth-proxy: ERROR: $sec_err")
         return sec_code
     }
     let listener = match (try http.listen_on(config.addr, config.port)) {
         .Ok(fd) => fd,
         .Err(_) => {
-            emit_auth_proxy_log(on_log, "auth-proxy: ERROR: failed to bind listener")
+            on_log("auth-proxy: ERROR: failed to bind listener")
             return 1u8
         },
     }
@@ -1119,7 +1279,7 @@ pub fn run_auth_proxy(
             .Ok(p) => p,
             .Err(_) => {
                 std.sys.Net.close_quiet(move listener)
-                emit_auth_proxy_log(on_log, "auth-proxy: ERROR: failed to read bound port")
+                on_log("auth-proxy: ERROR: failed to read bound port")
                 return 1u8
             },
         }
@@ -1130,14 +1290,13 @@ pub fn run_auth_proxy(
     if config.addr_file is .Some(af) {
         if (try write_auth_proxy_addr_file(af, listen_url)) is .Err(err) {
             std.sys.Net.close_quiet(move listener)
-            emit_auth_proxy_log(on_log, "auth-proxy: ERROR: ${err.message}")
+            on_log("auth-proxy: ERROR: ${err.message}")
             return 1u8
         }
     }
     on_ready(listen_url)
     let tok_mode = if secrets.proxy_token.is_some() { "required" } else { "none" }
-    emit_auth_proxy_log(
-        on_log,
+    on_log(
         "[auth-proxy] provider=${spec.provider_id} listening=$listen_url upstream=${spec.upstream_base_url} auth=${spec.auth_header_mode} broker=$broker_enabled token=$tok_mode max_requests=${config.max_requests}",
     )
 
@@ -1145,15 +1304,27 @@ pub fn run_auth_proxy(
         config: config.clone(),
         spec,
         secrets,
-        forwarded_count: 0u64,
+        forwarded_count: std.sync.Atomic.new<u64>(0u64),
     }
     defer std.sys.Net.close_quiet(move listener)
-    while !std.tasks.scope_cancelled() {
-        let client_fd = match (try std.sys.Net.accept(listener)) {
-            .Ok(fd) => fd,
-            .Err(_) => continue,
+    let env = std.sys.Env.vars()
+    let logs = std.sync.Channel.new<str>(0u64)
+    defer std.sync.Channel.release(move logs)
+    scope {
+        let workers = fork {
+            let _ = std.tasks.for_n_bounded<u64>(AUTH_PROXY_WORKERS, AUTH_PROXY_WORKERS, |worker: u64| {
+                run_auth_proxy_worker(listener, env.view_of(), state, logs)
+                worker
+            })
         }
-        serve_one_auth_proxy_conn(move client_fd, mut state, on_log)
+        // `recv` answers closed once the enclosing scope is cancelled.
+        loop {
+            match (try logs.recv()) {
+                .Ok(line) => on_log(line),
+                .Err(_) => break,
+            }
+        }
+        let _ = std.tasks.Task.join(move workers)
     }
     0u8
 }
