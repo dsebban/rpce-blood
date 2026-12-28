@@ -329,21 +329,36 @@ priv fn unlock_and_close_seed_lock(move lock_fd: std.os.Fd) needs { std.sys.Fs }
     std.sys.Fs.close_quiet(move lock_fd)
 }
 
-priv fn link_no_overwrite_0600(src_path: str, dst_path: str) -> bool needs { std.sys.Fs } {
-    let bytes = try { std.sys.Fs.read(src_path)? } catch { std.sys.IoError { .. } => return false }
-    let (pid, nonce) = std.sys.Fs.temp_seed("seed")
+/// Write `data` to a new 0600 sibling of `dst_path` and return its path (`.None` on failure).
+priv fn stage_private_sibling(dst_path: str, data: [u8]) -> Option<str> needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("private")
     let tmp_path = "${dst_path}.tmp.${pid}.${nonce}"
     let fd = try {
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .CreateNew, 384u32)?
     } catch {
-        std.sys.IoError { .. } => return false
+        std.sys.IoError { .. } => return .None
     }
-    let wrote = try { std.sys.Fs.write_all(fd, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    let wrote = try { std.sys.Fs.write_all(fd, data)?; true } catch { std.sys.IoError { .. } => false }
     std.sys.Fs.close_quiet(move fd)
     if !wrote {
         remove_quiet(tmp_path)
-        return false
+        return .None
     }
+    .Some(tmp_path)
+}
+
+/// Atomically replace `path` with a 0600 file holding `data`. Never falls back to a wider mode.
+pub fn write_private_atomic(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(tmp_path) = stage_private_sibling(path, data) else { return false }
+    let renamed = try { std.sys.Fs.rename(tmp_path, path)?; true } catch { std.sys.IoError { .. } => false }
+    if !renamed { remove_quiet(tmp_path) }
+    renamed
+}
+
+/// Create `dst_path` (0600) holding `data` unless it already exists. Returns true when the file
+/// exists afterwards, whoever created it.
+pub fn publish_private_no_replace(dst_path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(tmp_path) = stage_private_sibling(dst_path, data) else { return false }
     // Publish with `link_os` (atomic no-replace on POSIX + MemFs) and unlink the staging entry,
     // so concurrent writers NEVER clobber an existing `dst_path`!
     let linked = try {
@@ -356,7 +371,7 @@ priv fn link_no_overwrite_0600(src_path: str, dst_path: str) -> bool needs { std
     linked
 }
 
-priv fn copy_seed_regular_file(src_path: str, dst_path: str, mode_0600: bool) -> bool needs { std.sys.Fs } {
+priv fn copy_seed_regular_file(src_path: str, dst_path: str) -> bool needs { std.sys.Fs } {
     let src_stat = try { std.sys.Fs.lstat(src_path)? } catch { std.sys.IoError { .. } => return true }
     if src_stat.kind != .File { return true }
     let dst_exists = try { std.sys.Fs.exists(dst_path)? } catch { std.sys.IoError { .. } => false }
@@ -365,9 +380,6 @@ priv fn copy_seed_regular_file(src_path: str, dst_path: str, mode_0600: bool) ->
     if parent_opt is .Some(parent_dir) && !parent_dir.is_empty() && parent_dir != "." {
         let mk_ok = try { std.sys.Fs.make_dir_all(parent_dir)?; true } catch { std.sys.IoError { .. } => false }
         if !mk_ok { return false }
-    }
-    if mode_0600 {
-        return link_no_overwrite_0600(src_path, dst_path)
     }
     let opts = std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve }
     try {
@@ -393,7 +405,7 @@ priv fn copy_seed_dir_tree(src_dir: str, dst_dir: str, depth: u64) -> bool needs
         let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(sp)?) } catch { std.sys.IoError { .. } => .None }
         if st_opt is .Some(st) {
             if st.kind == .File {
-                if !copy_seed_regular_file(sp, dp, false) { all_ok = false }
+                if !copy_seed_regular_file(sp, dp) { all_ok = false }
             } else if st.kind == .Dir {
                 if !copy_seed_dir_tree(sp, dp, depth + 1u64) { all_ok = false }
             }
@@ -402,10 +414,15 @@ priv fn copy_seed_dir_tree(src_dir: str, dst_dir: str, depth: u64) -> bool needs
     all_ok
 }
 
+/// Present in a state root once its legacy model settings must no longer be copied to `models.json`.
+pub const MODELS_MIGRATED_MARKER: str = ".models-migrated"
+
 /// Resumably seed `<debug_state_dir>` from `<release_state_dir>` once (matching Swift `DebugStateBootstrap`):
 /// - No-op when paths match or `<debug_state_dir>/.debugSeed` already exists.
 /// - Resumes missing files without overwriting existing debug files if `.debugSeed.in_progress` exists.
-/// - Copies only safe config (`workspaces/store.json`, `settings/direct-settings.json`, `providers.json` at `0600`,
+/// - Never seeds models or providers: `providers.json` is not copied, and `MODELS_MIGRATED_MARKER` is
+///   written before a release `direct-settings.json` so its old model keys are not migrated.
+/// - Copies only safe config (`workspaces/store.json`, `settings/direct-settings.json`,
 ///   and `workflows/` + `Workflows/` skipping symlinks via `lstat`), then writes `.debugSeed` atomically.
 pub fn bootstrap_debug_state_from_release(debug_state_dir: str, release_state_dir: str) -> bool needs { std.sys.Fs } {
     let dbg = std.path.normalize(debug_state_dir.trim())
@@ -445,12 +462,14 @@ pub fn bootstrap_debug_state_from_release(debug_state_dir: str, release_state_di
         unlock_and_close_seed_lock(move lock_fd)
         return false
     }
-    let ok_store = copy_seed_regular_file(std.path.join(rel, "workspaces/store.json"), std.path.join(dbg, "workspaces/store.json"), false)
-    let ok_set = copy_seed_regular_file(std.path.join(rel, "settings/direct-settings.json"), std.path.join(dbg, "settings/direct-settings.json"), false)
-    let ok_prov = copy_seed_regular_file(std.path.join(rel, "providers.json"), std.path.join(dbg, "providers.json"), true)
+    let ok_store = copy_seed_regular_file(std.path.join(rel, "workspaces/store.json"), std.path.join(dbg, "workspaces/store.json"))
+    let dbg_settings = std.path.join(dbg, "settings/direct-settings.json")
+    let ok_mark = (try std.sys.Fs.exists(dbg_settings)).ok() == .Some(true)
+        || (try std.sys.Fs.write_atomic(std.path.join(dbg, MODELS_MIGRATED_MARKER), b"1\n")).is_ok()
+    let ok_set = ok_mark && copy_seed_regular_file(std.path.join(rel, "settings/direct-settings.json"), dbg_settings)
     let ok_wf_lo = copy_seed_dir_tree(std.path.join(rel, "workflows"), std.path.join(dbg, "workflows"), 0u64)
     let ok_wf_hi = copy_seed_dir_tree(std.path.join(rel, "Workflows"), std.path.join(dbg, "Workflows"), 0u64)
-    if !(ok_store && ok_set && ok_prov && ok_wf_lo && ok_wf_hi) {
+    if !(ok_store && ok_set && ok_wf_lo && ok_wf_hi) {
         unlock_and_close_seed_lock(move lock_fd)
         return false
     }
@@ -496,6 +515,30 @@ pub fn ensure_state_root_dir() -> str needs { std.sys.Env, std.sys.Fs } {
         && profile_name() == "default" {
         let rel_base = resolve_state_base_dir_for_name("repoprompt-ce")
         let _ = bootstrap_debug_state_from_release(root, rel_base)
+    }
+    root
+}
+
+/// Directory for hand-edited config (`models.json`, `credentials.json`) paired with `state_root`:
+/// `~/.rpce-blood` (`~/.rpce-blood-debug` in debug flavor) for the default state root,
+/// `profiles/<slug>` below it for a default profile root, and `state_root` itself for any
+/// explicitly chosen state directory or when `HOME` is unset.
+pub fn config_root_for_state(state_root: str) -> str needs { std.sys.Env } {
+    let root = std.path.normalize(state_root)
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        return root
+    }
+    let base = default_state_base_dir()
+    let dir_name = if is_debug_flavor() { ".rpce-blood-debug" } else { ".rpce-blood" }
+    let config_base = std.path.normalize(std.path.join(home, dir_name))
+    if root == base {
+        return config_base
+    }
+    let prefix = "${base}/profiles/"
+    if root.starts_with(prefix) {
+        let slug: view str = root[prefix.len()..]
+        return "${config_base}/profiles/${slug}"
     }
     root
 }

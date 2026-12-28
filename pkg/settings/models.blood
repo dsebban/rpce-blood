@@ -1,0 +1,414 @@
+namespace rp_settings
+
+// `models.json`: the one hand-edited file for models, provider endpoints and CLI paths.
+// It is overlaid on `SettingsDocument`, so callers keep reading `app_settings` keys.
+
+/// `(app_settings key, models.json section, field)`; an empty section means top level.
+priv const MODEL_FIELDS: [(str, str, str); 7] = [
+    ("models.planning_model", "oracle", "primary"),
+    ("models.additional_oracle_models", "oracle", "additional"),
+    ("context_builder.model", "", "context_builder"),
+    ("roles.pair", "roles", "pair"),
+    ("roles.engineer", "roles", "engineer"),
+    ("roles.explore", "roles", "explore"),
+    ("roles.design", "roles", "design"),
+]
+
+/// Alias that writes both `roles.pair` and `roles.engineer`.
+priv const COMPOSE_KEY: str = "models.preferred_compose_model"
+
+/// Provider endpoints, headers and CLI paths read from `models.json`.
+pub struct ModelsProviders {
+    pub base_urls: Map<str, str>
+    pub headers: Map<str, Vec<(str, str)>>
+    pub cli: Map<str, str>
+}
+
+priv struct ModelsFile {
+    pub path: str
+    pub root: std.json.Value
+    pub sha256: Option<str>
+}
+
+/// Whether an `app_settings` key is stored in `models.json`.
+pub fn is_model_key(key: str) -> bool {
+    key == COMPOSE_KEY || model_field_for_key(key).is_some()
+}
+
+priv fn model_field_for_key(key: str) -> Option<(str, str)> {
+    for i in 0..MODEL_FIELDS.len() {
+        let (k, section, field) = MODEL_FIELDS[i]
+        if k == key {
+            return .Some((section.clone(), field.clone()))
+        }
+    }
+    .None
+}
+
+priv fn state_root_for_settings(settings_path: str) -> str {
+    let norm = std.path.normalize(settings_path)
+    let parent = (try std.path.parent(norm)).ok() ?? "."
+    if (try std.path.file_name(parent)).ok() == .Some("settings") {
+        return (try std.path.parent(parent)).ok() ?? "."
+    }
+    parent
+}
+
+/// Path of the `models.json` paired with a settings file.
+pub fn models_path_for_settings(settings_path: str) -> str needs { std.sys.Env } {
+    std.path.join(rp_core.config_root_for_state(state_root_for_settings(settings_path)), "models.json")
+}
+
+// ---------------------------------------------------------------------------
+// JSON tree helpers
+// ---------------------------------------------------------------------------
+
+priv fn empty_json_object() -> std.json.Value {
+    std.json.object().finish()
+}
+
+/// Copy `node` with the member at `path[depth..]` set to `val` (`.None` removes it), keeping
+/// member order and every other field.
+priv fn json_with_path_at(node: std.json.Value, path: [str], depth: u64, val: Option<std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    let key = path[depth]
+    let is_leaf = depth + 1 == path.len()
+    let found = false
+    if node.clone() is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key {
+                out.push(keys[i], values[i].clone())
+            } else if !found {
+                found = true
+                if !is_leaf {
+                    out.push(key, json_with_path_at(values[i], path, depth + 1, val))
+                } else if val is .Some(v) {
+                    out.push(key, v.clone())
+                }
+            }
+        }
+    }
+    if !found && val is .Some(v) {
+        out.push(key, if is_leaf { v.clone() } else { json_with_path_at(empty_json_object(), path, depth + 1, val) })
+    }
+    out.finish()
+}
+
+priv fn json_with_path(node: std.json.Value, path: [str], val: Option<std.json.Value>) -> std.json.Value {
+    json_with_path_at(node, path, 0, val)
+}
+
+priv fn json_member(root: std.json.Value, section: str, field: str) -> Option<std.json.Value> {
+    let parent = if section.is_empty() {
+        root.clone()
+    } else {
+        match root.get_view(section) { .Some(v) => v.to_owned(), .None => return .None }
+    }
+    match parent.get_view(field) { .Some(v) => .Some(v.to_owned()), .None => .None }
+}
+
+// ---------------------------------------------------------------------------
+// Model values
+// ---------------------------------------------------------------------------
+
+/// Canonical JSON for a model key, or `.None` when `models.json` does not mention it.
+priv fn model_value_json(root: std.json.Value, key: str) -> Option<str> {
+    if key == COMPOSE_KEY {
+        let pair = model_value_json(root, "roles.pair")
+        let engineer = model_value_json(root, "roles.engineer")
+        if pair == engineer { return pair }
+        return .Some("null")
+    }
+    let .Some((section, field)) = model_field_for_key(key) else { return .None }
+    let .Some(v) = json_member(root, section, field) else { return .None }
+    // A blank string means unset, as it does for `app_settings set`.
+    if v.as_str() is .Some(s) && s.trim().is_empty() { return .None }
+    .Some(v.encode())
+}
+
+priv fn set_model_value(mut doc: SettingsDocument, key: str, canonical: str) {
+    if key == COMPOSE_KEY {
+        set_model_value(mut doc, "roles.pair", canonical)
+        set_model_value(mut doc, "roles.engineer", canonical)
+        return
+    }
+    let .Some((section, field)) = model_field_for_key(key) else { return }
+    let parsed = (try std.json.Value.parse(canonical)).ok()
+    // Before models.json is loaded, an explicit null has to shadow a value parsed from disk.
+    let val = if canonical == "null" && !doc.models_path.is_empty() { Option<std.json.Value>.None } else { parsed }
+    let path: Vec<str> = if section.is_empty() { [field] } else { [section, field] }
+    doc.models_root = json_with_path(doc.models_root, path.view_of(), val)
+    doc.models_dirty = true
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+priv fn models_error(path: str, field: str, why: str) -> rp_core.RpError {
+    rp_core.RpError.invalid_params("invalid models config '$path': '$field' $why")
+}
+
+/// Object member of `node`, `.None` when absent or null.
+priv fn models_object(node: std.json.Value, key: str, path: str, label: str) -> Option<std.json.Value> fails { rp_core.RpError } {
+    let .Some(v) = node.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    if !v.is_object() { fail models_error(path, label, "must be an object") }
+    .Some(v.to_owned())
+}
+
+/// `(name, trimmed string)` members of `node`; null and blank values are skipped.
+priv fn models_strings(node: std.json.Value, path: str, label: str) -> Vec<(str, str)> fails { rp_core.RpError } {
+    let out: Vec<(str, str)> = []
+    if node.clone() is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i].is_null() { continue }
+            let .Some(s) = values[i].as_str() else { fail models_error(path, "${label}.${keys[i]}", "must be a string") }
+            let trimmed = s.trim()
+            if !trimmed.is_empty() { out.push((keys[i].clone(), move trimmed)) }
+        }
+    }
+    out
+}
+
+priv fn reject_api_key(node: std.json.Value, path: str, prefix: str) fails { rp_core.RpError } {
+    let names: [str; 2] = ["api_key", "api_keys"]
+    for i in 0..names.len() {
+        if node.get_view(names[i]).is_some() {
+            fail models_error(path, "${prefix}${names[i]}", "is not allowed here; use an environment variable or credentials.json")
+        }
+    }
+}
+
+priv fn validate_model_fields(root: std.json.Value, path: str) fails { rp_core.RpError } {
+    let _ = models_object(root, "oracle", path, "oracle")?
+    let _ = models_object(root, "roles", path, "roles")?
+    for i in 0..MODEL_FIELDS.len() {
+        let (key, section, field) = MODEL_FIELDS[i]
+        let .Some(v) = json_member(root, section, field) else { continue }
+        if v.is_null() { continue }
+        match (try validate_setting_value(key, v)) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let label = if section.is_empty() { field.clone() } else { "${section}.${field}" }
+                let prefix = "setting '${key}' "
+                let why = if e.message.starts_with(prefix) { e.message[prefix.len()..].clone() } else { e.message.clone() }
+                fail models_error(path, label, why)
+            }
+        }
+    }
+}
+
+priv fn parse_provider_entry(mut out: ModelsProviders, id: str, entry: std.json.Value, path: str) fails { rp_core.RpError } {
+    let label = "providers.${id}"
+    reject_api_key(entry, path, "${label}.")?
+    if entry.get_view("base_url") is .Some(u) && !u.is_null() {
+        let .Some(url) = u.as_str() else { fail models_error(path, "${label}.base_url", "must be a string") }
+        if !url.trim().is_empty() { out.base_urls.insert(id.clone(), url.trim()) }
+    }
+    if models_object(entry, "headers", path, "${label}.headers")? is .Some(h) {
+        let headers = models_strings(h, path, "${label}.headers")?
+        if !headers.is_empty() { out.headers.insert(id.clone(), move headers) }
+    }
+}
+
+priv fn parse_models_providers(root: std.json.Value, path: str) -> ModelsProviders fails { rp_core.RpError } {
+    let out = ModelsProviders { base_urls: Map.new(), headers: Map.new(), cli: Map.new() }
+    let provs = models_object(root, "providers", path, "providers")? ?? empty_json_object()
+    if provs.clone() is .Object { keys, values: _ } {
+        for i in 0..keys.len() {
+            if models_object(provs, keys[i], path, "providers.${keys[i]}")? is .Some(entry) {
+                parse_provider_entry(mut out, keys[i], entry, path)?
+            }
+        }
+    }
+    let cli = models_object(root, "cli", path, "cli")? ?? empty_json_object()
+    let commands = models_strings(cli, path, "cli")?
+    for i in 0..commands.len() { out.cli.insert(commands[i].0.clone(), commands[i].1.clone()) }
+    out
+}
+
+priv fn line_of_byte(raw: str, at: u64) -> u64 {
+    let b: [u8] = raw
+    let line: u64 = 1
+    for i in 0..b.len() {
+        if i >= at { break }
+        if b[i] == '\n' { line += 1 }
+    }
+    line
+}
+
+priv fn parse_config_object(raw: str, path: str) -> std.json.Value fails { rp_core.RpError } {
+    let root = try {
+        rp_core.parse_json_repaired(raw)?
+    } catch {
+        std.json.Bad { at, .. } => fail rp_core.RpError.invalid_params("invalid JSON in '$path' near line ${line_of_byte(raw, at)}")
+    }
+    if !root.is_object() {
+        fail rp_core.RpError.invalid_params("'$path' must contain a JSON object")
+    }
+    root
+}
+
+// ---------------------------------------------------------------------------
+// Load, first-run copy, save
+// ---------------------------------------------------------------------------
+
+/// File text, or `.None` when it does not exist.
+priv fn read_config_text(path: str) -> Option<str> needs { std.sys.Fs } fails { rp_core.RpError } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound { fail rp_core.RpError.io("failed to read '$path'") }
+            .None
+        },
+        std.Malformed { .. } => fail rp_core.RpError.invalid_params("'$path' is not valid UTF-8"),
+    }
+}
+
+/// Copy the members of `legacy[from]` to `providers.<id>.<to>`, or to `<to>.<id>` when `to` is `cli`.
+priv fn copy_legacy_members(mut root: std.json.Value, legacy: std.json.Value, from_key: str, to: str) {
+    let .Some(section) = legacy.get_view(from_key) else { return }
+    if section.to_owned() is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i].is_null() { continue }
+            let path: Vec<str> = if to == "cli" { ["cli", keys[i].clone()] } else { ["providers", keys[i].clone(), to.clone()] }
+            root = json_with_path(root, path.view_of(), .Some(values[i].clone()))
+        }
+    }
+}
+
+priv fn legacy_model_value(doc: SettingsDocument, key: str) -> Option<std.json.Value> {
+    let .Some(raw) = doc.values.get_cloned_str(key) else { return .None }
+    if raw == "null" || raw == "[]" { return .None }
+    (try std.json.Value.parse(raw)).ok()
+}
+
+/// Build `models.json` content from `direct-settings.json` and `providers.json`. Roles and the
+/// Oracle get the models they resolved to before each had its own setting.
+priv fn legacy_models_root(settings_path: str, state_root: str) -> std.json.Value needs { std.sys.Fs } fails { rp_core.RpError } {
+    let root = empty_json_object()
+    if read_config_text(settings_path)? is .Some(raw) {
+        let doc = parse_settings_document(raw, "default", "")?
+        let compose = legacy_model_value(doc, COMPOSE_KEY)
+        let planning = legacy_model_value(doc, "models.planning_model")
+        let builder = legacy_model_value(doc, "context_builder.model")
+        let copies: Vec<(str, str, Option<std.json.Value>)> = [
+            ("oracle", "primary", if planning.is_some() { planning.clone() } else { compose.clone() }),
+            ("oracle", "additional", legacy_model_value(doc, "models.additional_oracle_models")),
+            ("", "context_builder", builder.clone()),
+            ("roles", "pair", compose.clone()),
+            ("roles", "engineer", compose.clone()),
+            ("roles", "explore", builder.clone()),
+            ("roles", "design", planning.clone()),
+        ]
+        for i in 0..copies.len() {
+            let (section, field, val) = copies[i].clone()
+            if val.is_none() { continue }
+            let path: Vec<str> = if section.is_empty() { [field] } else { [section, field] }
+            root = json_with_path(root, path.view_of(), val)
+        }
+    }
+    let providers_path = std.path.join(state_root, "providers.json")
+    if read_config_text(providers_path)? is .Some(raw) {
+        let legacy = parse_config_object(raw, providers_path)?
+        copy_legacy_members(mut root, legacy, "base_urls", "base_url")
+        copy_legacy_members(mut root, legacy, "custom_headers", "headers")
+        copy_legacy_members(mut root, legacy, "cli_overrides", "cli")
+    }
+    root
+}
+
+priv fn render_models_root(root: std.json.Value) -> str {
+    let compact = root.encode()
+    let pretty = (try std.json.format_pretty(compact)).ok() ?? compact.clone()
+    "${pretty}\n"
+}
+
+priv fn ensure_parent_dir(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(parent) = (try std.path.parent(path)).ok() else { return true }
+    (try std.sys.Fs.make_dir_all(parent)).is_ok()
+}
+
+/// Read and validate the `models.json` paired with `settings_path`. When it has never existed,
+/// legacy settings are used, and written to it if `publish` is set. Publishing never replaces a
+/// file, so concurrent first runs are safe; a read-only disk still works from memory.
+priv fn load_models_file(settings_path: str, publish: bool) -> ModelsFile needs { std.sys.Env, std.sys.Fs } fails { rp_core.RpError } {
+    let path = models_path_for_settings(settings_path)
+    let raw_opt = read_config_text(path)?
+    let state_root = state_root_for_settings(settings_path)
+    let marker = std.path.join(state_root, rp_core.MODELS_MIGRATED_MARKER)
+    let migrated = (try std.sys.Fs.exists(marker)).ok() == .Some(true)
+    if raw_opt.is_none() {
+        if migrated {
+            return ModelsFile { path: path, root: empty_json_object(), sha256: .None }
+        }
+        let legacy = legacy_models_root(settings_path, state_root)?
+        if legacy.len() == 0 {
+            return ModelsFile { path: path, root: legacy, sha256: .None }
+        }
+        let text = render_models_root(legacy)
+        let bytes: [u8] = text
+        if publish && ensure_parent_dir(path) && rp_core.publish_private_no_replace(path, bytes) {
+            raw_opt = read_config_text(path)?
+        }
+        if raw_opt.is_none() {
+            validate_models_root(legacy, path)?
+            return ModelsFile { path: path, root: legacy, sha256: .None }
+        }
+    }
+    // Once `models.json` exists, however it was made, deleting it must not revive legacy settings.
+    if publish && !migrated && ensure_parent_dir(marker) {
+        let _ = try std.sys.Fs.write_atomic(marker, b"1\n")
+    }
+    let raw = raw_opt ?? "{}"
+    let root = parse_config_object(raw, path)?
+    validate_models_root(root, path)?
+    let raw_bytes: [u8] = raw
+    ModelsFile { path: path, root: root, sha256: .Some(rp_core.sha256_hex(raw_bytes)) }
+}
+
+priv fn validate_models_root(root: std.json.Value, path: str) fails { rp_core.RpError } {
+    reject_api_key(root, path, "")?
+    validate_model_fields(root, path)?
+    let _ = parse_models_providers(root, path)?
+}
+
+/// Provider endpoints, headers and CLI paths for the active state root. Read-only.
+pub fn load_models_providers() -> ModelsProviders needs { std.sys.Env, std.sys.Fs } fails { rp_core.RpError } {
+    let _ = rp_core.ensure_state_root_dir()
+    let file = load_models_file(direct_settings_path(), false)?
+    parse_models_providers(file.root, file.path)?
+}
+
+/// Write `doc.models_root` to `models.json` (0600) unless the file changed since it was loaded.
+/// Returns the new SHA-256.
+priv fn save_models_file(settings_path: str, mut doc: SettingsDocument) -> str needs { std.sys.Env, std.sys.Fs } fails { rp_core.RpError } {
+    let path = models_path_for_settings(settings_path)
+    let current: Option<str> = match read_config_text(path)? {
+        .Some(raw) => {
+            let raw_bytes: [u8] = raw
+            .Some(rp_core.sha256_hex(raw_bytes))
+        }
+        .None => .None
+    }
+    if current != doc.models_sha256 {
+        fail rp_core.RpError.conflict("models config '$path' changed while it was being updated; try again")
+    }
+    let text = render_models_root(doc.models_root)
+    let bytes: [u8] = text
+    // Write through a symlink (dotfile managers) instead of replacing it.
+    if current.is_none() && (try std.sys.Fs.lstat(path)).is_ok() {
+        fail rp_core.RpError.io("models config '$path' is a symlink to a missing file; create its target or remove the link")
+    }
+    let target = if current.is_some() { (try std.sys.Fs.resolve(path)).ok() ?? path.clone() } else { path.clone() }
+    if !ensure_parent_dir(target) || !rp_core.write_private_atomic(target, bytes) {
+        fail rp_core.RpError.io("failed to write models config '$path'")
+    }
+    let sha = rp_core.sha256_hex(bytes)
+    doc.models_path = path
+    doc.models_sha256 = .Some(sha.clone())
+    doc.models_dirty = false
+    sha
+}
