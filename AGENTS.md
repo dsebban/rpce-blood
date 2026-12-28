@@ -370,9 +370,9 @@ rpce-blood --tools-schema=explore
 rpce-blood -s tools-snapshot.json
 ```
 
-### Installing & Managing RepoPrompt Workflow Skills (`skillsVersion = 66`)
+### Installing & Managing RepoPrompt Workflow Skills (`skillsVersion = 67`)
 
-`rpce-blood` bundles all 10 RepoPrompt workflow skills (`rp-orchestrate`, `rp-swarm`, `rp-deep-plan`, `rp-optimize`, `rp-build`, `rp-review`, `rp-refactor`, `rp-investigate`, `rp-oracle-export`, `rp-reminder`) in both **MCP** (`/rp-swarm`, `/rp-build`) and **CLI** (`/rp-swarm-cli`, `/rp-build-cli`) variants:
+`rpce-blood` bundles all 10 RepoPrompt workflow skills (`rp-orchestrate`, `rp-deep-swarm`, `rp-deep-plan`, `rp-optimize`, `rp-build`, `rp-review`, `rp-refactor`, `rp-investigate`, `rp-oracle-export`, `rp-reminder`) in both **MCP** (`/rp-deep-swarm`, `/rp-build`) and **CLI** (`/rp-deep-swarm-cli`, `/rp-build-cli`) variants:
 
 ```sh
 # Install MCP skills globally into ~/.agents/skills (works across Codex, Pi, OpenCode, Cursor, Claude)

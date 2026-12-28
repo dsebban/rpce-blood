@@ -148,16 +148,17 @@ mkdir -p "$FAKE_HOME"
 HOME="$FAKE_HOME" "$BIN" skills install --global --both --target agents --cli-command rpce-cli --raw-json >/dev/null
 [ -f "$FAKE_HOME/.agents/skills/rp-build/SKILL.md" ] || fail "missing rp-build/SKILL.md"
 [ -f "$FAKE_HOME/.agents/skills/rp-build-cli/SKILL.md" ] || fail "missing rp-build-cli/SKILL.md"
-[ -f "$FAKE_HOME/.agents/skills/rp-swarm/SKILL.md" ] || fail "missing rp-swarm/SKILL.md"
-[ -f "$FAKE_HOME/.agents/skills/rp-swarm-cli/SKILL.md" ] || fail "missing rp-swarm-cli/SKILL.md"
-grep -q 'name: "rp-swarm-cli"' "$FAKE_HOME/.agents/skills/rp-swarm-cli/SKILL.md" || fail "rp-swarm-cli frontmatter name mismatch"
+[ -f "$FAKE_HOME/.agents/skills/rp-deep-swarm/SKILL.md" ] || fail "missing rp-deep-swarm/SKILL.md"
+[ -f "$FAKE_HOME/.agents/skills/rp-deep-swarm-cli/SKILL.md" ] || fail "missing rp-deep-swarm-cli/SKILL.md"
+grep -q 'name: "rp-deep-swarm-cli"' "$FAKE_HOME/.agents/skills/rp-deep-swarm-cli/SKILL.md" || fail "rp-deep-swarm-cli frontmatter name mismatch"
+[ ! -e "$FAKE_HOME/.agents/skills/rp-swarm" ] || fail "legacy rp-swarm should not be installed"
 grep -q 'name: "rp-build-cli"' "$FAKE_HOME/.agents/skills/rp-build-cli/SKILL.md" || fail "rp-build-cli frontmatter name mismatch"
 grep -q 'allow_implicit_invocation: true' "$FAKE_HOME/.agents/skills/rp-reminder/agents/openai.yaml" || fail "rp-reminder implicit policy mismatch"
 grep -q 'allow_implicit_invocation: false' "$FAKE_HOME/.agents/skills/rp-reminder-cli/agents/openai.yaml" || fail "rp-reminder-cli implicit policy mismatch"
 "$BIN" --list-tools=groups | grep -q 'explore' || fail "--list-tools=groups missing explore"
 "$BIN" -s "$TMPSTATE/snap.json" >/dev/null
 jq -e '.tools | length == 32' "$TMPSTATE/snap.json" >/dev/null || fail "-s snapshot tool count != 32"
-pass "Managed skills installer (v66 MCP+CLI, 10 skills incl. rp-swarm) & drop-in CLI flags (--list-tools=groups, -s)"
+pass "Managed skills installer (v67 MCP+CLI, 10 skills incl. rp-deep-swarm) & drop-in CLI flags (--list-tools=groups, -s)"
 
 # 8. dogfood-e2e.sh and review.sh, offline with a mock `claude`
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
