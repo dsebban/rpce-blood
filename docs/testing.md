@@ -91,7 +91,16 @@ Always do all three steps:
 
 ## Other `blood test` modes
 
-All 227 tests pass in the default mode. I ran the others once on macOS arm64:
+Linux `x86_64` CI checks the literal scanner against its line-by-line reference under AddressSanitizer and compares parallel search with sequential search under ThreadSanitizer. Blood `0.0.24` needs the compiler-rt package matching Clang (`libclang-rt-dev` on Ubuntu). To reproduce:
+
+```sh
+blood test pkg/fs/verify_fs_tests.blood -k 'seek-first literal scan' --asan
+blood test pkg/fs/fs_tests.blood -k 'work-stealing batches' --tsan
+```
+
+Both focused checks also passed locally on macOS 27.2 arm64 with Blood `0.0.24` and Apple Clang 21. This covers the two search tests only. The full sanitizer suite was not rerun on macOS.
+
+Historical macOS arm64 results with Blood `0.0.22` (227 tests passed in the default mode):
 
 | Mode | Result |
 | :--- | :--- |
@@ -102,7 +111,7 @@ All 227 tests pass in the default mode. I ran the others once on macOS arm64:
 | `--tsan` | Unusable here: every test crashes with signal 11, even in a six-test package |
 
 - The refused test uses simulated tasks, which only run with `--engine vm`. It passes there. Run it separately.
-- The `--asan` and `--tsan` failures also happen in the starter package, so they are not bugs in this port. Try them on Linux before relying on them.
+- The macOS `--asan` and `--tsan` failures also occurred in the starter package.
 - For more seeds, write `test "name" (seed: u64, mut t: std.Tape)`, then run `--seeds 500 --engine vm` or `--fuzz 30s`. A tape test without the `seed` parameter is refused.
 
 `--release` is worth adding to CI because it tests optimized code, which is what ships.

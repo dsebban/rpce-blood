@@ -11,5 +11,4 @@ Remove an entry when you fix it.
 ## Not proven in hosted CI
 
 - **Live side-by-side comparison with Swift `rpce-cli` requires macOS.** CI runs `python3 ./tools/bench/verify_parity.py --ref-bin none` (standalone verification of all 32 tools) and `@anomaly/tear` on Linux `x86_64` and `arm64`, while full side-by-side differential comparison against `/usr/local/bin/rpce-cli` runs on developer macOS machines (`make parity`).
-- **macOS has no hosted GitHub Actions runner job** (kept Linux-only intentionally to avoid macOS runner queues; macOS `arm64` is verified locally).
-- **AddressSanitizer (`--asan`) and ThreadSanitizer (`--tsan`)** are not usable in Blood `0.0.22` on macOS `arm64` and have not yet been enabled on Linux CI.
+- **macOS has no hosted GitHub Actions runner job** (kept Linux-only intentionally to avoid macOS runner queues). The [focused sanitizer checks](testing.md#other-blood-test-modes) passed locally on macOS `arm64` with Blood `0.0.24`.
