@@ -406,16 +406,38 @@ priv fn resolve_target_session_cwd(
     resolve_session_launch_cwd_for_id(ctx.state_dir, primary_root_or(base_roots.view_of(), ctx.cwd), sid)
 }
 
-/// Only `send`/`steer`/`respond` run a turn on the target; other ops use the caller's CWD.
-priv fn resolve_session_link_cwd(
+/// The bound worktree a new session inherits: only one sharing the primary root's repository.
+priv fn resolve_inherited_worktree(
+    state_dir: str,
+    base_cwd: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(bound_wt) = resolve_bound_worktree_override(state_dir) else {
+        return .None
+    }
+    if rp_vcs.worktree_shares_repo_with_root(base_cwd, bound_wt) {
+        return .Some(bound_wt)
+    }
+    .None
+}
+
+/// `send`/`steer`/`respond` run a turn on the target; `create_lane` inherits the bound worktree,
+/// overwriting any caller-supplied `worktree_path`; other ops use the caller's CWD.
+priv fn prepare_session_link_args_and_cwd(
     ctx: RuntimeContext,
     args: std.json.Value,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
+) -> (std.json.Value, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
     let op = rp_core.arg_opt_str(args, "op") ?? ""
     if op == "send" || op == "steer" || op == "respond" {
-        return resolve_target_session_cwd(ctx, args)?
+        return (args.clone(), resolve_target_session_cwd(ctx, args)?)
     }
-    resolve_active_cwd(ctx)?
+    if op != "create_lane" {
+        return (args.clone(), resolve_active_cwd(ctx)?)
+    }
+    let (base_roots, _) = load_unremapped_workspace_state(ctx)?
+    let base_cwd = primary_root_or(base_roots.view_of(), ctx.cwd)
+    let inherited = resolve_inherited_worktree(ctx.state_dir, base_cwd)
+    let lane_cwd = if inherited is .Some(wt) { rp_vcs.remap_root_for_worktree(base_cwd, wt) } else { base_cwd }
+    (json_with_set_str_field(args, "worktree_path", inherited ?? ""), lane_cwd)
 }
 
 priv fn validate_explore_fanout_worktree_args(
@@ -457,12 +479,10 @@ priv fn prepare_agent_launch_args_and_cwd(
         return (norm, eff_cwd)
     }
     let inherit = rp_core.arg_opt_bool(args, "inherit_worktree") ?? true
-    if inherit && resolve_bound_worktree_override(ctx.state_dir) is .Some(bound_wt) {
-        if rp_vcs.worktree_shares_repo_with_root(base_cwd, bound_wt) {
-            let eff_cwd = rp_vcs.remap_root_for_worktree(base_cwd, bound_wt)
-            let norm = json_with_default_str_field(args, "worktree_path", bound_wt)
-            return (norm, eff_cwd)
-        }
+    if inherit && resolve_inherited_worktree(ctx.state_dir, base_cwd) is .Some(bound_wt) {
+        let eff_cwd = rp_vcs.remap_root_for_worktree(base_cwd, bound_wt)
+        let norm = json_with_default_str_field(args, "worktree_path", bound_wt)
+        return (norm, eff_cwd)
     }
     (args.clone(), base_cwd)
 }
@@ -1494,8 +1514,8 @@ priv fn dispatch_canonical_inner(
     }
     // 24. agent_session_link
     if canonical == "agent_session_link" {
-        let launch_cwd = resolve_session_link_cwd(ctx, args)?
-        return rp_agents.handle_agent_session_link(args, ctx.state_dir, ctx.settings_path, launch_cwd)?
+        let (link_args, launch_cwd) = prepare_session_link_args_and_cwd(ctx, args)?
+        return rp_agents.handle_agent_session_link(link_args, ctx.state_dir, ctx.settings_path, launch_cwd)?
     }
     // 25. session_admin
     if canonical == "session_admin" {

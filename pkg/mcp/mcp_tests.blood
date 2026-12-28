@@ -1541,3 +1541,72 @@ test "mcp agent_session_link and become_overseer launch the target session's wor
         }
     }
 }
+
+test "mcp agent_session_link create_lane keeps the lane in the selected worktree across turns" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let tmp = std.test.TempDir.with_prefix("rp-mcp-lane-cwd")?
+        let raw_base = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(raw_base)?
+
+        let repo = std.path.join(base, "repo")
+        init_committed_repo(repo, "MAIN\n")?
+        let wt_caller = std.path.join(base, "wt-caller")
+        let _ = rp_vcs.run_git_checked(repo, ["worktree", "add", "-b", "wt-caller", wt_caller.clone()], 10)?
+
+        let state_dir = std.path.join(base, "state")
+        let ctx = runtime_context_in_dir(state_dir, repo)
+        let _ = dispatch_ok(ctx, "manage_workspaces", "{\"action\":\"create\",\"name\":\"Repo\",\"folder_path\":\"${repo}\",\"switch_to_created\":true}")?
+        let patch = std.sys.EnvPatch.new().set("REPOPROMPT_CLAUDE_COMMAND", "/bin/echo")?
+        provide { std.sys.Env = std.sys.Env.Overlay(move patch) } {
+            // With nothing bound, a caller-supplied `worktree_path` is discarded.
+            let unbound = dispatch_ok(ctx, "agent_session_link", "{\"op\":\"create_lane\",\"model_id\":\"claudeCode:claude-sonnet-4-6\",\"worktree_path\":\"${wt_caller}\"}")?
+            assert lane_worktree(state_dir, unbound)? == ""
+
+            let _ = dispatch_ok(ctx, "manage_worktree", "{\"op\":\"select\",\"worktree\":\"wt-caller\"}")?
+            let messages: Vec<str> = [",\"message\":\"go\"", ""]
+            for i in 0..messages.len() {
+                let out = dispatch_ok(ctx, "agent_session_link", "{\"op\":\"create_lane\",\"model_id\":\"claudeCode:claude-sonnet-4-6\",\"worktree_path\":\"/spoofed\"${messages[i]}}")?
+                assert lane_worktree(state_dir, out)? == wt_caller
+                let sid = lane_session_id(out)?
+                if !messages[i].is_empty() {
+                    assert recorded_turn_cwd(state_dir, sid)? == wt_caller
+                    remove_turn_specs(state_dir, sid)?
+                }
+                let _ = dispatch_ok(ctx, "agent_session_link", "{\"op\":\"send\",\"session_id\":\"${sid}\",\"message\":\"again\"}")?
+                assert recorded_turn_cwd(state_dir, sid)? == wt_caller
+            }
+        }
+    }
+}
+
+priv fn lane_session_id(create_lane_out: str) -> str fails { std.Malformed, std.json.Bad } {
+    let parsed = parse_json_t(create_lane_out)?
+    let .Some(sid) = parsed.get_view("session_id") else { return "<missing session_id>" }
+    sid.as_str() ?? "<non-string session_id>"
+}
+
+priv fn lane_worktree(
+    state_dir: str,
+    create_lane_out: str,
+) -> str needs { std.sys.Fs } fails { std.Malformed, std.json.Bad, rp_core.RpError } {
+    let .Some(rec) = rp_agents.load_session_at(state_dir, lane_session_id(create_lane_out)?)? else {
+        return "<missing lane>"
+    }
+    rec.worktree_path.clone()
+}
+
+/// Drop the unconsumed turn specs so the next `recorded_turn_cwd` reads only the follow-up turn.
+priv fn remove_turn_specs(state_dir: str, session_id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let turns = std.path.join(state_dir, "agents/turns")
+    let entries = std.sys.Fs.list(turns)?
+    for i in 0..entries.len() {
+        if entries[i].name.starts_with(session_id) {
+            std.sys.Fs.remove(std.path.join(turns, entries[i].name.clone()))?
+        }
+    }
+}
