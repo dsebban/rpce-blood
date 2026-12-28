@@ -407,40 +407,9 @@ priv fn is_hint_stopword(word: str, is_review: bool) -> bool {
     is_stopword(word) || (is_review && is_review_stopword(word))
 }
 
-/// Zero-alloc case-insensitive ASCII substring search using a SIMD `std.bytes.ByteSet` on `needle[0]`.
+/// Match discovery hints with the same ASCII folding as literal file search.
 pub fn bytes_contains_ascii_icase(haystack: [u8], needle_low: [u8]) -> bool {
-    let hn = haystack.len()
-    let nn = needle_low.len()
-    if nn == 0 { return true }
-    if hn < nn { return false }
-    let first_low = ascii_lower_byte(needle_low[0])
-    let first_up = if first_low >= 'a' && first_low <= 'z' { first_low - 32u8 } else { first_low }
-    let mask: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
-    mask[(first_low >> 6).to_u64()] = mask[(first_low >> 6).to_u64()] | (1u64 << (first_low & 63u8).to_u64())
-    mask[(first_up >> 6).to_u64()] = mask[(first_up >> 6).to_u64()] | (1u64 << (first_up & 63u8).to_u64())
-    let bs = std.bytes.ByteSet.from_bitmap(mask)
-    let limit = hn - nn
-    let pos: u64 = 0
-    while pos <= limit {
-        let .Some(hit) = bs.find_first(haystack, pos) else {
-            return false
-        }
-        if hit > limit {
-            return false
-        }
-        let ok = for k in 1..nn {
-            if ascii_lower_byte(haystack[hit + k]) != ascii_lower_byte(needle_low[k]) {
-                break false
-            }
-        } else {
-            true
-        }
-        if ok {
-            return true
-        }
-        pos = hit + 1
-    }
-    false
+    needle_low.is_empty() || rp_fs.find_bytes_ascii_fold(haystack, 0, haystack.len(), needle_low) < haystack.len()
 }
 
 /// Zero-alloc exact byte-slice substring search backed by `std.bytes.find`.
@@ -943,6 +912,35 @@ priv fn apply_test_and_metadata_penalties(
     score
 }
 
+/// Score exact symbols before folding the worker's disposable prefix. Discovery
+/// keywords are already lowercase, so a single pass serves all keyword probes.
+priv fn score_candidate_body(mut body: [u8], hints: DiscoveryHints) -> u64 {
+    let score: u64 = 0
+    for symbol in hints.symbol_hints {
+        if bytes_contains_exact(body, symbol) { score += 35 }
+    }
+    if hints.keywords.is_empty() { return score }
+    let at: u64 = 0
+    while at + 32 <= body.len() {
+        let lower = std.simd.u8x32.load(body, at).to_ascii_lower()
+        lower.store(mut body, at)
+        at += 32
+    }
+    while at < body.len() {
+        body[at] = std.text.ascii_lower(body[at])
+        at += 1
+    }
+    let kw_hits: u64 = 0
+    for keyword in hints.keywords {
+        if bytes_contains_exact(body, keyword) {
+            score += 8
+            kw_hits += 1
+            if kw_hits == 12 { break }
+        }
+    }
+    score
+}
+
 /// Score a workspace file against extracted `DiscoveryHints` and optional git-changed paths
 /// using zero-alloc byte scanning and a worker-local reusable `scratch` buffer.
 priv fn score_candidate_file(
@@ -1014,24 +1012,10 @@ priv fn score_candidate_file(
     let est_tokens = rp_core.estimate_tokens(actual_size)
 
     if has_text {
-        let body_bytes = scratch.view_of()
-        for i in 0..hints.symbol_hints.len() {
-            let sym_b: [u8] = hints.symbol_hints[i]
-            if bytes_contains_exact(body_bytes, sym_b) {
-                score += 35
-            }
-        }
-        let kw_hits: u64 = 0
-        for i in 0..hints.keywords.len() {
-            let kw_b: [u8] = hints.keywords[i]
-            if bytes_contains_ascii_icase(body_bytes, kw_b) {
-                kw_hits += 1
-                if kw_hits <= 12 {
-                    score += 8
-                }
-            }
-        }
-        if score == 0 && bytes_has_non_ws(body_bytes) && actual_size <= 32_768 {
+        let n = scratch.len()
+        let body = scratch.slice_mut(0, n)
+        score += score_candidate_body(mut body, hints)
+        if score == 0 && actual_size <= 32_768 && bytes_has_non_ws(body) {
             score = 1
         }
     }
@@ -1321,10 +1305,9 @@ priv fn trim_auto_codemaps_to_budget(
     ws_roots: [rp_fs.WorkspaceRoot],
     state_dir: str,
     raw_codemaps: [str],
-    codemaps_disabled: bool,
     max_tokens: u64,
 ) -> (Vec<str>, u64) needs { std.sys.Fs } {
-    if codemaps_disabled || raw_codemaps.is_empty() || max_tokens == 0 {
+    if raw_codemaps.is_empty() || max_tokens == 0 {
         return ([], 0u64)
     }
     let out: Vec<str> = []
@@ -1366,7 +1349,7 @@ priv fn finalize_discovery(
         selected_paths: picks.selected_paths.clone(),
         manual_codemap_paths: [],
         slices: Map.new(),
-        codemap_auto_enabled: true,
+        codemap_auto_enabled: !codemaps_disabled,
     }
     let ws_roots = rp_context.build_workspace_roots(roots_raw)
     let raw_codemaps = rp_context.compute_auto_codemap_paths_with_walked(ws_roots.view_of(), walked_by_root, sel)
@@ -1384,7 +1367,6 @@ priv fn finalize_discovery(
         ws_roots.view_of(),
         state_dir,
         raw_codemaps.view_of(),
-        codemaps_disabled,
         remaining_for_cm,
     )
 

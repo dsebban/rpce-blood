@@ -75,6 +75,23 @@ printf '%s' "$codemap_out" | grep -q 'pub struct RpError' \
     || fail "get_code_structure missing RpError signature: $codemap_out"
 pass "get_code_structure parses native .blood CodeMap graph"
 
+# A disabled builder must skip discovery, not just discard its results after indexing.
+map_repo="$TMPSTATE/map-repo"
+mkdir -p "$map_repo"
+printf 'struct Consumer { let peer: PeerType }\n' > "$map_repo/Consumer.swift"
+printf 'struct PeerType {}\n' > "$map_repo/Peer.swift"
+builder=("$BIN" --working-dir "$map_repo" --raw-json)
+clarify=(-c context_builder -j '{"instructions":"Inspect Consumer","response_type":"clarify"}')
+REPOPROMPT_STATE_DIR="$TMPSTATE/maps-on" "${builder[@]}" "${clarify[@]}" |
+    jq -e '.ok and (.auto_codemap_paths | length == 1) and (.auto_codemap_paths[0] | endswith("/Peer.swift"))' >/dev/null \
+    || fail "builder control did not discover Peer.swift"
+REPOPROMPT_STATE_DIR="$TMPSTATE/maps-off" "${builder[@]}" -c app_settings -j '{"op":"set","key":"code_maps.globally_disabled","value":true}' |
+    jq -e '.ok' >/dev/null || fail "could not disable CodeMaps"
+REPOPROMPT_STATE_DIR="$TMPSTATE/maps-off" "${builder[@]}" "${clarify[@]}" |
+    jq -e '.ok and .scanned_files == 2 and .auto_codemap_paths == []' >/dev/null || fail "builder ignored disabled CodeMaps"
+[ ! -e "$TMPSTATE/maps-off/_codemap_cache" ] || fail "builder indexed files with CodeMaps disabled"
+pass "context_builder skips disabled CodeMaps"
+
 # 6. Dual-era MCP stdio conformance
 # 6a. Modern 2026-07-28 server/discover + tools/list (32 tools)
 mcp_modern_out="$(

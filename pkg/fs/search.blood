@@ -721,38 +721,50 @@ priv fn is_word_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '_'
 }
 
+@inline
+priv fn folded_match_at(buf: [u8], pos: u64, needle: [u8]) -> bool {
+    for i in 0..needle.len() {
+        if std.text.ascii_lower(buf[pos + i]) != std.text.ascii_lower(needle[i]) {
+            return false
+        }
+    }
+    true
+}
+
 /// Zero-allocation ASCII-folded substring search over `buf[from..to]`.
 /// Returns the first byte offset in `from..to` where `needle` matches ignoring ASCII case, or `to` on miss.
-priv fn find_bytes_ascii_fold(buf: [u8], from: u64, to: u64, needle: [u8]) -> u64 {
+pub fn find_bytes_ascii_fold(buf: [u8], from: u64, to: u64, needle: [u8]) -> u64 {
     let m = needle.len()
     if m == 0 { return from }
     if to <= from || to - from < m { return to }
-    let limit = to - m + 1
     let f0 = std.text.ascii_lower(needle[0])
     let f0_upper = if std.text.is_ascii_lower(f0) { f0 - 32u8 } else { f0 }
-    let is_alpha = f0 != f0_upper
-    let tail_off = m - 1
-    let flast = std.text.ascii_lower(needle[tail_off])
+    if m == 1 { return std.bytes.find_byte2(buf, from, to, f0, f0_upper) }
 
+    let limit = to - m + 1
     let at = from
-    while at < limit {
-        let pos = if is_alpha {
-            std.bytes.find_byte2(buf, at, limit, f0, f0_upper)
-        } else {
-            std.bytes.find_byte(buf, at, limit, f0)
-        }
-        if pos >= limit { return to }
-        if m == 1 { return pos }
-        if std.text.ascii_lower(buf[pos + tail_off]) == flast {
-            let ok = for k in 1..tail_off {
-                if std.text.ascii_lower(buf[pos + k]) != std.text.ascii_lower(needle[k]) {
-                    break false
-                }
-            } else {
-                true
+    // Like std.bytes.find, probe two rare bytes at their distance apart. Both loads
+    // stay inside the slice because each lane is a valid start for the whole needle.
+    if limit - at >= 32 {
+        let (i, j) = std.bytes.find_pair_offsets(needle)
+        let a = std.text.ascii_lower(needle[i])
+        let b = std.text.ascii_lower(needle[j])
+        while limit - at >= 32 {
+            let left = std.simd.u8x32.load(buf, at + i).to_ascii_lower()
+            let right = std.simd.u8x32.load(buf, at + j).to_ascii_lower()
+            let mask = ((left == a) & (right == b)).bitmask().to_u64()
+            while mask != 0 {
+                let pos = at + mask.trailing_zeros()
+                if folded_match_at(buf, pos, needle) { return pos }
+                mask = mask.clear_lowest()
             }
-            if ok { return pos }
+            at += 32
         }
+    }
+    while at < limit {
+        let pos = std.bytes.find_byte2(buf, at, limit, f0, f0_upper)
+        if pos >= limit { return to }
+        if folded_match_at(buf, pos, needle) { return pos }
         at = pos + 1
     }
     to
@@ -1039,22 +1051,22 @@ priv fn scan_literal_seek_first(
     let n = raw.len()
     let pos = content_start
     while pos < n {
-        let hit = if case_insensitive {
-            find_bytes_ascii_fold(raw, pos, n, needle)
-        } else {
-            std.bytes.find(raw, pos, n, needle)
-        }
-        if hit >= n { break }
-        let line_start = match std.bytes.rfind_byte(raw[pos..hit], '\n') {
-            .Some(off) => pos + off + 1
-            .None => pos
-        }
+        // `pos` starts a line. CR and LF are word boundaries, so the first accepted
+        // occurrence is also the first on its line, unless it spans a terminator.
+        let .Some(offset) = find_literal_in_slice(raw, pos, n, needle, case_insensitive, whole_word) else { break }
+        let hit = pos + offset
         let nl = std.bytes.find_byte(raw, hit, n, '\n')
-        let line_end = line_text_end(raw, line_start, nl)
-        // The per-line check rejects occurrences crossing the line end and retries later
-        // occurrences on the same line when `whole_word` rejects the first.
-        if find_literal_in_slice(raw, line_start, line_end, needle, case_insensitive, whole_word) is .Some(col_0) {
-            sink.record(raw, entry, line_start, line_end, col_0 + 1)
+        let line_end = line_text_end(raw, pos, nl)
+        if hit + needle.len() <= line_end {
+            if sink.matches.len() >= per_file_cap {
+                sink.total_in_file += 1
+            } else {
+                let line_start = match std.bytes.rfind_byte(raw[pos..hit], '\n') {
+                    .Some(off) => pos + off + 1
+                    .None => pos
+                }
+                sink.record(raw, entry, line_start, line_end, hit - line_start + 1)
+            }
         }
         pos = if nl < n { nl + 1 } else { n }
     }
@@ -1173,8 +1185,7 @@ priv fn collect_prepared_candidates(
 
     let walked = walk_files(root, options.ignore)?
     let filtered: Vec<FileEntry> = []
-    for i in 0..walked.len() {
-        let entry = walked[i]
+    for entry in move walked {
         if !passes_compiled_filters(entry.rel_path, entry.full_path, cf) {
             continue
         }
@@ -1184,7 +1195,7 @@ priv fn collect_prepared_candidates(
             }
         }
         if search_content {
-            filtered.push(entry.clone())
+            filtered.push(move entry)
         }
     }
     filtered

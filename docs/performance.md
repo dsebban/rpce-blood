@@ -1,10 +1,33 @@
 # Performance
 
-All numbers here are **reported** by the porting session, on one Mac, against a 4,122-file repository. I did not repeat them.
+## Linux: wide trees and multi-term queries improved most
 
-## Results (Apple M2 Pro, 4,122-file Swift repository)
+These are end-to-end timings for `3b976b0` and `0.10.0` on one Linux x86_64 host (4 vCPUs, Blood `0.0.24`, `--lto full --opt 3`). The new Linux build also disables packed relocations for [glibc compatibility](ci-cd.md#linux-tarball-compatibility). Each cell gives the **median in milliseconds (min to max)** for ten alternating runs per build after one warm-up. CLI includes process startup and `/usr/bin/time`. MCP measures a request and reply on an initialized stdio server.
 
-| Workload | `v0.3.0` (`origin/main`) | Current (`--lto full --opt 3`) | Swift `rpce-cli` (`1.10.0`) | Notes |
+| Workload | CLI before | CLI after | MCP before | MCP after |
+| :--- | ---: | ---: | ---: | ---: |
+| `file_search`, ignore case, count `eRRor` | 51.3 (47.7–71.4) | 33.9 (30.3–41.9) | 41.7 (39.8–47.7) | 23.6 (22.4–31.3) |
+| `context_builder`, short query | 184.3 (179.6–226.3) | 117.0 (113.4–145.3) | 179.2 (171.0–191.7) | 111.1 (104.0–123.2) |
+| Same query, CodeMaps disabled | 191.8 (169.2–207.4) | 49.3 (45.9–68.9) | 159.8 (155.5–174.3) | 41.7 (39.0–55.0) |
+| `context_builder`, long query | 386.9 (373.0–412.6) | 208.5 (204.0–221.9) | 413.0 (375.0–477.6) | 222.8 (196.4–253.4) |
+| `context_builder`, `WorkspaceRoot` only | 135.1 (126.1–164.3) | 125.8 (121.4–136.0) | 120.3 (115.7–135.1) | 122.0 (108.5–129.8) |
+| Full tree, actual checkout | 20.0 (19.5–22.6) | 18.3 (17.7–20.2) | 16.7 (16.6–24.0) | 15.6 (15.3–18.7) |
+| Full tree, 12,000 sibling files | 247.1 (243.1–267.2) | 16.6 (15.6–25.6) | 240.6 (237.6–292.2) | 14.0 (12.7–17.6) |
+| Full tree, 5,000 sibling directories | 213.6 (210.4–226.0) | 54.8 (52.8–61.8) | 216.9 (208.6–231.0) | 48.7 (47.9–49.8) |
+
+The checkout was [RepoPrompt CE at `d0d00cfa`](https://github.com/repoprompt/repoprompt-ce/tree/d0d00cfa5df08fe0afd0c65f0f1a590e90d3371d), with 4,014 files scanned. The last two rows are synthetic stress cases, with one `src.swift` per directory in the last row. The single-term query and the actual checkout's tree had overlapping ranges. Don't extrapolate the wide-tree results to typical repositories.
+
+The builder ran local heuristic discovery in `clarify` mode, without provider latency. The short query was `Trace WorkspaceRoot selection tokens file tree filters and context discovery`. The long query appended `project settings pattern overview isolation import owner generics schema compilation initialization diagnostics`. Both builds used separate state directories seeded with the same workspace IDs. Across 15 workloads on each transport, all 300 measured pairs returned identical CLI output or MCP tool text. The harness also verified the exported context packs against their references.
+
+- The old builder spent about 74% of sampled user CPU in two byte-search routines on the long query. It now scores exact symbols first, then folds each worker's buffer once for all keywords. Disabled CodeMaps skip discovery entirely. Peak MCP RSS with CodeMaps disabled fell from 34.0 to 15.1 MiB.
+- Literal search tests two bytes at a time across 32 candidate positions and verifies each surviving match. The `eRRor` case still counted 31,320 matching lines across 1,890 files.
+- The tree builder uses the walkers' grouped paths to avoid scanning every sibling on insertion. The walker indexes directory names until it sorts the final output. Peak CLI RSS on the sibling-directory case rose from 14.0 to 14.6 MiB. A separate six-file `manage_selection` case also used more peak MCP memory (22.0 to 25.6 MiB).
+
+## Historical results (Apple M2 Pro, 4,122-file Swift repository)
+
+The porting session reported the Mac measurements below. They used a different checkout and were not repeated in the Linux comparison.
+
+| Workload | `v0.3.0` | Porting build (`--lto full --opt 3`) | Swift `rpce-cli` (`1.10.0`) | Notes |
 | :--- | ---: | ---: | ---: | :--- |
 | Cold MCP handshake (`initialize` + `tools/list`) | 4.5 ms | **4.26 ms** (2.5 MiB) | 173.2 ms | **40.7x faster** (1 dylib vs 34) |
 | Warm `get_file_tree(full)` (MCP stdio) | 42 ms | **20.52 ms** | 63.14 ms | **3.08x faster**; index-based `TreeNode` rendering |
@@ -36,7 +59,7 @@ Use a large repository. The problems below were invisible on a small one.
 5. **Change trees in place.** Cloning a subtree on each insert makes building it quadratic.
 6. **Skip `stat` calls** until something needs the size or time.
 7. **Use Blood's own packages.** `walk` replaced a hand-written directory walker, and `cache.Lru` replaced ad hoc caching.
-8. **SIMD last.** `std.bytes.find_byte` already uses it. Only newline counting needed hand-written `std.simd`.
+8. **SIMD last.** `std.bytes.find_byte` already uses it. Profile before adding specialized loops for newline counting or ASCII folding.
 
 ## Wave-2 architecture wins (stat-validated negative-filter index, seek-first search, single-walk builder)
 
