@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Dual-Oracle review of the diff from <compare-ref> with rpce-blood's context_builder, as Markdown.
+# Single- or multi-Oracle review of the diff from <compare-ref> with rpce-blood's context_builder, as Markdown.
 # usage: tools/ci/review.sh <rpce-blood-bin> <compare-ref> <out.md> [<debug.log>]
 #
 #   RPCE_REVIEW_DISCOVERY_MODEL  context_builder.model (CLI discovery agent with heuristic fallback)
 #   RPCE_REVIEW_ORACLE_MODEL     primary Oracle (fallback: RPCE_REVIEW_MODEL)
-#   RPCE_REVIEW_SECOND_ORACLE    second Oracle; empty disables it; skipped without its provider key
+#   RPCE_REVIEW_SECOND_ORACLE    optional second Oracle (default: empty = single Oracle)
 #   RPCE_REVIEW_PR_COMMENT_OUT   also write a copy of at most 60000 characters for a PR comment
 set -euo pipefail
 
@@ -19,7 +19,7 @@ debug_log="${4:-/dev/null}"
 
 discovery_model="${RPCE_REVIEW_DISCOVERY_MODEL:-claudeCode:claude-sonnet-5-6:low}"
 oracle_model="${RPCE_REVIEW_ORACLE_MODEL:-${RPCE_REVIEW_MODEL:-claudeCode:claude-sonnet-5-6:high}}"
-second_oracle="${RPCE_REVIEW_SECOND_ORACLE-openai/gpt-6.3-astra:medium}"
+second_oracle="${RPCE_REVIEW_SECOND_ORACLE:-}"
 
 # Drop an HTTP second Oracle whose provider has no key in the environment.
 if [[ "$second_oracle" == */* ]]; then

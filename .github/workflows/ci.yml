@@ -238,26 +238,68 @@ jobs:
           language or stdlib behavior with `blood guide`, `blood show` or `blood map` instead of guessing.
           EOF
 
-      - name: Run the multi-workflow live E2E
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-        run: ./tools/ci/dogfood-e2e.sh ./rpce-blood-debug
-
-      - name: Review the diff
+      - name: Run the multi-workflow live E2E & diff review via auth-proxy
         id: review
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           COMPARE: ${{ steps.base.outputs.compare }}
         run: |
           set -euo pipefail
+          rm -f "$RUNNER_TEMP/review-comment.md" "$RUNNER_TEMP/review.md" "$RUNNER_TEMP/review-debug.log"
           if [ -z "$ANTHROPIC_API_KEY" ]; then
-            echo "::notice::ANTHROPIC_API_KEY is not set; skipping the review"
+            echo "::notice::ANTHROPIC_API_KEY is not set; running offline dogfood E2E and skipping review"
+            ./tools/ci/dogfood-e2e.sh ./rpce-blood-debug
             echo "generated=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          rm -f "$RUNNER_TEMP/review-comment.md" "$RUNNER_TEMP/review.md" "$RUNNER_TEMP/review-debug.log"
+
+          # Keep the real ANTHROPIC_API_KEY isolated inside rpce-blood auth-proxy;
+          # dogfood-e2e.sh, Claude Code, and review.sh only receive a per-run loopback proxy token.
+          proxy_dir="$(mktemp -d)"
+          proxy_token="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          proxy_pid=""
+          cleanup_proxy() {
+            if [ -n "$proxy_pid" ]; then
+              kill "$proxy_pid" 2>/dev/null || true
+              wait "$proxy_pid" 2>/dev/null || true
+            fi
+            rm -rf "$proxy_dir"
+          }
+          trap cleanup_proxy EXIT
+
+          RPCE_CI_PROXY_TOKEN="$proxy_token" \
+            ./rpce-blood auth-proxy \
+              --provider anthropic \
+              --listen 127.0.0.1:0 \
+              --addr-file "$proxy_dir/addr" \
+              --proxy-token-env RPCE_CI_PROXY_TOKEN \
+              --max-requests 200 \
+              >/dev/null 2>"$proxy_dir/proxy.log" &
+          proxy_pid=$!
+
+          for _ in $(seq 1 50); do
+            [ -s "$proxy_dir/addr" ] && break
+            sleep 0.1
+          done
+          if [ ! -s "$proxy_dir/addr" ]; then
+            cat "$proxy_dir/proxy.log" >&2 || true
+            echo "::error::rpce-blood auth-proxy failed to bind" >&2
+            exit 1
+          fi
+          proxy_url="$(cat "$proxy_dir/addr")"
+
+          # Scrub the real upstream key from this shell so child processes only see the ephemeral proxy token.
+          unset ANTHROPIC_API_KEY
+
+          # dogfood-e2e.sh calls direct HTTP anthropic/claude-haiku-4-5 (`${ANTHROPIC_BASE_URL}/messages`),
+          # so pass `${proxy_url}/v1`.
+          ANTHROPIC_API_KEY="$proxy_token" \
+          ANTHROPIC_BASE_URL="${proxy_url}/v1" \
+            ./tools/ci/dogfood-e2e.sh ./rpce-blood-debug
+
+          # review.sh runs Claude Code (`claude -p`), which appends `/v1/messages` to `ANTHROPIC_BASE_URL`.
+          ANTHROPIC_API_KEY="$proxy_token" \
+          ANTHROPIC_BASE_URL="$proxy_url" \
           RPCE_REVIEW_PR_COMMENT_OUT="$RUNNER_TEMP/review-comment.md" \
             ./tools/ci/review.sh ./rpce-blood-debug "$COMPARE" "$RUNNER_TEMP/review.md" "$RUNNER_TEMP/review-debug.log"
           echo "generated=true" >> "$GITHUB_OUTPUT"
