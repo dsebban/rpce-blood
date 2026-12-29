@@ -20,9 +20,54 @@ namespace rp_agents
 // ---------------------------------------------------------------------------
 
 priv const DEFAULT_SUBAGENT_WAIT_SECONDS: u64 = 120
+pub const DEFAULT_DETACHED_TURN_TIMEOUT_SECONDS: u64 = 1800
 priv const MAX_CLEANUP_SESSION_IDS: u64 = 256
 priv const DEFAULT_CLEANUP_SUBAGENTS_LIMIT: u64 = 100
 priv const DEFAULT_WAIT_INSTRUCTION_TIMEOUT: u64 = 600
+
+/// Extract an optional timeout argument accepting both `timeout` and `timeout_seconds` aliases.
+/// Fails with `invalid_params` if both are supplied with conflicting values.
+pub fn extract_timeout_arg(args: std.json.Value) -> Option<u64> fails { rp_core.RpError } {
+    let t1 = rp_core.arg_opt_u64(args, "timeout")
+    let t2 = rp_core.arg_opt_u64(args, "timeout_seconds")
+    match (t1, t2) {
+        (.Some(a), .Some(b)) => {
+            if a != b {
+                fail rp_core.RpError.invalid_params("conflicting 'timeout' ($a) and 'timeout_seconds' ($b) values")
+            }
+            .Some(a)
+        },
+        (.Some(a), .None) => .Some(a),
+        (.None, .Some(b)) => .Some(b),
+        (.None, .None) => .None,
+    }
+}
+
+/// Resolve the turn execution timeout (in seconds), decoupling detached background turns
+/// (`DEFAULT_DETACHED_TURN_TIMEOUT_SECONDS = 1800`) from synchronous caller wait timeouts
+/// (`DEFAULT_SUBAGENT_WAIT_SECONDS = 120`).
+pub fn resolve_turn_timeout_sec(explicit: Option<u64>, detach: bool) -> u64 {
+    let fallback = if detach { DEFAULT_DETACHED_TURN_TIMEOUT_SECONDS } else { DEFAULT_SUBAGENT_WAIT_SECONDS }
+    match explicit {
+        .Some(v) => if v > 0u64 { v } else { fallback },
+        .None => fallback,
+    }
+}
+
+priv fn last_error_text(rec: AgentSessionRecord) -> str {
+    let idx = rec.activities.len()
+    while idx > 0 {
+        idx -= 1
+        let act = rec.activities[idx].clone()
+        if act.is_error || normalized_activity_role(act) == "error" {
+            let trimmed = act.text.trim()
+            if !trimmed.is_empty() {
+                return trimmed
+            }
+        }
+    }
+    ""
+}
 
 priv fn load_agent_settings(
     settings_path: str,
@@ -188,6 +233,14 @@ pub fn push_session_snapshot_json(mut out: std.bytes.Bytes, rec: AgentSessionRec
     if !last_msg.is_empty() {
         rp_core.json_push_str_field(mut out, "last_assistant_message", last_msg, false)
     }
+    if rec.status == .Failed {
+        let last_err = last_error_text(rec)
+        if !last_err.is_empty() {
+            let bounded_err = rp_providers.utf8_tail_slice(last_err, 1536u64)
+            rp_core.json_push_str_field(mut out, "last_error", bounded_err, false)
+            rp_core.json_push_str_field(mut out, "error", bounded_err, false)
+        }
+    }
 
     if rec.pending_interaction is .Some(pi) {
         rp_core.json_push_str_field(mut out, "interaction_id", pi.interaction_id, false)
@@ -247,6 +300,7 @@ priv fn extract_single_or_multi_session_ids(
 priv fn record_cli_turn_outcome(
     mut rec: AgentSessionRecord,
     cli_res: Result<rp_providers.CliRunResult, rp_core.RpError>,
+    partial_output: str,
     next_turn: u64,
     end_now: str,
 ) needs { std.sys.Random } {
@@ -298,6 +352,19 @@ priv fn record_cli_turn_outcome(
             rec.status = .Failed
         },
         .Err(e) => {
+            let trimmed_partial = partial_output.trim()
+            if !trimmed_partial.is_empty() {
+                rec.append_activity(TranscriptActivity.new(
+                    rp_core.new_uuid(),
+                    next_turn,
+                    "assistant",
+                    "[partial output before failure]\n${trimmed_partial}",
+                    "",
+                    "",
+                    end_now,
+                    false,
+                ))
+            }
             rec.append_activity(TranscriptActivity.new(
                 rp_core.new_uuid(), next_turn, "error", e.message, "", "", end_now, true,
             ))
@@ -354,6 +421,10 @@ priv fn turn_provider_sid_path_at(state_dir: str, session_id: str, turn_token: s
 /// Path to the JSON specification consumed by the detached background turn worker process.
 priv fn turn_spec_path_at(state_dir: str, session_id: str, turn_token: str) -> str {
     std.path.join(turns_dir_at(state_dir), "${session_id}-${turn_token}.spec.json")
+}
+
+priv fn turn_partial_output_path_at(state_dir: str, session_id: str, turn_token: str) -> str {
+    std.path.join(turns_dir_at(state_dir), "${session_id}-${turn_token}.partial.txt")
 }
 
 /// Persistent spec written for a detached turn worker launched via `--internal-run-turn <spec>`.
@@ -545,6 +616,7 @@ priv fn reconcile_session_liveness(
         remove_file_quiet(turn_child_pid_path_at(state_dir, rec.id, expected_token))
         remove_file_quiet(turn_provider_sid_path_at(state_dir, rec.id, expected_token))
         remove_file_quiet(turn_spec_path_at(state_dir, rec.id, expected_token))
+        remove_file_quiet(turn_partial_output_path_at(state_dir, rec.id, expected_token))
     }
     updated ?? rec.clone()
 }
@@ -586,7 +658,7 @@ pub fn execute_recorded_turn(
         .Some(sel) => sel.model,
         .None => rec.model_id.clone(),
     }
-    let eff_timeout = if spec.timeout_sec == 0 { 1 } else { spec.timeout_sec }
+    let eff_timeout = if spec.timeout_sec == 0u64 { DEFAULT_DETACHED_TURN_TIMEOUT_SECONDS } else { spec.timeout_sec }
     if !rp_providers.is_canonical_agent_kind(rec.agent_kind) || !rp_providers.is_agent_available(rec.agent_kind) {
         return .Some(rec)
     }
@@ -616,6 +688,7 @@ pub fn execute_recorded_turn(
     let _ = try { std.sys.Fs.make_dir_all(tdir)?; true } catch { std.sys.IoError { .. } => false }
     let sid_file = turn_provider_sid_path_at(spec.state_dir, rec.id, spec.turn_token)
     let child_pid_file = turn_child_pid_path_at(spec.state_dir, rec.id, spec.turn_token)
+    let partial_file = turn_partial_output_path_at(spec.state_dir, rec.id, spec.turn_token)
 
     let cli_req = rp_providers.CliRunRequest {
         agent: rec.agent_kind.clone(),
@@ -632,14 +705,17 @@ pub fn execute_recorded_turn(
         sessions_dir: move provider_sess_dir,
         session_id_file: sid_file.clone(),
         child_pid_file: child_pid_file.clone(),
+        partial_output_file: partial_file.clone(),
     }
     let cli_res: Result<rp_providers.CliRunResult, rp_core.RpError> = try rp_providers.run_cli_agent(cli_req)
     if !mcp_cfg.is_empty() {
         remove_file_quiet(mcp_cfg)
     }
     let early_sid = read_optional_sidecar_str(sid_file) ?? ""
+    let partial_output = read_optional_sidecar_str(partial_file) ?? ""
     remove_file_quiet(sid_file)
     remove_file_quiet(child_pid_file)
+    remove_file_quiet(partial_file)
 
     let elapsed_ns = std.time.wall_ns() - start_ns
     let elapsed_sec = if elapsed_ns > 0 { (elapsed_ns / 1_000_000_000i64).to_u64() } else { 0u64 }
@@ -655,7 +731,7 @@ pub fn execute_recorded_turn(
             return !early_sid.is_empty()
         }
         disk.duration_seconds += elapsed_sec
-        record_cli_turn_outcome(mut disk, cli_res.clone(), spec.turn_number, end_now.clone())
+        record_cli_turn_outcome(mut disk, cli_res.clone(), partial_output.clone(), spec.turn_number, end_now.clone())
         disk.active_turn_token = ""
         disk.active_runner_pid = 0u64
         true
@@ -857,6 +933,12 @@ priv fn encode_session_op_response(
     if include_interaction && rec.pending_interaction is .Some(pi) {
         rp_core.json_push_str_field(mut out, "interaction_id", pi.interaction_id, false)
     }
+    if rec.status == .Failed {
+        let last_err = last_error_text(rec)
+        if !last_err.is_empty() {
+            rp_core.json_push_str_field(mut out, "last_error", rp_providers.utf8_tail_slice(last_err, 1536u64), false)
+        }
+    }
     rp_core.json_push_key(mut out, "session", false)
     push_session_snapshot_json(mut out, rec)
     out.push_byte('}')
@@ -932,6 +1014,7 @@ priv fn cancel_session_and_encode(
     terminate_active_turn_processes(state_dir, sid, old_pid, old_token)
     if !old_token.is_empty() {
         remove_file_quiet(turn_spec_path_at(state_dir, sid, old_token))
+        remove_file_quiet(turn_partial_output_path_at(state_dir, sid, old_token))
     }
 
     encode_session_op_response(op_name, rec, true, false, .None, false)
@@ -1113,6 +1196,10 @@ priv fn do_wait_sessions(
 // 1. `handle_agent_run`
 // ---------------------------------------------------------------------------
 
+priv fn resolve_turn_cwd(worktree_path: str, cwd: str) -> str {
+    if !worktree_path.is_empty() { worktree_path.clone() } else { cwd.clone() }
+}
+
 /// Handle `agent_run` (`op=start|poll|wait|cancel|steer|respond`).
 pub fn handle_agent_run(
     args: std.json.Value,
@@ -1161,9 +1248,10 @@ pub fn handle_agent_run(
         }
 
         let detach = rp_core.arg_opt_bool(args, "detach") ?? false
-        let timeout_sec = rp_core.arg_opt_u64(args, "timeout") ?? DEFAULT_SUBAGENT_WAIT_SECONDS
+        let timeout_sec = resolve_turn_timeout_sec(extract_timeout_arg(args)?, detach)
+        let turn_cwd = resolve_turn_cwd(rec.worktree_path, cwd)
 
-        run_or_record_turn(mut rec, eff_prompt, cwd, "workspace-write", detach, timeout_sec, state_dir)?
+        run_or_record_turn(mut rec, eff_prompt, turn_cwd, "workspace-write", detach, timeout_sec, state_dir)?
 
         let out = std.bytes.Bytes.with_capacity(512)
         out.push_byte('{')
@@ -1189,7 +1277,7 @@ pub fn handle_agent_run(
 
     if op == "wait" {
         let (ids, multi) = extract_single_or_multi_session_ids(args, "agent_run wait")?
-        let timeout_sec = rp_core.arg_opt_u64(args, "timeout") ?? DEFAULT_SUBAGENT_WAIT_SECONDS
+        let timeout_sec = extract_timeout_arg(args)? ?? DEFAULT_SUBAGENT_WAIT_SECONDS
         return do_wait_sessions(ids.view_of(), multi, timeout_sec, state_dir)?
     }
 
@@ -1218,9 +1306,9 @@ pub fn handle_agent_run(
         if !wf_id.is_empty() && rec.origin_workflow_id.is_empty() {
             rec.origin_workflow_id = wf_id
         }
-        let has_timeout = rp_core.arg_opt_u64(args, "timeout_seconds").is_some()
-        let wait_flag = rp_core.arg_opt_bool(args, "wait") ?? has_timeout
-        let timeout_sec = rp_core.arg_opt_u64(args, "timeout_seconds") ?? DEFAULT_SUBAGENT_WAIT_SECONDS
+        let explicit_timeout = extract_timeout_arg(args)?
+        let wait_flag = rp_core.arg_opt_bool(args, "wait") ?? explicit_timeout.is_some()
+        let timeout_sec = resolve_turn_timeout_sec(explicit_timeout, !wait_flag)
 
         // If `wait=false`, detach immediately after recording the steered turn.
         run_or_record_turn(mut rec, eff_prompt, cwd, "workspace-write", !wait_flag, timeout_sec, state_dir)?
@@ -1275,16 +1363,16 @@ pub fn handle_agent_run(
         }
 
         let (final_prompt, _) = apply_optional_workflow(args, state_dir, eff_text)?
-        let has_timeout = rp_core.arg_opt_u64(args, "timeout_seconds").is_some()
-        let wait_flag = rp_core.arg_opt_bool(args, "wait") ?? has_timeout
-        let timeout_sec = rp_core.arg_opt_u64(args, "timeout_seconds") ?? DEFAULT_SUBAGENT_WAIT_SECONDS
+        let explicit_timeout = extract_timeout_arg(args)?
+        let wait_flag = rp_core.arg_opt_bool(args, "wait") ?? explicit_timeout.is_some()
+        let timeout_sec = resolve_turn_timeout_sec(explicit_timeout, !wait_flag)
         let response_msg = "[response:${interaction_id}] ${final_prompt}"
 
         // Record the response and resume the agent turn (detached unless wait=true).
         run_or_record_turn(mut rec, response_msg, cwd, "workspace-write", !wait_flag, timeout_sec, state_dir)?
 
         if wait_flag {
-            let wait_timeout = rp_core.arg_opt_u64(args, "timeout_seconds") ?? 0
+            let wait_timeout = explicit_timeout ?? 0
             let wait_ids: Vec<str> = [rec.id.clone()]
             return do_wait_sessions(wait_ids.view_of(), false, wait_timeout, state_dir)?
         }
@@ -1366,7 +1454,7 @@ pub fn handle_agent_explore(
         let sel = rp_providers.resolve_role_or_model("explore", settings)?
         let resolved_model_id = "${sel.agent}:${sel.model}"
         let detach = rp_core.arg_opt_bool(args, "detach") ?? false
-        let timeout_sec = rp_core.arg_opt_u64(args, "timeout") ?? DEFAULT_SUBAGENT_WAIT_SECONDS
+        let timeout_sec = resolve_turn_timeout_sec(extract_timeout_arg(args)?, detach)
         let parent_sid = rp_core.arg_opt_str(args, "parent_session_id")
             ?? (std.sys.Env.var("REPOPROMPT_SESSION_ID") ?? "")
 
@@ -1432,7 +1520,7 @@ pub fn handle_agent_explore(
 
     if op == "wait" {
         let (ids, multi) = extract_single_or_multi_session_ids(args, "agent_explore wait")?
-        let timeout_sec = rp_core.arg_opt_u64(args, "timeout") ?? DEFAULT_SUBAGENT_WAIT_SECONDS
+        let timeout_sec = extract_timeout_arg(args)? ?? DEFAULT_SUBAGENT_WAIT_SECONDS
         return do_wait_sessions(ids.view_of(), multi, timeout_sec, state_dir)?
     }
 
@@ -1903,7 +1991,7 @@ pub fn handle_become_overseer(
             })
         }
         if message_opt is .Some(msg) {
-            run_or_record_turn(mut target, msg, target_cwd, "workspace-write", true, 0, state_dir)?
+            run_or_record_turn(mut target, msg, target_cwd, "workspace-write", true, DEFAULT_DETACHED_TURN_TIMEOUT_SECONDS, state_dir)?
         }
         linked_target_id = .Some(target.id.clone())
     }
@@ -1970,7 +2058,7 @@ pub fn handle_agent_session_link(
 
     if op == "wait" {
         let (ids, multi) = extract_single_or_multi_session_ids(args, "agent_session_link wait")?
-        let timeout_sec = rp_core.arg_opt_u64(args, "timeout_seconds") ?? 60
+        let timeout_sec = extract_timeout_arg(args)? ?? 60
         return do_wait_sessions(ids.view_of(), multi, timeout_sec, state_dir)?
     }
 
@@ -2032,7 +2120,8 @@ pub fn handle_agent_session_link(
             fail rp_core.RpError.conflict("session '$sid' has a pending prompt; use op='respond' instead of '$op'")
         }
         let (eff_prompt, _) = apply_optional_workflow(args, state_dir, msg)?
-        run_or_record_turn(mut rec, eff_prompt, cwd, "workspace-write", true, 0, state_dir)?
+        let link_timeout = resolve_turn_timeout_sec(extract_timeout_arg(args)?, true)
+        run_or_record_turn(mut rec, eff_prompt, cwd, "workspace-write", true, link_timeout, state_dir)?
 
         let out = std.bytes.Bytes.with_capacity(512)
         out.push_byte('{')
@@ -2220,7 +2309,8 @@ pub fn handle_agent_session_link(
         if rp_core.arg_opt_str(args, "message") is .Some(msg) {
             let (eff_prompt, wf_id) = apply_optional_workflow(args, state_dir, msg)?
             lane.origin_workflow_id = wf_id
-            run_or_record_turn(mut lane, eff_prompt, cwd, "workspace-write", true, 0, state_dir)?
+            let lane_timeout = resolve_turn_timeout_sec(extract_timeout_arg(args)?, true)
+            run_or_record_turn(mut lane, eff_prompt, cwd, "workspace-write", true, lane_timeout, state_dir)?
         } else {
             save_session_at(state_dir, lane)?
         }

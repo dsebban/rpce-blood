@@ -28,6 +28,9 @@ pub struct CliRunRequest {
     /// provider process is alive, so out-of-band `agent_run op=cancel` can terminate the child's
     /// process group cleanly on POSIX/Windows.
     pub child_pid_file: str = ""
+    /// Optional path where ACP runners persist redacted partial assistant output on turn failure
+    /// or timeout so orchestrators can inspect progress in `agent_manage op=get_log`.
+    pub partial_output_file: str = ""
     /// Set only by the host agent broker, whose callers are untrusted: allowlisted environment,
     /// ephemeral empty `cwd`, no tools or MCP servers, and a confirmed read-only ACP mode.
     pub broker_isolated: bool = false
@@ -1596,31 +1599,64 @@ pub fn parse_acp_ndjson(raw: str) -> (str, str, u64) {
     (final_text, session_id, events)
 }
 
-/// Find a reject/deny permission optionId from `params.options` in an ACP `session/request_permission` request.
-priv fn find_acp_reject_option_id(msg: std.json.Value) -> Option<str> {
-    let .Some(params) = msg.get_view("params") else { return .None }
-    let .Some(opts) = params.get_view("options") else { return .None }
-    if !opts.is_array() {
-        return .None
+/// Policy governing how the ACP runner answers agent-to-client `session/request_permission` RPCs.
+@derive(Copy, std.Eq, std.Show)
+pub enum AcpPermissionPolicy {
+    RejectAll
+    AllowWorkspaceWrite
+}
+
+/// Resolve the ACP permission policy from `sandbox` and `broker_isolated`.
+/// Brokered turns and read-only / unknown sandboxes always fail closed to `.RejectAll`.
+pub fn acp_permission_policy(sandbox: str, broker_isolated: bool) -> AcpPermissionPolicy {
+    if broker_isolated {
+        return .RejectAll
     }
-    let fallback_deny: Option<str> = .None
+    if normalize_codex_sandbox(sandbox) == "workspace-write" {
+        return .AllowWorkspaceWrite
+    }
+    .RejectAll
+}
+
+priv fn extract_acp_permission_option_id(opt: std.json.Value) -> str {
+    match opt.get_view("optionId") {
+        .Some(v) => v.as_str() ?? "",
+        .None => match opt.get_view("option_id") {
+            .Some(v) => v.as_str() ?? "",
+            .None => match opt.get_view("id") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            },
+        },
+    }
+}
+
+priv fn extract_acp_permission_options(msg: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(params) = msg.get_view("params") else { return out }
+    let .Some(opts) = params.get_view("options") else { return out }
+    if !opts.is_array() {
+        return out
+    }
     for i in 0..opts.len() {
         let .Some(opt) = opts.at_view(i) else { continue }
-        let opt_id = match opt.get_view("optionId") {
-            .Some(v) => v.as_str() ?? "",
-            .None => match opt.get_view("option_id") {
-                .Some(v) => v.as_str() ?? "",
-                .None => match opt.get_view("id") {
-                    .Some(v) => v.as_str() ?? "",
-                    .None => "",
-                },
-            },
-        }
+        let opt_id = extract_acp_permission_option_id(opt)
         if opt_id.is_empty() { continue }
         let kind = match opt.get_view("kind") {
             .Some(v) => std.text.ascii_lower_str(v.as_str() ?? ""),
             .None => "",
         }
+        out.push((move opt_id, move kind))
+    }
+    out
+}
+
+/// Find a reject/deny permission optionId from `params.options` in an ACP `session/request_permission` request.
+priv fn find_acp_reject_option_id(msg: std.json.Value) -> Option<str> {
+    let options = extract_acp_permission_options(msg)
+    let fallback_deny: Option<str> = .None
+    for i in 0..options.len() {
+        let (opt_id, kind) = options[i].clone()
         let low_id = std.text.ascii_lower_str(opt_id)
         if kind == "reject_once" || low_id == "reject_once" {
             return .Some(move opt_id)
@@ -1636,9 +1672,44 @@ priv fn find_acp_reject_option_id(msg: std.json.Value) -> Option<str> {
     fallback_deny
 }
 
-/// Encode an immediate JSON-RPC 2.0 reply for an agent-to-client ACP request so the agent
-/// never deadlocks waiting on a callback (e.g. `session/request_permission`).
-pub fn encode_acp_agent_request_reply(msg: std.json.Value) -> Option<str> {
+/// Find a least-privilege allow permission optionId from `params.options` (`allow_once` preferred,
+/// then `allow_always`, then generic allow/approve; never selects any `reject`/`deny`/`disallow`).
+priv fn find_acp_allow_option_id(msg: std.json.Value) -> Option<str> {
+    let options = extract_acp_permission_options(msg)
+    let allow_always: Option<str> = .None
+    let fallback_allow: Option<str> = .None
+    for i in 0..options.len() {
+        let (opt_id, kind) = options[i].clone()
+        let low_id = std.text.ascii_lower_str(opt_id)
+        if kind.contains("reject") || kind.contains("deny") || kind.contains("disallow")
+            || low_id.contains("reject") || low_id.contains("deny") || low_id.contains("disallow") {
+            continue
+        }
+        if kind == "allow_once" || low_id == "allow_once" {
+            return .Some(move opt_id)
+        }
+        if kind == "allow_always" || low_id == "allow_always" {
+            if allow_always.is_none() {
+                allow_always = .Some(move opt_id)
+            }
+            continue
+        }
+        if kind.starts_with("allow_") || kind == "allow" || kind == "approve"
+            || low_id.starts_with("allow_") || low_id == "allow" || low_id == "approve"
+            || low_id.contains("allow") || low_id.contains("approve") {
+            if fallback_allow.is_none() {
+                fallback_allow = .Some(move opt_id)
+            }
+        }
+    }
+    if allow_always.is_some() { allow_always } else { fallback_allow }
+}
+
+/// Encode an immediate JSON-RPC 2.0 reply for an agent-to-client ACP request according to `policy`.
+pub fn encode_acp_agent_request_reply(
+    msg: std.json.Value,
+    policy: AcpPermissionPolicy = .RejectAll,
+) -> Option<str> {
     let .Some(method_v) = msg.get_view("method") else { return .None }
     let .Some(method) = method_v.as_str() else { return .None }
     let .Some(id_v) = msg.get_view("id") else { return .None }
@@ -1653,11 +1724,15 @@ pub fn encode_acp_agent_request_reply(msg: std.json.Value) -> Option<str> {
     out.push_str(id_json)
     if method == "session/request_permission" {
         rp_core.json_push_key(mut out, "result", false)
-        match find_acp_reject_option_id(msg) {
-            .Some(reject_id) => {
+        let chosen = match policy {
+            .RejectAll => find_acp_reject_option_id(msg),
+            .AllowWorkspaceWrite => find_acp_allow_option_id(msg),
+        }
+        match chosen {
+            .Some(opt_id) => {
                 out.push_str("{\"outcome\":{")
                 rp_core.json_push_str_field(mut out, "outcome", "selected", true)
-                rp_core.json_push_str_field(mut out, "optionId", reject_id, false)
+                rp_core.json_push_str_field(mut out, "optionId", opt_id, false)
                 out.push_str("}}")
             },
             .None => {
@@ -1693,7 +1768,32 @@ pub fn acp_jsonrpc_error_message(resp: std.json.Value) -> Option<str> {
     .Some(err_v.clone().encode())
 }
 
-/// Non-blockingly drain any buffered stderr bytes from `child` into `stderr_buf`.
+priv const DEFAULT_ACP_HANDSHAKE_TIMEOUT_NS: u64 = 60_000_000_000u64
+priv const DEFAULT_ACP_IDLE_TIMEOUT_NS: u64 = 600_000_000_000u64
+priv const MAX_ACP_STDERR_BYTES: u64 = 65_536u64
+
+/// Return the trailing UTF-8-safe slice of `text` up to `max_bytes`, prefixed with `"..."` when
+/// truncated.
+pub fn utf8_tail_slice(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    if max_bytes == 0u64 {
+        return ""
+    }
+    let bytes: [u8] = text
+    let start = bytes.len() - max_bytes
+    while start < bytes.len() && (bytes[start] & 0xC0u8) == 0x80u8 {
+        start += 1
+    }
+    if start >= bytes.len() {
+        return "..."
+    }
+    "...${text[start..]}"
+}
+
+/// Non-blockingly drain any buffered stderr bytes from `child` into `stderr_buf` (capped to a
+/// rolling `MAX_ACP_STDERR_BYTES` tail so long-running turns never exhaust memory).
 priv fn drain_acp_stderr_nonblocking(
     mut child: std.sys.IoChild,
     mut stderr_buf: std.bytes.Bytes,
@@ -1710,30 +1810,87 @@ priv fn drain_acp_stderr_nonblocking(
             break
         }
         stderr_buf.push_bytes(tmp.view_of())
+        if stderr_buf.len() > MAX_ACP_STDERR_BYTES {
+            let excess = stderr_buf.len() - MAX_ACP_STDERR_BYTES
+            stderr_buf.consume(excess)
+        }
+    }
+}
+
+priv enum AcpReadOutcome {
+    Message { value: std.json.Value }
+    IdleTimeout { idle_sec: u64 }
+    WallTimeout { elapsed_sec: u64 }
+    ClosedEof
+}
+
+priv fn check_acp_read_deadlines(
+    idle_timeouts: u64,
+    max_idle_timeouts: u64,
+    idle_timeout_ns: u64,
+    t0_ns: u64,
+    hard_deadline_ns: u64,
+) -> Option<AcpReadOutcome> {
+    let now_ns = std.perf.now_ns()
+    if hard_deadline_ns > 0u64 && now_ns >= hard_deadline_ns {
+        let elapsed_sec = if now_ns >= t0_ns { (now_ns - t0_ns) / 1_000_000_000u64 } else { 0u64 }
+        return .Some(.WallTimeout { elapsed_sec })
+    }
+    if idle_timeouts >= max_idle_timeouts {
+        return .Some(.IdleTimeout { idle_sec: idle_timeout_ns / 1_000_000_000u64 })
+    }
+    .None
+}
+
+priv fn compute_acp_read_wait_ns(per_read_ns: u64, hard_deadline_ns: u64) -> u64 {
+    if hard_deadline_ns == 0u64 {
+        return per_read_ns
+    }
+    let now_ns = std.perf.now_ns()
+    if now_ns >= hard_deadline_ns {
+        return 1u64
+    }
+    let rem = hard_deadline_ns - now_ns
+    if rem < per_read_ns { rem } else { per_read_ns }
+}
+
+priv fn flush_acp_replies(mut child: std.sys.IoChild, replies: [str]) fails { rp_core.RpError } {
+    for i in 0..replies.len() {
+        let reply_bytes: [u8] = replies[i]
+        try {
+            child.write_all(reply_bytes)?
+        } catch {
+            std.sys.IoError { .. } => {
+                fail rp_core.RpError.io("failed to write ACP reply to agent stdin")
+            }
+        }
     }
 }
 
 /// Read lines from `child` stdout until a JSON-RPC response with `id == target_id` arrives,
 /// appending all captured stdout lines into `transcript`, replying immediately to agent-to-client
-/// requests, and draining stderr non-blockingly. Counts only idle read timeouts against the
-/// `timeout_ns` budget (each `read_stdout_within` is also bounded by `cmd.timeout_ns` inside
-/// `std.sys.IoChild`).
+/// requests under `policy`, and draining stderr non-blockingly. Enforces BOTH an idle-silence
+/// timeout (`idle_timeout_ns`, reset whenever bytes arrive) AND an absolute wall-clock deadline
+/// (`hard_deadline_ns`, measured against `t0_ns`).
 priv fn acp_read_until_id(
     mut child: std.sys.IoChild,
     target_id: u64,
     mut pending: std.bytes.Bytes,
     mut transcript: std.bytes.Bytes,
     mut stderr_buf: std.bytes.Bytes,
-    timeout_ns: u64,
-) -> Option<std.json.Value> fails { rp_core.RpError } {
+    idle_timeout_ns: u64,
+    t0_ns: u64,
+    hard_deadline_ns: u64,
+    policy: AcpPermissionPolicy,
+) -> AcpReadOutcome fails { rp_core.RpError } {
     let chunk = std.bytes.Bytes.with_capacity(4096)
-    let per_read_ns: u64 = if timeout_ns > 0 && timeout_ns < 500_000_000u64 {
-        timeout_ns
+    let per_read_ns: u64 = if idle_timeout_ns > 0 && idle_timeout_ns < 500_000_000u64 {
+        idle_timeout_ns
     } else {
         500_000_000u64
     }
-    let max_idle_timeouts: u64 = if timeout_ns > 0 && per_read_ns > 0 {
-        let q = timeout_ns / per_read_ns
+    let max_idle_timeouts: u64 = if idle_timeout_ns > 0 && per_read_ns > 0 {
+        let q = idle_timeout_ns / per_read_ns
         if q > 0 { q } else { 1 }
     } else {
         240
@@ -1742,34 +1899,23 @@ priv fn acp_read_until_id(
     let replies: Vec<str> = []
 
     loop {
-        // First scan any complete lines already buffered in `pending`.
         replies.clear()
-        let found = drain_acp_pending(mut pending, mut transcript, target_id, mut replies)
-        for i in 0..replies.len() {
-            let reply_bytes: [u8] = replies[i]
-            try {
-                child.write_all(reply_bytes)?
-            } catch {
-                std.sys.IoError { .. } => {
-                    fail rp_core.RpError.io("failed to write ACP reply to agent stdin")
-                }
-            }
-        }
-        if found.is_some() {
+        let found = drain_acp_pending(mut pending, mut transcript, target_id, mut replies, policy)
+        flush_acp_replies(mut child, replies.view_of())?
+        if found is .Some(val) {
             drain_acp_stderr_nonblocking(mut child, mut stderr_buf)
-            return found
+            return .Message { value: val }
         }
-
         drain_acp_stderr_nonblocking(mut child, mut stderr_buf)
-
-        if idle_timeouts >= max_idle_timeouts {
-            break
+        if check_acp_read_deadlines(idle_timeouts, max_idle_timeouts, idle_timeout_ns, t0_ns, hard_deadline_ns) is .Some(to) {
+            return to
         }
 
+        let wait_ns = compute_acp_read_wait_ns(per_read_ns, hard_deadline_ns)
         chunk.clear()
         let read_timed_out = false
         let n = try {
-            child.read_stdout_within(mut chunk, per_read_ns)?
+            child.read_stdout_within(mut chunk, wait_ns)?
         } catch {
             std.sys.IoError { kind, .. } => {
                 if kind == .WouldBlock || kind == .TimedOut {
@@ -1783,44 +1929,80 @@ priv fn acp_read_until_id(
         if n > 0 {
             idle_timeouts = 0
             pending.push_bytes(chunk.view_of())
-        } else if read_timed_out {
-            idle_timeouts += 1
-            let exited = try {
-                child.try_wait()?
-            } catch {
-                std.sys.IoError { .. } => .None
-            }
-            if exited.is_some() {
-                break
-            }
-        } else {
-            // EOF on stdout — parse any remaining non-empty trailing line without a final `\n`.
-            if !pending.is_empty() {
-                pending.push_byte('\n')
-                replies.clear()
-                let eof_found = drain_acp_pending(mut pending, mut transcript, target_id, mut replies)
-                if eof_found.is_some() {
-                    drain_acp_stderr_nonblocking(mut child, mut stderr_buf)
-                    return eof_found
-                }
-            }
-            break
+            continue
         }
+        if read_timed_out {
+            idle_timeouts += 1
+            let exited = (try child.try_wait()).ok() ?? .None
+            if exited.is_some() { break }
+            continue
+        }
+        // EOF on stdout — parse any remaining non-empty trailing line without a final `\n`.
+        if !pending.is_empty() {
+            pending.push_byte('\n')
+            replies.clear()
+            if drain_acp_pending(mut pending, mut transcript, target_id, mut replies, policy) is .Some(val) {
+                drain_acp_stderr_nonblocking(mut child, mut stderr_buf)
+                return .Message { value: val }
+            }
+        }
+        break
     }
 
     drain_acp_stderr_nonblocking(mut child, mut stderr_buf)
+    .ClosedEof
+}
+
+priv fn acp_outcome_error(agent: str, stage: str, outcome: AcpReadOutcome) -> rp_core.RpError {
+    match outcome {
+        .IdleTimeout { idle_sec } => {
+            rp_core.RpError.io("ACP agent '$agent' timed out (idle ${idle_sec}s without output) before $stage response")
+        }
+        .WallTimeout { elapsed_sec } => {
+            rp_core.RpError.io("ACP agent '$agent' timed out (wall limit ${elapsed_sec}s reached) before $stage response")
+        }
+        .ClosedEof => {
+            rp_core.RpError.io("ACP agent '$agent' closed stdout before $stage response")
+        }
+        .Message { .. } => {
+            rp_core.RpError.internal("ACP unexpected outcome for '$agent' at $stage")
+        }
+    }
+}
+
+priv fn process_acp_line(
+    line: str,
+    target_id: u64,
+    mut replies: Vec<str>,
+    policy: AcpPermissionPolicy,
+) -> Option<std.json.Value> {
+    if !line.starts_with("{") { return .None }
+    let msg = (try rp_core.parse_json_repaired(line)).ok() ?? return .None
+    if msg.get_view("method") is .Some(mv) && mv.as_str().is_some() {
+        if encode_acp_agent_request_reply(msg, policy) is .Some(reply) {
+            replies.push(move reply)
+        }
+        return .None
+    }
+    let has_res_or_err = msg.get_view("result").is_some() || msg.get_view("error").is_some()
+    if !has_res_or_err { return .None }
+    let .Some(idv) = msg.get_view("id") else { return .None }
+    if rp_core.json_value_as_u64(idv.clone()) == .Some(target_id) {
+        return .Some(move msg)
+    }
     .None
 }
 
 /// Split raw bytes in `pending` on `\n` BEFORE UTF-8 decoding (preventing split-multibyte `U+FFFD`
 /// corruption). Matches only JSON-RPC responses with `id == target_id` AND no `method` field
 /// (must carry `result` or `error`), and queues replies in `replies` for agent-to-client requests
-/// carrying both `method` and `id`.
+/// carrying both `method` and `id` under `policy`.
 pub fn drain_acp_pending(
     mut pending: std.bytes.Bytes,
     mut transcript: std.bytes.Bytes,
     target_id: u64,
     mut replies: Vec<str>,
+    policy: AcpPermissionPolicy = .RejectAll,
 ) -> Option<std.json.Value> {
     let raw_bytes = pending.view_of()
     let total = raw_bytes.len()
@@ -1829,42 +2011,17 @@ pub fn drain_acp_pending(
     let matched: Option<std.json.Value> = .None
 
     for i in 0..total {
-        if raw_bytes[i] == '\n' {
-            let line_slice = pending.view_range(pos, i)
-            let decoded = std.text.from_utf8_lossy(line_slice)
-            let line = decoded.trim()
-            transcript.push_str(line)
-            transcript.push_byte('\n')
-            if line.starts_with("{") {
-                let parsed_opt: Option<std.json.Value> = try {
-                    .Some(rp_core.parse_json_repaired(line)?)
-                } catch {
-                    std.json.Bad { .. } => .None
-                }
-                if parsed_opt is .Some(msg) {
-                    let has_method = match msg.get_view("method") {
-                        .Some(mv) => mv.as_str().is_some(),
-                        .None => false,
-                    }
-                    if has_method {
-                        if encode_acp_agent_request_reply(msg) is .Some(reply) {
-                            replies.push(move reply)
-                        }
-                    } else if matched.is_none() {
-                        let has_res_or_err = msg.get_view("result").is_some() || msg.get_view("error").is_some()
-                        if has_res_or_err {
-                            if msg.get_view("id") is .Some(idv) {
-                                if rp_core.json_value_as_u64(idv.clone()) is .Some(rid) && rid == target_id {
-                                    matched = .Some(move msg)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            pos = i + 1
-            last_nl = pos
+        if raw_bytes[i] != '\n' { continue }
+        let line_slice = pending.view_range(pos, i)
+        let line = std.text.from_utf8_lossy(line_slice).trim()
+        transcript.push_str(line)
+        transcript.push_byte('\n')
+        let candidate = process_acp_line(line, target_id, mut replies, policy)
+        if matched.is_none() && candidate.is_some() {
+            matched = candidate
         }
+        pos = i + 1
+        last_nl = pos
     }
     if last_nl > 0 {
         pending.consume(last_nl)
@@ -1880,7 +2037,9 @@ priv fn open_or_load_acp_session(
     mut pending: std.bytes.Bytes,
     mut transcript: std.bytes.Bytes,
     mut stderr_buf: std.bytes.Bytes,
-    timeout_ns: u64,
+    handshake_idle_ns: u64,
+    t0_ns: u64,
+    hard_deadline_ns: u64,
 ) -> (str, std.json.Value) fails { rp_core.RpError } {
     let resume_id = req.resume_session_id.trim()
     if !resume_id.is_empty() && acp_init_supports_load_session(init_resp) {
@@ -1894,9 +2053,13 @@ priv fn open_or_load_acp_session(
         // Capture replayed history notifications into a separate buffer so `parse_acp_ndjson`
         // only returns the assistant text from the NEW turn, matching RepoPrompt CE.
         let load_replay = std.bytes.Bytes.new()
-        let load_resp_opt = acp_read_until_id(mut child, load_id, mut pending, mut load_replay, mut stderr_buf, timeout_ns)?
-        let .Some(load_resp) = load_resp_opt else {
-            fail rp_core.RpError.io("ACP agent '${req.agent}' timed out or closed before session/load response")
+        let load_out = acp_read_until_id(
+            mut child, load_id, mut pending, mut load_replay, mut stderr_buf,
+            handshake_idle_ns, t0_ns, hard_deadline_ns, .RejectAll,
+        )?
+        let load_resp = match load_out {
+            .Message { value } => value,
+            other => fail acp_outcome_error(req.agent, "session/load", other),
         }
         if acp_jsonrpc_error_message(load_resp).is_none() {
             return (resume_id, move load_resp)
@@ -1912,9 +2075,13 @@ priv fn open_or_load_acp_session(
     if write_err {
         fail rp_core.RpError.io("ACP stdio write failed for '${req.agent}'")
     }
-    let resp2 = acp_read_until_id(mut child, new_id, mut pending, mut transcript, mut stderr_buf, timeout_ns)?
-    let .Some(r2) = resp2 else {
-        fail rp_core.RpError.io("ACP agent '${req.agent}' timed out or closed before session/new response")
+    let resp2_out = acp_read_until_id(
+        mut child, new_id, mut pending, mut transcript, mut stderr_buf,
+        handshake_idle_ns, t0_ns, hard_deadline_ns, .RejectAll,
+    )?
+    let r2 = match resp2_out {
+        .Message { value } => value,
+        other => fail acp_outcome_error(req.agent, "session/new", other),
     }
     if acp_jsonrpc_error_message(r2) is .Some(emsg) {
         fail rp_core.RpError.internal("ACP session/new failed for '${req.agent}': $emsg")
@@ -1942,7 +2109,9 @@ priv fn apply_acp_config_mutation(
     mut pending: std.bytes.Bytes,
     mut transcript: std.bytes.Bytes,
     mut stderr_buf: std.bytes.Bytes,
-    timeout_ns: u64,
+    handshake_idle_ns: u64,
+    t0_ns: u64,
+    hard_deadline_ns: u64,
 ) -> std.json.Value fails { rp_core.RpError } {
     let (cfg_id, cfg_val) = mutation
     let rpc_id = next_id
@@ -1952,9 +2121,13 @@ priv fn apply_acp_config_mutation(
     if write_err {
         fail rp_core.RpError.io("ACP stdio write failed for '$agent'")
     }
-    let resp_opt = acp_read_until_id(mut child, rpc_id, mut pending, mut transcript, mut stderr_buf, timeout_ns)?
-    let .Some(resp) = resp_opt else {
-        fail rp_core.RpError.io("ACP agent '$agent' timed out or closed before session/set_config_option response")
+    let resp_out = acp_read_until_id(
+        mut child, rpc_id, mut pending, mut transcript, mut stderr_buf,
+        handshake_idle_ns, t0_ns, hard_deadline_ns, .RejectAll,
+    )?
+    let resp = match resp_out {
+        .Message { value } => value,
+        other => fail acp_outcome_error(agent, "session/set_config_option", other),
     }
     if acp_jsonrpc_error_message(resp) is .Some(emsg) {
         fail rp_core.RpError.internal("ACP session/set_config_option ($cfg_id=$cfg_val) failed for '$agent': $emsg")
@@ -2004,7 +2177,9 @@ priv fn apply_acp_session_configuration(
     mut pending: std.bytes.Bytes,
     mut transcript: std.bytes.Bytes,
     mut stderr_buf: std.bytes.Bytes,
-    timeout_ns: u64,
+    handshake_idle_ns: u64,
+    t0_ns: u64,
+    hard_deadline_ns: u64,
 ) fails { rp_core.RpError } {
     let cur_resp = sess_resp.clone()
     if req.agent == "devin" && !req.isolate_cwd && normalize_codex_sandbox(req.sandbox) == "read-only" {
@@ -2015,7 +2190,8 @@ priv fn apply_acp_session_configuration(
     let mode_sandbox = if req.broker_isolated { "read-only" } else { req.sandbox.clone() }
     if resolve_acp_readonly_mode_mutation(cur_resp, mode_sandbox) is .Some(mode_mut) {
         let r = apply_acp_config_mutation(
-            mut child, req.agent, session_id, mode_mut, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
+            mut child, req.agent, session_id, mode_mut, mut next_id, mut pending, mut transcript, mut stderr_buf,
+            handshake_idle_ns, t0_ns, hard_deadline_ns,
         )?
         if r.get_view("result") is .Some(rv) && rv.get_view("configOptions").is_some() {
             cur_resp = move r
@@ -2027,7 +2203,8 @@ priv fn apply_acp_session_configuration(
     }
     if resolve_acp_model_config_mutation(cur_resp, clean_model) is .Some(model_mut) {
         let r = apply_acp_config_mutation(
-            mut child, req.agent, session_id, model_mut, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
+            mut child, req.agent, session_id, model_mut, mut next_id, mut pending, mut transcript, mut stderr_buf,
+            handshake_idle_ns, t0_ns, hard_deadline_ns,
         )?
         if r.get_view("result") is .Some(rv) && rv.get_view("configOptions").is_some() {
             cur_resp = move r
@@ -2039,7 +2216,8 @@ priv fn apply_acp_session_configuration(
     }
     if resolve_acp_thinking_config_mutation(cur_resp, eff_effort) is .Some(think_mut) {
         cur_resp = apply_acp_config_mutation(
-            mut child, req.agent, session_id, think_mut, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
+            mut child, req.agent, session_id, think_mut, mut next_id, mut pending, mut transcript, mut stderr_buf,
+            handshake_idle_ns, t0_ns, hard_deadline_ns,
         )?
     }
     if req.agent == "antigravity" && !eff_effort.is_empty() {
@@ -2188,6 +2366,47 @@ priv fn remove_scratch_root(sandbox_root: Option<str>) needs { std.sys.Fs } {
     }
 }
 
+priv fn enrich_acp_error_with_diagnostics(
+    err: rp_core.RpError,
+    pending: std.bytes.Bytes,
+    mut transcript: std.bytes.Bytes,
+    stderr_buf: std.bytes.Bytes,
+    active_sid: str,
+    session_id_file: str,
+    partial_output_file: str,
+) -> rp_core.RpError needs { std.sys.Fs } {
+    if !pending.is_empty() {
+        transcript.push_bytes(pending.view_of())
+    }
+    let (partial_raw, parsed_sid, ev_count) = parse_acp_ndjson(transcript.clone().into_str_lossy())
+    if active_sid.is_empty() && !parsed_sid.is_empty() {
+        write_optional_sidecar_text(session_id_file, parsed_sid)
+    }
+    let redacted_partial = redact_secrets_in_text(partial_raw.trim()).trim()
+    let redacted_stderr = redact_secrets_in_text(stderr_buf.clone().into_str_lossy().trim()).trim()
+
+    let has_partial_file = !partial_output_file.trim().is_empty()
+    if has_partial_file && !redacted_partial.is_empty() {
+        write_optional_sidecar_text(partial_output_file, utf8_tail_slice(redacted_partial, 65_536u64))
+    }
+
+    let msg = std.bytes.Bytes.with_capacity(err.message.len() + 512)
+    msg.push_str(err.message)
+    if ev_count > 0u64 {
+        msg.push_str(" (events=${ev_count})")
+    }
+    if !redacted_stderr.is_empty() {
+        msg.push_str("\nstderr: ")
+        msg.push_str(utf8_tail_slice(redacted_stderr, 1024u64))
+    }
+    if !redacted_partial.is_empty() {
+        let preview_limit: u64 = if has_partial_file { 512u64 } else { 2048u64 }
+        msg.push_str("\npartial_output: ")
+        msg.push_str(utf8_tail_slice(redacted_partial, preview_limit))
+    }
+    rp_core.RpError.new(err.code, msg.into_str_lossy())
+}
+
 /// Run an ACP JSON-RPC 2.0 stdio agent (`initialize` -> `session/load` or `session/new` ->
 /// optional `session/set_config_option` -> `session/prompt`) over `std.sys.IoChild`.
 pub fn run_acp_cli(
@@ -2198,7 +2417,18 @@ pub fn run_acp_cli(
         fail rp_core.RpError.not_found("ACP CLI binary '$bin_name' not found for agent '${req.agent}'")
     }
 
-    let timeout_ns = if req.timeout_sec > 0 { req.timeout_sec * 1_000_000_000u64 } else { 120_000_000_000u64 }
+    let wall_timeout_ns = if req.timeout_sec > 0 { req.timeout_sec * 1_000_000_000u64 } else { 120_000_000_000u64 }
+    let handshake_idle_ns = if wall_timeout_ns < DEFAULT_ACP_HANDSHAKE_TIMEOUT_NS {
+        wall_timeout_ns
+    } else {
+        DEFAULT_ACP_HANDSHAKE_TIMEOUT_NS
+    }
+    let prompt_idle_ns = if wall_timeout_ns < DEFAULT_ACP_IDLE_TIMEOUT_NS {
+        wall_timeout_ns
+    } else {
+        DEFAULT_ACP_IDLE_TIMEOUT_NS
+    }
+    let prompt_perm_policy = acp_permission_policy(req.sandbox, req.broker_isolated)
     let (scratch_root, launch_cwd, env_ov) = prepare_acp_sandbox(req)?
     defer remove_scratch_root(scratch_root)
     let eff_req = CliRunRequest {
@@ -2217,6 +2447,8 @@ pub fn run_acp_cli(
         broker_isolated: req.broker_isolated,
     }
     let child_env = build_agent_env(req.broker_isolated, env_ov.view_of())
+    // Keep `cmd.timeout_ns = 0` so `IoChild` never hard-kills an actively streaming agent before
+    // `acp_read_until_id` enforces `prompt_idle_ns` and `hard_deadline_ns` and drains diagnostics.
     let cmd = std.sys.Command {
         program: bin,
         args: acp_launch_args(req.agent, req.broker_isolated),
@@ -2224,7 +2456,7 @@ pub fn run_acp_cli(
         env: move child_env,
         stdout: .Capture,
         stderr: .Capture,
-        timeout_ns,
+        timeout_ns: 0u64,
     }
     let child_res = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
     let child = match child_res {
@@ -2245,16 +2477,21 @@ pub fn run_acp_cli(
     let stop_reason = ""
     let acp_usage = CliTokenUsage { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 }
     let t0 = std.perf.now_ns()
-    emit_provider_debug("acp.spawn", "agent=${sanitize_debug_token(req.agent, 32)} model=${sanitize_model_id_for_debug(req.model)} sandbox=${normalize_codex_sandbox(req.sandbox)}")
+    let hard_deadline_ns = t0 + wall_timeout_ns
+    emit_provider_debug("acp.spawn", "agent=${sanitize_debug_token(req.agent, 32)} model=${sanitize_model_id_for_debug(req.model)} sandbox=${normalize_codex_sandbox(req.sandbox)} perm=${std.text.show(prompt_perm_policy)}")
 
     // 1. initialize (id = 1)
     let init_line = encode_acp_initialize_request(1)
     let init_bytes: [u8] = init_line
     let step_err: Option<rp_core.RpError> = try {
         child.write_all(init_bytes)?
-        let resp1 = acp_read_until_id(mut child, 1, mut pending, mut transcript, mut stderr_buf, timeout_ns)?
-        let .Some(r1) = resp1 else {
-            fail rp_core.RpError.io("ACP agent '${req.agent}' timed out or closed before initialize response")
+        let resp1_out = acp_read_until_id(
+            mut child, 1, mut pending, mut transcript, mut stderr_buf,
+            handshake_idle_ns, t0, hard_deadline_ns, .RejectAll,
+        )?
+        let r1 = match resp1_out {
+            .Message { value } => value,
+            other => fail acp_outcome_error(req.agent, "initialize", other),
         }
         if acp_jsonrpc_error_message(r1) is .Some(emsg) {
             fail rp_core.RpError.internal("ACP initialize failed for '${req.agent}': $emsg")
@@ -2262,7 +2499,8 @@ pub fn run_acp_cli(
 
         let next_id: u64 = 2
         let (session_id, sess_resp) = open_or_load_acp_session(
-            mut child, eff_req, r1, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
+            mut child, eff_req, r1, mut next_id, mut pending, mut transcript, mut stderr_buf,
+            handshake_idle_ns, t0, hard_deadline_ns,
         )?
         active_sid = session_id.clone()
         if !active_sid.is_empty() {
@@ -2270,7 +2508,8 @@ pub fn run_acp_cli(
         }
 
         apply_acp_session_configuration(
-            mut child, eff_req, session_id, sess_resp, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
+            mut child, eff_req, session_id, sess_resp, mut next_id, mut pending, mut transcript, mut stderr_buf,
+            handshake_idle_ns, t0, hard_deadline_ns,
         )?
 
         // session/prompt
@@ -2284,9 +2523,13 @@ pub fn run_acp_cli(
         let prompt_id = next_id
         let prompt_bytes: [u8] = encode_acp_session_prompt_request(prompt_id, session_id, full_prompt)
         child.write_all(prompt_bytes)?
-        let resp3 = acp_read_until_id(mut child, prompt_id, mut pending, mut transcript, mut stderr_buf, timeout_ns)?
-        let .Some(r3) = resp3 else {
-            fail rp_core.RpError.io("ACP agent '${req.agent}' timed out or closed before session/prompt response")
+        let resp3_out = acp_read_until_id(
+            mut child, prompt_id, mut pending, mut transcript, mut stderr_buf,
+            prompt_idle_ns, t0, hard_deadline_ns, prompt_perm_policy,
+        )?
+        let r3 = match resp3_out {
+            .Message { value } => value,
+            other => fail acp_outcome_error(req.agent, "session/prompt", other),
         }
         if acp_jsonrpc_error_message(r3) is .Some(emsg) {
             fail rp_core.RpError.internal("ACP session/prompt failed for '${req.agent}': $emsg")
@@ -2306,9 +2549,12 @@ pub fn run_acp_cli(
     if step_err is .Some(err) {
         child.abort()
         remove_optional_sidecar_file(req.child_pid_file)
+        let enriched = enrich_acp_error_with_diagnostics(
+            err, pending, mut transcript, stderr_buf, active_sid, req.session_id_file, req.partial_output_file,
+        )
         let ms = (std.perf.now_ns() - t0) / 1_000_000u64
-        emit_provider_debug("acp.exit", "agent=${sanitize_debug_token(req.agent, 32)} ok=false elapsed_ms=${ms} reason=${sanitize_debug_token(err.code, 32)}")
-        fail err
+        emit_provider_debug("acp.exit", "agent=${sanitize_debug_token(req.agent, 32)} ok=false elapsed_ms=${ms} reason=${sanitize_debug_token(enriched.code, 32)}")
+        fail enriched
     }
 
     let exit_opt: Option<std.sys.Exit> = try {
