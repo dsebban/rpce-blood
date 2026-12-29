@@ -100,6 +100,34 @@ SH
 )
 pass "Isolated worktree checkout and Git hook fallback"
 
+# A detached worker must use the profile chosen with --state-dir, not the one in the environment.
+(
+    acp="$TMPSTATE/acp"
+    mkdir -p "$acp/env" "$acp/flag" "$acp/repo"
+    export ACP_REPLY="$acp/reply" REPOPROMPT_OPENCODE_COMMAND="$acp/agent" REPOPROMPT_STATE_DIR="$acp/env"
+    cat >"$acp/agent" <<'SH'
+#!/bin/sh
+read -r _; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _; echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'
+read -r _; echo '{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"toolCall":{"toolCallId":"c"},"options":[{"optionId":"allow_once","kind":"allow_once"},{"optionId":"reject_once","kind":"reject_once"}]}}'
+read -r reply; echo "$reply" >"$ACP_REPLY.tmp"; mv "$ACP_REPLY.tmp" "$ACP_REPLY"
+echo '{"jsonrpc":"2.0","id":3,"result":{"text":"done"}}'
+SH
+    chmod +x "$acp/agent"
+    check_reply() {
+        printf '{"permissions":{"acp":"%s"}}' "$1" >"$acp/env/models.json"
+        printf '{"permissions":{"acp":"%s"}}' "$2" >"$acp/flag/models.json"
+        rm -f "$ACP_REPLY"
+        "$BIN" --state-dir "$acp/flag" --working-dir "$acp/repo" --raw-json -c agent_run \
+            -j '{"op":"start","model_id":"openCode:default","message":"x","detach":true,"timeout":20}' >/dev/null
+        for _ in $(seq 100); do [ ! -e "$ACP_REPLY" ] || break; sleep 0.1; done
+        grep -q "\"optionId\":\"$3\"" "$ACP_REPLY" || fail "detached turn used another profile: expected $3"
+    }
+    check_reply full-access workspace reject_once
+    check_reply workspace full-access allow_once
+)
+pass "Detached turns use the --state-dir profile's permissions"
+
 # 2. prompt op=export path confinement rejection (/tmp/...)
 set +e
 export_out="$("$BIN" -c prompt -j '{"op":"export","path":"/tmp/rpce-blood-escape-smoke.txt"}' --raw-json 2>&1)"
