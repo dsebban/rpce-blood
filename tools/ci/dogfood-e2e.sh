@@ -112,7 +112,7 @@ workflow_plan_export_and_worktree() {
     pack="$(field .context_pack_ref)"
     tool workspace_context '{"op":"export","copy_preset":"plan","output_path":"prompt-exports/plan-pack.xml"}'
     expect "plan copy_preset export includes [Architect] meta prompt" \
-        '(.preset_id == "plan") and (.content | contains("[Architect]"))'
+        '(.preset_id == "plan") and (.content | contains("You are producing an implementation-ready technical plan."))'
     # Subsequent context_builder discovery must exclude prompt-exports/ artifacts
     tool context_builder '{"instructions":"total add overflow","response_type":"clarify"}'
     expect "prompt-exports excluded from discovery" \
