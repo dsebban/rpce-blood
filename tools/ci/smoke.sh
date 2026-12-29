@@ -55,12 +55,15 @@ pass "Embedded FX worker starts and resumes against a local OpenCode Go fixture"
     echo local >"$repo/untracked"
 
     check_create() {
-        local path="$tmp/$1" branch="sap/$1" payload out
+        local path="$tmp/$1" branch="sap/$1" payload out head
         payload="$(jq -cn --arg path "$path" --arg branch "$branch" '{op:"create",path:$path,branch:$branch}')"
         out="$("$BIN" --working-dir "$repo" --raw-json -c manage_worktree -j "$payload")"
-        jq -e --arg p "$path" --arg b "$branch" --arg be "$2" \
-            '.path == $p and .branch == $b and .checkout_backend == $be' <<<"$out" >/dev/null || fail "worktree create: $out"
-        [ "$(git -C "$path" rev-parse HEAD)" = "$(git -C "$repo" rev-parse HEAD)" ]
+        head="$(git -C "$repo" rev-parse HEAD)"
+        jq -e --arg p "$path" --arg b "$branch" --arg be "$2" --arg h "$head" \
+            '.path == $p and .branch == $b and .checkout_backend == $be and
+             .worktree.path == $p and .worktree.branch == $b and .worktree.head == $h and
+             .worktree.detached == false' <<<"$out" >/dev/null || fail "worktree create: $out"
+        [ "$(git -C "$path" rev-parse HEAD)" = "$head" ]
         [ "$(git -C "$path" branch --show-current)" = "$branch" ]
         [ -z "$(git -C "$path" status --porcelain)" ]
         [ "$(cat "$path/dirty" "$path/staged")" = "$(printf 'base\nbase')" ]
@@ -74,6 +77,20 @@ pass "Embedded FX worker starts and resumes against a local OpenCode Go fixture"
     check_create writer "$backend"
     echo independent >"$tmp/writer/shared"
     [ "$(cat "$repo/shared")" = base ] && [ "$(cat "$repo/dirty")" = modified ] || fail "donor changed"
+
+    if [ "$backend" = sap ]; then
+        # An explicit Git wrapper must still control Sap's private index.
+        mkdir "$tmp/bin"
+        export REAL_GIT="$(command -v git)" WRAPPER_LOG="$tmp/wrapper.log"
+        cat >"$tmp/bin/git" <<'SH'
+#!/bin/sh
+if [ -n "$GIT_INDEX_FILE" ]; then echo staged >> "$WRAPPER_LOG"; fi
+exec "$REAL_GIT" "$@"
+SH
+        chmod +x "$tmp/bin/git"
+        PATH="$tmp/bin:$PATH" check_create wrapped sap
+        [ -s "$WRAPPER_LOG" ] || fail "Sap bypassed Git from PATH"
+    fi
 
     printf '#!/bin/sh\necho hit >> "$HOOK_LOG"\n' >"$repo/.git/hooks/post-checkout"
     chmod +x "$repo/.git/hooks/post-checkout"
