@@ -402,16 +402,20 @@ def cases() -> list[dict]:
     def auth_boss(s: Server) -> None:
         s._start_client(s.vars["boss"])
 
+    def auth_worker(s: Server) -> None:
+        s._start_client(s.vars["sid"])
+
     L.append(c("become_overseer", "promote", {"session_id": "{sid}"}, session("boss"), session(), auth_boss))
     al = lambda op, args, *setup: c("agent_session_link", op, {"op": op, **args}, *LINKED, *setup)
     me = {"caller_session_id": "{boss}", "session_id": "{sid}"}
     L += [al("list", {"caller_session_id": "{boss}"}), al("poll", me), al("wait", {**me, "timeout_seconds": 0}), al("read", me),
           al("send", {**me, "message": "status?", "idempotency_key": "s{n}"}), al("steer", {**me, "message": "continue", "idempotency_key": "t{n}"}),
           al("stop", {**me, "idempotency_key": "p{n}"}), al("compact", {**me, "idempotency_key": "c{n}"}),
-          al("set_waiting_on", {"caller_session_id": "{sid}", "summary": "CI"}),
-          al("snooze_auto_wake", {**me, "duration_seconds": 60}), al("request_attention", {"caller_session_id": "{sid}"}),
-          al("message_overseer", {"caller_session_id": "{sid}", "message": "done"}),
-          al("respond", {**me, "interaction_id": "{iid}", "response": "yes"}, ask),
+          al("set_waiting_on", {"caller_session_id": "{sid}", "summary": "CI"}, auth_worker),
+          al("snooze_auto_wake", {**me, "duration_seconds": 60}),
+          al("request_attention", {"caller_session_id": "{sid}"}, auth_worker),
+          al("message_overseer", {"caller_session_id": "{sid}", "message": "done"}, auth_worker),
+          al("respond", {**me, "interaction_id": "{iid}", "response": "yes"}, auth_worker, ask, auth_boss),
           al("set_model", {**me, "model_id": "engineer"}),
           al("create_lane", {"caller_session_id": "{boss}", "message": "job", "idempotency_key": "l{n}"}),
           al("retire_lane", {"caller_session_id": "{boss}", "session_id": "{lane}"},
