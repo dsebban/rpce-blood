@@ -619,9 +619,57 @@ priv fn parse_scope_capabilities(args: std.json.Value, kind: str) -> Vec<str> fa
     caps
 }
 
+priv fn resolve_request_scope_targets(
+    kind: str,
+    args: std.json.Value,
+    state_dir: str,
+    cwd: str,
+    caller_id: str,
+) -> (str, str) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let target_sid = rp_core.arg_opt_str(args, "session_id") ?? ""
+    if kind == "session" {
+        if target_sid.is_empty() {
+            fail rp_core.RpError.invalid_params("request_scope kind='session' requires 'session_id'")
+        }
+        return (target_sid, "")
+    }
+    if kind == "all_sessions" {
+        return ("", "")
+    }
+    if kind == "tree" {
+        let root_id = if target_sid.is_empty() { caller_id.clone() } else { target_sid.clone() }
+        if root_id != caller_id {
+            let all = list_all_sessions_at(state_dir)
+            if !is_in_session_subtree(all.view_of(), caller_id, root_id) {
+                fail rp_core.RpError.invalid_params(
+                    "request_scope kind='tree' root '$root_id' must be the caller or inside caller '$caller_id''s owned subtree",
+                )
+            }
+        }
+        return (root_id, "")
+    }
+    // kind == "workspace": confine to the caller session's own workspace_id when known.
+    let req_ws = rp_core.arg_opt_str(args, "workspace")
+    let caller_ws = match load_session_at(state_dir, caller_id)? {
+        .Some(c) if !c.workspace_id.trim().is_empty() => c.workspace_id.trim()
+        _ => workspace_id_from_cwd(cwd)
+    }
+    if req_ws is .Some(raw_ws) && !raw_ws.trim().is_empty() {
+        let norm_req = std.path.normalize(raw_ws.trim())
+        let norm_caller = std.path.normalize(caller_ws)
+        if norm_req != norm_caller {
+            fail rp_core.RpError.invalid_params(
+                "request_scope kind='workspace' workspace '$raw_ws' is limited to caller session's workspace '$caller_ws'",
+            )
+        }
+    }
+    ("", caller_ws)
+}
+
 /// Handle `request_scope`: persists a `pending_user_approval` request (never auto-granting authority).
 /// Requires a verified caller session identity so anonymous MCP callers cannot bind requests to
-/// another session. Respects `guardrails.expires_in_seconds` and RFC 3339 `expires_at`.
+/// another session. Confines `tree` to the caller's owned subtree and `workspace` to the caller's
+/// workspace, and respects `guardrails.expires_in_seconds` and RFC 3339 `expires_at`.
 priv fn handle_request_scope(
     args: std.json.Value,
     state_dir: str,
@@ -640,20 +688,7 @@ priv fn handle_request_scope(
             "request_scope requires a verified caller session identity (REPOPROMPT_SESSION_ID)",
         )
     }
-    let target_sid = rp_core.arg_opt_str(args, "session_id") ?? ""
-    if kind == "session" && target_sid.is_empty() {
-        fail rp_core.RpError.invalid_params("request_scope kind='session' requires 'session_id'")
-    }
-    let ws_id = if kind == "workspace" {
-        rp_core.arg_opt_str(args, "workspace") ?? workspace_id_from_cwd(cwd)
-    } else {
-        ""
-    }
-    let tree_root = if kind == "tree" {
-        if !target_sid.is_empty() { target_sid.clone() } else { caller_id.clone() }
-    } else {
-        target_sid
-    }
+    let (tree_root, ws_id) = resolve_request_scope_targets(kind, args, state_dir, cwd, caller_id)?
     let req_id = rp_core.new_uuid()
     let scope_id = rp_core.new_uuid()
     let rec = DelegationScopeRecord {
@@ -661,9 +696,9 @@ priv fn handle_request_scope(
         request_id: req_id.clone(),
         parent_scope_id: "",
         grantee_session_id: caller_id,
-        kind: kind,
-        target_session_id: tree_root,
-        workspace_id: ws_id,
+        kind: kind.clone(),
+        target_session_id: tree_root.clone(),
+        workspace_id: ws_id.clone(),
         status: "pending_user_approval",
         capabilities: caps,
         reason: rp_core.arg_opt_str(args, "reason") ?? "",
@@ -680,6 +715,13 @@ priv fn handle_request_scope(
     rp_core.json_push_str_field(mut out, "status", "pending_user_approval", false)
     rp_core.json_push_str_field(mut out, "request_id", req_id, false)
     rp_core.json_push_str_field(mut out, "scope_id", scope_id, false)
+    rp_core.json_push_str_field(mut out, "kind", kind, false)
+    if !tree_root.is_empty() {
+        rp_core.json_push_str_field(mut out, "target_session_id", tree_root, false)
+    }
+    if !ws_id.is_empty() {
+        rp_core.json_push_str_field(mut out, "workspace_id", ws_id, false)
+    }
     if !expires_at.is_empty() {
         rp_core.json_push_str_field(mut out, "expires_at", expires_at, false)
     }
@@ -1159,30 +1201,48 @@ priv fn authorize_reparent_targets(
     check_reparent_does_not_alter_tree_scopes(state_dir, child.id, parent_sid, now)?
 }
 
-priv fn scope_covers_overseer_target(
-    sc: DelegationScopeRecord,
-    caller_id: str,
-    target_id: str,
-) -> bool {
-    if sc.grantee_session_id != caller_id { return false }
-    if sc.kind != "session" || sc.target_session_id != target_id { return false }
+priv fn scope_has_overseer_caps(sc: DelegationScopeRecord) -> bool {
     scope_has_cap(sc.capabilities.view_of(), "observe")
         && scope_has_cap(sc.capabilities.view_of(), "control")
         && scope_has_cap(sc.capabilities.view_of(), "restructure")
 }
 
-/// Find an existing live `granted` or `pending_user_approval` exact-target overseer scope.
-priv fn find_existing_overseer_scope(
+/// Find an existing live `granted` scope held by `caller_id` that covers `target`
+/// (`session`, `tree`, `workspace`, or `all_sessions`) with `observe` + `control` + `restructure`.
+priv fn find_covering_granted_overseer_scope(
+    scopes: [DelegationScopeRecord],
+    caller_id: str,
+    target: AgentSessionRecord,
+    all_sessions: [AgentSessionRecord],
+    now: str,
+) -> Option<DelegationScopeRecord> {
+    for i in 0..scopes.len() {
+        let sc = scopes[i]
+        if sc.grantee_session_id == caller_id
+            && scope_effective_status(sc, now) == "granted"
+            && scope_has_overseer_caps(sc)
+            && session_is_member_of_scope(sc, target, all_sessions)
+        {
+            return .Some(sc.clone())
+        }
+    }
+    .None
+}
+
+/// Find an existing pending exact-target `session` overseer scope request for `(caller_id, target_id)`.
+priv fn find_pending_overseer_scope(
     scopes: [DelegationScopeRecord],
     caller_id: str,
     target_id: str,
     now: str,
-    want_status: str,
 ) -> Option<DelegationScopeRecord> {
     for i in 0..scopes.len() {
         let sc = scopes[i]
-        if scope_effective_status(sc, now) == want_status
-            && scope_covers_overseer_target(sc, caller_id, target_id)
+        if sc.grantee_session_id == caller_id
+            && scope_effective_status(sc, now) == "pending_user_approval"
+            && sc.kind == "session"
+            && sc.target_session_id == target_id
+            && scope_has_overseer_caps(sc)
         {
             return .Some(sc.clone())
         }
@@ -1191,14 +1251,15 @@ priv fn find_existing_overseer_scope(
 }
 
 /// Record or grant the exact-target `session` scope associated with `become_overseer`:
-/// - Reuses an existing live `granted` single-target scope for `(caller_id, target.id)` (never
-///   creating duplicates), allowing subsequent `become_overseer` calls (including with `message`)
-///   to link and dispatch once approved.
+/// - Reuses any existing live `granted` scope held by `caller_id` covering `target` (`session`,
+///   `tree`, `workspace`, etc.) with `observe` + `control` + `restructure`, allowing subsequent
+///   `become_overseer` calls (including with `message`) to link and dispatch without new prompts.
 /// - Otherwise, when invoked by an agent session (`REPOPROMPT_SESSION_ID`), inside an agent child
 ///   (`REPOPROMPT_AGENT_CHILD=1`), or over MCP (`REPOPROMPT_MCP_SERVER=1`), verifies caller identity,
 ///   rejects `has_message == true` while unapproved, and reuses or creates one `pending_user_approval`
 ///   request.
-/// - Direct local CLI operator invocations grant the exact-target `session` scope directly.
+/// - Direct local CLI operator invocations require explicit `caller_session_id` and grant the
+///   exact-target `session` scope directly.
 /// Returns `(scope_id, status, request_id)`.
 priv fn record_overseer_target_scope(
     args: std.json.Value,
@@ -1232,7 +1293,8 @@ priv fn record_overseer_target_scope(
     defer rp_core.release_exclusive_lock(move lock)
 
     let store = load_scope_store_at(state_dir)?
-    if find_existing_overseer_scope(store.scopes.view_of(), caller_id, target.id, now, "granted") is .Some(live) {
+    let all_sessions = list_all_sessions_at(state_dir)
+    if find_covering_granted_overseer_scope(store.scopes.view_of(), caller_id, target, all_sessions.view_of(), now) is .Some(live) {
         return (live.scope_id, "granted", live.request_id)
     }
 
@@ -1243,7 +1305,7 @@ priv fn record_overseer_target_scope(
                 "become_overseer with 'message' requires an approved scope first; omit 'message', approve the pending request via CLI `approve_scope`, then call become_overseer again",
             )
         }
-        if find_existing_overseer_scope(store.scopes.view_of(), caller_id, target.id, now, "pending_user_approval") is .Some(pend) {
+        if find_pending_overseer_scope(store.scopes.view_of(), caller_id, target.id, now) is .Some(pend) {
             return (pend.scope_id, "pending_user_approval", pend.request_id)
         }
     }
