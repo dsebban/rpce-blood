@@ -15,8 +15,8 @@ Remove an entry when you fix it.
 
 ## Agent administration
 
-- **`session_admin` scopes are not enforced.** `request_scope` answers `granted` with every capability and no user approval, and no other operation checks a scope. Don't rely on scopes to restrict an agent.
-- **14 of the 34 advertised `session_admin` operations are refused as unknown:** `attenuate`, `reorder_pins`, `reorder_groups`, `adopt`, `set_effort`, `worktree_create`, `worktree_bind`, `worktree_unbind`, `worktree_release`, `worktree_inventory`, `merge_preview`, `merge_apply`, `undo` and `open_workspace`.
+- **13 of the 34 advertised `session_admin` operations are refused as unknown:** `reorder_pins`, `reorder_groups`, `adopt`, `set_effort`, `worktree_create`, `worktree_bind`, `worktree_unbind`, `worktree_release`, `worktree_inventory`, `merge_preview`, `merge_apply`, `undo` and `open_workspace`.
+- **`session_admin request_scope` has no interactive approval UI in headless mode:** requests are persisted as `pending_user_approval` and grant no authority until explicitly approved. Single-target `become_overseer` grants an exact-target `session` scope; direct CLI/operator calls without a caller session identity or `scope_id` continue to act with operator authority.
 
 ## Performance
 

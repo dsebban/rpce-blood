@@ -1,0 +1,860 @@
+namespace rp_agents
+
+// Persistent delegation-scope store and enforcement for `session_admin`.
+//
+// Invariant:
+// - `request_scope` NEVER auto-grants capabilities without explicit operator consent.
+//   In headless mode (no interactive approval UI), `request_scope` persists a `pending_user_approval`
+//   request and grants nothing until explicitly approved.
+// - When an explicit `scope_id` is passed, or when the caller is an Agent session
+//   (`caller_session_id` / `REPOPROMPT_SESSION_ID`), every scoped `session_admin` operation
+//   verifies an active, non-expired, non-revoked scope covering:
+//   (1) the grantee (caller),
+//   (2) every required capability for the operation (and for `retire`/`archive`, `control` when
+//       the target is active/running),
+//   (3) membership of every target session (`session`, `tree`, `workspace`, or `all_sessions`),
+//   (4) self-target prohibition for `control`/`retire`/`archive`.
+// - Unscoped `rename` targeting `"self"` (or the caller's own session ID) is always permitted.
+// - `attenuate` creates a child scope whose grantee is a member of the parent scope, whose
+//   capabilities are a strict subset of the parent's, and whose revocation cascades when the
+//   parent scope is released via `release_scope`.
+// - Ordinary `all_sessions` scopes may hold only `observe`, `organize`, and `restructure`.
+// - Direct human/CLI invocations (no `caller_session_id`, no `REPOPROMPT_SESSION_ID`, and no
+//   `scope_id`) continue to operate with operator authority.
+
+pub const DELEGATION_SCOPES_VERSION: u64 = 1
+
+/// A single durable delegation scope grant or pending request persisted under
+/// `<state_dir>/agents/scopes.json`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DelegationScopeRecord {
+    pub scope_id: str
+    pub request_id: str
+    pub parent_scope_id: str
+    pub grantee_session_id: str
+    /// `"session"` | `"tree"` | `"workspace"` | `"all_sessions"`
+    pub kind: str
+    /// Target session ID when `kind == "session"`, root session ID when `kind == "tree"`.
+    pub target_session_id: str
+    /// Workspace ID when `kind == "workspace"`.
+    pub workspace_id: str
+    /// `"pending_user_approval"` | `"granted"` | `"denied"` | `"released"` | `"revoked"` | `"expired"`
+    pub status: str
+    pub capabilities: Vec<str>
+    pub reason: str
+    pub created_at: str
+    pub updated_at: str
+    /// RFC-3339 expiry timestamp, or `""` for no expiry.
+    pub expires_at: str
+}
+
+/// Container persisted at `<state_dir>/agents/scopes.json`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DelegationScopeStore {
+    pub version: u64 = DELEGATION_SCOPES_VERSION
+    pub updated_at: str
+    pub scopes: Vec<DelegationScopeRecord>
+}
+
+pub fn DelegationScopeStore.empty(now: str) -> DelegationScopeStore {
+    DelegationScopeStore {
+        version: DELEGATION_SCOPES_VERSION,
+        updated_at: now.clone(),
+        scopes: [],
+    }
+}
+
+pub fn scopes_file_path_at(base_dir: str) -> str {
+    std.path.join(agents_dir_at(base_dir), "scopes.json")
+}
+
+pub fn load_scope_store_at(base_dir: str) -> DelegationScopeStore needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let p = scopes_file_path_at(base_dir)
+    let exists = try {
+        std.sys.Fs.exists(p)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return DelegationScopeStore.empty(rp_core.now_rfc3339())
+    }
+    let raw = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.io("failed to read delegation scopes '$p'")
+        std.Malformed { .. } => fail rp_core.RpError.io("delegation scopes '$p' is not valid UTF-8")
+    }
+    if raw.trim().is_empty() {
+        return DelegationScopeStore.empty(rp_core.now_rfc3339())
+    }
+    try {
+        std.json.decode<DelegationScopeStore>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail rp_core.RpError.io("malformed delegation scopes JSON at '$p'")
+    }
+}
+
+pub fn save_scope_store_at(base_dir: str, store: DelegationScopeStore) needs { std.sys.Fs } fails { rp_core.RpError } {
+    let p = scopes_file_path_at(base_dir)
+    let body = "${std.json.encode_pretty(store)}\n"
+    write_text_atomic_with_parents(p, body)?
+}
+
+/// Persist an operator-approved delegation scope grant directly.
+pub fn grant_scope_at(base_dir: str, rec: DelegationScopeRecord) needs { std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let store = load_scope_store_at(base_dir)?
+    let replaced = for i in 0..store.scopes.len() {
+        if store.scopes[i].scope_id == rec.scope_id {
+            store.scopes[i] = rec.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        store.scopes.push(rec.clone())
+    }
+    store.updated_at = rp_core.now_rfc3339()
+    save_scope_store_at(base_dir, store)?
+}
+
+/// Validate a capability name against the closed set of delegable capabilities.
+pub fn is_valid_scope_capability(cap: str) -> bool {
+    cap == "observe"
+        || cap == "organize"
+        || cap == "control"
+        || cap == "restructure"
+        || cap == "spawn"
+        || cap == "worktree"
+        || cap == "destructive"
+}
+
+/// Ordinary `all_sessions` scopes may hold only `observe`, `organize`, and `restructure`.
+pub fn is_all_sessions_permitted_capability(cap: str) -> bool {
+    cap == "observe" || cap == "organize" || cap == "restructure"
+}
+
+priv fn scope_has_cap(caps: [str], cap: str) -> bool {
+    for i in 0..caps.len() {
+        if caps[i] == cap { return true }
+    }
+    false
+}
+
+priv fn scope_effective_status(rec: DelegationScopeRecord, now: str) -> str {
+    if rec.status == "granted" && !rec.expires_at.is_empty() && now >= rec.expires_at {
+        return "expired"
+    }
+    rec.status.clone()
+}
+
+/// Required capabilities for a `session_admin` operation against a target (active/idle).
+pub fn required_capabilities_for_admin_op(op: str, target_is_active: bool) -> Vec<str> {
+    if op == "inventory" || op == "get" || op == "tree" || op == "links" {
+        return ["observe"]
+    }
+    if op == "rename" || op == "set_pin" || op == "set_group" || op == "unarchive" {
+        return ["organize"]
+    }
+    if op == "archive" {
+        if target_is_active { return ["organize", "control"] }
+        return ["organize"]
+    }
+    if op == "link" {
+        return ["observe", "control", "restructure"]
+    }
+    if op == "unlink" || op == "reparent" || op == "release" {
+        return ["restructure"]
+    }
+    if op == "retire" {
+        if target_is_active { return ["organize", "restructure", "control"] }
+        return ["organize", "restructure"]
+    }
+    if op == "fork" || op == "attenuate" {
+        return ["spawn"]
+    }
+    if op == "set_model" {
+        return ["control"]
+    }
+    []
+}
+
+priv fn op_denies_self_target(op: str) -> bool {
+    op == "retire" || op == "archive" || op == "set_model"
+}
+
+priv fn find_parent_in_sessions(all: [AgentSessionRecord], session_id: str) -> str {
+    for i in 0..all.len() {
+        if all[i].id == session_id {
+            return all[i].parent_session_id.clone()
+        }
+    }
+    ""
+}
+
+priv fn is_in_session_subtree(all: [AgentSessionRecord], root_id: str, candidate_id: str) -> bool {
+    if candidate_id == root_id {
+        return true
+    }
+    let cursor = candidate_id.clone()
+    for _ in 0..64 {
+        let next = find_parent_in_sessions(all, cursor)
+        if next.is_empty() { return false }
+        if next == root_id { return true }
+        cursor = move next
+    }
+    false
+}
+
+/// Check whether `target` is a member of `scope` based on persisted session provenance.
+pub fn session_is_member_of_scope(
+    scope: DelegationScopeRecord,
+    target: AgentSessionRecord,
+    all: [AgentSessionRecord],
+) -> bool {
+    if scope.kind == "all_sessions" { return true }
+    if scope.kind == "workspace" {
+        return !scope.workspace_id.is_empty() && target.workspace_id == scope.workspace_id
+    }
+    if scope.kind == "session" {
+        return target.id == scope.grantee_session_id || target.id == scope.target_session_id
+    }
+    if scope.kind == "tree" {
+        let root_id = if scope.target_session_id.is_empty() {
+            scope.grantee_session_id
+        } else {
+            scope.target_session_id
+        }
+        return !root_id.is_empty() && is_in_session_subtree(all, root_id, target.id)
+    }
+    false
+}
+
+priv fn explicit_caller_session_id(args: std.json.Value) -> Option<str> needs { std.sys.Env } {
+    if rp_core.arg_opt_str(args, "caller_session_id") is .Some(cid) && !cid.trim().is_empty() {
+        return .Some(cid.trim())
+    }
+    if std.sys.Env.var("REPOPROMPT_SESSION_ID") is .Some(env_sid) && !env_sid.trim().is_empty() {
+        return .Some(env_sid.trim())
+    }
+    .None
+}
+
+priv fn is_unscoped_self_rename(op: str, args: std.json.Value, caller_id_opt: Option<str>) -> bool {
+    if op != "rename" { return false }
+    let sid_raw = rp_core.arg_opt_str(args, "session_id") ?? "self"
+    if sid_raw == "self" { return true }
+    match caller_id_opt {
+        .Some(cid) => sid_raw == cid
+        .None => false
+    }
+}
+
+priv fn find_scope_by_id(scopes: [DelegationScopeRecord], scope_id: str) -> Option<DelegationScopeRecord> {
+    for i in 0..scopes.len() {
+        if scopes[i].scope_id == scope_id { return .Some(scopes[i].clone()) }
+    }
+    .None
+}
+
+priv fn find_scope_by_request_id(scopes: [DelegationScopeRecord], request_id: str) -> Option<DelegationScopeRecord> {
+    for i in 0..scopes.len() {
+        if scopes[i].request_id == request_id { return .Some(scopes[i].clone()) }
+    }
+    .None
+}
+
+priv fn resolve_explicit_scope(
+    store: DelegationScopeStore,
+    wanted_id: str,
+    caller_id_opt: Option<str>,
+    now: str,
+) -> DelegationScopeRecord fails { rp_core.RpError } {
+    let .Some(sc) = find_scope_by_id(store.scopes.view_of(), wanted_id) else {
+        fail rp_core.RpError.new("scope_not_found", "delegation scope '$wanted_id' not found")
+    }
+    let eff = scope_effective_status(sc, now)
+    if eff == "expired" {
+        fail rp_core.RpError.new("scope_expired", "delegation scope '$wanted_id' has expired")
+    }
+    if eff != "granted" {
+        fail rp_core.RpError.new("scope_not_granted", "delegation scope '$wanted_id' is not granted (status: $eff)")
+    }
+    if caller_id_opt is .Some(cid) && !sc.grantee_session_id.is_empty() && sc.grantee_session_id != cid {
+        fail rp_core.RpError.new("scope_grantee_mismatch", "delegation scope '$wanted_id' belongs to another session")
+    }
+    sc
+}
+
+priv fn resolve_sole_caller_scope(
+    store: DelegationScopeStore,
+    caller_id: str,
+    op: str,
+    now: str,
+) -> DelegationScopeRecord fails { rp_core.RpError } {
+    let live: Vec<DelegationScopeRecord> = []
+    for i in 0..store.scopes.len() {
+        let sc = store.scopes[i]
+        if sc.grantee_session_id == caller_id && scope_effective_status(sc, now) == "granted" {
+            live.push(sc.clone())
+        }
+    }
+    if live.is_empty() {
+        fail rp_core.RpError.new(
+            "scope_required",
+            "session_admin '$op' requires an approved delegation scope for caller '$caller_id'; request one with request_scope",
+        )
+    }
+    if live.len() > 1 {
+        fail rp_core.RpError.new(
+            "scope_selection_required",
+            "caller '$caller_id' holds ${live.len()} active scopes; pass explicit 'scope_id'",
+        )
+    }
+    live[0].clone()
+}
+
+priv fn require_caps_on_scope(
+    scope: DelegationScopeRecord,
+    op: str,
+    req_caps: [str],
+    target_id: str,
+) fails { rp_core.RpError } {
+    for c in 0..req_caps.len() {
+        if !scope_has_cap(scope.capabilities.view_of(), req_caps[c]) {
+            let code = if req_caps[c] == "control" && (op == "retire" || op == "archive") {
+                "requires_control"
+            } else {
+                "scope_capability_missing"
+            }
+            fail rp_core.RpError.new(
+                code,
+                "delegation scope '${scope.scope_id}' lacks required capability '${req_caps[c]}' for '$op' ($target_id)",
+            )
+        }
+    }
+}
+
+priv fn verify_scope_for_target(
+    scope: DelegationScopeRecord,
+    op: str,
+    caller_id_opt: Option<str>,
+    target: AgentSessionRecord,
+    all_sessions: [AgentSessionRecord],
+) fails { rp_core.RpError } {
+    if op_denies_self_target(op) {
+        if caller_id_opt is .Some(cid) && target.id == cid {
+            fail rp_core.RpError.new(
+                "scope_self_target_denied",
+                "session_admin '$op' cannot target the caller session itself under delegated scope authority",
+            )
+        }
+    }
+    if !session_is_member_of_scope(scope, target, all_sessions) {
+        fail rp_core.RpError.new(
+            "scope_target_outside_scope",
+            "session '${target.id}' is not a member of delegation scope '${scope.scope_id}' (kind: ${scope.kind})",
+        )
+    }
+    let req_caps = required_capabilities_for_admin_op(op, target.status.is_active())
+    require_caps_on_scope(scope, op, req_caps.view_of(), target.id)?
+}
+
+/// Resolve and enforce the active delegation scope for a `session_admin` operation.
+/// Returns `.None` for direct operator calls (neither `scope_id` nor agent caller identity),
+/// or `.Some(scope)` after proving liveness, grantee match, membership, and capabilities.
+priv fn authorize_session_admin_scope(
+    op: str,
+    args: std.json.Value,
+    state_dir: str,
+    now: str,
+    target_recs: [AgentSessionRecord],
+) -> Option<DelegationScopeRecord> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let scope_id_opt = rp_core.arg_opt_str(args, "scope_id")
+    let caller_id_opt = explicit_caller_session_id(args)
+    if scope_id_opt.is_none() && caller_id_opt.is_none() {
+        return .None
+    }
+    if scope_id_opt.is_none() && is_unscoped_self_rename(op, args, caller_id_opt) {
+        return .None
+    }
+
+    let store = load_scope_store_at(state_dir)?
+    let scope = match scope_id_opt {
+        .Some(wanted_id) => resolve_explicit_scope(store, wanted_id, caller_id_opt, now)?
+        .None => match caller_id_opt {
+            .Some(cid) => resolve_sole_caller_scope(store, cid, op, now)?
+            .None => fail rp_core.RpError.new("scope_required", "session_admin '$op' requires a valid delegation scope")
+        }
+    }
+
+    if target_recs.len() == 0 {
+        let req_caps = required_capabilities_for_admin_op(op, false)
+        require_caps_on_scope(scope, op, req_caps.view_of(), "scope")?
+        return .Some(scope)
+    }
+
+    let all_sessions = list_all_sessions_at(state_dir)
+    for i in 0..target_recs.len() {
+        verify_scope_for_target(scope, op, caller_id_opt, target_recs[i], all_sessions.view_of())?
+    }
+    .Some(scope)
+}
+
+priv fn push_scope_record_json(mut out: std.bytes.Bytes, rec: DelegationScopeRecord, now: str) {
+    let eff = scope_effective_status(rec, now)
+    out.push_byte('{')
+    rp_core.json_push_str_field(mut out, "scope_id", rec.scope_id, true)
+    rp_core.json_push_str_field(mut out, "request_id", rec.request_id, false)
+    if !rec.parent_scope_id.is_empty() {
+        rp_core.json_push_str_field(mut out, "parent_scope_id", rec.parent_scope_id, false)
+    }
+    rp_core.json_push_str_field(mut out, "grantee_session_id", rec.grantee_session_id, false)
+    rp_core.json_push_str_field(mut out, "kind", rec.kind, false)
+    if !rec.target_session_id.is_empty() {
+        rp_core.json_push_str_field(mut out, "target_session_id", rec.target_session_id, false)
+    }
+    if !rec.workspace_id.is_empty() {
+        rp_core.json_push_str_field(mut out, "workspace_id", rec.workspace_id, false)
+    }
+    rp_core.json_push_str_field(mut out, "status", eff, false)
+    rp_core.json_push_key(mut out, "capabilities", false)
+    rp_core.json_push_str_list(mut out, rec.capabilities.view_of())
+    rp_core.json_push_str_field(mut out, "created_at", rec.created_at, false)
+    if !rec.expires_at.is_empty() {
+        rp_core.json_push_str_field(mut out, "expires_at", rec.expires_at, false)
+    }
+    out.push_byte('}')
+}
+
+priv fn encode_single_scope_status(rec: DelegationScopeRecord, now: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", "scope_status", false)
+    rp_core.json_push_str_field(mut out, "status", scope_effective_status(rec, now), false)
+    rp_core.json_push_key(mut out, "scope", false)
+    push_scope_record_json(mut out, rec, now)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn parse_scope_capabilities(args: std.json.Value, kind: str) -> Vec<str> fails { rp_core.RpError } {
+    let caps: Vec<str> = []
+    if args.get_view("capabilities") is .Some(cv) && !cv.is_null() {
+        let raw = rp_core.json_value_as_str_vec(cv.clone())
+        for i in 0..raw.len() {
+            let c = std.text.ascii_lower_str(raw[i].trim())
+            if c.is_empty() { continue }
+            if !is_valid_scope_capability(c) {
+                fail rp_core.RpError.invalid_params("unknown delegation capability '$c'")
+            }
+            if kind == "all_sessions" && !is_all_sessions_permitted_capability(c) {
+                fail rp_core.RpError.invalid_params(
+                    "capability '$c' is not permitted on kind='all_sessions' (allowed: observe, organize, restructure)",
+                )
+            }
+            if !scope_has_cap(caps.view_of(), c) {
+                caps.push(move c)
+            }
+        }
+    } else if kind == "session" {
+        caps = ["observe", "control", "restructure"]
+    } else if kind == "all_sessions" {
+        caps = ["observe", "organize", "restructure"]
+    } else {
+        fail rp_core.RpError.invalid_params("request_scope requires non-empty 'capabilities' for kind='$kind'")
+    }
+    if caps.is_empty() {
+        fail rp_core.RpError.invalid_params("delegation scope requires at least one capability")
+    }
+    caps
+}
+
+/// Handle `request_scope`: persists a `pending_user_approval` request (never auto-granting authority).
+priv fn handle_request_scope(
+    args: std.json.Value,
+    state_dir: str,
+    cwd: str,
+    now: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let kind = std.text.ascii_lower_str(rp_core.arg_opt_str(args, "kind") ?? "tree")
+    if kind != "session" && kind != "tree" && kind != "workspace" && kind != "all_sessions" {
+        fail rp_core.RpError.invalid_params("request_scope 'kind' must be session|tree|workspace|all_sessions (got '$kind')")
+    }
+    let caps = parse_scope_capabilities(args, kind)?
+    let caller_id = match explicit_caller_session_id(args) {
+        .Some(cid) => cid
+        .None => match resolve_caller_session(args, state_dir, false)? {
+            .Some(c) => c.id
+            .None => ""
+        }
+    }
+    let target_sid = rp_core.arg_opt_str(args, "session_id") ?? ""
+    if kind == "session" && target_sid.is_empty() {
+        fail rp_core.RpError.invalid_params("request_scope kind='session' requires 'session_id'")
+    }
+    let ws_id = if kind == "workspace" {
+        rp_core.arg_opt_str(args, "workspace") ?? workspace_id_from_cwd(cwd)
+    } else {
+        ""
+    }
+    let tree_root = if kind == "tree" {
+        if !target_sid.is_empty() { target_sid.clone() } else { caller_id.clone() }
+    } else {
+        target_sid
+    }
+    let req_id = rp_core.new_uuid()
+    let scope_id = rp_core.new_uuid()
+    let rec = DelegationScopeRecord {
+        scope_id: scope_id.clone(),
+        request_id: req_id.clone(),
+        parent_scope_id: "",
+        grantee_session_id: caller_id,
+        kind: kind,
+        target_session_id: tree_root,
+        workspace_id: ws_id,
+        status: "pending_user_approval",
+        capabilities: caps,
+        reason: rp_core.arg_opt_str(args, "reason") ?? "",
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        expires_at: "",
+    }
+    let store = load_scope_store_at(state_dir)?
+    store.scopes.push(rec.clone())
+    store.updated_at = now.clone()
+    save_scope_store_at(state_dir, store)?
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", "request_scope", false)
+    rp_core.json_push_str_field(mut out, "status", "pending_user_approval", false)
+    rp_core.json_push_str_field(mut out, "request_id", req_id, false)
+    rp_core.json_push_str_field(mut out, "scope_id", scope_id, false)
+    rp_core.json_push_key(mut out, "capabilities", false)
+    rp_core.json_push_str_list(mut out, rec.capabilities.view_of())
+    rp_core.json_push_str_field(
+        mut out,
+        "message",
+        "Delegation scope request recorded as pending_user_approval. No authority is granted until approved.",
+        false,
+    )
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Handle `scope_status`: inspect one `scope_id`/`request_id` or list the caller's scopes.
+priv fn handle_scope_status(
+    args: std.json.Value,
+    state_dir: str,
+    now: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let store = load_scope_store_at(state_dir)?
+    let scope_id_opt = rp_core.arg_opt_str(args, "scope_id")
+    let request_id_opt = rp_core.arg_opt_str(args, "request_id")
+    if scope_id_opt.is_some() && request_id_opt.is_some() {
+        fail rp_core.RpError.invalid_params("scope_status accepts either 'scope_id' or 'request_id', not both")
+    }
+    if scope_id_opt is .Some(sid) {
+        let .Some(rec) = find_scope_by_id(store.scopes.view_of(), sid) else {
+            fail rp_core.RpError.not_found("delegation scope '$sid' not found")
+        }
+        return encode_single_scope_status(rec, now)
+    }
+    if request_id_opt is .Some(rid) {
+        let .Some(rec) = find_scope_by_request_id(store.scopes.view_of(), rid) else {
+            fail rp_core.RpError.not_found("delegation request '$rid' not found")
+        }
+        return encode_single_scope_status(rec, now)
+    }
+
+    let caller_opt = explicit_caller_session_id(args)
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", "scope_status", false)
+    rp_core.json_push_key(mut out, "grants", false)
+    out.push_byte('[')
+    let first = true
+    for i in 0..store.scopes.len() {
+        let rec = store.scopes[i]
+        if caller_opt is .Some(cid) && rec.grantee_session_id != cid {
+            continue
+        }
+        if !first { out.push_byte(',') }
+        first = false
+        push_scope_record_json(mut out, rec, now)
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn str_in_slice(items: [str], target: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target { return true }
+    }
+    false
+}
+
+/// Cascade revocation to all scopes descended from `root_scope_id`.
+priv fn revoke_descendant_scopes(mut scopes: Vec<DelegationScopeRecord>, root_scope_id: str, now: str) -> Vec<str> {
+    let revoked_ids: Vec<str> = []
+    let frontier: Vec<str> = [root_scope_id.clone()]
+    while !frontier.is_empty() {
+        let next_frontier: Vec<str> = []
+        for i in 0..scopes.len() {
+            let live = scopes[i].status == "granted" || scopes[i].status == "pending_user_approval"
+            if live && str_in_slice(frontier.view_of(), scopes[i].parent_scope_id) {
+                scopes[i].status = "revoked"
+                scopes[i].updated_at = now.clone()
+                revoked_ids.push(scopes[i].scope_id.clone())
+                next_frontier.push(scopes[i].scope_id.clone())
+            }
+        }
+        frontier = move next_frontier
+    }
+    revoked_ids
+}
+
+priv fn find_scope_index_by_id(scopes: [DelegationScopeRecord], scope_id: str) -> Option<u64> {
+    for i in 0..scopes.len() {
+        if scopes[i].scope_id == scope_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_scope_index_by_request(scopes: [DelegationScopeRecord], request_id: str) -> Option<u64> {
+    for i in 0..scopes.len() {
+        if scopes[i].request_id == request_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn check_scope_owner(rec: DelegationScopeRecord, caller_opt: Option<str>, label: str) fails { rp_core.RpError } {
+    if caller_opt is .Some(cid) && !rec.grantee_session_id.is_empty() && rec.grantee_session_id != cid {
+        fail rp_core.RpError.new("scope_grantee_mismatch", "$label belongs to another session")
+    }
+}
+
+/// Handle `release_scope`: release a granted scope (cascading revocation to nested scopes)
+/// or cancel a pending request by `request_id`. Selectors are exclusive.
+priv fn handle_release_scope(
+    args: std.json.Value,
+    state_dir: str,
+    now: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let scope_id_opt = rp_core.arg_opt_str(args, "scope_id")
+    let request_id_opt = rp_core.arg_opt_str(args, "request_id")
+    if scope_id_opt.is_some() && request_id_opt.is_some() {
+        fail rp_core.RpError.invalid_params("release_scope accepts either 'scope_id' or 'request_id', never both")
+    }
+    if scope_id_opt.is_none() && request_id_opt.is_none() {
+        fail rp_core.RpError.invalid_params("release_scope requires 'scope_id' or 'request_id'")
+    }
+    let caller_opt = explicit_caller_session_id(args)
+    let store = load_scope_store_at(state_dir)?
+
+    if scope_id_opt is .Some(sid) {
+        let .Some(idx) = find_scope_index_by_id(store.scopes.view_of(), sid) else {
+            fail rp_core.RpError.not_found("delegation scope '$sid' not found")
+        }
+        check_scope_owner(store.scopes[idx], caller_opt, "delegation scope '$sid'")?
+        store.scopes[idx].status = "released"
+        store.scopes[idx].updated_at = now.clone()
+        let cascaded = revoke_descendant_scopes(mut store.scopes, sid, now)
+        store.updated_at = now.clone()
+        save_scope_store_at(state_dir, store)?
+
+        let out = std.bytes.Bytes.with_capacity(384)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "op", "release_scope", false)
+        rp_core.json_push_str_field(mut out, "status", "released", false)
+        rp_core.json_push_str_field(mut out, "scope_id", sid, false)
+        rp_core.json_push_key(mut out, "revoked_nested_scope_ids", false)
+        rp_core.json_push_str_list(mut out, cascaded.view_of())
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    let rid = request_id_opt ?? ""
+    let .Some(idx) = find_scope_index_by_request(store.scopes.view_of(), rid) else {
+        fail rp_core.RpError.not_found("delegation request '$rid' not found")
+    }
+    check_scope_owner(store.scopes[idx], caller_opt, "delegation request '$rid'")?
+    if store.scopes[idx].status != "pending_user_approval" {
+        fail rp_core.RpError.invalid_params("request '$rid' is not pending (status: ${store.scopes[idx].status}); use scope_id to release a granted scope")
+    }
+    store.scopes[idx].status = "released"
+    store.scopes[idx].updated_at = now.clone()
+    store.updated_at = now.clone()
+    save_scope_store_at(state_dir, store)?
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", "release_scope", false)
+    rp_core.json_push_str_field(mut out, "status", "cancelled", false)
+    rp_core.json_push_str_field(mut out, "request_id", rid, false)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Handle `attenuate`: issue a child scope for member `session_id` with capabilities strictly
+/// contained within the caller's live parent scope (requires `spawn`).
+priv fn handle_attenuate_scope(
+    args: std.json.Value,
+    state_dir: str,
+    now: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let .Some(grantee_sid) = rp_core.arg_opt_str(args, "session_id") else {
+        fail rp_core.RpError.invalid_params("session_admin attenuate requires 'session_id'")
+    }
+    let .Some(grantee) = load_session_at(state_dir, grantee_sid)? else {
+        fail rp_core.RpError.not_found("session '$grantee_sid' not found")
+    }
+    let .Some(parent) = authorize_session_admin_scope("attenuate", args, state_dir, now, [grantee.clone()])? else {
+        fail rp_core.RpError.new("scope_required", "session_admin attenuate requires an active parent scope with 'spawn'")
+    }
+    let requested = parse_scope_capabilities(args, parent.kind)?
+    for i in 0..requested.len() {
+        if !scope_has_cap(parent.capabilities.view_of(), requested[i]) {
+            fail rp_core.RpError.new(
+                "scope_capability_missing",
+                "cannot attenuate capability '${requested[i]}': parent scope '${parent.scope_id}' does not hold it",
+            )
+        }
+    }
+    let child_id = rp_core.new_uuid()
+    let child_rec = DelegationScopeRecord {
+        scope_id: child_id.clone(),
+        request_id: "",
+        parent_scope_id: parent.scope_id.clone(),
+        grantee_session_id: grantee.id.clone(),
+        kind: if parent.kind == "session" { "session" } else { "tree" },
+        target_session_id: grantee.id.clone(),
+        workspace_id: parent.workspace_id.clone(),
+        status: "granted",
+        capabilities: requested,
+        reason: "attenuated from ${parent.scope_id}",
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        expires_at: parent.expires_at.clone(),
+    }
+    let store = load_scope_store_at(state_dir)?
+    store.scopes.push(child_rec.clone())
+    store.updated_at = now.clone()
+    save_scope_store_at(state_dir, store)?
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_str_field(mut out, "op", "attenuate", false)
+    rp_core.json_push_str_field(mut out, "status", "granted", false)
+    rp_core.json_push_key(mut out, "scope", false)
+    push_scope_record_json(mut out, child_rec, now)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Dispatch scope-lifecycle operations (`request_scope`, `scope_status`, `release_scope`,
+/// `attenuate`, `confirmation_status`), returning `.None` if `op` is not a scope op.
+priv fn dispatch_session_admin_scope_op(
+    op: str,
+    args: std.json.Value,
+    state_dir: str,
+    cwd: str,
+    now: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    if op == "request_scope" { return .Some(handle_request_scope(args, state_dir, cwd, now)?) }
+    if op == "scope_status" { return .Some(handle_scope_status(args, state_dir, now)?) }
+    if op == "release_scope" { return .Some(handle_release_scope(args, state_dir, now)?) }
+    if op == "attenuate" { return .Some(handle_attenuate_scope(args, state_dir, now)?) }
+    if op == "confirmation_status" {
+        let .Some(cid) = rp_core.arg_opt_str(args, "confirmation_id") else {
+            fail rp_core.RpError.invalid_params("confirmation_status requires 'confirmation_id'")
+        }
+        fail rp_core.RpError.not_found("confirmation '$cid' not found")
+    }
+    .None
+}
+
+/// Return true when `rec` is visible under optional active scope `scope_opt`.
+priv fn scope_allows_session_record(
+    scope_opt: Option<DelegationScopeRecord>,
+    rec: AgentSessionRecord,
+    all: [AgentSessionRecord],
+) -> bool {
+    match scope_opt {
+        .Some(sc) => session_is_member_of_scope(sc, rec, all)
+        .None => true
+    }
+}
+
+/// Filter `all` sessions to those visible under `scope_opt` (or all if operator).
+priv fn filter_sessions_by_scope(
+    all: [AgentSessionRecord],
+    scope_opt: Option<DelegationScopeRecord>,
+) -> Vec<AgentSessionRecord> {
+    let visible: Vec<AgentSessionRecord> = []
+    for i in 0..all.len() {
+        let rec = all[i].clone()
+        if scope_allows_session_record(scope_opt, rec, all) {
+            visible.push(move rec)
+        }
+    }
+    visible
+}
+
+/// Load target session records by IDs and enforce delegation scope authorization for `op`.
+priv fn load_and_authorize_admin_targets(
+    op: str,
+    args: std.json.Value,
+    state_dir: str,
+    now: str,
+    target_ids: [str],
+) -> Vec<AgentSessionRecord> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let recs: Vec<AgentSessionRecord> = []
+    for i in 0..target_ids.len() {
+        let .Some(rec) = load_session_at(state_dir, target_ids[i])? else {
+            fail rp_core.RpError.not_found("session '${target_ids[i]}' not found")
+        }
+        recs.push(move rec)
+    }
+    let _ = authorize_session_admin_scope(op, args, state_dir, now, recs.view_of())?
+    recs
+}
+
+/// Load optional target record for `unlink` and enforce scope authorization.
+priv fn authorize_unlink_target(
+    args: std.json.Value,
+    state_dir: str,
+    now: str,
+    target_sid: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let targets: Vec<AgentSessionRecord> = []
+    if load_session_at(state_dir, target_sid)? is .Some(t) {
+        targets.push(move t)
+    }
+    let _ = authorize_session_admin_scope("unlink", args, state_dir, now, targets.view_of())?
+}
+
+/// Enforce scope authorization for `reparent` against both child and optional destination parent.
+priv fn authorize_reparent_targets(
+    args: std.json.Value,
+    state_dir: str,
+    now: str,
+    child: AgentSessionRecord,
+    parent_sid: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
+    let targets: Vec<AgentSessionRecord> = [child.clone()]
+    if !parent_sid.is_empty() {
+        if load_session_at(state_dir, parent_sid)? is .Some(p) {
+            targets.push(move p)
+        }
+    }
+    let _ = authorize_session_admin_scope("reparent", args, state_dir, now, targets.view_of())?
+}
