@@ -64,7 +64,7 @@ class Server:
         self.binary, self.env = binary, env
         self.client = None
 
-    def reset(self) -> None:
+    def reset(self, session_id: str | None = None) -> None:
         """Restart the server on a clean state directory and an untouched checkout."""
         self.close()
 
@@ -88,13 +88,32 @@ class Server:
         for branch in git("for-each-ref", "--format=%(refname:short)", "refs/heads").split():
             if branch != self.branch:
                 git("branch", "-qD", branch)
-        self.client = McpClient(self.label, [self.binary, "--backend", "headless"], self.repo, self.env)
+        self._start_client(session_id)
+        self.vars: dict[str, str] = {}
+        self.n = 0
+
+    def _start_client(self, session_id: str | None = None) -> None:
+        self.close()
+        run_env = dict(self.env)
+        if session_id:
+            run_env["REPOPROMPT_SESSION_ID"] = session_id
+        else:
+            run_env.pop("REPOPROMPT_SESSION_ID", None)
+        self.client = McpClient(self.label, [self.binary, "--backend", "headless"], self.repo, run_env)
         self.client.__enter__()
         self.client.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "bench", "version": "1"}})
         self.client.notify("notifications/initialized")
         self.tools = {t["name"] for t in self.client.request("tools/list", {})["result"]["tools"]}
-        self.vars: dict[str, str] = {}
-        self.n = 0
+
+    def cli(self, tool: str, args: dict) -> dict:
+        out = subprocess.run(
+            [self.binary, "--state-dir", self.state, "--cwd", self.repo, "-c", tool, "-j", json.dumps(args), "--raw-json"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        return parse_json_safe(out)
 
     def call(self, tool: str, args: dict) -> tuple[bool, str]:
         return self.client.call_tool(tool, args)
@@ -246,9 +265,31 @@ def turn(var: str = "sid"):
 
 SEL = ("manage_selection", {"op": "set", "paths": [ONE, BIG]}, None)
 CHAT = ("ask_oracle", {"message": "Review", "mode": "chat", "new_chat": True}, ("chat", "chat_id"))
-OVERSEER = ("become_overseer", {"session_id": "{boss}"}, None)
-LINK = ("session_admin", {"op": "link", "caller_session_id": "{boss}", "session_id": "{sid}"}, None)
-LINKED = (session("boss"), OVERSEER, session(), LINK)
+
+
+def setup_overseer_scope(s: Server) -> None:
+    """Authenticate the benchmark MCP server as {boss} and approve an operator scope over {repo}."""
+    boss = s.vars["boss"]
+    sid = s.vars["sid"]
+    s.cli("become_overseer", {"caller_session_id": boss, "session_id": sid})
+    req = s.cli(
+        "session_admin",
+        {
+            "op": "request_scope",
+            "caller_session_id": boss,
+            "kind": "workspace",
+            "workspace": s.repo,
+            "capabilities": ["observe", "organize", "control", "restructure", "spawn"],
+        },
+    )
+    req_id = req.get("request_id") or ""
+    if req_id:
+        s.cli("session_admin", {"op": "approve_scope", "request_id": req_id})
+    s.vars["boss_scope"] = str(req.get("scope_id") or "")
+    s._start_client(boss)
+
+
+LINKED = (session("boss"), session(), setup_overseer_scope)
 
 
 def cases() -> list[dict]:
@@ -358,7 +399,10 @@ def cases() -> list[dict]:
           am("stop_session", {"session_id": "{sid}"}, turn()), am("cleanup_sessions", {"session_ids": ["{sid}"]}, turn()),
           am("cleanup_subagents", {"action": "archive"})]
     # oversight
-    L.append(c("become_overseer", "promote", {"session_id": "{sid}"}, session()))
+    def auth_boss(s: Server) -> None:
+        s._start_client(s.vars["boss"])
+
+    L.append(c("become_overseer", "promote", {"session_id": "{sid}"}, session("boss"), session(), auth_boss))
     al = lambda op, args, *setup: c("agent_session_link", op, {"op": op, **args}, *LINKED, *setup)
     me = {"caller_session_id": "{boss}", "session_id": "{sid}"}
     L += [al("list", {"caller_session_id": "{boss}"}), al("poll", me), al("wait", {**me, "timeout_seconds": 0}), al("read", me),
@@ -373,24 +417,24 @@ def cases() -> list[dict]:
           al("retire_lane", {"caller_session_id": "{boss}", "session_id": "{lane}"},
              ("agent_session_link", {"op": "create_lane", "caller_session_id": "{boss}", "message": "job", "idempotency_key": "r{n}"}, ("lane", "session_id", "target_session_id")))]
     sa = lambda op, args, *setup: c("session_admin", op, {"op": op, **args}, *(LINKED + setup))
-    one = {"session_id": "{sid}", "caller_session_id": "{boss}"}
-    scope = ("session_admin", {"op": "request_scope", "caller_session_id": "{boss}", "kind": "session", "session_id": "{sid}",
+    one = {"session_id": "{sid}", "scope_id": "{boss_scope}"}
+    scope = ("session_admin", {"op": "request_scope", "kind": "session", "session_id": "{sid}",
                                "capabilities": ["observe", "organize"], "idempotency_key": "q{n}"}, ("scope", "scope_id", "request_id"))
-    L += [sa("inventory", {"limit": 20}), sa("get", one), sa("tree", one), sa("links", one),
+    L += [sa("inventory", {"scope_id": "{boss_scope}", "limit": 20}), sa("get", one), sa("tree", one), sa("links", one),
           sa("rename", {**one, "name": "R{n}"}), sa("set_pin", {**one, "pinned": True}),
           sa("reorder_pins", {"order": ["{sid}"], "expected_order": ["{sid}"]}),
           sa("set_group", {**one, "group": "g"}), sa("reorder_groups", {"order": ["g"], "expected_order": ["g"]}),
-          sa("archive", one), sa("unarchive", one, ("session_admin", {"op": "archive", "session_id": "{sid}"}, None)),
+          sa("archive", one), sa("unarchive", one, ("session_admin", {"op": "archive", "session_id": "{sid}", "scope_id": "{boss_scope}"}, None)),
           sa("link", one), sa("unlink", one), sa("reparent", {**one, "parent_session_id": "{boss}"}), sa("adopt", one),
           sa("release", one), sa("retire", one), sa("fork", {**one, "idempotency_key": "f{n}"}),
           sa("set_model", {**one, "model_id": "engineer"}), sa("set_effort", {**one, "effort": "low"}),
-          sa("request_scope", {"caller_session_id": "{boss}", "kind": "tree", "capabilities": ["observe"], "idempotency_key": "k{n}"}),
-          sa("scope_status", {"caller_session_id": "{boss}"}), sa("release_scope", {"caller_session_id": "{boss}", "scope_id": "{scope}"}, scope),
+          sa("request_scope", {"kind": "tree", "capabilities": ["observe"], "idempotency_key": "k{n}"}),
+          sa("scope_status", {}), sa("release_scope", {"scope_id": "{scope}"}, scope),
           sa("attenuate", {**one, "capabilities": ["observe"]}), sa("confirmation_status", {"confirmation_id": "{sid}"}),
           sa("open_workspace", {"folder_path": "{repo}/docs"}), sa("worktree_create", {**one, "branch": "admin/{n}", "base_ref": "HEAD"}),
           sa("worktree_inventory", one), sa("worktree_bind", {**one, "worktree": "@main"}), sa("worktree_unbind", one),
           sa("worktree_release", one), sa("merge_preview", one), sa("merge_apply", one),
-          sa("undo", {"undo_token": "{undo}"}, ("session_admin", {"op": "rename", "session_id": "{sid}", "name": "U{n}"}, ("undo", "undo_token")))]
+          sa("undo", {"undo_token": "{undo}"}, ("session_admin", {"op": "rename", "session_id": "{sid}", "scope_id": "{boss_scope}", "name": "U{n}"}, ("undo", "undo_token")))]
     # self tools
     L += [c("self_compact", "context", {"op": "context", "session_id": "{sid}"}, turn()),
           c("self_compact", "compact", {"op": "compact", "session_id": "{sid}", "note": "done", "idempotency_key": "c{n}"}, turn()),

@@ -298,6 +298,9 @@ pub fn session_is_member_of_scope(
         return target.id == scope.grantee_session_id || target.id == scope.target_session_id
     }
     if scope.kind == "tree" {
+        if !scope.workspace_id.is_empty() && target.workspace_id != scope.workspace_id {
+            return false
+        }
         let root_id = if scope.target_session_id.is_empty() {
             scope.grantee_session_id
         } else {
@@ -932,6 +935,19 @@ priv fn handle_release_scope(
     out.into_str_lossy()
 }
 
+/// Return the stricter (earlier) RFC 3339 expiry between `parent_exp` and `requested_exp`.
+priv fn clamp_child_expires_at(parent_exp: str, requested_exp: str) -> str fails { rp_core.RpError } {
+    if requested_exp.is_empty() { return parent_exp.clone() }
+    if parent_exp.is_empty() { return requested_exp.clone() }
+    let .Some(p_ns) = parse_rfc3339_ns_strict(parent_exp) else {
+        fail rp_core.RpError.new("scope_expired", "parent scope has invalid expiry timestamp")
+    }
+    let .Some(r_ns) = parse_rfc3339_ns_strict(requested_exp) else {
+        fail rp_core.RpError.invalid_params("invalid requested expiry timestamp")
+    }
+    if r_ns < p_ns { requested_exp.clone() } else { parent_exp.clone() }
+}
+
 /// Handle `attenuate`: issue a child scope for member `session_id` with capabilities strictly
 /// contained within the caller's live parent scope (requires `spawn`). Runs under `.scopes.lock`.
 priv fn handle_attenuate_scope(
@@ -960,6 +976,8 @@ priv fn handle_attenuate_scope(
             )
         }
     }
+    let req_exp = parse_requested_expires_at(args, now)?
+    let child_exp = clamp_child_expires_at(parent.expires_at, req_exp)?
     let child_id = rp_core.new_uuid()
     let child_rec = DelegationScopeRecord {
         scope_id: child_id.clone(),
@@ -974,7 +992,7 @@ priv fn handle_attenuate_scope(
         reason: "attenuated from ${parent.scope_id}",
         created_at: now.clone(),
         updated_at: now.clone(),
-        expires_at: parent.expires_at.clone(),
+        expires_at: child_exp,
     }
     let store = load_scope_store_at(state_dir)?
     store.scopes.push(child_rec.clone())
@@ -1103,6 +1121,7 @@ priv fn authorize_reparent_targets(
 ///   scope (`observe`, `control`, `restructure`) directly.
 /// Returns `(scope_id, status, request_id)`.
 priv fn record_overseer_target_scope(
+    args: std.json.Value,
     state_dir: str,
     caller_id: str,
     target: AgentSessionRecord,
@@ -1110,11 +1129,25 @@ priv fn record_overseer_target_scope(
     now: str,
 ) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
     let require_approval = env_caller_session_id().is_some() || is_mcp_server_transport() || is_agent_child_env()
-    if require_approval && has_message {
-        fail rp_core.RpError.new(
-            "scope_approval_required",
-            "become_overseer with 'message' requires an approved scope first; omit 'message', approve the pending request via CLI `approve_scope`, then link and dispatch",
-        )
+    if require_approval {
+        let .Some(verified_id) = verified_caller_session_id(args)? else {
+            fail rp_core.RpError.new(
+                "caller_identity_required",
+                "become_overseer targeting a session over MCP requires a verified session identity (REPOPROMPT_SESSION_ID)",
+            )
+        }
+        if verified_id != caller_id {
+            fail rp_core.RpError.new(
+                "caller_identity_mismatch",
+                "become_overseer caller identity does not match verified session '$verified_id'",
+            )
+        }
+        if has_message {
+            fail rp_core.RpError.new(
+                "scope_approval_required",
+                "become_overseer with 'message' requires an approved scope first; omit 'message', approve the pending request via CLI `approve_scope`, then link and dispatch",
+            )
+        }
     }
     let sid_grant = rp_core.new_uuid()
     let req_id = if require_approval { rp_core.new_uuid() } else { "" }
