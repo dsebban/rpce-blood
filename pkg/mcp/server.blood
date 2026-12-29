@@ -675,10 +675,11 @@ priv fn write_response_line(resp: str) -> bool needs { std.sys.Stdio } fails { s
     std.sys.Stdio.write_out_or_broken_pipe(out.view_of())?
 }
 
-priv fn process_frame_bytes(
+/// Answer one line, or return `.None` when it needs no reply.
+priv fn respond_to_frame(
     ctx: RuntimeContext,
     frame_bytes: [u8],
-) -> bool needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+) -> Option<str> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
     // Strip trailing '\r' if CRLF
     let end = if frame_bytes.len() > 0 && frame_bytes[frame_bytes.len() - 1] == '\r' {
         frame_bytes.len() - 1
@@ -686,102 +687,264 @@ priv fn process_frame_bytes(
         frame_bytes.len()
     }
     if end == 0 {
-        return true
+        return .None
     }
-
     let line_str = try {
         std.text.from_utf8_slice(frame_bytes[0..end])?
     } catch {
         std.Malformed { .. } => {
-            let err_resp = make_jsonrpc_error(
+            return .Some(make_jsonrpc_error(
                 std.json.Value.Null,
                 jsonrpc.ERR_PARSE_ERROR.to_i64(),
                 "Parse error: invalid UTF-8 frame",
                 .None,
-            )
-            return write_response_line(err_resp)?
+            ))
         }
     }
+    handle_jsonrpc_line(ctx, line_str)
+}
 
-    if handle_jsonrpc_line(ctx, line_str) is .Some(resp) {
-        return write_response_line(resp)?
+/// One input line, or the marker for a line that was too long to keep.
+priv struct StdioFrame {
+    seq: u64
+    bytes: Vec<u8>
+    oversized: bool
+}
+
+/// A `tools/call` that was read but not answered yet.
+priv struct PendingCall {
+    seq: u64
+    /// JSON text of the request id, so `4` and `"4"` stay distinct.
+    id_json: str
+    cancelled: bool
+    source: std.tasks.CancelSource
+}
+
+priv enum FrameIntent {
+    Call { id_json: str }
+    Cancel { id_json: str }
+    Other
+}
+
+/// Read just enough of a line to track calls and cancellations. `handle_jsonrpc_line` does the validation.
+priv fn classify_frame(bytes: [u8]) -> FrameIntent {
+    let line = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => return .Other }
+    if !line.contains("tools/call") && !line.contains("notifications/cancelled") {
+        return .Other
     }
+    let root = try { std.json.Value.parse(line.trim())? } catch { std.json.Bad { .. } => return .Other }
+    let .Some(method_val) = root.get_view("method") else { return .Other }
+    let method = method_val.as_str() ?? ""
+    if method == "tools/call" {
+        if root.get_view("id") is .Some(id) && is_valid_jsonrpc_id(id.to_owned()) {
+            return .Call { id_json: id.encode() }
+        }
+    }
+    if method == "notifications/cancelled" {
+        if root.get_view("params") is .Some(params) && params.get_view("requestId") is .Some(id) {
+            return .Cancel { id_json: id.encode() }
+        }
+    }
+    .Other
+}
+
+priv fn cancel_pending_call(pending: std.sync.Mutex<Vec<PendingCall>>, id_json: str) {
+    pending.with { mut calls =>
+        for i in 0..calls.len() {
+            if !calls[i].cancelled && calls[i].id_json == id_json {
+                calls[i].cancelled = true
+                calls[i].source.cancel()
+                return
+            }
+        }
+    }
+}
+
+/// Queue one line for the main thread. Returns `false` once the main thread stopped taking lines.
+priv fn enqueue_frame(
+    frames: std.sync.Channel<StdioFrame>,
+    pending: std.sync.Mutex<Vec<PendingCall>>,
+    move frame: StdioFrame,
+) -> bool {
+    match classify_frame(frame.bytes.view_of()) {
+        .Call { id_json } => pending.with { mut calls =>
+            calls.push_linear(PendingCall { seq: frame.seq, id_json: id_json.clone(), cancelled: false, source: std.tasks.CancelSource.new() })
+        }
+        .Cancel { id_json } => cancel_pending_call(pending, id_json)
+        .Other => ()
+    }
+    (frames.try_send(move frame)).is_ok()
+}
+
+/// Index of the next `\n` at or after `start`, or `data.len()`.
+priv fn line_end(data: [u8], start: u64) -> u64 {
+    for i in start..data.len() {
+        if data[i] == '\n' { return i }
+    }
+    data.len()
+}
+
+/// Add `part` to `line`. Returns `false`, keeping nothing, once the line is over the size limit.
+priv fn append_line_part(mut line: Vec<u8>, part: [u8], oversized: bool) -> bool {
+    if oversized || line.len() + part.len() > MAX_STDIO_FRAME_BYTES {
+        line.clear()
+        return false
+    }
+    line.append_move(part.to_vec())
     true
 }
 
-/// Run the newline-delimited JSON-RPC 2.0 MCP stdio server loop.
-/// Reads bounded chunks from `std.sys.Stdio.read_in`, enforces a 16 MiB maximum line frame size,
-/// dispatches each complete line through `handle_jsonrpc_line`, writes newline-terminated responses
-/// to stdout, and exits cleanly on EOF or `BrokenPipe`.
-pub fn run_stdio_server(
-    ctx: RuntimeContext,
-) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+/// Split stdin into lines until EOF. Runs beside the main thread so a cancellation is seen during a call.
+priv fn read_stdio_frames(
+    frames: std.sync.Channel<StdioFrame>,
+    pending: std.sync.Mutex<Vec<PendingCall>>,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    defer frames.close()
     let chunk = std.bytes.Bytes.with_capacity(8192)
-    let line_buf = std.bytes.Bytes.with_capacity(4096)
+    let line: Vec<u8> = []
     let oversized = false
-
+    let seq: u64 = 0
     while true {
         chunk.clear()
         let n = std.sys.Stdio.read_in(mut chunk)?
         if n == 0 {
             // EOF: flush any trailing non-empty final line
-            if oversized {
-                let err_resp = make_jsonrpc_error(
-                    std.json.Value.Null,
-                    jsonrpc.ERR_INVALID_REQUEST.to_i64(),
-                    "Invalid Request: frame exceeds maximum allowed size of 16 MiB",
-                    .Some("frame_too_large"),
-                )
-                let _ = write_response_line(err_resp)?
-            } else if !line_buf.is_empty() {
-                let _ = process_frame_bytes(ctx, line_buf.view_of())?
+            if oversized || !line.is_empty() {
+                let _ = enqueue_frame(frames, pending, StdioFrame { seq, bytes: move line, oversized })
             }
             return
         }
-
         let data = chunk.view_of()
         let start: u64 = 0
-        for i in 0..data.len() {
-            if data[i] == '\n' {
-                let seg_len = i - start
-                if !oversized && line_buf.len() + seg_len > MAX_STDIO_FRAME_BYTES {
-                    oversized = true
-                    line_buf.clear()
+        while start < data.len() {
+            let end = line_end(data, start)
+            oversized = !append_line_part(mut line, data[start..end], oversized)
+            if end < data.len() {
+                if !enqueue_frame(frames, pending, StdioFrame { seq, bytes: std.mem.take(mut line), oversized }) {
+                    return
                 }
-                if oversized {
-                    let err_resp = make_jsonrpc_error(
-                        std.json.Value.Null,
-                        jsonrpc.ERR_INVALID_REQUEST.to_i64(),
-                        "Invalid Request: frame exceeds maximum allowed size of 16 MiB",
-                        .Some("frame_too_large"),
-                    )
-                    let ok = write_response_line(err_resp)?
-                    if !ok { return }
-                    oversized = false
-                    line_buf.clear()
-                } else {
-                    if seg_len > 0 {
-                        line_buf.push_bytes(data[start..i])
-                    }
-                    let ok = process_frame_bytes(ctx, line_buf.view_of())?
-                    line_buf.clear()
-                    if !ok { return }
-                }
-                start = i + 1
+                seq += 1
+                oversized = false
             }
-        }
-
-        // Buffer trailing partial line bytes
-        if start < data.len() {
-            let rem = data.len() - start
-            if !oversized {
-                if line_buf.len() + rem > MAX_STDIO_FRAME_BYTES {
-                    oversized = true
-                    line_buf.clear()
-                } else {
-                    line_buf.push_bytes(data[start..data.len()])
-                }
-            }
+            start = end + 1
         }
     }
+}
+
+/// Answer one `tools/call` in a task scope that `source` cancels.
+priv fn respond_cancellable(
+    ctx: RuntimeContext,
+    frame_bytes: [u8],
+    source: std.tasks.CancelSource,
+    call_scope: std.tasks.CancelToken,
+) -> Option<str> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    let resp: Option<str> = .None
+    scope {
+        let watcher = fork {
+            source.token().wait()
+            call_scope.cancel()
+        }
+        resp = respond_to_frame(ctx, frame_bytes)
+        // Release the watcher. `PendingCall.cancelled` records whether the client asked.
+        source.cancel()
+        std.tasks.Task.cancel(move watcher)
+    }
+    resp
+}
+
+/// A second handle on the source of call `seq`, or `.None` if the line is not a call or was cancelled.
+priv fn share_call_source(pending: std.sync.Mutex<Vec<PendingCall>>, seq: u64) -> (bool, Option<std.tasks.CancelSource>) {
+    pending.with { mut calls =>
+        for i in 0..calls.len() {
+            if calls[i].seq == seq {
+                return if calls[i].cancelled { (true, .None) } else { (true, .Some(calls[i].source.share())) }
+            }
+        }
+        (false, .None)
+    }
+}
+
+/// Forget call `seq` and return whether the client cancelled it.
+priv fn finish_call(pending: std.sync.Mutex<Vec<PendingCall>>, seq: u64) -> bool {
+    pending.with { mut calls =>
+        for i in 0..calls.len() {
+            if calls[i].seq == seq {
+                let .Some(call) = calls.try_remove(i) else { return false }
+                let PendingCall { seq: _, id_json: _, cancelled, source } = move call
+                source.close()
+                return cancelled
+            }
+        }
+        false
+    }
+}
+
+/// Answer queued lines in order. A cancelled call gets no reply, as MCP asks.
+priv fn serve_stdio_frames(
+    ctx: RuntimeContext,
+    frames: std.sync.Channel<StdioFrame>,
+    pending: std.sync.Mutex<Vec<PendingCall>>,
+) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    while true {
+        let frame = try { frames.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let resp: Option<str> = .None
+        if frame.oversized {
+            resp = .Some(make_jsonrpc_error(
+                std.json.Value.Null,
+                jsonrpc.ERR_INVALID_REQUEST.to_i64(),
+                "Invalid Request: frame exceeds maximum allowed size of 16 MiB",
+                .Some("frame_too_large"),
+            ))
+        } else {
+            let (is_call, source_opt) = share_call_source(pending, frame.seq)
+            if move source_opt is .Some(source) {
+                scope {
+                    resp = respond_cancellable(ctx, frame.bytes.view_of(), source, std.tasks.scope_token())
+                }
+                source.close()
+            } else if !is_call {
+                resp = respond_to_frame(ctx, frame.bytes.view_of())
+            }
+            if is_call && finish_call(pending, frame.seq) {
+                continue
+            }
+        }
+        if resp is .Some(text) && !write_response_line(text)? {
+            return
+        }
+    }
+}
+
+/// Run the newline-delimited JSON-RPC 2.0 MCP stdio server loop.
+/// A reader task splits stdin into lines of at most 16 MiB and handles `notifications/cancelled` at once.
+/// This thread answers the lines one at a time and in order, and returns on EOF or `BrokenPipe`.
+pub fn run_stdio_server(
+    ctx: RuntimeContext,
+) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let frames = std.sync.Channel.new<StdioFrame>(0)
+    let pending = std.sync.Mutex.new(Vec.new_linear<PendingCall>())
+    let reader_done = std.sync.WaitFlag.new()
+    let served: Result<(), std.sys.IoError> = .Ok(())
+    let read: Result<(), std.sys.IoError> = .Ok(())
+    scope {
+        let reader = fork {
+            defer reader_done.notify_all()
+            read_stdio_frames(frames, pending)?
+        }
+        served = try serve_stdio_frames(ctx, frames, pending)
+        frames.close()
+        // The client closed stdout but not stdin. Nothing can interrupt the blocked read, so end the process.
+        if !reader_done.wait_timeout(200_000_000u64) {
+            let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.os.SIGTERM)
+        }
+        read = std.tasks.Task.join(move reader)
+    }
+    frames.release()
+    reader_done.close()
+    (std.sync.Mutex.into_inner(move pending)).drain_with { move call =>
+        let PendingCall { seq: _, id_json: _, cancelled: _, source } = move call
+        source.close()
+    }
+    served?
+    read?
 }
