@@ -16,10 +16,22 @@ class Go(BaseHTTPRequestHandler):
         assert request['model'] == 'deepseek-v4.1-flash'
         assert self.headers['Authorization'] == 'Bearer offline-smoke'
         sessions.append(self.headers['x-opencode-session'])
-        if len(sessions) == 2:
+        if len(sessions) > 1:
             assert any(m.get('role') == 'assistant' and m['content'] == 'FIRST' for m in request['messages'])
+        if len(sessions) == 3:
+            self.send_response(429)
+            self.send_header('Retry-After', '1')
+            self.end_headers()
+            return
         answer = 'FIRST' if len(sessions) == 1 else 'RESUMED'
         event = {'choices': [{'index': 0, 'delta': {'content': answer}, 'finish_reason': 'stop'}]}
+        if len(sessions) == 2:
+            args = {'action': 'run', 'command': 'echo first; sleep 0.1; echo last; printf x >> marker'}
+            call = {'index': 0, 'id': 'call1', 'type': 'function',
+                    'function': {'name': 'shell', 'arguments': json.dumps(args)}}
+            event = {'choices': [{'index': 0, 'delta': {'tool_calls': [call]}, 'finish_reason': 'tool_calls'}]}
+        if len(sessions) == 4:
+            tool_results.append(json.loads(request['messages'][-1]['content']))
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
@@ -36,6 +48,7 @@ def run(**args):
 
 binary = Path(sys.argv[1]).resolve()
 sessions = []
+tool_results = []
 with tempfile.TemporaryDirectory() as work, HTTPServer(('127.0.0.1', 0), Go) as server:
     # Fail if the provider resolves an external FX executable on PATH.
     (Path(work) / 'fx-blood').symlink_to('/usr/bin/false')
@@ -46,5 +59,7 @@ with tempfile.TemporaryDirectory() as work, HTTPServer(('127.0.0.1', 0), Go) as 
     assert first['last_assistant_message'] == 'FIRST'
     second = run(op='steer', session_id=first['session_id'], message='next', wait=True, timeout_seconds=10)
     assert second['last_assistant_message'] == 'RESUMED'
-    assert sessions == [first['session_id'], first['session_id']], sessions
+    assert sessions == [first['session_id']] * 4, sessions
+    assert (Path(work) / 'marker').read_text() == 'x'
+    assert tool_results[0]['output_delta'] == 'first\nlast\n', tool_results
     server.shutdown()

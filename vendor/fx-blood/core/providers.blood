@@ -3653,9 +3653,14 @@ pub fn process_provider_stream(mut mut_s: http.HttpStream, prov: str, mut result
     let status: u16 = http.HttpStream.status(mut_s)
     let ctype = match http.HttpStream.header(mut_s, "content-type") { .Some(v) => v, .None => "" }
     if status < 200u16 || status >= 300u16 {
+        let retry_after = http.HttpStream.header(mut_s, "retry-after")
         let body: str = try { http.HttpStream.read_all_text(mut mut_s)? } catch { _ => "" }
         let detail = if body.len() > 2000u64 { body[0..2000u64].clone() } else { body.clone() }
         let msg = if detail.trim().is_empty() { "provider HTTP ${status}" } else { "provider HTTP ${status}: ${detail}" }
+        if status == 429 && prov == "opencode-go" && retry_after is .Some(value) {
+            // Leave long or non-numeric deferrals to the caller rather than retrying early.
+            fail fx.core.types.Error { message: msg, retry_after_s: .Some(std.num.parse_u64(value.trim()) ?? 61u64) }
+        }
         fail fx.core.types.err(msg)
     }
     // Resolve `settings.json` once per stream; never on every SSE chunk.
@@ -4068,11 +4073,19 @@ pub fn complete_chat_inner(provider: str, model: str, messages: Vec<std.json.Val
                 let status = provider_http_status(e.message.clone())
                 let server_err = transient_provider_status(status)
                 let connect_err = e.message.contains("provider request failed to connect")
-                if (server_err || connect_err) && mut_server_tries < PROVIDER_RETRY_MAX {
+                // Retry only the rejected inference, never the tool calls that preceded it.
+                let limited = prov == "opencode-go" && status == 429 && (e.retry_after_s ?? 0) <= 60
+                if (server_err || connect_err || limited) && mut_server_tries < PROVIDER_RETRY_MAX {
                     let delay = provider_retry_delay_ms(mut_server_tries)
+                    if limited {
+                        let wait = if e.retry_after_s is .Some(s) { std.num.max(1i64, s.to_i64()) * 1000 } else { delay * 12 }
+                        delay = wait + (std.perf.now_ns() % 5000).to_i64()
+                    }
                     let wait_s = (delay + 500i64) / 1000i64
                     let try_no = mut_server_tries + 2u64
-                    let reason = if server_err {
+                    let reason = if limited {
+                        "OpenCode Go rate limit".clone()
+                    } else if server_err {
                         "Gateway error".clone()
                     } else {
                         "Gateway endpoint at ${url_origin(spec.url.clone())} is not answering".clone()
