@@ -102,7 +102,7 @@ A run went from about 14 minutes to about 2.
 - Bandage is pinned by release version (`0.1.2`) and SHA-256 in `tools/ci/install-bandage.sh`.
 - `package.lock` is committed.
 
-To upgrade Blood, change `toolchain: "0.0.24"` in `workspace.blood` and the version/checksums in `ci.yml`, `release.yml`, `Dockerfile` and `install-blood.sh`.
+To upgrade Blood, change `toolchain: "0.0.26"` in `workspace.blood` and the version/checksums in `ci.yml`, `release.yml`, `Dockerfile` and `install-blood.sh`.
 
 ## Failures we hit
 
