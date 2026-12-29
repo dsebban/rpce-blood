@@ -1672,44 +1672,116 @@ priv fn find_acp_reject_option_id(msg: std.json.Value) -> Option<str> {
     fallback_deny
 }
 
-/// Find a least-privilege allow permission optionId from `params.options` (`allow_once` preferred,
-/// then `allow_always`, then generic allow/approve; never selects any `reject`/`deny`/`disallow`).
-priv fn find_acp_allow_option_id(msg: std.json.Value) -> Option<str> {
+/// Find a least-privilege one-shot allow permission optionId from `params.options` (`allow_once`
+/// only; never selects `allow_always` or any `reject`/`deny`/`disallow`).
+priv fn find_acp_allow_once_option_id(msg: std.json.Value) -> Option<str> {
     let options = extract_acp_permission_options(msg)
-    let allow_always: Option<str> = .None
-    let fallback_allow: Option<str> = .None
     for i in 0..options.len() {
         let (opt_id, kind) = options[i].clone()
         let low_id = std.text.ascii_lower_str(opt_id)
         if kind.contains("reject") || kind.contains("deny") || kind.contains("disallow")
-            || low_id.contains("reject") || low_id.contains("deny") || low_id.contains("disallow") {
+            || kind.contains("always") || low_id.contains("reject") || low_id.contains("deny")
+            || low_id.contains("disallow") || low_id.contains("always") {
             continue
         }
         if kind == "allow_once" || low_id == "allow_once" {
             return .Some(move opt_id)
         }
-        if kind == "allow_always" || low_id == "allow_always" {
-            if allow_always.is_none() {
-                allow_always = .Some(move opt_id)
+    }
+    .None
+}
+
+priv fn acp_path_within_workspace(raw_path: str, workspace_root: str) -> bool needs { std.sys.Fs } {
+    let trimmed = raw_path.trim()
+    let root_trim = workspace_root.trim()
+    if trimmed.is_empty() || root_trim.is_empty() { return false }
+    let root_res = try {
+        std.sys.Fs.resolve(root_trim)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let joined = if std.path.is_abs_in(std.path.host_flavor(), trimmed) {
+        std.path.normalize(trimmed)
+    } else {
+        std.path.normalize(std.path.join(root_res, trimmed))
+    }
+    let resolved = try {
+        std.sys.Fs.resolve(joined)?
+    } catch {
+        std.sys.IoError { .. } => {
+            // Allow creating a new file when its existing parent directory resolves inside workspace_root.
+            let .Some(pv) = std.path.parent_view_in(std.path.host_flavor(), joined) else { return false }
+            let parent_res = try {
+                std.sys.Fs.resolve(pv.to_owned())?
+            } catch {
+                std.sys.IoError { .. } => return false,
             }
-            continue
+            let .Some(leaf) = std.path.file_name_view(joined) else { return false }
+            if leaf == "." || leaf == ".." { return false }
+            std.path.join(parent_res, leaf.to_owned())
+        },
+    }
+    // Git hooks and config can run commands, so metadata edits are never auto-approved.
+    for part in resolved.split_views("/") {
+        if std.text.eq_ignore_ascii_case(part, ".git") { return false }
+    }
+    if resolved == root_res { return true }
+    if resolved.len() <= root_res.len() || !resolved.starts_with(root_res) { return false }
+    resolved.byte(root_res.len()) == '/'
+}
+
+priv fn acp_tool_call_kind_allowed_in_workspace(tc: std.json.Value) -> bool {
+    let kind_raw = match tc.get_view("kind") {
+        .Some(v) => std.text.ascii_lower_str((v.as_str() ?? "").trim()),
+        .None => "",
+    }
+    kind_raw == "read" || kind_raw == "edit"
+}
+
+priv fn acp_tool_call_paths_confined(tc: std.json.Value, workspace_root: str) -> bool needs { std.sys.Fs } {
+    let checked: u64 = 0
+    if tc.get_view("locations") is .Some(locs) && locs.is_array() {
+        for i in 0..locs.len() {
+            let .Some(loc) = locs.at_view(i) else { continue }
+            let .Some(pv) = loc.get_view("path") else { return false }
+            let .Some(ps) = pv.as_str() else { return false }
+            if !acp_path_within_workspace(ps, workspace_root) { return false }
+            checked += 1
         }
-        if kind.starts_with("allow_") || kind == "allow" || kind == "approve"
-            || low_id.starts_with("allow_") || low_id == "allow" || low_id == "approve"
-            || low_id.contains("allow") || low_id.contains("approve") {
-            if fallback_allow.is_none() {
-                fallback_allow = .Some(move opt_id)
+    }
+    // `locations` can disagree with the actual input, so every path given must be confined.
+    if tc.get_view("rawInput") is .Some(ri) {
+        for key in ["path", "file_path", "filePath", "target_path"] {
+            if ri.get_view(key) is .Some(pv) {
+                let .Some(ps) = pv.as_str() else { return false }
+                if !acp_path_within_workspace(ps, workspace_root) { return false }
+                checked += 1
             }
         }
     }
-    if allow_always.is_some() { allow_always } else { fallback_allow }
+    checked > 0u64
 }
 
-/// Encode an immediate JSON-RPC 2.0 reply for an agent-to-client ACP request according to `policy`.
+/// Return true only when an ACP `session/request_permission` toolCall is a read or edit
+/// whose target paths all resolve (after symlink resolution) inside `workspace_root`.
+/// Execute, fetch, unknown kinds, and calls with no concrete path always fail closed.
+pub fn acp_permission_request_confined_to_workspace(
+    msg: std.json.Value,
+    workspace_root: str,
+) -> bool needs { std.sys.Fs } {
+    let .Some(params) = msg.get_view("params") else { return false }
+    let .Some(tc) = params.get_view("toolCall") else { return false }
+    if !acp_tool_call_kind_allowed_in_workspace(tc) { return false }
+    acp_tool_call_paths_confined(tc, workspace_root)
+}
+
+/// Encode an immediate JSON-RPC 2.0 reply for an agent-to-client ACP request according to `policy`
+/// and optional `workspace_root` confinement.
 pub fn encode_acp_agent_request_reply(
     msg: std.json.Value,
     policy: AcpPermissionPolicy = .RejectAll,
-) -> Option<str> {
+    workspace_root: str = "",
+) -> Option<str> needs { std.sys.Fs } {
     let .Some(method_v) = msg.get_view("method") else { return .None }
     let .Some(method) = method_v.as_str() else { return .None }
     let .Some(id_v) = msg.get_view("id") else { return .None }
@@ -1726,7 +1798,13 @@ pub fn encode_acp_agent_request_reply(
         rp_core.json_push_key(mut out, "result", false)
         let chosen = match policy {
             .RejectAll => find_acp_reject_option_id(msg),
-            .AllowWorkspaceWrite => find_acp_allow_option_id(msg),
+            .AllowWorkspaceWrite => {
+                if acp_permission_request_confined_to_workspace(msg, workspace_root) {
+                    find_acp_allow_once_option_id(msg)
+                } else {
+                    find_acp_reject_option_id(msg)
+                }
+            },
         }
         match chosen {
             .Some(opt_id) => {
@@ -1882,7 +1960,8 @@ priv fn acp_read_until_id(
     t0_ns: u64,
     hard_deadline_ns: u64,
     policy: AcpPermissionPolicy,
-) -> AcpReadOutcome fails { rp_core.RpError } {
+    workspace_root: str = "",
+) -> AcpReadOutcome needs { std.sys.Fs } fails { rp_core.RpError } {
     let chunk = std.bytes.Bytes.with_capacity(4096)
     let per_read_ns: u64 = if idle_timeout_ns > 0 && idle_timeout_ns < 500_000_000u64 {
         idle_timeout_ns
@@ -1900,7 +1979,7 @@ priv fn acp_read_until_id(
 
     loop {
         replies.clear()
-        let found = drain_acp_pending(mut pending, mut transcript, target_id, mut replies, policy)
+        let found = drain_acp_pending(mut pending, mut transcript, target_id, mut replies, policy, workspace_root)
         flush_acp_replies(mut child, replies.view_of())?
         if found is .Some(val) {
             drain_acp_stderr_nonblocking(mut child, mut stderr_buf)
@@ -1941,7 +2020,7 @@ priv fn acp_read_until_id(
         if !pending.is_empty() {
             pending.push_byte('\n')
             replies.clear()
-            if drain_acp_pending(mut pending, mut transcript, target_id, mut replies, policy) is .Some(val) {
+            if drain_acp_pending(mut pending, mut transcript, target_id, mut replies, policy, workspace_root) is .Some(val) {
                 drain_acp_stderr_nonblocking(mut child, mut stderr_buf)
                 return .Message { value: val }
             }
@@ -1975,11 +2054,12 @@ priv fn process_acp_line(
     target_id: u64,
     mut replies: Vec<str>,
     policy: AcpPermissionPolicy,
-) -> Option<std.json.Value> {
+    workspace_root: str,
+) -> Option<std.json.Value> needs { std.sys.Fs } {
     if !line.starts_with("{") { return .None }
     let msg = (try rp_core.parse_json_repaired(line)).ok() ?? return .None
     if msg.get_view("method") is .Some(mv) && mv.as_str().is_some() {
-        if encode_acp_agent_request_reply(msg, policy) is .Some(reply) {
+        if encode_acp_agent_request_reply(msg, policy, workspace_root) is .Some(reply) {
             replies.push(move reply)
         }
         return .None
@@ -2003,7 +2083,8 @@ pub fn drain_acp_pending(
     target_id: u64,
     mut replies: Vec<str>,
     policy: AcpPermissionPolicy = .RejectAll,
-) -> Option<std.json.Value> {
+    workspace_root: str = "",
+) -> Option<std.json.Value> needs { std.sys.Fs } {
     let raw_bytes = pending.view_of()
     let total = raw_bytes.len()
     let pos: u64 = 0
@@ -2016,7 +2097,7 @@ pub fn drain_acp_pending(
         let line = std.text.from_utf8_lossy(line_slice).trim()
         transcript.push_str(line)
         transcript.push_byte('\n')
-        let candidate = process_acp_line(line, target_id, mut replies, policy)
+        let candidate = process_acp_line(line, target_id, mut replies, policy, workspace_root)
         if matched.is_none() && candidate.is_some() {
             matched = candidate
         }
@@ -2040,7 +2121,7 @@ priv fn open_or_load_acp_session(
     handshake_idle_ns: u64,
     t0_ns: u64,
     hard_deadline_ns: u64,
-) -> (str, std.json.Value) fails { rp_core.RpError } {
+) -> (str, std.json.Value) needs { std.sys.Fs } fails { rp_core.RpError } {
     let resume_id = req.resume_session_id.trim()
     if !resume_id.is_empty() && acp_init_supports_load_session(init_resp) {
         let load_id = next_id
@@ -2112,7 +2193,7 @@ priv fn apply_acp_config_mutation(
     handshake_idle_ns: u64,
     t0_ns: u64,
     hard_deadline_ns: u64,
-) -> std.json.Value fails { rp_core.RpError } {
+) -> std.json.Value needs { std.sys.Fs } fails { rp_core.RpError } {
     let (cfg_id, cfg_val) = mutation
     let rpc_id = next_id
     next_id += 1
@@ -2180,7 +2261,7 @@ priv fn apply_acp_session_configuration(
     handshake_idle_ns: u64,
     t0_ns: u64,
     hard_deadline_ns: u64,
-) fails { rp_core.RpError } {
+) needs { std.sys.Fs } fails { rp_core.RpError } {
     let cur_resp = sess_resp.clone()
     if req.agent == "devin" && !req.isolate_cwd && normalize_codex_sandbox(req.sandbox) == "read-only" {
         if !devin_readonly_mode_confirmed(cur_resp) {
@@ -2447,16 +2528,16 @@ pub fn run_acp_cli(
         broker_isolated: req.broker_isolated,
     }
     let child_env = build_agent_env(req.broker_isolated, env_ov.view_of())
-    // Keep `cmd.timeout_ns = 0` so `IoChild` never hard-kills an actively streaming agent before
-    // `acp_read_until_id` enforces `prompt_idle_ns` and `hard_deadline_ns` and drains diagnostics.
+    // Bound `IoChild` at `wall_timeout_ns + 15s` as a safety net against blocked stdin writes,
+    // while `acp_read_until_id` enforces `prompt_idle_ns` and `hard_deadline_ns` cleanly first.
     let cmd = std.sys.Command {
         program: bin,
         args: acp_launch_args(req.agent, req.broker_isolated),
-        cwd: move launch_cwd,
+        cwd: launch_cwd.clone(),
         env: move child_env,
         stdout: .Capture,
         stderr: .Capture,
-        timeout_ns: 0u64,
+        timeout_ns: wall_timeout_ns + 15_000_000_000u64,
     }
     let child_res = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
     let child = match child_res {
@@ -2525,7 +2606,7 @@ pub fn run_acp_cli(
         child.write_all(prompt_bytes)?
         let resp3_out = acp_read_until_id(
             mut child, prompt_id, mut pending, mut transcript, mut stderr_buf,
-            prompt_idle_ns, t0, hard_deadline_ns, prompt_perm_policy,
+            prompt_idle_ns, t0, hard_deadline_ns, prompt_perm_policy, eff_req.cwd,
         )?
         let r3 = match resp3_out {
             .Message { value } => value,
