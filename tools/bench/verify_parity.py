@@ -540,15 +540,21 @@ def run_21_shared_tools(
                     check=True,
                 )
 
-            # 26. session_admin (link + inventory under approved scope)
-            sa_link = client.call_tool(
-                "session_admin",
-                {"op": "link", "caller_session_id": overseer_sid, "session_id": worker_sid},
-            )
-            sa_inv = client.call_tool(
-                "session_admin",
-                {"op": "inventory", "caller_session_id": overseer_sid, "limit": 10},
-            )
+            # 26. session_admin (link + inventory under an authenticated overseer MCP server)
+            overseer_env = dict(env)
+            overseer_env["REPOPROMPT_SESSION_ID"] = overseer_sid
+            with McpClient(f"{label}-overseer", cmd, repo_dir, overseer_env) as ov_client:
+                ov_client.request(
+                    "initialize",
+                    {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "rpce-parity-overseer", "version": "1.0.0"},
+                    },
+                )
+                ov_client.notify("notifications/initialized")
+                sa_link = ov_client.call_tool("session_admin", {"op": "link", "session_id": worker_sid})
+                sa_inv = ov_client.call_tool("session_admin", {"op": "inventory", "limit": 10})
             data["session_admin"] = (sa_link, sa_inv)
 
             # 27. agent_session_link (list + poll)

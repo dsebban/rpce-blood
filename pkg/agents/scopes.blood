@@ -5,30 +5,22 @@ namespace rp_agents
 // Invariant:
 // - `request_scope` NEVER auto-grants capabilities without explicit operator consent.
 //   In headless mode (no interactive approval UI), `request_scope` persists a `pending_user_approval`
-//   request and grants nothing until explicitly approved.
-// - Environment identity (`REPOPROMPT_SESSION_ID`) is authoritative and cannot be spoofed via
-//   `caller_session_id`: when `REPOPROMPT_SESSION_ID` is set, any conflicting `caller_session_id`
-//   is rejected (`caller_identity_mismatch`).
-// - Every mutating read-modify-write on `<state_dir>/agents/scopes.json` holds an exclusive
-//   OS advisory lock (`<state_dir>/agents/.scopes.lock`) so concurrent requests/revocations
-//   cannot clobber each other or resurrect a released scope.
-// - When an explicit `scope_id` is passed, when the caller has an agent session identity
-//   (`REPOPROMPT_SESSION_ID` or `caller_session_id`), or when running over MCP without operator
-//   context (`REPOPROMPT_MCP_SERVER=1` unless explicitly opted out), every scoped `session_admin`
-//   operation verifies an active, non-expired, non-revoked scope covering:
-//   (1) the grantee (caller),
-//   (2) every required capability for the operation (and for `retire`/`archive`, `control` when
-//       the target is active/running),
-//   (3) membership of every target session (`session`, `tree`, `workspace`, or `all_sessions`),
-//   (4) self-target prohibition for `control`/`retire`/`archive`.
-// - Unscoped `rename` targeting `"self"` (or the caller's own verified session ID) is permitted.
-// - `attenuate` creates a child scope whose grantee is a member of the parent scope, whose
-//   capabilities are a strict subset of the parent's, and whose revocation cascades when the
-//   parent scope is released via `release_scope`.
+//   request and grants nothing until explicitly approved via local CLI `approve_scope`.
+// - Over MCP (`REPOPROMPT_MCP_SERVER=1`), caller identity MUST come from `REPOPROMPT_SESSION_ID`.
+//   An anonymous MCP caller without `REPOPROMPT_SESSION_ID` cannot forge `caller_session_id`,
+//   list other sessions' grants via `scope_status`, use another session's `scope_id`, release
+//   another session's scope, or file a `request_scope` assigned to another session.
+// - When `REPOPROMPT_SESSION_ID` is set in the environment, it is authoritative everywhere and
+//   any conflicting `caller_session_id` argument is rejected (`caller_identity_mismatch`).
+// - Spawned provider child processes receive `REPOPROMPT_AGENT_CHILD=1`, which revokes direct CLI
+//   operator authority (advisory defence-in-depth — a full-shell agent is not OS-sandboxed).
+// - Every mutating read-modify-write on `<state_dir>/agents/scopes.json` holds an exclusive OS
+//   advisory lock (`<state_dir>/agents/.scopes.lock`).
+// - Expiry timestamps (`expires_at` / `guardrails.expires_in_seconds`) are strictly validated as
+//   RFC 3339 and compared by parsed epoch nanoseconds (never lexicographically); malformed stored
+//   `expires_at` values fail closed as `"expired"`.
 // - Ordinary `all_sessions` scopes may hold only `observe`, `organize`, and `restructure`.
-// - Direct CLI operator invocations (`rpce-blood -c session_admin ...` with neither
-//   `REPOPROMPT_SESSION_ID`, `caller_session_id`, `scope_id`, nor MCP transport) retain operator
-//   authority and can approve or deny pending requests via `approve_scope` / `deny_scope`.
+// - Unscoped `rename` targeting `"self"` (or the caller's own verified session ID) is permitted.
 
 pub const DELEGATION_SCOPES_VERSION: u64 = 1
 
@@ -157,9 +149,79 @@ priv fn scope_has_cap(caps: [str], cap: str) -> bool {
     false
 }
 
+/// Parse an RFC 3339 timestamp string into epoch nanoseconds, returning `.None` if invalid.
+priv fn parse_rfc3339_ns_strict(raw: str) -> Option<i64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let parsed: Option<std.time.Timestamp> = try {
+        .Some(std.time.parse_rfc3339(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match parsed {
+        .Some(ts) => .Some(ts.ns)
+        .None => .None
+    }
+}
+
+/// Validate and normalize an optional RFC 3339 `expires_at` timestamp (fails on malformed values).
+priv fn validate_rfc3339_expires_at(raw: str) -> str fails { rp_core.RpError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let .Some(ns) = parse_rfc3339_ns_strict(trimmed) else {
+        fail rp_core.RpError.invalid_params("invalid RFC 3339 'expires_at' timestamp: '$trimmed'")
+    }
+    std.time.format_rfc3339(std.time.Timestamp { ns: ns })
+}
+
+/// Compute `now + seconds` formatted as canonical UTC RFC 3339.
+priv fn compute_expires_at_from_seconds(now: str, seconds: u64) -> str fails { rp_core.RpError } {
+    if seconds == 0u64 {
+        fail rp_core.RpError.invalid_params("guardrails.expires_in_seconds must be > 0")
+    }
+    let .Some(now_ns) = parse_rfc3339_ns_strict(now) else {
+        fail rp_core.RpError.io("internal clock timestamp is not valid RFC 3339")
+    }
+    let capped = if seconds > 31_536_000u64 { 31_536_000u64 } else { seconds }
+    let future = std.time.Timestamp { ns: now_ns + (capped.to_i64() * 1_000_000_000i64) }
+    std.time.format_rfc3339(future)
+}
+
+/// Extract optional `guardrails.expires_in_seconds` or top-level `expires_at` from `request_scope` args.
+priv fn parse_requested_expires_at(args: std.json.Value, now: str) -> str fails { rp_core.RpError } {
+    let top_exp = rp_core.arg_opt_str(args, "expires_at")
+    let guard_secs: Option<u64> = if args.get_view("guardrails") is .Some(gv) && gv.is_object() {
+        if gv.get_view("expires_in_seconds") is .Some(ev) && !ev.is_null() {
+            match rp_core.json_value_as_u64(ev.clone()) {
+                .Some(n) => .Some(n)
+                .None => fail rp_core.RpError.invalid_params("guardrails.expires_in_seconds must be a positive integer")
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if guard_secs is .Some(secs) {
+        return compute_expires_at_from_seconds(now, secs)?
+    }
+    if top_exp is .Some(exp) {
+        return validate_rfc3339_expires_at(exp)?
+    }
+    ""
+}
+
+/// Effective status comparing parsed RFC 3339 timestamps (malformed `expires_at` fails closed as `"expired"`).
 priv fn scope_effective_status(rec: DelegationScopeRecord, now: str) -> str {
-    if rec.status == "granted" && !rec.expires_at.is_empty() && now >= rec.expires_at {
-        return "expired"
+    if rec.status == "granted" && !rec.expires_at.is_empty() {
+        let now_ns = parse_rfc3339_ns_strict(now)
+        let exp_ns = parse_rfc3339_ns_strict(rec.expires_at)
+        match (now_ns, exp_ns) {
+            (.Some(n), .Some(e)) => {
+                if n >= e { return "expired" }
+            }
+            _ => { return "expired" }
+        }
     }
     rec.status.clone()
 }
@@ -254,16 +316,21 @@ pub fn env_caller_session_id() -> Option<str> needs { std.sys.Env } {
     .None
 }
 
-/// Whether this process is handling a remote MCP tool call (set by `rp_mcp.handle_jsonrpc_line`).
+/// Whether this process is handling an MCP JSON-RPC tool call (set by `rp_mcp.handle_jsonrpc_line`).
 pub fn is_mcp_server_transport() -> bool needs { std.sys.Env } {
     std.sys.Env.var("REPOPROMPT_MCP_SERVER") == .Some("1")
 }
 
-/// Resolve the caller's session ID with anti-spoofing enforcement:
-/// - When `REPOPROMPT_SESSION_ID` is set in the environment, it is authoritative. Any different
-///   `caller_session_id` argument is rejected with `caller_identity_mismatch`.
-/// - When `REPOPROMPT_SESSION_ID` is absent, falls back to explicit `caller_session_id` if present.
-pub fn verified_caller_session_id(args: std.json.Value) -> Option<str> needs { std.sys.Env } fails { rp_core.RpError } {
+/// Whether this process was spawned inside a provider child shell (`REPOPROMPT_AGENT_CHILD=1`).
+pub fn is_agent_child_env() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("REPOPROMPT_AGENT_CHILD") == .Some("1")
+}
+
+/// Resolve caller session ID for non-admin tools (set_status, ask_user, agent_session_link, ...):
+/// when `REPOPROMPT_SESSION_ID` is set, it is authoritative and any conflicting `caller_session_id`
+/// argument is rejected (`caller_identity_mismatch`). When `REPOPROMPT_SESSION_ID` is unset, falls
+/// back to explicit `caller_session_id`.
+pub fn resolve_non_admin_caller_session_id(args: std.json.Value) -> Option<str> needs { std.sys.Env } fails { rp_core.RpError } {
     let arg_opt: Option<str> = match rp_core.arg_opt_str(args, "caller_session_id") {
         .Some(cid) if !cid.trim().is_empty() => .Some(cid.trim())
         _ => .None
@@ -280,10 +347,27 @@ pub fn verified_caller_session_id(args: std.json.Value) -> Option<str> needs { s
     arg_opt
 }
 
-/// True when the current invocation is a direct CLI/operator call (not an MCP server call and
-/// not bound to an agent session identity).
+/// Resolve the caller's verified session ID for `session_admin` scope enforcement:
+/// - When `REPOPROMPT_SESSION_ID` is set, it is authoritative; any conflicting `caller_session_id`
+///   argument is rejected (`caller_identity_mismatch`).
+/// - Over MCP (`REPOPROMPT_MCP_SERVER=1`) without `REPOPROMPT_SESSION_ID`, an unverified
+///   `caller_session_id` argument is NEVER trusted (`caller_identity_required`).
+/// - Outside MCP (direct CLI / internal unit tests), falls back to explicit `caller_session_id`.
+pub fn verified_caller_session_id(args: std.json.Value) -> Option<str> needs { std.sys.Env } fails { rp_core.RpError } {
+    let resolved = resolve_non_admin_caller_session_id(args)?
+    if env_caller_session_id().is_none() && is_mcp_server_transport() && resolved.is_some() {
+        fail rp_core.RpError.new(
+            "caller_identity_required",
+            "over MCP, caller_session_id cannot be asserted without verified REPOPROMPT_SESSION_ID",
+        )
+    }
+    resolved
+}
+
+/// True when the current invocation is a direct local CLI operator call (not over MCP, not in a
+/// spawned agent child process, and not bound to an agent session identity).
 pub fn is_operator_authority(args: std.json.Value) -> bool needs { std.sys.Env } fails { rp_core.RpError } {
-    if is_mcp_server_transport() {
+    if is_mcp_server_transport() || is_agent_child_env() {
         return false
     }
     verified_caller_session_id(args)?.is_none()
@@ -316,7 +400,7 @@ priv fn find_scope_by_request_id(scopes: [DelegationScopeRecord], request_id: st
 priv fn resolve_explicit_scope(
     store: DelegationScopeStore,
     wanted_id: str,
-    caller_id_opt: Option<str>,
+    caller_id: str,
     now: str,
 ) -> DelegationScopeRecord fails { rp_core.RpError } {
     let .Some(sc) = find_scope_by_id(store.scopes.view_of(), wanted_id) else {
@@ -329,7 +413,7 @@ priv fn resolve_explicit_scope(
     if eff != "granted" {
         fail rp_core.RpError.new("scope_not_granted", "delegation scope '$wanted_id' is not granted (status: $eff)")
     }
-    if caller_id_opt is .Some(cid) && !sc.grantee_session_id.is_empty() && sc.grantee_session_id != cid {
+    if sc.grantee_session_id.is_empty() || sc.grantee_session_id != caller_id {
         fail rp_core.RpError.new("scope_grantee_mismatch", "delegation scope '$wanted_id' belongs to another session")
     }
     sc
@@ -387,17 +471,15 @@ priv fn require_caps_on_scope(
 priv fn verify_scope_for_target(
     scope: DelegationScopeRecord,
     op: str,
-    caller_id_opt: Option<str>,
+    caller_id: str,
     target: AgentSessionRecord,
     all_sessions: [AgentSessionRecord],
 ) fails { rp_core.RpError } {
-    if op_denies_self_target(op) {
-        if caller_id_opt is .Some(cid) && target.id == cid {
-            fail rp_core.RpError.new(
-                "scope_self_target_denied",
-                "session_admin '$op' cannot target the caller session itself under delegated scope authority",
-            )
-        }
+    if op_denies_self_target(op) && target.id == caller_id {
+        fail rp_core.RpError.new(
+            "scope_self_target_denied",
+            "session_admin '$op' cannot target the caller session itself under delegated scope authority",
+        )
     }
     if !session_is_member_of_scope(scope, target, all_sessions) {
         fail rp_core.RpError.new(
@@ -410,9 +492,9 @@ priv fn verify_scope_for_target(
 }
 
 /// Resolve and enforce the active delegation scope for a `session_admin` operation.
-/// Returns `.None` ONLY for direct operator calls (neither `scope_id`, nor agent identity,
-/// nor an unauthenticated MCP transport). Fails closed when an MCP caller lacks both identity
-/// and an explicit `scope_id`.
+/// Returns `.None` ONLY for direct local CLI operator calls (not MCP, not agent child, no caller
+/// identity, no `scope_id`). All non-operator calls MUST carry a verified caller session identity
+/// (so anonymous MCP callers can never hijack another session's `scope_id`).
 priv fn authorize_session_admin_scope(
     op: str,
     args: std.json.Value,
@@ -423,25 +505,28 @@ priv fn authorize_session_admin_scope(
     let scope_id_opt = rp_core.arg_opt_str(args, "scope_id")
     let caller_id_opt = verified_caller_session_id(args)?
     if scope_id_opt.is_none() && caller_id_opt.is_none() {
-        if is_mcp_server_transport() {
+        if is_mcp_server_transport() || is_agent_child_env() {
             fail rp_core.RpError.new(
-                "scope_required",
-                "session_admin '$op' over MCP requires a verified session identity or explicit approved 'scope_id'",
+                "caller_identity_required",
+                "session_admin '$op' requires a verified session identity (REPOPROMPT_SESSION_ID) and an approved scope",
             )
         }
         return .None
     }
-    if scope_id_opt.is_none() && is_unscoped_self_rename(op, args, caller_id_opt) {
+    let .Some(caller_id) = caller_id_opt else {
+        fail rp_core.RpError.new(
+            "caller_identity_required",
+            "session_admin '$op' with explicit 'scope_id' requires a verified caller session identity",
+        )
+    }
+    if scope_id_opt.is_none() && is_unscoped_self_rename(op, args, .Some(caller_id.clone())) {
         return .None
     }
 
     let store = load_scope_store_at(state_dir)?
     let scope = match scope_id_opt {
-        .Some(wanted_id) => resolve_explicit_scope(store, wanted_id, caller_id_opt, now)?
-        .None => match caller_id_opt {
-            .Some(cid) => resolve_sole_caller_scope(store, cid, op, now)?
-            .None => fail rp_core.RpError.new("scope_required", "session_admin '$op' requires a valid delegation scope")
-        }
+        .Some(wanted_id) => resolve_explicit_scope(store, wanted_id, caller_id, now)?
+        .None => resolve_sole_caller_scope(store, caller_id, op, now)?
     }
 
     if target_recs.len() == 0 {
@@ -452,7 +537,7 @@ priv fn authorize_session_admin_scope(
 
     let all_sessions = list_all_sessions_at(state_dir)
     for i in 0..target_recs.len() {
-        verify_scope_for_target(scope, op, caller_id_opt, target_recs[i], all_sessions.view_of())?
+        verify_scope_for_target(scope, op, caller_id, target_recs[i], all_sessions.view_of())?
     }
     .Some(scope)
 }
@@ -528,6 +613,8 @@ priv fn parse_scope_capabilities(args: std.json.Value, kind: str) -> Vec<str> fa
 }
 
 /// Handle `request_scope`: persists a `pending_user_approval` request (never auto-granting authority).
+/// Requires a verified caller session identity so anonymous MCP callers cannot bind requests to
+/// another session. Respects `guardrails.expires_in_seconds` and RFC 3339 `expires_at`.
 priv fn handle_request_scope(
     args: std.json.Value,
     state_dir: str,
@@ -539,12 +626,12 @@ priv fn handle_request_scope(
         fail rp_core.RpError.invalid_params("request_scope 'kind' must be session|tree|workspace|all_sessions (got '$kind')")
     }
     let caps = parse_scope_capabilities(args, kind)?
-    let caller_id = match verified_caller_session_id(args)? {
-        .Some(cid) => cid
-        .None => match resolve_caller_session(args, state_dir, false)? {
-            .Some(c) => c.id
-            .None => ""
-        }
+    let expires_at = parse_requested_expires_at(args, now)?
+    let .Some(caller_id) = verified_caller_session_id(args)? else {
+        fail rp_core.RpError.new(
+            "caller_identity_required",
+            "request_scope requires a verified caller session identity (REPOPROMPT_SESSION_ID)",
+        )
     }
     let target_sid = rp_core.arg_opt_str(args, "session_id") ?? ""
     if kind == "session" && target_sid.is_empty() {
@@ -575,7 +662,7 @@ priv fn handle_request_scope(
         reason: rp_core.arg_opt_str(args, "reason") ?? "",
         created_at: now.clone(),
         updated_at: now.clone(),
-        expires_at: "",
+        expires_at: expires_at.clone(),
     }
     grant_scope_at(state_dir, rec.clone())?
 
@@ -586,6 +673,9 @@ priv fn handle_request_scope(
     rp_core.json_push_str_field(mut out, "status", "pending_user_approval", false)
     rp_core.json_push_str_field(mut out, "request_id", req_id, false)
     rp_core.json_push_str_field(mut out, "scope_id", scope_id, false)
+    if !expires_at.is_empty() {
+        rp_core.json_push_str_field(mut out, "expires_at", expires_at, false)
+    }
     rp_core.json_push_key(mut out, "capabilities", false)
     rp_core.json_push_str_list(mut out, rec.capabilities.view_of())
     rp_core.json_push_str_field(
@@ -599,7 +689,8 @@ priv fn handle_request_scope(
 }
 
 /// Operator-only: approve or deny a pending scope request by `request_id` or `scope_id`.
-/// Refuses any invocation over MCP or with an agent session identity.
+/// Refuses any invocation over MCP, inside an agent child process, or with an agent identity.
+/// Validates `expires_at` strictly as RFC 3339 when provided.
 priv fn handle_review_scope_request(
     approve: bool,
     args: std.json.Value,
@@ -618,7 +709,10 @@ priv fn handle_review_scope_request(
     if scope_id_opt.is_none() && request_id_opt.is_none() {
         fail rp_core.RpError.invalid_params("$op_name requires 'request_id' or 'scope_id'")
     }
-    let expires_opt = rp_core.arg_opt_str(args, "expires_at")
+    let validated_exp = match rp_core.arg_opt_str(args, "expires_at") {
+        .Some(raw_exp) => validate_rfc3339_expires_at(raw_exp)?
+        .None => ""
+    }
 
     let lock = rp_core.acquire_exclusive_lock(scopes_lock_path_at(state_dir))?
     defer rp_core.release_exclusive_lock(move lock)
@@ -642,10 +736,8 @@ priv fn handle_review_scope_request(
     let new_status = if approve { "granted" } else { "denied" }
     store.scopes[idx].status = new_status.clone()
     store.scopes[idx].updated_at = now.clone()
-    if approve {
-        if expires_opt is .Some(exp) && !exp.trim().is_empty() {
-            store.scopes[idx].expires_at = exp.trim()
-        }
+    if approve && !validated_exp.is_empty() {
+        store.scopes[idx].expires_at = validated_exp
     }
     let updated = store.scopes[idx].clone()
     store.updated_at = now.clone()
@@ -662,13 +754,27 @@ priv fn handle_review_scope_request(
     out.into_str_lossy()
 }
 
+/// Require a caller session identity unless the caller holds direct local CLI operator authority.
+priv fn require_caller_or_operator(args: std.json.Value, op: str) -> Option<str> needs { std.sys.Env } fails { rp_core.RpError } {
+    let caller_opt = verified_caller_session_id(args)?
+    if caller_opt.is_none() && !is_operator_authority(args)? {
+        fail rp_core.RpError.new(
+            "caller_identity_required",
+            "session_admin '$op' requires a verified session identity (REPOPROMPT_SESSION_ID)",
+        )
+    }
+    caller_opt
+}
+
 /// Handle `scope_status`: inspect one `scope_id`/`request_id` or list the caller's scopes.
+/// Anonymous MCP/agent callers without `REPOPROMPT_SESSION_ID` are denied so other sessions'
+/// grant IDs cannot be enumerated.
 priv fn handle_scope_status(
     args: std.json.Value,
     state_dir: str,
     now: str,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { rp_core.RpError } {
-    let caller_opt = verified_caller_session_id(args)?
+    let caller_opt = require_caller_or_operator(args, "scope_status")?
     let store = load_scope_store_at(state_dir)?
     let scope_id_opt = rp_core.arg_opt_str(args, "scope_id")
     let request_id_opt = rp_core.arg_opt_str(args, "request_id")
@@ -753,7 +859,7 @@ priv fn find_scope_index_by_request(scopes: [DelegationScopeRecord], request_id:
 }
 
 priv fn check_scope_owner(rec: DelegationScopeRecord, caller_opt: Option<str>, label: str) fails { rp_core.RpError } {
-    if caller_opt is .Some(cid) && !rec.grantee_session_id.is_empty() && rec.grantee_session_id != cid {
+    if caller_opt is .Some(cid) && (rec.grantee_session_id.is_empty() || rec.grantee_session_id != cid) {
         fail rp_core.RpError.new("scope_grantee_mismatch", "$label belongs to another session")
     }
 }
@@ -773,7 +879,7 @@ priv fn handle_release_scope(
     if scope_id_opt.is_none() && request_id_opt.is_none() {
         fail rp_core.RpError.invalid_params("release_scope requires 'scope_id' or 'request_id'")
     }
-    let caller_opt = verified_caller_session_id(args)?
+    let caller_opt = require_caller_or_operator(args, "release_scope")?
 
     let lock = rp_core.acquire_exclusive_lock(scopes_lock_path_at(state_dir))?
     defer rp_core.release_exclusive_lock(move lock)
@@ -989,8 +1095,10 @@ priv fn authorize_reparent_targets(
 }
 
 /// Record or grant the exact-target `session` scope associated with `become_overseer`.
-/// - When invoked by an agent session (`REPOPROMPT_SESSION_ID` set) or over MCP (`REPOPROMPT_MCP_SERVER=1`),
-///   records a `pending_user_approval` request so an agent cannot self-grant control over arbitrary sessions.
+/// - When invoked by an agent session (`REPOPROMPT_SESSION_ID` set), inside a spawned agent
+///   child (`REPOPROMPT_AGENT_CHILD=1`), or over MCP (`REPOPROMPT_MCP_SERVER=1`), records a
+///   `pending_user_approval` request so an agent cannot self-grant control over arbitrary sessions.
+///   Rejects `has_message == true` while pending rather than silently dropping the message.
 /// - When invoked directly with local CLI operator authority, grants the exact-target `session`
 ///   scope (`observe`, `control`, `restructure`) directly.
 /// Returns `(scope_id, status, request_id)`.
@@ -998,9 +1106,16 @@ priv fn record_overseer_target_scope(
     state_dir: str,
     caller_id: str,
     target: AgentSessionRecord,
+    has_message: bool,
     now: str,
 ) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
-    let require_approval = env_caller_session_id().is_some() || is_mcp_server_transport()
+    let require_approval = env_caller_session_id().is_some() || is_mcp_server_transport() || is_agent_child_env()
+    if require_approval && has_message {
+        fail rp_core.RpError.new(
+            "scope_approval_required",
+            "become_overseer with 'message' requires an approved scope first; omit 'message', approve the pending request via CLI `approve_scope`, then link and dispatch",
+        )
+    }
     let sid_grant = rp_core.new_uuid()
     let req_id = if require_approval { rp_core.new_uuid() } else { "" }
     let status = if require_approval { "pending_user_approval" } else { "granted" }

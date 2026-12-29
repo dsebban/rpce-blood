@@ -16,7 +16,7 @@ Remove an entry when you fix it.
 ## Agent administration
 
 - **13 of the 34 advertised `session_admin` operations are refused as unknown:** `reorder_pins`, `reorder_groups`, `adopt`, `set_effort`, `worktree_create`, `worktree_bind`, `worktree_unbind`, `worktree_release`, `worktree_inventory`, `merge_preview`, `merge_apply`, `undo` and `open_workspace`.
-- **`session_admin` scope approval uses direct CLI commands in headless mode:** over MCP or inside an Agent session, `request_scope` and single-target `become_overseer` persist `pending_user_approval` requests and grant no authority until an operator approves them locally via `rpce-blood -c session_admin -j '{"op":"approve_scope","request_id":"..."}'` (or refuses them via `deny_scope`). Direct local CLI invocations without a caller session identity or `scope_id` continue to act with operator authority; MCP calls without a verified session identity or approved `scope_id` fail closed.
+- **`session_admin` scope approval uses direct CLI commands in headless mode:** over MCP or inside an Agent session, `request_scope` and single-target `become_overseer` (without `message`) persist `pending_user_approval` requests and grant no authority until an operator approves them locally via `rpce-blood -c session_admin -j '{"op":"approve_scope","request_id":"..."}'` (or refuses them via `deny_scope`). Over MCP, caller identity must come from `REPOPROMPT_SESSION_ID`; unauthenticated MCP calls fail closed and cannot enumerate or use another session's grants. Spawned provider children receive `REPOPROMPT_AGENT_CHILD=1`, which disables direct CLI operator authority as advisory defence-in-depth (not an OS sandbox if the agent has unrestricted shell access to the same state directory).
 
 ## Performance
 
