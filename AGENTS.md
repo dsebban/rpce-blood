@@ -183,7 +183,7 @@ Environment variables are checked **first** (in the exact order listed), falling
 | `gemini` | `google`, `google-gemini` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta/openai` |
 | `openrouter` | — | `OPENROUTER_API_KEY` | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` |
 | `deepseek` | — | `DEEPSEEK_API_KEY` | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` |
-| `opencode-go` | — | `OPENCODE_API_KEY` | `OPENCODE_GO_BASE_URL` | `https://opencode.ai/inference/go/openai/v1` |
+| `opencode-go` | — | `OPENCODE_API_KEY`, `OPENCODE_GO_API_KEY` | `OPENCODE_GO_BASE_URL` | `https://opencode.ai/inference/go/openai/v1` |
 | `grok` | `xai`, `x.ai` | `GROK_API_KEY`, `XAI_API_KEY` | `GROK_BASE_URL` | `https://api.x.ai/v1` |
 | `groq` | — | `GROQ_API_KEY` | `GROQ_BASE_URL` | `https://api.groq.com/openai/v1` |
 | `fireworks` | — | `FIREWORKS_API_KEY` | `FIREWORKS_BASE_URL` | `https://api.fireworks.ai/inference/v1` |
@@ -245,11 +245,14 @@ Note: for `ollama`, if `OLLAMA_HOST` omits `/v1` (e.g. `127.0.0.1:11434`), `rpce
     "design": "devin:gemini-4-neon-high"
   },
   "providers": { "custom": { "base_url": "http://localhost:8787/v1" } },
+  "permissions": { "fxBlood": "yolo" },
   "cli": { "claude": "/usr/local/bin/claude" }
 }
 ```
 
 Every key is optional, and nothing has a built-in model: using an unset role or Oracle is an error that names the key. `pair` is the default for `agent_run`. A mistake in the file is reported with its path and field. Do not put API keys here; `api_key` fields are refused.
+
+`permissions.fxBlood` applies to every FX start and resume, including scouts. Omit it for `yolo` (`full-access`), which permits ordinary file writes and shell commands without approval. FX still protects its control files. `auto` and `ask` may fail a noninteractive turn when approval is required. Choose the mode in the active profile's `models.json`; other providers keep their own permissions.
 
 `app_settings` edits the same file and keeps fields it does not know.
 
@@ -279,7 +282,7 @@ Useful related keys in `app_settings`:
 
 ### Step 5: CLI Provider Binary Overrides
 
-When using CLI agent backends (`claudeCode`, `codexExec`, `openCode`, `cursor`, `grokBuild`, `antigravity`, `devin`), override binary paths via environment variables (or `cli` in `models.json`):
+Override CLI agent binary paths via environment variables (or `cli` in `models.json`):
 
 | Agent Kind | Default Binary | Env Var Override |
 | :--- | :--- | :--- |
@@ -290,6 +293,9 @@ When using CLI agent backends (`claudeCode`, `codexExec`, `openCode`, `cursor`, 
 | `grokBuild` | `grok` | `REPOPROMPT_GROK_COMMAND` |
 | `antigravity` | `agy` | `REPOPROMPT_AGY_COMMAND` |
 | `devin` | `devin` | `REPOPROMPT_DEVIN_COMMAND` |
+| `fxBlood` | Embedded in `rpce-blood` | `REPOPROMPT_FX_BLOOD_COMMAND` (optional external FX CLI) |
+
+Deep Swarm uses `antigravity:gemini-4-neon-xhigh` via the signed-in `agy acp` CLI and `fxBlood:opencode-go/deepseek-v4.1-flash` for workers. No additional worker CLI is needed. Only set `cli.fx-blood` in `models.json` or the environment override to deliberately use an external FX build. Batch through `agent_explore` if `roles.explore` matches. Otherwise use `agent_run` with the explicit worker model. Keep shared settings unchanged.
 
 ### Step 6: Verify Model Configuration
 
@@ -386,7 +392,7 @@ rpce-blood --tools-schema=explore
 rpce-blood -s tools-snapshot.json
 ```
 
-### Installing & Managing RepoPrompt Workflow Skills (`skillsVersion = 67`)
+### Installing & Managing RepoPrompt Workflow Skills (`skillsVersion = 68`)
 
 `rpce-blood` bundles all 10 RepoPrompt workflow skills (`rp-orchestrate`, `rp-deep-swarm`, `rp-deep-plan`, `rp-optimize`, `rp-build`, `rp-review`, `rp-refactor`, `rp-investigate`, `rp-oracle-export`, `rp-reminder`) in both **MCP** (`/rp-deep-swarm`, `/rp-build`) and **CLI** (`/rp-deep-swarm-cli`, `/rp-build-cli`) variants:
 

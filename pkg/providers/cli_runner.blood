@@ -1906,7 +1906,7 @@ priv fn open_or_load_acp_session(
 
     let new_id = next_id
     next_id += 1
-    let (clean_model, _) = split_model_effort(req.model)
+    let (clean_model, _) = acp_model_and_effort(req)
     let new_bytes: [u8] = encode_acp_session_new_request(new_id, req.cwd, clean_model)
     let write_err = try { child.write_all(new_bytes)?; false } catch { std.sys.IoError { .. } => true }
     if write_err {
@@ -1981,6 +1981,20 @@ priv fn devin_readonly_mode_confirmed(session_resp: std.json.Value) -> bool {
         || !match_acp_select_choice(values.view_of(), "ask").is_empty()
 }
 
+/// agy lists effort-qualified names in its CLI but selects family and effort separately over ACP.
+priv fn acp_model_and_effort(req: CliRunRequest) -> (str, str) {
+    let (model, suffix) = split_model_effort(req.model)
+    let (family, level) = split_devin_hyphen_effort(model)
+    let effort = if !req.reasoning_effort.trim().is_empty() {
+        req.reasoning_effort.trim()
+    } else if !suffix.is_empty() {
+        move suffix
+    } else {
+        move level
+    }
+    (if req.agent == "antigravity" { move family } else { move model }, move effort)
+}
+
 priv fn apply_acp_session_configuration(
     mut child: std.sys.IoChild,
     req: CliRunRequest,
@@ -2007,15 +2021,7 @@ priv fn apply_acp_session_configuration(
             cur_resp = move r
         }
     }
-    let (clean_model, colon_eff) = split_model_effort(req.model)
-    let (_, hyphen_eff) = split_devin_hyphen_effort(clean_model)
-    let eff_effort = if !req.reasoning_effort.trim().is_empty() {
-        req.reasoning_effort.trim()
-    } else if !colon_eff.is_empty() {
-        move colon_eff
-    } else {
-        move hyphen_eff
-    }
+    let (clean_model, eff_effort) = acp_model_and_effort(req)
     if acp_unadvertised_model(cur_resp, clean_model) is .Some(advertised) {
         fail rp_core.RpError.invalid_params("${req.agent} does not offer model '${clean_model}'; available: ${format_model_sample(advertised.view_of())}")
     }
@@ -2032,9 +2038,17 @@ priv fn apply_acp_session_configuration(
         fail rp_core.RpError.denied("ACP agent '${req.agent}' did not advertise a read-only mode ('plan' or 'ask') that could be confirmed")
     }
     if resolve_acp_thinking_config_mutation(cur_resp, eff_effort) is .Some(think_mut) {
-        let _ = apply_acp_config_mutation(
+        cur_resp = apply_acp_config_mutation(
             mut child, req.agent, session_id, think_mut, mut next_id, mut pending, mut transcript, mut stderr_buf, timeout_ns,
         )?
+    }
+    if req.agent == "antigravity" && !eff_effort.is_empty() {
+        let active = acp_config_select_snapshot(cur_resp, "model")
+        let level = acp_config_select_snapshot(cur_resp, "thinking")
+        if !(active is .Some((_, model, _)) && model == clean_model)
+            || !(level is .Some((_, effort, _)) && effort == eff_effort) {
+            fail rp_core.RpError.invalid_params("agy did not confirm model '$clean_model' at effort '$eff_effort'")
+        }
     }
 }
 
@@ -2084,6 +2098,7 @@ priv fn copy_or_symlink_devin_config_entries(src_devin: str, dst_devin: str) nee
     }
 }
 
+/// Give agy Oracle chat an empty workspace, as in AntigravityChatProvider.swift.
 /// Prepare a disposable isolated Devin configuration root when running `devin acp` without an
 /// injected MCP server, matching RepoPrompt CE's `DevinCLIProvider` / `DevinIntegrationConfiguration`:
 /// - suppresses foreign Claude/Cursor MCP imports (`read_config_from: {claude:false, cursor:false}`)
@@ -2093,10 +2108,14 @@ priv fn copy_or_symlink_devin_config_entries(src_devin: str, dst_devin: str) nee
 ///   agent sessions, or an ephemeral `sessions/` subdir for stateless Oracle/discovery turns)
 /// - isolates `cwd` to an empty `work/` subdir ONLY when `req.isolate_cwd` is `true` (Oracle turns),
 ///   keeping `eff_cwd` for repository discovery and `agent_explore` turns!
-priv fn prepare_devin_isolated_sandbox(
+priv fn prepare_acp_sandbox(
     req: CliRunRequest,
 ) -> (Option<str>, str, Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs } fails { rp_core.RpError } {
     let eff_cwd = if req.cwd.trim().is_empty() { "." } else { req.cwd.trim() }
+    if req.agent == "antigravity" && req.isolate_cwd {
+        let root = create_ephemeral_isolated_workdir()?
+        return (.Some(root.clone()), std.path.join(root, "work"), [])
+    }
     if req.agent != "devin" {
         return (.None, eff_cwd, [])
     }
@@ -2180,7 +2199,8 @@ pub fn run_acp_cli(
     }
 
     let timeout_ns = if req.timeout_sec > 0 { req.timeout_sec * 1_000_000_000u64 } else { 120_000_000_000u64 }
-    let (devin_root, launch_cwd, env_ov) = prepare_devin_isolated_sandbox(req)?
+    let (scratch_root, launch_cwd, env_ov) = prepare_acp_sandbox(req)?
+    defer remove_scratch_root(scratch_root)
     let eff_req = CliRunRequest {
         agent: req.agent.clone(),
         model: req.model.clone(),
@@ -2210,7 +2230,6 @@ pub fn run_acp_cli(
     let child = match child_res {
         .Ok(c) => c,
         .Err(_) => {
-            remove_scratch_root(devin_root)
             fail rp_core.RpError.io("failed to spawn ACP agent '${req.agent}'")
         }
     }
@@ -2255,7 +2274,9 @@ pub fn run_acp_cli(
         )?
 
         // session/prompt
-        let full_prompt = if !req.system_prompt.trim().is_empty() {
+        let full_prompt = if req.agent == "antigravity" && req.isolate_cwd {
+            "Answer using only the supplied conversation and context. Do not use any tools, function calls, MCP servers, external commands, or workspace files. Return one final text answer only; preserve Markdown when useful.\n\n${req.system_prompt}\n\n${req.prompt}"
+        } else if !req.system_prompt.trim().is_empty() {
             "${req.system_prompt}\n\n${req.prompt}"
         } else {
             req.prompt.clone()
@@ -2285,7 +2306,6 @@ pub fn run_acp_cli(
     if step_err is .Some(err) {
         child.abort()
         remove_optional_sidecar_file(req.child_pid_file)
-        remove_scratch_root(devin_root)
         let ms = (std.perf.now_ns() - t0) / 1_000_000u64
         emit_provider_debug("acp.exit", "agent=${sanitize_debug_token(req.agent, 32)} ok=false elapsed_ms=${ms} reason=${sanitize_debug_token(err.code, 32)}")
         fail err
@@ -2307,7 +2327,6 @@ pub fn run_acp_cli(
         },
     }
     remove_optional_sidecar_file(req.child_pid_file)
-    remove_scratch_root(devin_root)
 
     if !pending.is_empty() {
         transcript.push_bytes(pending.view_of())
@@ -2334,24 +2353,29 @@ pub fn run_acp_cli(
 // FX Blood CLI runner (`fxBlood` -> `fx-blood ask --stream-events ...`)
 // ---------------------------------------------------------------------------
 
-/// Build `fx-blood ask` arguments for a `CliRunRequest`.
-pub fn build_fx_blood_args(req: CliRunRequest) -> Vec<str> {
+/// Bare FX model IDs retain their Anthropic connection. Never pass a provider prefix on the wire.
+priv fn fx_blood_target(req: CliRunRequest) -> (str, str, str) {
+    let (raw, suffix) = split_model_effort(req.model)
+    let effort = if req.reasoning_effort.trim().is_empty() { move suffix } else { std.text.ascii_lower_str(req.reasoning_effort.trim()) }
+    if raw.starts_with("opencode-go/") {
+        return ("opencode-go", raw["opencode-go/".len()..].trim(), move effort)
+    }
+    ("anthropic", move raw, move effort)
+}
+
+/// FX uses its own permission mode, including on resumed and explore turns.
+priv fn build_fx_blood_args(req: CliRunRequest, permission: str) -> Vec<str> {
+    let (provider, clean_model, eff) = fx_blood_target(req)
     let args: Vec<str> = [
         "ask",
         "--provider",
-        "anthropic",
-        "--full-access",
+        provider,
+        "--$permission",
         "--stream-events",
     ]
-    let (clean_model, split_eff) = split_model_effort(req.model)
     if !clean_model.is_empty() && clean_model != "default" {
         args.push("--model")
         args.push(move clean_model)
-    }
-    let eff = if !req.reasoning_effort.trim().is_empty() {
-        req.reasoning_effort.trim()
-    } else {
-        move split_eff
     }
     if !eff.is_empty() && is_valid_reasoning_effort(eff) {
         args.push("--effort")
@@ -2383,13 +2407,17 @@ priv fn apply_fx_blood_result_event(
     mut usage: CliTokenUsage,
     mut err_opt: Option<str>,
 ) {
-    if json_field_nonempty_str(ev.clone(), "final_output") is .Some(s) {
-        text = move s
-    } else if json_field_nonempty_str(ev.clone(), "output") is .Some(s) {
-        text = move s
+    // FX can exit zero with progress text but no final answer after a tool loop.
+    if ev.get_view("partial") is .Some(partial) && (partial.as_bool() ?? true) {
+        err_opt = .Some("partial FX result; inspect the session before retrying")
     }
+    let field = if ev.get_view("final_output").is_some() { "final_output" } else { "output" }
+    text = json_field_nonempty_str(ev, field) ?? ""
     if ev.get_view("usage") is .Some(u) {
         apply_cli_usage_object(mut usage, u.clone())
+    }
+    if ev.get_view("exit_code") is .Some(code) && (rp_core.json_value_as_u64(code.clone()) ?? 1) != 0 {
+        err_opt = .Some("nonzero FX result exit_code")
     }
     if ev.get_view("error") is .Some(ev_err) && !ev_err.is_null() {
         let msg = ev_err.as_str() ?? ev_err.encode()
@@ -2425,24 +2453,26 @@ pub fn parse_fx_blood_stream_events(
             }
         }
     }
+    if err_opt.is_none() && text.trim().is_empty() {
+        err_opt = .Some("missing or empty FX result")
+    }
     (move text, move sid, events, usage, move err_opt)
 }
 
 priv fn prepare_fx_blood_home(
     req: CliRunRequest,
+    config: ProviderConfig,
 ) -> (Option<str>, str, Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs } fails { rp_core.RpError } {
-    let api_key = match resolve_api_key("anthropic") {
-        .Some(k) if !k.trim().is_empty() => k,
-        _ => fail rp_core.RpError.denied("missing ANTHROPIC_API_KEY (or stored 'anthropic' credential) for fxBlood"),
+    let (provider, clean_model, effort) = fx_blood_target(req)
+    if clean_model.is_empty() || clean_model == "default" || clean_model.contains("/") {
+        fail rp_core.RpError.invalid_params("fxBlood requires a bare model or 'opencode-go/<model>'")
     }
-    let cfg = load_provider_config()
-    let base_url = resolve_base_url("anthropic", "", cfg)
-    let eff_base = if base_url.trim().is_empty() { "https://api.anthropic.com/v1" } else { base_url.trim() }
-    let (clean_model, split_eff) = split_model_effort(req.model)
-    if clean_model.is_empty() || clean_model == "default" {
-        fail rp_core.RpError.invalid_params("fxBlood requires an explicit model (e.g. 'fxBlood:<model>[:<effort>]')")
+    let key_env = env_vars_for_provider(provider)[0].clone()
+    let .Some(api_key) = resolve_api_key(provider) else {
+        fail rp_core.RpError.denied("missing $key_env (or stored '$provider' credential) for fxBlood")
     }
-    let effort = std.text.ascii_lower_str(if !req.reasoning_effort.trim().is_empty() { req.reasoning_effort.trim() } else { move split_eff })
+    let base_url = resolve_base_url(provider, "", config)
+    let protocol = if provider == "opencode-go" { "openai-chat-completions" } else { "anthropic-messages" }
 
     let custom_dir = req.sessions_dir.trim()
     let is_ephemeral = custom_dir.is_empty()
@@ -2455,11 +2485,14 @@ priv fn prepare_fx_blood_home(
     }
 
     let settings_buf = std.bytes.Bytes.with_capacity(512)
-    settings_buf.push_str("{\"provider\":\"anthropic\",\"models\":{")
-    rp_core.json_push_str_field(mut settings_buf, "anthropic", clean_model, true)
-    settings_buf.push_str("},\"providers\":{\"anthropic\":{\"protocol\":\"anthropic-messages\",")
-    rp_core.json_push_str_field(mut settings_buf, "base_url", eff_base, true)
-    settings_buf.push_str(",\"auth\":{\"type\":\"bearer\",\"env\":\"ANTHROPIC_API_KEY\"}")
+    settings_buf.push_str("{\"provider\":\"$provider\",\"models\":{")
+    rp_core.json_push_str_field(mut settings_buf, provider, clean_model, true)
+    settings_buf.push_str("},\"providers\":{\"$provider\":{\"protocol\":\"$protocol\",")
+    rp_core.json_push_str_field(mut settings_buf, "base_url", base_url, true)
+    settings_buf.push_str(",\"auth\":{\"type\":\"bearer\",\"env\":\"$key_env\"}")
+    if provider == "opencode-go" {
+        settings_buf.push_str(",\"headers\":{\"x-opencode-session\":{\"env\":\"RPCE_GO_SESSION\"}}")
+    }
     // fx-blood rejects `--effort` unless the connection declares that level for the model.
     if is_valid_reasoning_effort(effort) {
         rp_core.json_push_key(mut settings_buf, "model_metadata", false)
@@ -2467,10 +2500,14 @@ priv fn prepare_fx_blood_home(
         rp_core.json_push_key(mut settings_buf, clean_model, true)
         settings_buf.push_str("{\"reasoning_efforts\":{")
         rp_core.json_push_key(mut settings_buf, effort, true)
-        settings_buf.push_str("{\"output_config\":{")
-        // Anthropic has no `minimal` level.
-        rp_core.json_push_str_field(mut settings_buf, "effort", if effort == "minimal" { "low" } else { effort }, true)
-        settings_buf.push_str("}}}}}")
+        if provider == "opencode-go" {
+            settings_buf.push_str("{\"reasoning_effort\":\"$effort\"}")
+        } else {
+            settings_buf.push_str("{\"output_config\":{")
+            rp_core.json_push_str_field(mut settings_buf, "effort", if effort == "minimal" { "low" } else { effort }, true)
+            settings_buf.push_str("}}")
+        }
+        settings_buf.push_str("}}}")
     }
     settings_buf.push_str("}}}\n")
     let settings_bytes: [u8] = settings_buf.into_str_lossy()
@@ -2487,30 +2524,43 @@ priv fn prepare_fx_blood_home(
     }
     let overrides: Vec<(str, str)> = [
         ("FX_HOME", fx_home.clone()),
-        ("ANTHROPIC_API_KEY", move api_key),
+        (move key_env, move api_key),
     ]
+    if provider == "opencode-go" {
+        // FX_HOME ends in the RPCE session UUID, stable across steers and distinct per scout.
+        let .Some(session) = (try std.path.file_name(fx_home)).ok() else {
+            fail rp_core.RpError.invalid_params("invalid FX session directory")
+        }
+        overrides.push(("RPCE_GO_SESSION", move session))
+    }
     let cleanup_root: Option<str> = if is_ephemeral { .Some(fx_home.clone()) } else { .None }
     (move cleanup_root, move fx_home, move overrides)
 }
 
-/// Execute `fx-blood` CLI (`fx-blood ask --provider anthropic --stream-events ...`) using `ANTHROPIC_API_KEY`.
-pub fn run_fx_blood_cli(
+/// Run the linked FX engine in a child so its cwd, environment and cancellation stay per turn.
+priv fn run_fx_blood_cli(
     req: CliRunRequest,
+    config: ProviderConfig,
 ) -> CliRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { rp_core.RpError } {
     let .Some(bin) = detect_cli_binary("fx-blood", "REPOPROMPT_FX_BLOOD_COMMAND") else {
-        fail rp_core.RpError.not_found("fx-blood CLI binary not found (install fx-blood or set REPOPROMPT_FX_BLOOD_COMMAND)")
+        fail rp_core.RpError.not_found("cannot launch embedded FX worker or resolve configured fx-blood override")
     }
-    let (cleanup_root, _, overrides) = prepare_fx_blood_home(req)?
-    let (clean_model, split_eff) = split_model_effort(req.model)
-    let eff = if !req.reasoning_effort.trim().is_empty() { req.reasoning_effort.trim() } else { move split_eff }
-    emit_provider_debug("fx_blood.spawn", "model=${sanitize_model_id_for_debug(clean_model)} effort=${sanitize_debug_token(eff, 16)}")
+    let (cleanup_root, _, overrides) = prepare_fx_blood_home(req, config)?
+    let (provider, clean_model, eff) = fx_blood_target(req)
+    emit_provider_debug("fx_blood.spawn", "provider=$provider model=${sanitize_model_id_for_debug(clean_model)} effort=${sanitize_debug_token(eff, 16)} permission=${config.fx_permission}")
+    let args: Vec<str> = if (try std.sys.Process.self_path()).ok() == .Some(bin.clone()) {
+        ["--internal-fx-ask", provider, clean_model, eff, config.fx_permission.clone(),
+            req.resume_session_id.clone(), if cleanup_root.is_some() { "no-save" } else { "save" }, req.system_prompt.clone()]
+    } else {
+        build_fx_blood_args(req, config.fx_permission)
+    }
     let t0 = std.perf.now_ns()
     let child_env = build_agent_env(req.broker_isolated, overrides.view_of())
     let timeout_ns = if req.timeout_sec > 0 { req.timeout_sec * 1_000_000_000u64 } else { 180_000_000_000u64 }
     let eff_cwd = if req.cwd.trim().is_empty() { "." } else { req.cwd.trim() }
     let cmd = std.sys.Command {
         program: bin,
-        args: build_fx_blood_args(req),
+        args: move args,
         cwd: move eff_cwd,
         env: move child_env,
         stdout: .Capture,
@@ -2589,7 +2639,7 @@ pub fn run_cli_agent(
 priv fn run_cli_runner(
     req: CliRunRequest,
 ) -> CliRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { rp_core.RpError } {
-    let _ = load_provider_config_checked()?
+    let config = load_provider_config_checked()?
     if req.agent == "codexExec" {
         return run_codex_cli(req)?
     }
@@ -2597,7 +2647,7 @@ priv fn run_cli_runner(
         return run_claude_cli(req)?
     }
     if req.agent == "fxBlood" {
-        return run_fx_blood_cli(req)?
+        return run_fx_blood_cli(req, config)?
     }
     if is_acp_agent(req.agent) {
         return run_acp_cli(req)?

@@ -35,6 +35,9 @@ help_out="$("$BIN" --help)"
 printf '%s' "$help_out" | grep -q -- '--backend headless' || fail "--help missing --backend headless"
 pass "--version and --help"
 
+python3 "$(dirname "$0")/smoke-fx.py" "$BIN"
+pass "Embedded FX worker starts and resumes against a local OpenCode Go fixture"
+
 # 2. prompt op=export path confinement rejection (/tmp/...)
 set +e
 export_out="$("$BIN" -c prompt -j '{"op":"export","path":"/tmp/rpce-blood-escape-smoke.txt"}' --raw-json 2>&1)"
@@ -175,7 +178,7 @@ grep -q 'allow_implicit_invocation: false' "$FAKE_HOME/.agents/skills/rp-reminde
 "$BIN" --list-tools=groups | grep -q 'explore' || fail "--list-tools=groups missing explore"
 "$BIN" -s "$TMPSTATE/snap.json" >/dev/null
 jq -e '.tools | length == 32' "$TMPSTATE/snap.json" >/dev/null || fail "-s snapshot tool count != 32"
-pass "Managed skills installer (v67 MCP+CLI, 10 skills incl. rp-deep-swarm) & drop-in CLI flags (--list-tools=groups, -s)"
+pass "Managed skills installer (v68 MCP+CLI, 10 skills incl. rp-deep-swarm) & drop-in CLI flags (--list-tools=groups, -s)"
 
 # 8. dogfood-e2e.sh and review.sh, offline with a mock `claude`
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

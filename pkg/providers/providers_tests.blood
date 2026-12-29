@@ -2309,7 +2309,61 @@ test "Devin ACP family-stem model resolution, thought_level, read-only plan mode
     }
 }
 
-test "fxBlood CLI runner configures FX_HOME with ANTHROPIC_API_KEY, passes args, and parses stream-events usage" {
+test "agy selects Neon XHigh and refuses a successful ACP response that leaves effort on high" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rp-agy-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let script = std.path.join(dir, "fake-agy")
+        std.sys.write_text(script, """
+            #!/bin/sh
+            [ "$*" = acp ] && [ ! -e fake-agy ] || exit 1
+            options() {
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","configOptions":[{"id":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon"}]},{"id":"thought_level","type":"select","currentValue":"%s","options":[{"value":"high"},{"value":"xhigh"}]}]}}\\n' "$$1" "$$2"
+            }
+            while IFS= read -r line; do
+              case "$$line" in
+                *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;;
+                *'"method":"session/new"'*) options 2 high ;;
+                *'"configId":"thought_level"'*'"value":"xhigh"'*)
+                  if [ -f "$$(dirname "$$0")/downgrade" ]; then options 3 high; else options 3 xhigh; fi ;;
+                *'"method":"session/prompt"'*)
+                  echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"accepted"}}}}'
+                  echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+                  exit 0 ;;
+              esac
+            done
+            """)?
+        let _ = std.sys.Process.run_status(std.sys.Command {
+            program: "/bin/chmod", args: ["+x", script.clone()], cwd: dir.clone(), env: .None,
+            stdout: .Null, stderr: .Null, timeout_ns: 5_000_000_000u64,
+        })?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("REPOPROMPT_AGY_COMMAND", script)
+            let req = oracle_test_request("antigravity", dir)
+            req.isolate_cwd = true
+            req.model = "gemini-4-neon-xhigh"
+            assert run_cli_agent(req)?.text == "accepted"
+            std.sys.write_text(std.path.join(dir, "downgrade"), "")?
+            assert (try run_cli_agent(req)).is_err()
+        }
+    }
+}
+
+test "fxBlood rejects incomplete reports even when the CLI exits successfully" {
+    let incomplete = [
+        "{\"type\":\"result\",\"partial\":true,\"output\":\"investigating\",\"exit_code\":0}",
+        "{\"type\":\"text_delta\",\"text\":\"draft\"}",
+        "{\"type\":\"result\",\"final_output\":\"   \",\"output\":\"draft\",\"exit_code\":0}",
+        "{\"type\":\"result\",\"final_output\":\"draft\",\"error\":\"failed\",\"exit_code\":0}",
+    ]
+    for i in 0..incomplete.len() {
+        let (_, _, _, _, err) = parse_fx_blood_stream_events(incomplete[i])
+        assert err.is_some()
+    }
+}
+
+test "fxBlood defaults to YOLO, respects profile permissions on resume and keeps Go session affinity" {
     provide { std.sys.Host } {
         provide { std.sys.Env.Test } {
             let tmp = std.r#test.TempDir.with_prefix("rp-fx-blood-test-")?
@@ -2320,6 +2374,15 @@ test "fxBlood CLI runner configures FX_HOME with ANTHROPIC_API_KEY, passes args,
                 #!/bin/sh
                 prompt="$$(cat)"
                 cfg="$$(cat "$$FX_HOME/settings.json" 2>/dev/null)"
+                case "$$cfg" in *'"provider":"opencode-go"'*)
+                  [ "$$OPENCODE_API_KEY" = 'test-go-token' ] || exit 2
+                  [ "$$RPCE_GO_SESSION" = 'scout-4' ] || exit 5
+                  case "$$cfg" in *'"x-opencode-session":{"env":"RPCE_GO_SESSION"}'*) : ;; *) exit 6 ;; esac
+                  case "$$cfg" in *'"opencode-go":"deepseek-v4.1-flash"'*'"protocol":"openai-chat-completions"'*'"base_url":"https://go.example/v1"'*'"env":"OPENCODE_API_KEY"'*) : ;; *) exit 3 ;; esac
+                  case "$$cfg" in *test-go-token*|*anthropic*) exit 4 ;; esac
+                  printf '{"type":"result","final_output":"%s","exit_code":0}\\n' "$*"
+                  exit 0 ;;
+                esac
                 printf '{"type":"turn_start","session_id":"fx-sess-1","model":"claude-haiku-5-5"}\n'
                 case "$$cfg" in *'"model_metadata":{"claude-haiku-5-5":{"reasoning_efforts":{"low":{"output_config":{"effort":"low"}}}}'*) prompt="$$prompt|EFFORT_DECLARED" ;; esac
                 printf '{"type":"result","output":"raw","final_output":"FX_OK|%s|%s","exit_code":0,"session_id":"fx-sess-1","usage":{"input_tokens":326,"output_tokens":82,"cache_read_tokens":18620,"cache_write_tokens":9310}}\n' "$$prompt" "$*"
@@ -2355,6 +2418,7 @@ test "fxBlood CLI runner configures FX_HOME with ANTHROPIC_API_KEY, passes args,
             assert res.session_id == "fx-sess-1"
             assert res.text.contains("FX_OK|scout lens 1|")
             assert res.text.contains("--provider anthropic")
+            assert res.text.contains("--yolo")
             assert res.text.contains("--model claude-haiku-5-5")
             assert res.text.contains("--effort low")
             assert res.text.contains("|EFFORT_DECLARED|")
@@ -2363,6 +2427,33 @@ test "fxBlood CLI runner configures FX_HOME with ANTHROPIC_API_KEY, passes args,
             assert res.output_tokens == 82u64
             assert res.cache_read_tokens == 18620u64
             assert res.cache_creation_tokens == 9310u64
+
+            req.model = "opencode-go/deepseek-v4.1-flash"
+            std.sys.Env.Test.set("REPOPROMPT_STATE_DIR", dir)
+            assert (try run_cli_agent(req)).is_err()
+            std.sys.Env.Test.unset("ANTHROPIC_API_KEY")
+            std.sys.Env.Test.set("OPENCODE_GO_API_KEY", "test-go-token")
+            std.sys.Env.Test.set("OPENCODE_GO_BASE_URL", "https://go.example/v1")
+            req.sessions_dir = std.path.join(dir, "scout-4")
+            let go = run_cli_agent(req)?
+            assert go.text.contains("--provider opencode-go")
+            assert go.text.contains("--model deepseek-v4.1-flash")
+            assert go.text.contains("--yolo") && !go.text.contains("--ask")
+            req.sandbox = "workspace-write"
+            assert run_cli_agent(req)?.text.contains("--yolo")
+
+            req.resume_session_id = "previous"
+            let path = std.path.join(dir, "models.json")
+            let modes = ["ask", "auto", "full-access", "yolo"]
+            for i in 0..modes.len() {
+                let mode = modes[i]
+                std.sys.write_text(path, "{\"permissions\":{\"fxBlood\":\"$mode\"}}")?
+                let args = run_cli_agent(req)?.text
+                assert args.contains("--resume previous") && args.contains("--$mode ")
+                assert args.contains("--yolo") == (mode == "yolo")
+            }
+            std.sys.write_text(path, "{\"permissions\":{\"fxBlood\":\"aks\"}}")?
+            assert (try run_cli_agent(req)).is_err()
         }
     }
 }
