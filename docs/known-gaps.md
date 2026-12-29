@@ -13,12 +13,6 @@ Remove an entry when you fix it.
 - **Live side-by-side comparison with Swift `rpce-cli` requires macOS.** CI runs `python3 ./tools/bench/verify_parity.py --ref-bin none` (standalone verification of all 32 tools) and `@anomaly/tear` on Linux `x86_64` and `arm64`, while full side-by-side differential comparison against `/usr/local/bin/rpce-cli` runs on developer macOS machines (`make parity`).
 - **macOS has no hosted GitHub Actions runner job** (kept Linux-only intentionally to avoid macOS runner queues). The [focused sanitizer checks](testing.md#other-blood-test-modes) passed locally on macOS `arm64` with Blood `0.0.24`.
 
-## Differences from `rpce-cli`
-
-Found while benchmarking `0.12.1` against `rpce-cli` `1.10.0`.
-
-- **`file_search` is case-sensitive by default.** `rpce-cli` ignores case. On RepoPrompt CE, searching paths for `headless` gives 13 matches instead of 62, and `directheadlessruntime` finds nothing instead of 18 lines. Pass `case_insensitive: true`.
-
 ## Agent administration
 
 - **`session_admin` scopes are not enforced.** `request_scope` answers `granted` with every capability and no user approval, and no other operation checks a scope. Don't rely on scopes to restrict an agent.

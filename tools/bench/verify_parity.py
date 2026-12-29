@@ -419,10 +419,10 @@ def run_21_shared_tools(
         # 8. get_file_tree
         data["get_file_tree"] = client.call_tool("get_file_tree", {"mode": "full", "path": "src"})
 
-        # 9. file_search
+        # 9. file_search (lowercase query against `class Greeter` verifies case-insensitive default parity)
         data["file_search"] = client.call_tool(
             "file_search",
-            {"pattern": "Greeter", "mode": "content", "filter": {"paths": ["src"], "extensions": [".py"]}},
+            {"pattern": "greeter", "mode": "content", "regex": False, "filter": {"paths": ["src"], "extensions": [".py"]}},
         )
 
         # 10 & 11. manage_selection + workspace_context
