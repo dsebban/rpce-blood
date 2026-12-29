@@ -1,0 +1,168 @@
+namespace sap
+
+priv struct Problem { why: str }
+
+priv fn git(move args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    cmd.args = move args
+    cmd
+}
+
+priv fn exit_code(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 1,
+    }
+}
+
+priv fn worktree(args: Vec<str>, register_only: bool, registration: str)
+    -> u8 needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["--no-optional-locks", "-c", "color.ui=false", "-c", "diff.external=",
+                          "-c", "core.quotepath=false", "-c", "core.fsmonitor=false", "worktree", "add"]
+    if register_only { argv.push("--no-checkout") }
+    argv.append_cloned(args)
+    let cmd = git(move argv)
+    if !registration.is_empty() {
+        // Only this Git and its hooks inherit the registration scope.
+        let env: Vec<str> = []
+        for (key, value) in std.sys.Env.vars() {
+            if key != registration { env.push("$key=$value") }
+        }
+        env.push("$registration=${std.sys.Process.pid()}")
+        cmd.env = .Some(move env)
+    }
+    // Reserve stdout for the selected backend, including when hooks print progress.
+    let child = std.sys.spawn_io(cmd, .{
+        stdin: .Inherit, stdout: .Null, stderr: .Inherit,
+        own_group: false, reset_sigpipe: true,
+    })?
+    exit_code(child.wait()?)
+}
+
+priv fn one_line(text: str) -> str fails { Problem } {
+    let line = text.strip_suffix("\n") ?? fail Problem { why: "expected one line from Git" }
+    if line.is_empty() || line.contains("\n") {
+        fail Problem { why: "expected one line from Git" }
+    }
+    line
+}
+
+// Don't let lossy decoding silently change a filename. Non-UTF-8 inventories
+// are a reason to hand the original add request back to Git.
+priv fn output(cmd: std.sys.Command) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let result = std.sys.run_bytes(cmd, 64 * 1024 * 1024)?
+    if result.truncated { fail Problem { why: "Git output exceeded 64 MiB" } }
+    result
+}
+
+priv fn decode_lossy(move bytes: Vec<u8>) -> str {
+    std.bytes.Bytes.from_vec(move bytes).into_str_lossy()
+}
+
+priv fn capture(cmd: std.sys.Command, reject_warnings: bool = false) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let result = output(cmd)?
+    if exit_code(result.status) != 0 || (reject_warnings && !result.stderr.is_empty()) {
+        let why = decode_lossy(move result.stderr).trim()
+        fail Problem { why: if why.is_empty() { "Git plumbing failed" } else { why } }
+    }
+    result.stdout.into_str() catch {
+        std.Malformed { .. } => fail Problem { why: "non-UTF-8 Git output" },
+    }
+}
+
+// IoChild drains both output pipes while feeding stdin. check-attr and
+// checkout-index take NUL-delimited paths, including embedded newlines.
+priv fn feed_status(cmd: std.sys.Command, input: [u8]) -> std.sys.Output
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    {
+        errdefer child.abort()
+        child.write_all(input)?
+    }
+    child.close()?
+}
+
+priv fn git_stdout(move result: std.sys.Output) -> str fails { Problem } {
+    if result.status is .Code { code: 0 } { return move result.stdout }
+    let why = result.stderr.trim()
+    if !why.is_empty() { fail Problem { why } }
+    fail Problem { why: match result.status {
+        .Code { code } => "Git exited with status $code",
+        .Signal { number } => "Git terminated by signal $number",
+        .Unknown => "unknown Git exit status",
+    } }
+}
+
+priv fn feed(cmd: std.sys.Command, input: [u8]) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    git_stdout(feed_status(cmd, input)?)?
+}
+
+@derive(Copy)
+priv enum Start { Head, Revision(view str) }
+
+priv struct Repo {
+    root: str,
+    admin: str,
+    common: str,
+    hook: str,
+    commit: str,
+}
+
+priv fn inspect(dir: str, start: Start = .Head) -> Repo
+    needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let cmd = git(["-C", dir.clone()])
+    let spec = match start {
+        .Head => "HEAD^{commit}",
+        .Revision(rev) => {
+            // rev-parse can warn and pick a tag where worktree add would
+            // pick a branch. In that case leave the whole checkout to Git.
+            cmd.args.append_move(["-c", "core.warnAmbiguousRefs=true"])
+            "$rev^{commit}"
+        },
+    }
+    cmd.args.append_move([
+        "rev-parse", "--path-format=absolute", "--show-toplevel",
+        "--absolute-git-dir", "--git-common-dir", "--git-path", "hooks/post-checkout",
+        "--verify", "--end-of-options", move spec,
+    ])
+    let info = capture(cmd, start is .Revision(_))?
+    let fields = info.split_views("\n")
+    if fields.len() != 6 || !fields[5].is_empty() || !fields[0].starts_with("/")
+        || !fields[1].starts_with("/") || !fields[2].starts_with("/")
+        || (fields[4].len() != 40 && fields[4].len() != 64) {
+        fail Problem { why: "unsupported repository layout" }
+    }
+    Repo {
+        root: fields[0].to_owned(), admin: fields[1].to_owned(), common: fields[2].to_owned(),
+        hook: fields[3].to_owned(), commit: fields[4].to_owned(),
+    }
+}
+
+priv struct Stage {
+    dir: str,
+    tree: str,
+    index: str,
+    admin: str,
+    env: Vec<str>,
+}
+
+// Scope the index override to each Git child. A fresh index has no donor
+// stat data, skip-worktree bits, fsmonitor hints or staged changes.
+priv fn staged(stage: Stage, move args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    cmd.cwd = stage.tree.clone()
+    cmd.env = .Some(stage.env.clone())
+    cmd.args = [
+        "--git-dir=${stage.admin}",
+        "--work-tree=${stage.tree}", "-c", "core.fsmonitor=false",
+        "-c", "core.ignoreStat=false", "-c", "core.fileMode=true",
+        "-c", "core.splitIndex=false", "-c", "core.untrackedCache=false",
+        "-c", "core.hooksPath=/dev/null", "-c", "index.version=2",
+    ]
+    cmd.args.append_move(move args)
+    cmd
+}

@@ -38,6 +38,51 @@ pass "--version and --help"
 python3 "$(dirname "$0")/smoke-fx.py" "$BIN"
 pass "Embedded FX worker starts and resumes against a local OpenCode Go fixture"
 
+# Worktree creation must start at the commit, even with a dirty donor and index.
+(
+    unset REPOPROMPT_MCP_HEADLESS_PROFILE_DIR REPOPROMPT_SESSION_WORKTREE SAP_NO_CLONE
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+    tmp="$(cd "$TMPSTATE" && pwd -P)"
+    export REPOPROMPT_STATE_DIR="$tmp/worktree-state"
+    repo="$tmp/donor"
+    git init -q -b main "$repo"
+    for name in shared staged dirty; do echo base >"$repo/$name"; done
+    git -C "$repo" add .
+    git -C "$repo" -c user.name=Smoke -c user.email=test@localhost commit -qm base
+    echo modified >"$repo/dirty"
+    echo staged >"$repo/staged"
+    git -C "$repo" add staged
+    echo local >"$repo/untracked"
+
+    check_create() {
+        local path="$tmp/$1" branch="sap/$1" payload out
+        payload="$(jq -cn --arg path "$path" --arg branch "$branch" '{op:"create",path:$path,branch:$branch}')"
+        out="$("$BIN" --working-dir "$repo" --raw-json -c manage_worktree -j "$payload")"
+        jq -e --arg p "$path" --arg b "$branch" --arg be "$2" \
+            '.path == $p and .branch == $b and .checkout_backend == $be' <<<"$out" >/dev/null || fail "worktree create: $out"
+        [ "$(git -C "$path" rev-parse HEAD)" = "$(git -C "$repo" rev-parse HEAD)" ]
+        [ "$(git -C "$path" branch --show-current)" = "$branch" ]
+        [ -z "$(git -C "$path" status --porcelain)" ]
+        [ "$(cat "$path/dirty" "$path/staged")" = "$(printf 'base\nbase')" ]
+        [ ! -e "$path/untracked" ]
+    }
+    backend=git
+    if [ "$(uname -s)" = Darwin ] &&
+        diskutil info -plist "$(df -P "$tmp" | awk 'END {print $1}')" | plutil -extract FilesystemType raw - | grep -qx apfs; then
+        backend=sap
+    fi
+    check_create writer "$backend"
+    echo independent >"$tmp/writer/shared"
+    [ "$(cat "$repo/shared")" = base ] && [ "$(cat "$repo/dirty")" = modified ] || fail "donor changed"
+
+    printf '#!/bin/sh\necho hit >> "$HOOK_LOG"\n' >"$repo/.git/hooks/post-checkout"
+    chmod +x "$repo/.git/hooks/post-checkout"
+    export HOOK_LOG="$tmp/hook.log"
+    check_create hooked git
+    [ "$(cat "$HOOK_LOG")" = hit ] || fail "post-checkout must run exactly once"
+)
+pass "Isolated worktree checkout and Git hook fallback"
+
 # 2. prompt op=export path confinement rejection (/tmp/...)
 set +e
 export_out="$("$BIN" -c prompt -j '{"op":"export","path":"/tmp/rpce-blood-escape-smoke.txt"}' --raw-json 2>&1)"
@@ -178,7 +223,7 @@ grep -q 'allow_implicit_invocation: false' "$FAKE_HOME/.agents/skills/rp-reminde
 "$BIN" --list-tools=groups | grep -q 'explore' || fail "--list-tools=groups missing explore"
 "$BIN" -s "$TMPSTATE/snap.json" >/dev/null
 jq -e '.tools | length == 32' "$TMPSTATE/snap.json" >/dev/null || fail "-s snapshot tool count != 32"
-pass "Managed skills installer (v68 MCP+CLI, 10 skills incl. rp-deep-swarm) & drop-in CLI flags (--list-tools=groups, -s)"
+pass "Managed skills installer (MCP+CLI, 10 skills incl. rp-deep-swarm) & drop-in CLI flags (--list-tools=groups, -s)"
 
 # 8. dogfood-e2e.sh and review.sh, offline with a mock `claude`
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

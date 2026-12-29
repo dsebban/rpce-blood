@@ -1,0 +1,135 @@
+namespace sap
+
+// A worktree at the requested commit is likely to share more bytes. Its
+// HEAD only guides selection: verify every clone against our private index.
+// Keep Git commands, user hooks and --include relative to the caller.
+priv fn donor_root(repo: Repo) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let list = capture(git(["worktree", "list", "--porcelain", "-z"]))?
+    let head = "HEAD ${repo.commit}"
+    let candidate: Option<str> = .None
+    for record in list.split_views("\0\0") {
+        if !record.starts_with("worktree /") { continue }
+        let end = record.find("\0") ?? continue
+        let stop = record.find_from("\0", end + 1) ?? record.len()
+        if record[end + 1..stop] != head { continue }
+        let root: view str = record["worktree ".len()..end]
+        if root == repo.root { return repo.root.clone() }
+        if candidate.is_none() && !record.contains("\0prunable") { candidate = .Some(root.to_owned()) }
+    }
+    let .Some(path) = candidate else { return repo.root.clone() }
+    if std.sys.Fs.lstat(path)?.dev != std.sys.Fs.stat(repo.admin)?.dev {
+        return repo.root.clone()
+    }
+    // A stale registration can point at another repository or its subdirectory.
+    let found = inspect(path)?
+    if found.root == path && found.common == repo.common && found.commit == repo.commit {
+        move found.root
+    } else {
+        repo.root.clone()
+    }
+}
+
+// Parents precede their children. Each directory lists only the entries we
+// intend to clone. Anything else in the donor prevents a whole-tree copy.
+priv struct Directory {
+    path: str,
+    parent: u64 = 0,
+    children: Vec<u64> = [],
+    files: Vec<u64> = [],
+    total: u64 = 0,
+}
+
+priv fn directories(entries: Vec<Entry>, policy: Policy) -> Vec<Directory> {
+    let dirs: Vec<Directory> = [Directory { path: "" }]
+    let by_path: Map<str, u64> = Map.new()
+    by_path.insert("", 0)
+    for i in 0..entries.len() {
+        let path: view str = entries[i].path
+        let .Some(base) = std.path.file_name_view(path) else { continue }
+        if entries[i].kind is .Symlink || std.text.eq_ignore_ascii_case(base, ".gitattributes")
+            || policy.checkout.contains(path) { continue }
+        let .Some(dir) = std.path.parent_view(path) else { continue }
+        if by_path.get_cloned_str(dir) is .Some(id) {
+            dirs[id].files.push(i)
+            continue
+        }
+        let bytes: [u8] = dir
+        let parent = 0u64
+        let start = 0u64
+        loop {
+            let end = std.bytes.find_byte(bytes, start, bytes.len(), '/')
+            let prefix: view str = dir[0..end]
+            if by_path.get_cloned_str(prefix) is .Some(id) {
+                parent = id
+            } else {
+                let id = dirs.len()
+                dirs.push(Directory { path: prefix.to_owned(), parent })
+                dirs[parent].children.push(id)
+                by_path.insert(prefix.to_owned(), id)
+                parent = id
+            }
+            if end == bytes.len() { break }
+            start = end + 1
+        }
+        dirs[parent].files.push(i)
+    }
+    let n = dirs.len()
+    while n > 0 {
+        n -= 1
+        let count = dirs[n].files.len() + dirs[n].total
+        dirs[n].total = count
+        let parent = dirs[n].parent
+        if n != 0 { dirs[parent].total += count }
+    }
+    dirs
+}
+
+@derive(Copy)
+priv enum CloneMethod { PerFile, Directory }
+
+@derive(Copy)
+priv struct Job { id: u64, method: CloneMethod, text: Text }
+
+priv fn plan(donor: str, stage: Stage, entries: Vec<Entry>, policy: Policy, mask: u16, bulk: bool)
+    -> Vec<Job> needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, Darwin, std.sys.FsSys } fails { Problem } {
+    let dirs = directories(entries, policy)
+    let limit = std.num.max(128u64, dirs[0].total / std.num.max(1u64, std.tasks.Tasks.width()))
+    let methods = Vec.filled(dirs.len(), CloneMethod.PerFile)
+    let level = dirs[0].children.clone()
+    while !level.is_empty() {
+        // Split large trees for parallelism. If a donor has extra entries,
+        // create an empty directory and try its children independently.
+        let results: Vec<Result<CloneMethod, Problem>> = std.tasks.par_map_dynamic(level.view_of(), 1) { i =>
+            let path: view str = dirs[i].path
+            let dest = "${stage.tree}/$path"
+            try {
+                let method = if bulk && dirs[i].total >= 4 && (dirs[i].children.is_empty() || dirs[i].total <= limit) {
+                    clone_tree("$donor/$path", dest, dirs, i, entries, mask)?
+                } else { CloneMethod.PerFile }
+                if method is .PerFile { std.sys.Fs.create_dir(dest)? }
+                .Ok(method)
+            } catch {
+                std.sys.IoError { path, kind } => .Err(Problem { why: "$path: ${kind.message()}" }),
+                Problem { why } => .Err(Problem { why }),
+            }
+        }
+        let next: Vec<u64> = []
+        let k = 0u64
+        for result in move results {
+            let i = level[k]
+            methods[i] = result?
+            if methods[i] is .PerFile { next.append_copy(dirs[i].children) }
+            k += 1
+        }
+        level = move next
+    }
+    let jobs: Vec<Job> = Vec.with_capacity(dirs[0].total)
+    for i in 0..dirs.len() {
+        if methods[dirs[i].parent] is .Directory { methods[i] = .Directory }
+        for id in dirs[i].files {
+            jobs.push(Job { id, method: methods[i], text: policy.text.get_cloned_str(entries[id].path) ?? .Raw })
+        }
+    }
+    jobs
+}

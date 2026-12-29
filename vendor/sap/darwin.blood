@@ -1,0 +1,153 @@
+namespace sap
+
+// Blood already binds fclonefileat and renamex_np in std.sys.FsSys.
+// A slice supplies the two middle arguments of (f)listxattr (pointer, size_t).
+pub shareable extern service Darwin {
+    fn attributes(fd: i32, mut names: [u8], options: i32) -> i64
+        fails { std.os.Errno } = "flistxattr";
+    fn path_attributes(@ptr path: [u8], mut names: [u8], options: i32) -> i64
+        fails { std.os.Errno } = "listxattr";
+}
+
+priv const O_NOFOLLOW_ANY: i32 = 0x20000000
+priv const XATTR_NOFOLLOW: i32 = 0x0001
+priv const XATTR_NOFOLLOW_ANY: i32 = 0x0040
+priv const CLONE_NOOWNERCOPY: u32 = 2
+priv const RENAME_NOFOLLOW_ANY: u32 = 16
+
+// O_NOFOLLOW_ANY covers every component of the path, including ancestors.
+priv fn open_dir(path: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, O_NOFOLLOW_ANY | std.os.o_directory(), 0)?
+    std.os.DirFd.from_raw(std.os.into_raw(move fd))
+}
+
+priv fn clone_fd(fd: i32, to: str) needs { std.sys.FsSys } fails { std.os.Errno } {
+    let _ = std.sys.FsSys.fclonefileat(fd, std.os.AT_FDCWD, to, CLONE_NOOWNERCOPY)?
+}
+
+// Only system provenance is expected on ordinary developer files.
+priv fn plain_names(names: [u8], n: i64) -> bool {
+    if n == 0 { return true }
+    let provenance = "com.apple.provenance\0"
+    n == provenance.len().to_i64() && std.bytes.eq(names[..provenance.len()], provenance)
+}
+
+priv fn plain(fd: i32) -> bool needs { Darwin } {
+    let names: [u8; 256] = [0; 256]
+    let n = Darwin.attributes(fd, mut names, 0) ?? -1
+    plain_names(names, n)
+}
+
+// Keep one directory prefix and room for an ordinary filename and NUL.
+priv struct AttributePath { bytes: std.bytes.Bytes, prefix: u64 }
+
+priv fn attribute_path(root: str, dir: str) -> AttributePath {
+    let prefix = root.len() + dir.len() + 2
+    let bytes = std.bytes.Bytes.with_capacity(prefix + 256)
+    bytes.push_str(root)
+    bytes.push_byte('/')
+    bytes.push_str(dir)
+    bytes.push_byte('/')
+    AttributePath { bytes: move bytes, prefix }
+}
+
+// listxattr borrows the terminated buffer only for this call. Refuse interior
+// NULs and symlink ancestors. Callers can retry long paths by descriptor.
+priv fn plain_path(mut path: AttributePath, name: str) -> bool needs { Darwin } {
+    path.bytes.truncate(path.prefix)
+    path.bytes.push_str(name)
+    let end = path.bytes.len()
+    if std.bytes.find_byte(path.bytes, 0, end, 0) != end { return false }
+    path.bytes.push_byte(0)
+    let names: [u8; 256] = [0; 256]
+    let n = Darwin.path_attributes(path.bytes, mut names, XATTR_NOFOLLOW | XATTR_NOFOLLOW_ANY) ?? -1
+    plain_names(names, n)
+}
+
+// Open once, then inspect and clone that exact descriptor. A donor replaced
+// with a symlink, directory or FIFO must never trigger traversal or a wait.
+priv fn clone_file(from: str, to: str)
+    -> bool needs { Darwin, std.os.Libc, std.sys.FsSys } fails { Problem } {
+    let .Ok(fd) = try std.os.open(from, O_NOFOLLOW_ANY | std.os.O_NONBLOCK, 0) else { return false }
+    defer std.os.close_quiet(move fd)
+    let stat = fd.fstat() catch { std.os.Errno { .. } => return false }
+    if !(std.sys.stat_meta(stat).kind is .File) || std.sys.stat_flags(stat) != 0 { return false }
+    let raw = fd.borrow().raw_fd()
+    if !plain(raw) { return false }
+    clone_fd(raw, to) catch {
+        std.os.Errno { code } => fail Problem { why: "APFS clone failed (errno $code)" },
+    }
+    true
+}
+
+priv fn exact_files(names: Map<view str, std.sys.FileKind>, files: Vec<std.sys.DirEntry>) -> bool {
+    if names.len() != files.len() { return false }
+    for file in files {
+        let .Some(kind) = names.get_view(file.name) else { return false }
+        if kind != file.kind { return false }
+    }
+    true
+}
+
+// APFS counts all children, including names that list_dir cannot decode.
+// Also compare exact spelling: case-insensitive lookups alone are insufficient.
+priv fn matches_tree(dir: std.os.DirFd, dirs: Vec<Directory>, i: u64, entries: Vec<Entry>,
+                     mode: u16, source: bool, depth: u64 = 0)
+    -> bool needs { Darwin, std.os.Libc } fails { std.os.Errno } {
+    if depth > 32 { return false }
+    let stat = dir.borrow().fstat()?
+    let count = dirs[i].files.len() + dirs[i].children.len()
+    if std.sys.stat_flags(stat) != 0 || (std.sys.stat_mode(stat) & 0o7777) != mode
+        || std.sys.stat_nlink(stat) != count + 2 || !plain(dir.raw_fd()) { return false }
+    let names: Map<view str, std.sys.FileKind> = Map.with_capacity(count)
+    for id in dirs[i].files {
+        let .Some(name) = std.path.file_name_view(entries[id].path) else { return false }
+        names.insert(move name, .File)
+    }
+    for child in dirs[i].children {
+        let .Some(name) = std.path.file_name_view(dirs[child].path) else { return false }
+        names.insert(move name, .Dir)
+    }
+    let files = dir.list_dir()?
+    if names.len() != count || !exact_files(names, files) { return false }
+    // Workers check file metadata again on the private copy while hashing.
+    if source {
+        for file in files {
+            if file.kind is .Dir { continue }
+            let info = dir.fstatat(file.name, std.os.AT_SYMLINK_NOFOLLOW)?
+            if std.sys.stat_flags(info) != 0 || std.sys.stat_nlink(info) != 1
+                || !(std.sys.stat_meta(info).kind is .File) { return false }
+        }
+    }
+    for child in dirs[i].children {
+        let .Some(name) = std.path.file_name_view(dirs[child].path) else { return false }
+        let sub = dir.open_dir_at_nofollow_bytes(name)?
+        defer sub.close_quiet()
+        if !matches_tree(sub, dirs, child, entries, mode, source, depth + 1)? { return false }
+    }
+    true
+}
+
+// Before a directory is cloned we can still try individual files.
+// Once it exists, any uncertainty about its contents invalidates the stage.
+priv fn clone_tree(from: str, dest: str, dirs: Vec<Directory>, i: u64, entries: Vec<Entry>, mode: u16)
+    -> CloneMethod needs { Darwin, std.os.Libc, std.sys.FsSys } fails { Problem } {
+    let .Ok(dir) = try open_dir(from) else { return .PerFile }
+    defer dir.close_quiet()
+    if !(matches_tree(dir, dirs, i, entries, mode, true) ?? false) { return .PerFile }
+    clone_fd(dir.raw_fd(), dest) catch { std.os.Errno { .. } => return .PerFile }
+    let copy = open_dir(dest) catch {
+        std.os.Errno { .. } => fail Problem { why: "cannot inspect cloned directory: $dest" },
+    }
+    defer copy.close_quiet()
+    if !(matches_tree(copy, dirs, i, entries, mode, false) ?? false) {
+        fail Problem { why: "unexpected content in cloned directory: $dest" }
+    }
+    .Directory
+}
+
+priv fn publish(from: str, to: str) needs { std.sys.FsSys } fails { Problem } {
+    let _ = std.sys.FsSys.renamex_np(from, to, std.os.RENAME_EXCL | RENAME_NOFOLLOW_ANY) catch {
+        std.os.Errno { code } => fail Problem { why: "cannot install $to exclusively (errno $code)" },
+    }
+}

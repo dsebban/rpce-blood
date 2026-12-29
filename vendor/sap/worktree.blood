@@ -1,0 +1,257 @@
+namespace sap
+
+// Only predict the explicit forms emitted by rp_vcs. Git handles force/reset.
+@derive(Copy)
+priv struct Request { path: view str, start: Start }
+
+priv fn request(args: Vec<str>) -> Option<Request> from { args } {
+    let index: u64 = match args.get_view(0)? {
+        "-b" => 2,
+        "--detach" => 1,
+        _ => 0,
+    }
+    if args.len() != index + 2 || !args[index].starts_with("/") { return .None }
+    if index == 2 && (args[1].is_empty() || args[1].starts_with("-")) { return .None }
+    let rev = args.get_view(index + 1)?
+    if rev.is_empty() || rev == "@" || rev.starts_with("-") || rev.starts_with(":") { return .None }
+    let start: Start = if rev == "HEAD" { .Head } else { .Revision(rev) }
+    .Some(Request { path: args.get_view(index)?, start })
+}
+
+priv fn preflight(req: Request, repo: Repo) -> str
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = req.path.to_owned()
+    if std.sys.Fs.exists(path)? { fail Problem { why: "destination exists" } }
+    let destination = std.sys.Fs.resolve(path)?
+    let parent = std.path.parent_view(destination) ?? fail Problem { why: "invalid destination" }
+    if std.sys.Fs.stat(parent)?.dev != std.sys.Fs.stat(repo.admin)?.dev {
+        fail Problem { why: "destination on another volume" }
+    }
+    destination
+}
+
+priv fn scratch(repo: Repo) -> Stage needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("sap")
+    let dir = "${repo.admin}/sap-stage-$pid-$nonce"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    stage_at(repo, dir)
+}
+
+priv fn release_lock(path: str, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio } {
+    let owner = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { .. } => return std.sys.Stdio.eprintln("sap: cannot verify ownership of $path"),
+    }
+    let current = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return std.sys.Stdio.eprintln("sap: lost lock $path"),
+    }
+    if owner.file_id() != current.file_id() {
+        std.sys.Stdio.eprintln("sap: lock at $path changed; leaving it alone")
+        return
+    }
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("sap: retained $path: ${kind.message()}"),
+    }
+}
+
+// From registration onward we never delegate, reset, or remove a worktree.
+// Check the actual linked checkout and claim its index lock before publishing.
+priv fn install(repo: Repo, stage: Stage, dest: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.FsSys } fails { std.sys.IoError, Problem } {
+    let target = inspect(dest)?
+    let admin_parent = std.path.parent_view(target.admin) ?? fail Problem { why: "invalid worktree directory" }
+    // Git can report the on-disk spelling of a case-insensitive APFS path.
+    let root = std.sys.Fs.lstat(dest)?
+    if !(root.kind is .Dir) || root.file_id() != std.sys.Fs.lstat(target.root)?.file_id()
+        || target.common != repo.common || target.admin == repo.admin
+        || admin_parent != "${repo.common}/worktrees" || target.commit != repo.commit
+        || !(std.sys.Fs.lstat("$dest/.git")?.kind is .File) {
+        fail Problem { why: "registered checkout or HEAD changed during preparation" }
+    }
+    let link = std.sys.Fs.read_text("${target.admin}/gitdir") catch {
+        std.Malformed { .. } => fail Problem { why: "invalid worktree backlink" },
+        _ => ?,
+    }
+    let path = one_line(link)?
+    let back = if path.starts_with("/") { path } else { "${target.admin}/$path" }
+    let resolved = std.sys.Fs.resolve(back)?
+    let parent = std.path.parent_view(resolved) ?? fail Problem { why: "invalid worktree backlink" }
+    if !(std.path.file_name_view(resolved) is .Some(".git")) || std.sys.Fs.lstat(parent)?.file_id() != root.file_id() {
+        fail Problem { why: "worktree registration points elsewhere" }
+    }
+    install_files(stage, dest, target.admin)?
+}
+
+// Keep the index last. A failed move leaves all remaining entries in the
+// private stage for inspection; only our own lock can be removed on exit.
+priv fn install_files(stage: Stage, dest: str, admin: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.FsSys } fails { std.sys.IoError, Problem } {
+    let index = "$admin/index"
+    let lock = "$index.lock"
+    let fd = std.sys.Fs.open(lock, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    defer release_lock(lock, fd)
+    if std.sys.Fs.exists(index)? { fail Problem { why: "another process created $index" } }
+    let contents = std.sys.Fs.list_lossless(dest)?
+    if !contents.invalid.is_empty() || contents.entries.len() != 1 || contents.entries[0].name != ".git" {
+        fail Problem { why: "another process populated $dest" }
+    }
+    for entry in std.sys.Fs.list(stage.tree)? {
+        publish("${stage.tree}/${entry.name}", "$dest/${entry.name}")?
+    }
+    // A long install can outlive the lock. Refuse to commit the index if
+    // the name no longer refers to our open file. The move is still exclusive.
+    if std.sys.Fs.stat_fd(fd)?.file_id() != std.sys.Fs.lstat(lock)?.file_id() {
+        fail Problem { why: "lost ownership of $lock" }
+    }
+    publish(stage.index, index)?
+}
+
+@inline
+priv fn finish_registration(stage: Stage, dest: str, status: u8, install_stage: () -> () fails E)
+    -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Problem, E } {
+    if status != 0 {
+        if std.sys.Fs.exists("$dest/.git")? {
+            fail Problem { why: "Git failed during registration" }
+        }
+        discard(stage)
+        return status
+    }
+    install_stage()?
+    discard(stage)
+    0
+}
+
+// Git publishes gitdir before writing commondir. Another add can discover
+// the half-written registration and fail after it has created the branch.
+// flock the common directory itself: all linked worktrees share its inode
+// and closing the descriptor releases the lock, even on process exit.
+priv fn registration_lock(common: str, watcher: std.sys.SignalWatcher)
+    -> (std.os.Fd, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals }
+    fails { std.sys.IoError, Cancelled } {
+    let fd = std.sys.Fs.open(common, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    let key = "SAP_REGISTERING_${st.dev}_${st.inode}"
+    let waiting = false
+    loop {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if !waiting {
+                    // A synchronous reference hook can itself run `git sap new`.
+                    // Its parent is waiting for it and already holds this lock.
+                    if std.sys.Env.var(key) is .Some(owner) {
+                        let pid = std.num.parse_u64(owner) ?? 0
+                        if pid != 0 && (try std.sys.Process.kill(pid, 0)).is_ok() { break }
+                    }
+                    trace("waiting for worktree registration")
+                    waiting = true
+                }
+                if std.sys.Signals.wait(watcher, .Some(5_000_000))? is .Some(signal) {
+                    fail Cancelled { code: 128 + signal.number().to_u8() }
+                }
+                continue
+            },
+            _ => ?,
+        }
+        break
+    }
+    check_signal(watcher)?
+    (move fd, move key)
+}
+
+// A delegated checkout still registers a worktree. Outside a repository,
+// preserve Git's own diagnostics and exit code.
+priv fn delegated_add(args: Vec<str>) -> u8 needs { Checkout } fails { std.sys.IoError } {
+    let common = capture(git(["rev-parse", "--path-format=absolute", "--git-common-dir"])) ?? ""
+    let path = one_line(common) ?? return worktree(args, false, "")?
+    let (fd, key) = {
+        let watcher = std.sys.Signals.open([.Int, .Hup, .Term])?
+        defer { let _ = try watcher.close() }
+        registration_lock(path, watcher) catch {
+            Cancelled { code } => return code,
+            _ => ?,
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    worktree(args, false, key)?
+}
+
+priv fn registered(repo: Repo, stage: Stage, dest: str, args: Vec<str>,
+                   move lock: std.os.Fd, key: str,
+                   counts: Counts, mut timings: Timer)
+    -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.FsSys }
+    fails { std.sys.IoError, Problem } {
+    let status = {
+        defer std.sys.Fs.close_quiet(move lock)
+        worktree(args, true, key)?
+    }
+    mark(mut timings, "register")
+    let code = finish_registration(stage, dest, status) { install(repo, stage, dest)? }?
+    if code != 0 { return code }
+    mark(mut timings, "install")
+    trace("APFS: ${counts.shared} cloned, ${counts.total - counts.shared} written by Git (attempted ${counts.bulk} in directory clones)")
+    0
+}
+
+priv fn create(req: Request, args: Vec<str>, watcher: std.sys.SignalWatcher)
+    -> u8 needs { Checkout } fails { std.sys.IoError, Problem, Cancelled } {
+    let timings = timer(enabled("SAP_PROFILE"))
+    let repo = source(req.start)?
+    let dest = preflight(req, repo)?
+    let stage = scratch(repo)?
+    mark(mut timings, "preflight")
+    let (counts, lock, key) = {
+        errdefer discard(stage)
+        let ready = prepare(repo, stage, watcher, mut timings, req.start is .Revision(_))?
+        let (fd, key) = registration_lock(repo.common, watcher)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        let current = source(req.start)?
+        if current.commit != repo.commit || current.admin != repo.admin || preflight(req, current)? != dest {
+            fail Problem { why: "revision or destination changed during preparation" }
+        }
+        mark(mut timings, "revision")
+        check_signal(watcher)?
+        (ready, move fd, move key)
+    }
+    // Never let a registration or publication failure reach the fallback.
+    registered(repo, stage, dest, args, move lock, key, counts, mut timings) catch {
+        Problem { why } => {
+            std.sys.Stdio.eprintln("sap: $why. Inspect $dest and ${stage.dir} before retrying.")
+            1
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("sap: $path: ${kind.message()}. Inspect $dest and ${stage.dir} before retrying.")
+            1
+        },
+    }
+}
+
+priv fn checkout(args: Vec<str>) -> u8 needs { Checkout } fails { std.sys.IoError } {
+    if !enabled("SAP_NO_CLONE") && request(args) is .Some(req) {
+        let watcher = std.sys.Signals.open([.Int, .Hup, .Term])?
+        defer watcher.close()?
+        let result: Option<u8> = try { .Some(create(req, args, watcher)?) } catch {
+            Cancelled { code } => return code,
+            Problem { why } => { trace("git worktree add ($why)"); .None },
+            std.sys.IoError { path, kind } => { trace("git worktree add ($path: ${kind.message()})"); .None },
+        }
+        if std.sys.Signals.try_recv(watcher)? is .Some(signal) { return 128 + signal.number().to_u8() }
+        if result is .Some(code) {
+            if code == 0 { std.sys.Stdio.write_out("sap\n")? }
+            return code
+        }
+    }
+    let code = delegated_add(args)?
+    if code == 0 { std.sys.Stdio.write_out("git\n")? }
+    code
+}
+
+/// Called only in a scrubbed subprocess with the repository as cwd.
+pub fn add(args: Vec<str>) -> u8 needs { Checkout } {
+    checkout(args) catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("sap: $path: ${kind.message()}")
+            1
+        },
+    }
+}

@@ -1,0 +1,114 @@
+namespace sap
+
+// Only parse a brand new v2 index from `read-tree`. The source's real index
+// is never opened. Git owns paths, modes, object IDs, extensions and sorting.
+// Format: https://git-scm.com/docs/gitformat-index
+@derive(Copy)
+priv enum EntryKind { Regular(u16), Symlink }
+
+priv struct Entry {
+    path: str,
+    kind: EntryKind,
+    offset: u64,
+}
+
+// Workers borrow the raw object ID until they join. Only then can the
+// caller take a mutable borrow of the index to fill its stat fields.
+priv fn object_id(e: Entry, data: [u8], width: u64) -> [u8] from { data } {
+    let start = e.offset + 40
+    data[start..start + width]
+}
+
+priv fn safe_path(path: str) -> bool {
+    let bytes: [u8] = path
+    let start = 0u64
+    loop {
+        // A length-prefixed index path must also be a single C path.
+        let stop = std.bytes.find_byte2(bytes, start, bytes.len(), '/', 0)
+        if stop < bytes.len() && bytes[stop] == 0 { return false }
+        let part = path[start..stop]
+        if part.is_empty() || part == "." || part == ".." || std.text.eq_ignore_ascii_case(part, ".git") {
+            return false
+        }
+        if stop == bytes.len() { return true }
+        start = stop + 1
+    }
+}
+
+priv fn inventory(data: [u8], hash_len: u64) -> Vec<Entry> fails { Problem } {
+    if (hash_len != 20 && hash_len != 32) || data.len() < 12 + hash_len
+        || std.bytes.load_u32_be(data, 0) != 0x44495243 || std.bytes.load_u32_be(data, 4) != 2 {
+        fail Problem { why: "expected a v2 Git index" }
+    }
+    let count = std.bytes.load_u32_be(data, 8).to_u64()
+    let end = data.len() - hash_len
+    // Bound the count before reserving space. Each entry needs its fixed
+    // fields, object ID, at least one path byte and a terminating NUL.
+    let header = 42 + hash_len
+    if count > (end - 12) / (header + 2) { fail Problem { why: "truncated index" } }
+    let entries: Vec<Entry> = Vec.with_capacity(count)
+    let offset: u64 = 12
+    for _ in 0..count {
+        let start = offset + header
+        if start >= end { fail Problem { why: "truncated index" } }
+        let flags = std.bytes.load_u16_be(data, start - 2)
+        let stop = start + flags.to_u64()
+        if flags >= 0xfff || stop >= end || data[stop] != 0 {
+            fail Problem { why: "extended, unmerged or overlong index entry" }
+        }
+        let path = std.bytes.to_str(data[start..stop]) catch {
+            std.Malformed { .. } => fail Problem { why: "non-UTF-8 path" },
+        }
+        if !safe_path(path) { fail Problem { why: "invalid tracked path" } }
+        let kind: EntryKind = match std.bytes.load_u32_be(data, offset + 24) {
+            0o100644 => .Regular(0o666),
+            0o100755 => .Regular(0o777),
+            0o120000 => .Symlink,
+            _ => fail Problem { why: "submodule or unsupported file type" },
+        }
+        entries.push(Entry { path, kind, offset })
+        // The name and its terminating NUL pad the entry to eight bytes.
+        offset += ((stop - offset) / 8 + 1) * 8
+        if offset > end { fail Problem { why: "truncated index padding" } }
+    }
+    entries
+}
+
+// Cache the stat fields only for a verified, unchanged clone. File type and
+// permissions at offset 24 stay as Git wrote them. Darwin has 64-bit inodes;
+// Git stores the low 32 bits. A size of zero for a large file is reserved.
+priv fn cache_stat(mut index: std.bytes.Bytes, offset: u64, stat: std.sys.CStat) -> bool {
+    let c = std.sys.stat_ctime(stat)
+    let m = std.sys.stat_mtime(stat)
+    if c.sec < 0 || m.sec < 0 || c.sec > 0xffffffff || m.sec > 0xffffffff { return false }
+    index.put_u32_be(offset, c.sec.to_u32())
+    index.put_u32_be(offset + 4, c.nsec.to_u32())
+    index.put_u32_be(offset + 8, m.sec.to_u32())
+    index.put_u32_be(offset + 12, m.nsec.to_u32())
+    index.put_u32_be(offset + 16, (std.sys.stat_dev(stat) & 0xffffffff).to_u32())
+    index.put_u32_be(offset + 20, (std.sys.stat_ino(stat) & 0xffffffff).to_u32())
+    index.put_u32_be(offset + 28, std.sys.stat_uid(stat))
+    index.put_u32_be(offset + 32, std.sys.stat_gid(stat))
+    let size = std.sys.stat_size(stat)
+    let low = (size & 0xffffffff).to_u32()
+    index.put_u32_be(offset + 36, if size > 0 && low == 0 { 0x80000000 } else { low })
+    true
+}
+
+// The v2 trailer covers everything up to the digest, including Git's
+// extensions. Only use a null trailer for an intermediate input to Git.
+priv fn index_trailer(mut index: std.bytes.Bytes, width: u64, git_rewrites: bool) {
+    let end = index.len() - width
+    if git_rewrites {
+        let zero: [u8; 32] = [0; 32]
+        index.copy_from_slice(end, zero, 0, width)
+    } else if width == 20 {
+        let hash = std.crypto.Sha1.new()
+        hash.update(index.view_of()[..end])
+        let id = hash.finish()
+        index.copy_from_slice(end, id, 0, width)
+    } else {
+        let id = std.crypto.sha256(index.view_of()[..end])
+        index.copy_from_slice(end, id, 0, width)
+    }
+}

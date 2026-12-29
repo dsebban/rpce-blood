@@ -1,0 +1,249 @@
+namespace sap
+
+priv bundle Checkout = {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals,
+    Darwin, std.sys.FsSys, std.os.Libc, std.tasks.Tasks,
+}
+
+@derive(Copy)
+priv struct Cancelled { code: u8 }
+
+priv fn check_signal(watcher: std.sys.SignalWatcher)
+    needs { std.sys.Signals } fails { Cancelled, std.sys.IoError } {
+    if std.sys.Signals.try_recv(watcher)? is .Some(signal) {
+        fail Cancelled { code: 128 + signal.number().to_u8() }
+    }
+}
+
+// `check-attr --all -z` returns path/name/value triples. Only LF
+// normalization is eligible for the text check in verify_blob.
+@derive(Copy)
+priv enum Text { Raw, Auto, Normalize }
+
+priv struct Policy {
+    text: Map<str, Text>,
+    checkout: Set<str>,
+}
+
+priv fn conversions(text: str) -> Policy fails { Problem } {
+    let fields = text.split_views("\0")
+    let policy = Policy { text: Map.new(), checkout: Set.new() }
+    if fields.len() % 3 != 1 || !fields[fields.len() - 1].is_empty() {
+        fail Problem { why: "invalid Git attribute response" }
+    }
+    for i in 0..(fields.len() / 3) {
+        let path = fields[3 * i]
+        let value = fields[3 * i + 2]
+        match fields[3 * i + 1] {
+            "filter" => fail Problem { why: "checkout filter" },
+            "text" => {
+                let mode: Text = match value {
+                    "unset" => .Raw,
+                    "auto" => .Auto,
+                    _ => .Normalize,
+                }
+                policy.text.insert(path.to_owned(), mode)
+            },
+            // An explicit text setting wins over eol=lf in either order.
+            "eol" if value == "lf" => { let _ = policy.text.ensure_str(path, .Normalize) },
+            "eol" | "crlf" | "ident" | "working-tree-encoding" => { let _ = policy.checkout.insert_str_view(path) },
+            _ => {},
+        }
+    }
+    policy
+}
+
+priv fn snapshot(path: str) -> std.sys.CStat needs { std.os.Libc } fails { Problem } {
+    let stat = std.os.lstat(path) catch {
+        std.os.Errno { .. } => fail Problem { why: "staged file disappeared: $path" },
+    }
+    if !(std.sys.stat_meta(stat).kind is .File) || std.sys.stat_flags(stat) != 0 {
+        fail Problem { why: "unexpected clone metadata: $path" }
+    }
+    stat
+}
+
+priv struct Clone {
+    id: u64,
+    stat: std.sys.CStat,
+    refresh: bool,
+}
+
+priv fn verify_clone(job: Job, dest: str, oid: [u8], mode: u16, mut buffer: std.bytes.Bytes)
+    -> Option<Clone> needs { Darwin, std.os.Libc } fails { Problem, std.os.Errno } {
+    let fd = std.os.open(dest, O_NOFOLLOW_ANY | std.os.O_NONBLOCK, 0)?
+    defer std.os.close_quiet(move fd)
+    let stat = fd.fstat()?
+    let meta = std.sys.stat_meta(stat)
+    if !(meta.kind is .File) || meta.nlink != 1 || std.sys.stat_flags(stat) != 0 {
+        fail Problem { why: "unexpected clone metadata: $dest" }
+    }
+    let blob = if plain(fd.borrow().raw_fd()) {
+        verify_blob(fd, meta.len, oid, job.text, mut buffer)?
+    } else { Blob.Mismatch }
+    if blob is .Mismatch {
+        std.os.unlink(dest)?
+        return .None
+    }
+    if std.sys.stat_meta(snapshot(dest)?) != meta {
+        fail Problem { why: "staged file changed while hashing" }
+    }
+    if (meta.mode & 0o7777) != mode {
+        std.os.fchmod(fd.borrow().raw_fd(), mode.to_u32())?
+        stat = fd.fstat()?
+    }
+    .Some(Clone { id: job.id, stat, refresh: blob is .RefreshText })
+}
+
+// The plan groups files by directory. Split it into one contiguous section
+// per worker and take turns across sections so adjacent claims tend to land
+// in different directories. The first `files % workers` sections get one
+// extra file. A single shared cursor keeps faster workers pulling more work.
+priv fn job_index(claim: u64, files: u64, workers: u64) -> u64 {
+    let section = claim % workers
+    let start = section * (files / workers) + std.num.min(section, files % workers)
+    start + claim / workers
+}
+
+@inline
+priv fn next_job(cursor: std.sync.Atomic<u64>, files: u64, workers: u64) -> Option<u64> {
+    let claim = cursor.fetch_add(1, .Relaxed)
+    if claim >= files { return .None }
+    .Some(job_index(claim, files, workers))
+}
+
+// A worker failure invalidates the whole stage. Close the queue to new
+// claims; peers finish work already claimed and join before stage cleanup.
+priv fn run_jobs(cursor: std.sync.Atomic<u64>, files: u64, workers: u64, work: u64 -> () fails E) fails E {
+    errdefer cursor.store(files, .Relaxed)
+    while next_job(cursor, files, workers) is .Some(i) { work(i)? }
+}
+
+// Workers pull the next available file as they finish. Only the caller
+// touches the index; every worker has its own bounded scratch space.
+priv fn batch(donor: str, width: u64, stage: Stage, entries: Vec<Entry>, index: [u8], ids: Vec<Job>, mask: u16,
+              cursor: std.sync.Atomic<u64>, workers: u64, profile: bool)
+    -> Vec<Clone> needs { std.os.Libc, Darwin, std.sys.FsSys, std.sys.Stdio }
+    fails { Problem, std.os.Errno } {
+    let clock = timer(profile)
+    let cloning: u64 = 0
+    let buffer = std.bytes.Bytes.new()
+    let kept: Vec<Clone> = []
+    run_jobs(cursor, ids.len(), workers) { i =>
+        let id = ids[i].id
+        let path: view str = entries[id].path
+        let dest = "${stage.tree}/$path"
+        let .Regular(bits) = entries[id].kind else { fail Problem { why: "unexpected symlink in clone plan" } }
+        if ids[i].method is .PerFile {
+            let start = if profile { std.perf.now_ns() } else { 0 }
+            let copied = clone_file("$donor/$path", dest)?
+            if profile { cloning += std.perf.now_ns() - start }
+            if !copied { return }
+        }
+        let oid = object_id(entries[id], index, width)
+        if verify_clone(ids[i], dest, oid, bits & mask, mut buffer)? is .Some(file) {
+            kept.push(file)
+        }
+    }?
+    if profile {
+        let elapsed = std.perf.now_ns() - clock.last
+        std.sys.Stdio.eprintln("sap: worker ${kept.len()} files, per-file cloning ${cloning / 1000} us, verification and other work ${(elapsed - cloning) / 1000} us")
+    }
+    kept
+}
+
+@derive(Copy)
+priv struct Counts { shared: u64, total: u64, bulk: u64 }
+
+priv fn attributes(stage: Stage, entries: Vec<Entry>) -> str
+    needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let size = entries.fold(0u64) { total, entry => total + entry.path.len() + 1 }
+    let paths = std.bytes.Bytes.with_capacity(size)
+    for entry in entries {
+        paths.push_str(entry.path)
+        paths.push_byte(0)
+    }
+    feed(staged(stage, ["check-attr", "--cached", "--all", "-z", "--stdin"]), paths)?
+}
+
+priv fn prepare(repo: Repo, stage: Stage, watcher: std.sys.SignalWatcher, mut timings: Timer,
+                other_tip: bool)
+    -> Counts needs { Checkout }
+    fails { Problem, std.sys.IoError, Cancelled } {
+    std.sys.Fs.create_dir(stage.tree)?
+    let mask = std.sys.Fs.stat(stage.tree)?.mode & 0o777
+    let donor = if other_tip && (std.sys.Fs.exists("${repo.common}/worktrees") ?? false) {
+        let (_, root) = all {
+            capture(staged(stage, ["read-tree", repo.commit.clone()]))?,
+            donor_root(repo) ?? repo.root.clone(),
+        }
+        root
+    } else {
+        let _ = capture(staged(stage, ["read-tree", repo.commit.clone()]))?
+        repo.root.clone()
+    }
+    mark(mut timings, "read-tree")
+    let index = std.bytes.Bytes.from_vec(std.sys.Fs.read(stage.index)?)
+    let width = repo.commit.len() / 2
+    let entries = inventory(index, width)?
+    mark(mut timings, "inventory")
+    let attrs = attributes(stage, entries)?
+    let policy = conversions(attrs)?
+    mark(mut timings, "attributes")
+    let ids = plan(donor, stage, entries, policy, mask, !enabled("SAP_NO_BULK"))?
+    let workers = std.num.min(std.tasks.Tasks.width(), ids.len())
+    check_signal(watcher)?
+    mark(mut timings, "plan")
+    let profile = timings.on
+    let cursor = std.sync.Atomic.new(0u64)
+    let jobs = Vec.filled(workers, 0u64)
+    let results: Vec<Result<Vec<Clone>, Problem>> = std.tasks.par_map(jobs.view_of()) { _ =>
+        try { .Ok(batch(donor, width, stage, entries, index, ids, mask, cursor, workers, profile)?) } catch {
+            std.os.Errno { code } => .Err(Problem { why: "cannot verify clone (errno $code)" }),
+            Problem { why } => .Err(Problem { why }),
+        }
+    }
+    check_signal(watcher)?
+    mark(mut timings, "workers")
+    let shared = Vec.filled(entries.len(), false)
+    let count: u64 = 0
+    let refresh = false
+    for result in move results {
+        let files = result?
+        for file in files {
+            shared[file.id] = true
+            count += 1
+            if file.refresh || !cache_stat(mut index, entries[file.id].offset, file.stat) {
+                refresh = true
+            }
+        }
+    }
+    if count == 0 { fail Problem { why: "no reusable regular files" } }
+    let paths = std.bytes.Bytes.new()
+    for i in 0..entries.len() {
+        if !shared[i] {
+            paths.push_str(entries[i].path)
+            paths.push_byte(0)
+        }
+    }
+    // Record verified clones first. Git can fill in the remaining stat
+    // fields as it writes the files, avoiding another pass over the tree.
+    index_trailer(mut index, width, refresh || !paths.is_empty())
+    std.sys.Fs.write_atomic(stage.index, index)?
+    mark(mut timings, "write")
+    if !paths.is_empty() {
+        let _ = feed(staged(stage, ["checkout-index", "-u", "-z", "--stdin"]), paths)?
+    }
+    mark(mut timings, "checkout")
+    if refresh {
+        let _ = capture(staged(stage, ["update-index", "--really-refresh", "--force-write-index"]))?
+        mark(mut timings, "refresh")
+    }
+    let _ = capture(staged(stage, ["diff-index", "--quiet", "--cached", repo.commit.clone(), "--"]))?
+    mark(mut timings, "diff-index")
+    let bulk: u64 = 0
+    for job in ids {
+        if job.method is .Directory { bulk += 1 }
+    }
+    Counts { shared: count, total: entries.len(), bulk }
+}

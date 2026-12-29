@@ -1,0 +1,69 @@
+namespace sap
+
+// Git can return a bare key or a multiline value. Neither can enable a
+// hook or satisfy a setting that requires a single value.
+priv fn config_pair(pair: str) -> (view str, Option<view str>) from { pair } {
+    let end = pair.find("\n") ?? return (pair, .None)
+    if pair[end + 1..pair.len()].contains("\n") { return (pair[..end], .None) }
+    (pair[..end], .Some(pair[end + 1..pair.len()]))
+}
+
+// Git runs reference-transaction hooks during registration. Other hook
+// events and unknown checkout settings require Git's ordinary checkout.
+priv fn compatible_setting(key: str, value: str) -> bool {
+    match key {
+        "core.eol" => value == "lf" || value == "native",
+        "core.autocrlf" | "core.sparsecheckout" | "worktree.guessremote" =>
+            std.text.eq_ignore_ascii_case(value, "false"),
+        _ => key.starts_with("hook.") && key.ends_with(".event") && value == "reference-transaction",
+    }
+}
+
+priv fn check_config(text: str) fails { Problem } {
+    let start = 0u64
+    while start < text.len() {
+        let end = text.find_from("\0", start) ?? fail Problem { why: "truncated Git configuration" }
+        let (key, value) = config_pair(text[start..end])
+        start = end + 1
+        match (key, value) {
+            ("core.repositoryformatversion", _) => {},
+            ("core.symlinks", .Some(v)) if std.text.eq_ignore_ascii_case(v, "true") => {},
+            (_, .Some(v)) if compatible_setting(key, v) => {},
+            _ => fail Problem { why: "Git configuration: $key" },
+        }
+    }
+}
+
+priv fn source(start: Start) -> Repo
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_ATTR_SOURCE"] {
+        if std.sys.Env.var_bytes(name).is_some() { fail Problem { why: "$name is set" } }
+    }
+    let (repo, config) = all {
+        inspect(".", start)?,
+        capture(git([
+            "config", "--null", "--get-regexp",
+            "^(core\\.(repositoryformatversion|autocrlf|eol|hookspath|sparsecheckout|worktree|symlinks)|hook\\..+\\.event|hook\\.sap-prewarm\\.(command|enabled)|worktree\\.guessremote)$",
+        ]))?,
+    }
+    if std.sys.Fs.exists(repo.hook)? || std.sys.Fs.exists("${repo.admin}/config.worktree")? {
+        fail Problem { why: "post-checkout hook or per-worktree config" }
+    }
+    check_config(config)?
+    repo
+}
+
+priv fn stage_at(repo: Repo, dir: str) -> Stage needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key != "GIT_INDEX_FILE" { env.push("$key=$value") }
+    }
+    env.push("GIT_INDEX_FILE=$dir/index")
+    Stage { dir: dir.clone(), tree: "$dir/tree", index: "$dir/index", admin: repo.admin.clone(), env }
+}
+
+priv fn discard(stage: Stage) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove_tree(stage.dir) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("sap: retained ${stage.dir}: ${kind.message()}"),
+    }
+}

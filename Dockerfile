@@ -29,6 +29,7 @@ COPY workspace.blood package.lock ./
 COPY pkg/ ./pkg/
 COPY cli/ ./cli/
 COPY vendor/fx-blood/core/ ./vendor/fx-blood/core/
+COPY vendor/sap/ ./vendor/sap/
 
 RUN blood pkg fetch \
     && mkdir -p /out \
