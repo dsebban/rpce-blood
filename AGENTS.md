@@ -392,7 +392,7 @@ rpce-blood --tools-schema=explore
 rpce-blood -s tools-snapshot.json
 ```
 
-Use `agent_run` with `worktree_create: true`, a unique `worktree_branch` and a pinned `worktree_base_ref` for each writer. `manage_worktree` and agent launches use embedded Sap by default on macOS/APFS and Git elsewhere. Set `SAP_NO_CLONE=1` to force a Git checkout. Inspect the registered worktrees before retrying a failed creation.
+Use `agent_run` with `worktree_create: true`, a unique `worktree_branch` and a pinned `worktree_base_ref` for each writer. `manage_worktree` and agent launches use embedded Sap by default on macOS/APFS and Linux btrfs/bcachefs, and Git elsewhere. Set `SAP_NO_CLONE=1` to force a Git checkout. Inspect the registered worktrees before retrying a failed creation.
 
 ### Installing & Managing RepoPrompt Workflow Skills (`skillsVersion = 69`)
 

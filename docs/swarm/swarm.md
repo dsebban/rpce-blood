@@ -116,7 +116,7 @@ rpce-blood --working-dir "$REPO" --raw-json -c manage_worktree -j "$(
 - `$S/main` is the **integration worktree**. Run all later Git and verify commands there or in a task worktree, using full paths.
 - Worktrees contain only committed work. If the user's checkout has uncommitted changes to tracked files that this request depends on, ask the user before starting.
 - If the slug is already taken, pick another. Never reuse a previous run's branches.
-- Check `checkout_backend`. Embedded Sap clones eligible files on macOS/APFS and verifies them against the commit. Other cases, including post-checkout hooks, use Git. Set `SAP_NO_CLONE=1` to force Git. Neither path needs a separate Sap installation.
+- Check `checkout_backend`. Embedded Sap clones eligible files on macOS/APFS and Linux btrfs/bcachefs and verifies them against the commit. Other cases, including post-checkout hooks, use Git. Set `SAP_NO_CLONE=1` to force Git. Neither path needs a separate Sap installation.
 - If creation fails, inspect `git worktree list --porcelain` and the target before retrying. Registration may have succeeded.
 
 Keep the ledger at `$S/ledger.md` and the shared append-only worklog at `$S/worklog.md`:

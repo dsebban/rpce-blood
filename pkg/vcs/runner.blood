@@ -452,21 +452,105 @@ pub fn run_git_checked(
     check_git_output(run_git(repo_dir, args, timeout_sec)?)?
 }
 
+priv fn parse_mountinfo_fs_type(line: str) -> Option<(str, str)> {
+    let sections = line.split(" - ")
+    if sections.len() != 2u64 { return .None }
+    let mount_fields = sections[0].split(" ")
+    let fs_fields = sections[1].split(" ")
+    if mount_fields.len() <= 4u64 || fs_fields.is_empty() { return .None }
+    let mount_point = mount_fields[4].clone().replace("\\040", " ")
+    .Some((mount_point, fs_fields[0].clone()))
+}
+
+priv fn mount_point_matches(path: str, mount_point: str) -> bool {
+    if mount_point == "/" { return path.starts_with("/") }
+    if path == mount_point { return true }
+    if path.len() <= mount_point.len() || !path.starts_with(mount_point) { return false }
+    path.byte(mount_point.len()) == '/'
+}
+
+priv fn linux_mount_fs_type_from_text(text: str, path: str) -> str {
+    let best_mount = ""
+    let best_fs = ""
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let parsed = parse_mountinfo_fs_type(lines[i])
+        if parsed is .Some((mount_point, fs_type))
+            && mount_point_matches(path, mount_point)
+            && mount_point.len() >= best_mount.len() {
+            best_mount = mount_point
+            best_fs = fs_type
+        }
+    }
+    best_fs
+}
+
+priv fn linux_path_fs_type(path: str) -> str needs { std.sys.Fs } {
+    let parent = if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(pv) {
+        pv.to_owned()
+    } else {
+        path.clone()
+    }
+    let canonical_parent = try {
+        std.sys.Fs.resolve(parent)?
+    } catch {
+        std.sys.IoError { .. } => std.path.normalize(parent)
+    }
+    let mount_info = try {
+        std.sys.Fs.read_text("/proc/self/mountinfo")?
+    } catch {
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
+    }
+    linux_mount_fs_type_from_text(mount_info, canonical_parent)
+}
+
+priv fn linux_should_use_sap(fs_type: str) -> bool {
+    // Btrfs and bcachefs suffer heavy lock contention under parallel Git checkout and gain
+    // large speedups + zero-copy disk sharing from Sap FICLONE.
+    fs_type == "btrfs" || fs_type == "bcachefs"
+}
+
+priv fn invoke_sap_helper(repo_dir: str, args: [str]) -> Option<str>
+    needs { std.sys.Process } fails { rp_core.RpError } {
+    let .Some(exe) = (try std.sys.Process.self_path()).ok() else { return .None }
+    let name = std.path.file_name_view(exe) ?? ""
+    if !name.starts_with("rpce-blood") && name != "rpce-cli" { return .None }
+    let result = check_git_output(run_git_opts(repo_dir, args[2..], 20, false, .Some(exe.clone()))?)?
+    let backend = result.stdout.trim()
+    if backend != "sap" && backend != "git" {
+        fail rp_core.RpError.internal("unexpected worktree helper result; inspect worktree before retrying")
+    }
+    .Some(backend)
+}
+
 // Keep the helper inside the Git runner's cwd, environment and timeout. Only
 // the helper knows whether registration has begun, so it owns all fallback.
-priv fn run_worktree_add(repo_dir: str, args: [str]) -> str
-    needs { std.sys.Process } fails { rp_core.RpError } {
+priv fn run_worktree_add(repo_dir: str, target_path: str, args: [str]) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { rp_core.RpError } {
     if std.os.target() is .MacOs {
-        if (try std.sys.Process.self_path()).ok() is .Some(exe) {
-            let name = std.path.file_name_view(exe) ?? ""
-            if name.starts_with("rpce-blood") || name == "rpce-cli" {
-                let result = check_git_output(run_git_opts(repo_dir, args[2..], 20, false, .Some(exe.clone()))?)?
-                let backend = result.stdout.trim()
-                if backend != "sap" && backend != "git" {
-                    fail rp_core.RpError.internal("unexpected worktree helper result; inspect worktree before retrying")
-                }
+        if invoke_sap_helper(repo_dir, args)? is .Some(backend) {
+            return backend
+        }
+    }
+    if std.os.target() is .Linux {
+        let fs_type = linux_path_fs_type(target_path)
+        if linux_should_use_sap(fs_type) {
+            if invoke_sap_helper(repo_dir, args)? is .Some(backend) {
                 return backend
             }
+        }
+        if args.len() >= 2u64 && args[0] == "worktree" && args[1] == "add" && fs_type != "btrfs" {
+            let parallel_args: Vec<str> = Vec.with_capacity(args.len() + 4u64)
+            parallel_args.push("-c")
+            parallel_args.push("checkout.workers=0")
+            parallel_args.push("-c")
+            parallel_args.push("checkout.thresholdForParallelism=0")
+            for i in 0..args.len() {
+                parallel_args.push(args[i].clone())
+            }
+            let _ = run_git_checked(repo_dir, parallel_args.view_of(), 20)?
+            return "git"
         }
     }
     let _ = run_git_checked(repo_dir, args, 20)?
