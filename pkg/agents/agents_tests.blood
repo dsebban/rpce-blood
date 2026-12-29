@@ -939,3 +939,59 @@ test "history_list_search_get_session_and_time_aggregation" {
         assert j_u64(w0, "active_seconds") == .Some(360)
     }
 }
+
+test "issue10 timeout decoupling, dual timeout aliases, partial output recording, and failed snapshot error surfacing" {
+    // 1. Dual timeout parsing (`timeout` and `timeout_seconds`) + conflict rejection
+    assert extract_timeout_arg(parse_json_or_trap("{\"timeout\":600}"))? == .Some(600u64)
+    assert extract_timeout_arg(parse_json_or_trap("{\"timeout_seconds\":600}"))? == .Some(600u64)
+    assert extract_timeout_arg(parse_json_or_trap("{\"timeout\":300,\"timeout_seconds\":300}"))? == .Some(300u64)
+    assert extract_timeout_arg(parse_json_or_trap("{\"timeout\":0}"))? == .Some(0u64)
+    assert extract_timeout_arg(parse_json_or_trap("{}"))? == .None
+    assert (try extract_timeout_arg(parse_json_or_trap("{\"timeout\":120,\"timeout_seconds\":600}"))).is_err()
+
+    // 2. Detached turns default to 1800s; sync turns default to 120s; explicit > 0 overrides; 0 uses default
+    assert resolve_turn_timeout_sec(.None, true) == DEFAULT_DETACHED_TURN_TIMEOUT_SECONDS
+    assert resolve_turn_timeout_sec(.None, false) == DEFAULT_SUBAGENT_WAIT_SECONDS
+    assert resolve_turn_timeout_sec(.Some(0u64), true) == DEFAULT_DETACHED_TURN_TIMEOUT_SECONDS
+    assert resolve_turn_timeout_sec(.Some(600u64), true) == 600u64
+    assert resolve_turn_timeout_sec(.Some(90u64), false) == 90u64
+
+    // 3. Partial assistant output + error activity recording & failed snapshot error fields
+    provide { std.sys.Host } {
+        let rec = make_sample_session(
+            "d1111111-1111-4111-8111-111111111111",
+            "/proj/swarm",
+            "Swarm Worker",
+            "devin",
+            "devin:gpt-6-luna-medium",
+            .Running,
+            "2026-03-03T10:00:00Z",
+            "2026-03-03T10:00:00Z",
+            0,
+            true,
+        )
+        let fail_res: Result<rp_providers.CliRunResult, rp_core.RpError> = .Err(
+            rp_core.RpError.io("ACP agent 'devin' timed out (wall limit 600s reached) before session/prompt response"),
+        )
+        record_cli_turn_outcome(mut rec, fail_res, "Edited 3 files; running blood test", 1, "2026-03-03T10:10:00Z")
+        assert rec.status == .Failed
+        assert rec.activities.len() == 2
+        assert rec.activities[0].role == "assistant"
+        assert rec.activities[0].text.contains("[partial output before failure]")
+        assert rec.activities[0].text.contains("Edited 3 files")
+        assert rec.activities[1].role == "error"
+        assert rec.activities[1].is_error
+
+        let snap_buf = std.bytes.Bytes.new()
+        push_session_snapshot_json(mut snap_buf, rec)
+        let snap = parse_json_or_trap(snap_buf.into_str_lossy())
+        assert j_str(snap, "status") == "failed"
+        assert j_str(snap, "last_error").contains("timed out")
+        assert j_str(snap, "error").contains("timed out")
+        assert j_str(snap, "last_assistant_message").contains("Edited 3 files")
+
+        let op_raw = encode_session_op_response("poll", rec, true, true, .None, true)
+        let op_val = parse_json_or_trap(op_raw)
+        assert j_str(op_val, "last_error").contains("timed out")
+    }
+}
