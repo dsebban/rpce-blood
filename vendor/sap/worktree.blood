@@ -56,7 +56,8 @@ priv fn release_lock(path: str, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio
 // From registration onward we never delegate, reset, or remove a worktree.
 // Check the actual linked checkout and claim its index lock before publishing.
 priv fn install(repo: Repo, stage: Stage, dest: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.FsSys } fails { std.sys.IoError, Problem } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.FsSys, Linux, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Problem } {
     let target = inspect(dest, stage.program)?
     let admin_parent = std.path.parent_view(target.admin) ?? fail Problem { why: "invalid worktree directory" }
     // Git can report the on-disk spelling of a case-insensitive APFS path.
@@ -84,7 +85,8 @@ priv fn install(repo: Repo, stage: Stage, dest: str)
 // Keep the index last. A failed move leaves all remaining entries in the
 // private stage for inspection; only our own lock can be removed on exit.
 priv fn install_files(stage: Stage, dest: str, admin: str)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.FsSys } fails { std.sys.IoError, Problem } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.FsSys, Linux, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Problem } {
     let index = "$admin/index"
     let lock = "$index.lock"
     let fd = std.sys.Fs.open(lock, .CreateNew)?
@@ -96,14 +98,24 @@ priv fn install_files(stage: Stage, dest: str, admin: str)
         fail Problem { why: "another process populated $dest" }
     }
     for entry in std.sys.Fs.list(stage.tree)? {
-        publish("${stage.tree}/${entry.name}", "$dest/${entry.name}")?
+        let from = "${stage.tree}/${entry.name}"
+        let to = "$dest/${entry.name}"
+        if std.os.target() is .Linux {
+            publish_linux(from, to)?
+        } else {
+            publish(from, to)?
+        }
     }
     // A long install can outlive the lock. Refuse to commit the index if
     // the name no longer refers to our open file. The move is still exclusive.
     if std.sys.Fs.stat_fd(fd)?.file_id() != std.sys.Fs.lstat(lock)?.file_id() {
         fail Problem { why: "lost ownership of $lock" }
     }
-    publish(stage.index, index)?
+    if std.os.target() is .Linux {
+        publish_linux(stage.index, index)?
+    } else {
+        publish(stage.index, index)?
+    }
 }
 
 @inline
@@ -179,8 +191,8 @@ priv fn delegated_add(args: Vec<str>) -> u8 needs { Checkout } fails { std.sys.I
 priv fn registered(repo: Repo, stage: Stage, dest: str, args: Vec<str>,
                    move lock: std.os.Fd, key: str,
                    counts: Counts, mut timings: Timer)
-    -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.FsSys }
-    fails { std.sys.IoError, Problem } {
+    -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.FsSys, Linux, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Problem } {
     let status = {
         defer std.sys.Fs.close_quiet(move lock)
         worktree(args, true, key)?
@@ -189,7 +201,8 @@ priv fn registered(repo: Repo, stage: Stage, dest: str, args: Vec<str>,
     let code = finish_registration(stage, dest, status) { install(repo, stage, dest)? }?
     if code != 0 { return code }
     mark(mut timings, "install")
-    trace("APFS: ${counts.shared} cloned, ${counts.total - counts.shared} written by Git (attempted ${counts.bulk} in directory clones)")
+    let platform = if std.os.target() is .Linux { "Linux" } else { "APFS" }
+    trace("$platform: ${counts.shared} reused, ${counts.total - counts.shared} written by Git (attempted ${counts.bulk} in directory clones)")
     0
 }
 
@@ -204,6 +217,12 @@ priv fn create(req: Request, args: Vec<str>, watcher: std.sys.SignalWatcher)
     mark(mut timings, "preflight")
     let (counts, lock, key) = {
         errdefer discard(stage)
+        if std.os.target() is .Linux {
+            linux_probe_cow_and_publish(stage.dir, !enabled("SAP_LINUX_COPY")) catch {
+                std.os.Errno { code } => fail Problem { why: "Linux Sap preflight failed (errno $code)" },
+                _ => ?,
+            }
+        }
         let ready = prepare(repo, stage, watcher, mut timings, req.start is .Revision(_))?
         let (fd, key) = registration_lock(repo.common, watcher)?
         errdefer std.sys.Fs.close_quiet(move fd)
@@ -223,6 +242,10 @@ priv fn create(req: Request, args: Vec<str>, watcher: std.sys.SignalWatcher)
         },
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("sap: $path: ${kind.message()}. Inspect $dest and ${stage.dir} before retrying.")
+            1
+        },
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("sap: Linux filesystem operation failed (errno $code). Inspect $dest and ${stage.dir} before retrying.")
             1
         },
     }

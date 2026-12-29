@@ -2,7 +2,7 @@ namespace sap
 
 priv bundle Checkout = {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals,
-    Darwin, std.sys.FsSys, std.os.Libc, std.tasks.Tasks,
+    Darwin, Linux, std.sys.FsSys, std.os.Libc, std.tasks.Tasks,
 }
 
 @derive(Copy)
@@ -122,9 +122,9 @@ priv fn run_jobs(cursor: std.sync.Atomic<u64>, files: u64, workers: u64, work: u
 // Workers pull the next available file as they finish. Only the caller
 // touches the index; every worker has its own bounded scratch space.
 priv fn batch(donor: str, width: u64, stage: Stage, entries: Vec<Entry>, index: [u8], ids: Vec<Job>, mask: u16,
-              cursor: std.sync.Atomic<u64>, workers: u64, profile: bool)
-    -> Vec<Clone> needs { std.os.Libc, Darwin, std.sys.FsSys, std.sys.Stdio }
-    fails { Problem, std.os.Errno } {
+              cursor: std.sync.Atomic<u64>, workers: u64, profile: bool, use_ficlone: bool)
+    -> Vec<Clone> needs { std.os.Libc, Darwin, Linux, std.sys.FsSys, std.sys.Fs, std.sys.Stdio }
+    fails { Problem, std.os.Errno, std.sys.IoError } {
     let clock = timer(profile)
     let cloning: u64 = 0
     let buffer = std.bytes.Bytes.new()
@@ -134,15 +134,23 @@ priv fn batch(donor: str, width: u64, stage: Stage, entries: Vec<Entry>, index: 
         let path: view str = entries[id].path
         let dest = "${stage.tree}/$path"
         let .Regular(bits) = entries[id].kind else { fail Problem { why: "unexpected symlink in clone plan" } }
-        if ids[i].method is .PerFile {
-            let start = if profile { std.perf.now_ns() } else { 0 }
-            let copied = clone_file("$donor/$path", dest)?
-            if profile { cloning += std.perf.now_ns() - start }
-            if !copied { return }
-        }
         let oid = object_id(entries[id], index, width)
-        if verify_clone(ids[i], dest, oid, bits & mask, mut buffer)? is .Some(file) {
-            kept.push(file)
+        if std.os.target() is .Linux {
+            let start = if profile { std.perf.now_ns() } else { 0 }
+            let copied = clone_file_linux(id, donor, stage.tree, path, bits & mask, oid,
+                                          ids[i].text, mut buffer, use_ficlone)?
+            if profile { cloning += std.perf.now_ns() - start }
+            if copied is .Some(file) { kept.push(file) }
+        } else {
+            if ids[i].method is .PerFile {
+                let start = if profile { std.perf.now_ns() } else { 0 }
+                let copied = clone_file("$donor/$path", dest)?
+                if profile { cloning += std.perf.now_ns() - start }
+                if !copied { return }
+            }
+            if verify_clone(ids[i], dest, oid, bits & mask, mut buffer)? is .Some(file) {
+                kept.push(file)
+            }
         }
     }?
     if profile {
@@ -166,6 +174,27 @@ priv fn attributes(stage: Stage, entries: Vec<Entry>) -> str
     feed(staged(stage, ["check-attr", "--cached", "--all", "-z", "--stdin"]), paths)?
 }
 
+priv fn has_attribute_sources(repo: Repo, entries: Vec<Entry>) -> bool needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if repo.attributes_file { return true }
+    for entry in entries {
+        let .Some(base) = std.path.file_name_view(entry.path) else { continue }
+        if std.text.eq_ignore_ascii_case(base, ".gitattributes") { return true }
+    }
+    let info = "${repo.admin}/info/attributes"
+    if std.sys.Fs.exists(info)? && std.sys.Fs.stat(info)?.len > 0 { return true }
+    let common_info = "${repo.common}/info/attributes"
+    if common_info != info && std.sys.Fs.exists(common_info)? && std.sys.Fs.stat(common_info)?.len > 0 {
+        return true
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(config) {
+        if std.sys.Fs.exists("${config}/git/attributes")? { return true }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && std.sys.Fs.exists("${home}/.config/git/attributes")? {
+        return true
+    }
+    false
+}
+
 priv fn prepare(repo: Repo, stage: Stage, watcher: std.sys.SignalWatcher, mut timings: Timer,
                 other_tip: bool)
     -> Counts needs { Checkout }
@@ -187,20 +216,45 @@ priv fn prepare(repo: Repo, stage: Stage, watcher: std.sys.SignalWatcher, mut ti
     let width = repo.commit.len() / 2
     let entries = inventory(index, width)?
     mark(mut timings, "inventory")
-    let attrs = attributes(stage, entries)?
-    let policy = conversions(attrs)?
+    let policy = if has_attribute_sources(repo, entries)? {
+        conversions(attributes(stage, entries)?)?
+    } else {
+        Policy { text: Map.new(), checkout: Set.new() }
+    }
     mark(mut timings, "attributes")
-    let ids = plan(donor, stage, entries, policy, mask, !enabled("SAP_NO_BULK"))?
-    let workers = std.num.min(std.tasks.Tasks.width(), ids.len())
+    let ids = if std.os.target() is .Linux {
+        plan_linux(stage, entries, policy)?
+    } else if std.os.target() is .MacOs {
+        plan(donor, stage, entries, policy, mask, !enabled("SAP_NO_BULK"))?
+    } else {
+        fail Problem { why: "Sap supports only macOS and Linux" }
+    }
+    let task_width = std.tasks.Tasks.width()
+    let default_workers = if std.os.target() is .Linux && linux_is_btrfs(std.path.parent(stage.dir) ?? stage.dir) {
+        std.num.min(4u64, task_width)
+    } else { task_width }
+    let configured_workers = std.sys.Env.var("SAP_WORKERS").map { move value => std.num.parse_u64(value) ?? default_workers }
+        ?? default_workers
+    let workers = std.num.min(ids.len(), std.num.max(1u64, configured_workers))
+    let use_ficlone = !enabled("SAP_LINUX_COPY")
     check_signal(watcher)?
     mark(mut timings, "plan")
     let profile = timings.on
     let cursor = std.sync.Atomic.new(0u64)
     let jobs = Vec.filled(workers, 0u64)
     let results: Vec<Result<Vec<Clone>, Problem>> = std.tasks.par_map(jobs.view_of()) { _ =>
-        try { .Ok(batch(donor, width, stage, entries, index, ids, mask, cursor, workers, profile)?) } catch {
+        try {
+            if std.os.target() is .Linux {
+                .Ok(batch_linux(donor, width, stage, entries, index, ids, mask, cursor, workers,
+                                profile, use_ficlone)?)
+            } else {
+                .Ok(batch(donor, width, stage, entries, index, ids, mask, cursor, workers,
+                          profile, use_ficlone)?)
+            }
+        } catch {
             std.os.Errno { code } => .Err(Problem { why: "cannot verify clone (errno $code)" }),
             Problem { why } => .Err(Problem { why }),
+            std.sys.IoError { kind, .. } => .Err(Problem { why: "cannot verify clone: ${kind.message()}" }),
         }
     }
     check_signal(watcher)?

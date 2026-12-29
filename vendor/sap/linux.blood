@@ -1,0 +1,409 @@
+namespace sap
+
+pub shareable extern service Linux {
+    @target(os: "linux")
+    fn ioctl_int(fd: i32, req: u64, arg: i32) -> i32
+        fails { std.os.Errno } = "ioctl";
+    @target(os: "linux")
+    fn renameat2(olddirfd: i32, @ptr oldpath: [u8], newdirfd: i32, @ptr newpath: [u8], flags: u32) -> i32
+        fails { std.os.Errno } = "renameat2";
+    @target(os: "linux")
+    fn fstatfs(fd: i32, @ptr mut buf: [u8]) -> i32
+        fails { std.os.Errno } = "fstatfs";
+}
+
+priv const FICLONE: u64 = 0x40049409
+priv const BTRFS_SUPER_MAGIC: u64 = 0x9123683e
+priv const RENAME_NOREPLACE: u32 = 1
+
+priv fn linux_fs_type(dir_path: str) -> u64 needs { Linux, std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(dir_path, std.os.o_directory() | std.os.O_CLOEXEC, 0)?
+    defer std.os.close_quiet(move fd)
+    let buf: [u8; 256] = [0; 256]
+    let _ = Linux.fstatfs(fd.borrow().raw_fd(), mut buf)?
+    std.bytes.load_u64_le(buf, 0)
+}
+
+priv fn linux_is_btrfs(dir_path: str) -> bool needs { Linux, std.os.Libc } {
+    let fs_type = linux_fs_type(dir_path) catch {
+        std.os.Errno { .. } => return false,
+    }
+    fs_type == BTRFS_SUPER_MAGIC
+}
+
+priv fn open_parent(root_dir: str, rel: str) -> (std.os.DirFd, str)
+    needs { std.os.Libc } fails { std.os.Errno, Problem } {
+    let parts = rel.split_views("/")
+    if parts.is_empty() { fail Problem { why: "empty relative path" } }
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." || part.contains("\0") {
+            fail Problem { why: "unsafe relative path" }
+        }
+    }
+    let cur = std.os.DirFd.open_dir_nofollow(root_dir)?
+    for i in 0..(parts.len() - 1) {
+        let bytes: [u8] = parts[i]
+        let next = cur.open_dir_at_nofollow_bytes(bytes) catch {
+            std.os.Errno { code } => {
+                std.os.DirFd.close_quiet(move cur)
+                fail std.os.Errno { code }
+            },
+        }
+        std.os.DirFd.close_quiet(move cur)
+        cur = move next
+    }
+    (move cur, parts[parts.len() - 1].to_owned())
+}
+
+priv fn linux_open_nofollow_from_dir(dir: std.os.DirFd, leaf: str, flags: i32, mode: u32 = 0)
+    -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let bytes: [u8] = leaf
+    dir.open_at_bytes(bytes, flags | std.os.o_nofollow() | std.os.O_CLOEXEC, mode)?
+}
+
+priv fn linux_open_nofollow_rel(root_dir: str, rel: str, flags: i32)
+    -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno, Problem } {
+    let (parent, leaf) = open_parent(root_dir, rel)?
+    defer parent.close_quiet()
+    linux_open_nofollow_from_dir(parent, leaf, flags)?
+}
+
+priv fn null_terminated(path: str) -> std.bytes.Bytes fails { Problem } {
+    if path.contains("\0") { fail Problem { why: "path contains NUL" } }
+    let bytes = std.bytes.Bytes.with_capacity(path.len() + 1)
+    bytes.push_str(path)
+    bytes.push_byte(0)
+    bytes
+}
+
+priv fn linux_probe_cow_and_publish(stage_dir: str, use_ficlone: bool)
+    needs { Linux, std.os.Libc, std.sys.Fs, std.sys.Stdio }
+    fails { Problem, std.os.Errno, std.sys.IoError } {
+    let stage = std.os.DirFd.open_dir_nofollow(stage_dir)?
+    defer stage.close_quiet()
+    let source_path = "$stage_dir/.sap-probe-source"
+    let clone_path = "$stage_dir/.sap-probe-clone"
+    let rename_source = "$stage_dir/.sap-probe-rename-source"
+    let rename_target = "$stage_dir/.sap-probe-rename-target"
+    defer {
+        if use_ficlone {
+            std.sys.Fs.remove(source_path) catch { std.sys.IoError { .. } => {} }
+            std.sys.Fs.remove(clone_path) catch { std.sys.IoError { .. } => {} }
+        }
+        std.sys.Fs.remove_tree(rename_source) catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.remove_tree(rename_target) catch { std.sys.IoError { .. } => {} }
+    }
+    if use_ficlone {
+        let data = std.bytes.Bytes.with_capacity(4096)
+        for _ in 0..4096 { data.push_byte(0x5a) }
+        std.sys.Fs.write(source_path, std.bytes.Bytes.into_vec(move data))?
+        std.sys.Fs.write(clone_path, [])?
+        let src = std.os.open(source_path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+        defer std.os.close_quiet(move src)
+        let dst = std.os.open(clone_path, std.os.O_RDWR | std.os.O_CLOEXEC, 0)?
+        defer std.os.close_quiet(move dst)
+        let _ = try { Linux.ioctl_int(dst.borrow().raw_fd(), FICLONE, src.borrow().raw_fd())? } catch {
+            std.os.Errno { code } => fail Problem { why: "filesystem does not support FICLONE (errno $code)" },
+        }
+    }
+    std.sys.Fs.create_dir(rename_source)?
+    std.sys.Fs.create_dir(rename_target)?
+    let from = null_terminated(".sap-probe-rename-source")?
+    let to = null_terminated(".sap-probe-rename-target")?
+    let rename_result = try { Linux.renameat2(
+        stage.raw_fd(), from.view_of(), stage.raw_fd(), to.view_of(), RENAME_NOREPLACE,
+    )? } catch { std.os.Errno { code } => code }
+    if rename_result == 0 { fail Problem { why: "renameat2 did not enforce no-replace" } }
+    if rename_result != std.os.EEXIST { fail Problem { why: "renameat2 no-replace probe failed (errno $rename_result)" } }
+}
+
+priv fn linux_dest_fd(stage_tree: str, rel: str, mode: u16)
+    -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno, Problem } {
+    let (parent, leaf) = open_parent(stage_tree, rel)?
+    defer parent.close_quiet()
+    linux_open_nofollow_from_dir(
+        parent, leaf, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, mode.to_u32(),
+    )?
+}
+
+priv fn linux_unlink_rel(root_dir: str, rel: str)
+    needs { std.os.Libc } fails { Problem, std.os.Errno } {
+    let (parent, leaf) = open_parent(root_dir, rel)?
+    defer parent.close_quiet()
+    let bytes: [u8] = leaf
+    parent.unlink_at_bytes(bytes, 0)?
+}
+
+priv fn stream_copy_blob(src: std.os.Fd, dst: std.os.Fd, size: u64, text: Text,
+                         mut buffer: std.bytes.Bytes, update: [u8] -> ())
+    -> bool needs { std.os.Libc } fails { Problem, std.os.Errno } {
+    buffer.clear()
+    buffer.push_str("blob ")
+    buffer.push_u64(size)
+    buffer.push_byte(0)
+    update(buffer)
+    let left = size
+    let saw_cr = false
+    let saw_nul = false
+    while left > 0 {
+        buffer.clear()
+        let n = buffer.read_from_fd_upto(src, std.num.min(left, 256 * 1024))?
+        if n == 0 { fail Problem { why: "short read of donor file" } }
+        update(buffer)
+        std.os.write_all(dst, buffer.view_of())?
+        if !saw_cr && std.bytes.find_byte(buffer, 0, n, '\r') < n { saw_cr = true }
+        if !saw_nul && std.bytes.find_byte(buffer, 0, n, 0) < n { saw_nul = true }
+        left -= n
+    }
+    saw_cr && (text is .Normalize || (text is .Auto && !saw_nul))
+}
+
+priv fn copy_and_hash(src: std.os.Fd, dst: std.os.Fd, size: u64, oid: [u8], text: Text,
+                      mut buffer: std.bytes.Bytes)
+    -> Option<bool> needs { std.os.Libc } fails { Problem, std.os.Errno } {
+    match oid.len() {
+        20 => {
+            let hash = std.crypto.Sha1.new()
+            let refresh = stream_copy_blob(src, dst, size, text, mut buffer) { chunk => hash.update(chunk) }?
+            if std.bytes.eq(hash.finish(), oid) { .Some(refresh) } else { .None }
+        },
+        32 => {
+            let hash = std.crypto.Sha256.new()
+            let refresh = stream_copy_blob(src, dst, size, text, mut buffer) { chunk => hash.update(chunk) }?
+            if std.bytes.eq(hash.finish(), oid) { .Some(refresh) } else { .None }
+        },
+        _ => fail Problem { why: "unsupported object ID" },
+    }
+}
+
+priv fn open_dir_rel_from(root: std.os.DirFd, rel_dir: str) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno, Problem } {
+    if rel_dir.is_empty() {
+        return root.open_dir_at_nofollow_bytes(".")?
+    }
+    let parts = rel_dir.split_views("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." || part.contains("\0") {
+            fail Problem { why: "unsafe relative directory" }
+        }
+    }
+    let first: [u8] = parts[0]
+    let cur = root.open_dir_at_nofollow_bytes(first)?
+    for i in 1..parts.len() {
+        let bytes: [u8] = parts[i]
+        let next = cur.open_dir_at_nofollow_bytes(bytes) catch {
+            std.os.Errno { code } => {
+                std.os.DirFd.close_quiet(move cur)
+                fail std.os.Errno { code }
+            },
+        }
+        std.os.DirFd.close_quiet(move cur)
+        cur = move next
+    }
+    cur
+}
+
+priv fn clone_file_linux_at(id: u64, donor_dir: std.os.DirFd, stage_dir: std.os.DirFd, leaf: str,
+                            mode: u16, oid: [u8], text: Text, mut buffer: std.bytes.Bytes, use_ficlone: bool)
+    -> Option<Clone> needs { Linux, std.os.Libc } fails { Problem, std.os.Errno } {
+    let src = linux_open_nofollow_from_dir(donor_dir, leaf, std.os.O_RDONLY | std.os.O_NONBLOCK) catch {
+        std.os.Errno { .. } => return .None,
+    }
+    defer std.os.close_quiet(move src)
+    let src_stat = src.fstat()?
+    let src_meta = std.sys.stat_meta(src_stat)
+    if !(src_meta.kind is .File) { return .None }
+    let dst = linux_open_nofollow_from_dir(
+        stage_dir, leaf, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, mode.to_u32(),
+    )?
+    defer std.os.close_quiet(move dst)
+    let leaf_bytes: [u8] = leaf
+    if use_ficlone {
+        let _ = try { Linux.ioctl_int(dst.borrow().raw_fd(), FICLONE, src.borrow().raw_fd())? } catch {
+            std.os.Errno { .. } => {
+                stage_dir.unlink_at_bytes(leaf_bytes, 0)?
+                return .None
+            },
+        }
+        let dst_stat = dst.fstat()?
+        let dst_meta = std.sys.stat_meta(dst_stat)
+        if !(dst_meta.kind is .File) || dst_meta.nlink != 1 || dst_meta.len != src_meta.len {
+            stage_dir.unlink_at_bytes(leaf_bytes, 0)?
+            return .None
+        }
+        let blob = verify_blob(dst, dst_meta.len, oid, text, mut buffer)?
+        if blob is .Mismatch {
+            stage_dir.unlink_at_bytes(leaf_bytes, 0)?
+            return .None
+        }
+        let after = dst.fstat()?
+        if std.sys.stat_meta(after) != dst_meta {
+            fail Problem { why: "staged file changed while hashing" }
+        }
+        if (dst_meta.mode & 0o7777) != mode {
+            std.os.fchmod(dst.borrow().raw_fd(), mode.to_u32())?
+        }
+        return .Some(Clone { id, stat: dst.fstat()?, refresh: blob is .RefreshText })
+    }
+    let copied = copy_and_hash(src, dst, src_meta.len, oid, text, mut buffer)?
+    let .Some(refresh) = copied else {
+        stage_dir.unlink_at_bytes(leaf_bytes, 0)?
+        return .None
+    }
+    let dst_stat = dst.fstat()?
+    let dst_meta = std.sys.stat_meta(dst_stat)
+    if !(dst_meta.kind is .File) || dst_meta.nlink != 1 {
+        stage_dir.unlink_at_bytes(leaf_bytes, 0)?
+        return .None
+    }
+    if (dst_meta.mode & 0o7777) != mode { std.os.fchmod(dst.borrow().raw_fd(), mode.to_u32())? }
+    .Some(Clone { id, stat: dst.fstat()?, refresh })
+}
+
+priv fn batch_linux(donor: str, width: u64, stage: Stage, entries: Vec<Entry>, index: [u8], ids: Vec<Job>, mask: u16,
+                    cursor: std.sync.Atomic<u64>, workers: u64, profile: bool, use_ficlone: bool)
+    -> Vec<Clone> needs { std.os.Libc, Linux, std.sys.Stdio }
+    fails { Problem, std.os.Errno } {
+    let clock = timer(profile)
+    let cloning: u64 = 0
+    let buffer = std.bytes.Bytes.new()
+    let kept: Vec<Clone> = []
+    let donor_root_fd = std.os.DirFd.open_dir_nofollow(donor)?
+    defer donor_root_fd.close_quiet()
+    let stage_root_fd = std.os.DirFd.open_dir_nofollow(stage.tree)?
+    defer stage_root_fd.close_quiet()
+
+    let cached_dir = ""
+    let cached_donor = donor_root_fd.open_dir_at_nofollow_bytes(".")?
+    defer cached_donor.close_quiet()
+    let cached_stage = stage_root_fd.open_dir_at_nofollow_bytes(".")?
+    defer cached_stage.close_quiet()
+
+    errdefer cursor.store(ids.len(), .Relaxed)
+    while next_job(cursor, ids.len(), workers) is .Some(i) {
+        let id = ids[i].id
+        let path: view str = entries[id].path
+        let .Regular(bits) = entries[id].kind else { fail Problem { why: "unexpected symlink in clone plan" } }
+        let oid = object_id(entries[id], index, width)
+        let dir_rel: view str = std.path.parent_view(path) ?? ""
+        let leaf: view str = std.path.file_name_view(path) ?? path
+
+        if dir_rel.is_empty() {
+            let start = if profile { std.perf.now_ns() } else { 0 }
+            let copied = clone_file_linux_at(id, donor_root_fd, stage_root_fd, leaf, bits & mask, oid,
+                                             ids[i].text, mut buffer, use_ficlone)?
+            if profile { cloning += std.perf.now_ns() - start }
+            if copied is .Some(file) { kept.push(file) }
+            continue
+        }
+
+        if cached_dir != dir_rel {
+            let d_fd = open_dir_rel_from(donor_root_fd, dir_rel) catch {
+                std.os.Errno { .. } => continue,
+                Problem { .. } => continue,
+            }
+            let s_fd = open_dir_rel_from(stage_root_fd, dir_rel) catch {
+                std.os.Errno { code } => {
+                    d_fd.close_quiet()
+                    fail std.os.Errno { code }
+                },
+                Problem { why } => {
+                    d_fd.close_quiet()
+                    fail Problem { why }
+                },
+            }
+            cached_donor.close_quiet()
+            cached_stage.close_quiet()
+            cached_donor = move d_fd
+            cached_stage = move s_fd
+            cached_dir = dir_rel.to_owned()
+        }
+
+        let start = if profile { std.perf.now_ns() } else { 0 }
+        let copied = clone_file_linux_at(id, cached_donor, cached_stage, leaf, bits & mask, oid,
+                                         ids[i].text, mut buffer, use_ficlone)?
+        if profile { cloning += std.perf.now_ns() - start }
+        if copied is .Some(file) { kept.push(file) }
+    }
+    if profile {
+        let elapsed = std.perf.now_ns() - clock.last
+        std.sys.Stdio.eprintln("sap: worker ${kept.len()} files, per-file cloning ${cloning / 1000} us, verification and other work ${(elapsed - cloning) / 1000} us")
+    }
+    kept
+}
+
+priv fn clone_file_linux(id: u64, donor_root: str, stage_tree: str, rel: str, mode: u16, oid: [u8],
+                         text: Text, mut buffer: std.bytes.Bytes, use_ficlone: bool)
+    -> Option<Clone> needs { Linux, std.os.Libc } fails { Problem, std.os.Errno } {
+    let src = linux_open_nofollow_rel(donor_root, rel, std.os.O_RDONLY | std.os.O_NONBLOCK) catch {
+        std.os.Errno { .. } => return .None,
+        Problem { .. } => return .None,
+    }
+    defer std.os.close_quiet(move src)
+    let src_stat = src.fstat()?
+    let src_meta = std.sys.stat_meta(src_stat)
+    if !(src_meta.kind is .File) { return .None }
+    let dst = linux_dest_fd(stage_tree, rel, mode)?
+    defer std.os.close_quiet(move dst)
+    let copied = if use_ficlone {
+        let _ = try { Linux.ioctl_int(dst.borrow().raw_fd(), FICLONE, src.borrow().raw_fd())? } catch {
+            std.os.Errno { .. } => {
+                linux_unlink_rel(stage_tree, rel)?
+                return .None
+            },
+        }
+        let dst_stat = dst.fstat()?
+        let dst_meta = std.sys.stat_meta(dst_stat)
+        if !(dst_meta.kind is .File) || dst_meta.nlink != 1 || dst_meta.len != src_meta.len {
+            linux_unlink_rel(stage_tree, rel)?
+            return .None
+        }
+        let blob = verify_blob(dst, dst_meta.len, oid, text, mut buffer)?
+        if blob is .Mismatch {
+            linux_unlink_rel(stage_tree, rel)?
+            return .None
+        }
+        let after = dst.fstat()?
+        if std.sys.stat_meta(after) != dst_meta {
+            fail Problem { why: "staged file changed while hashing" }
+        }
+        if (dst_meta.mode & 0o7777) != mode {
+            std.os.fchmod(dst.borrow().raw_fd(), mode.to_u32())?
+        }
+        .Some(Clone { id, stat: dst.fstat()?, refresh: blob is .RefreshText })
+    } else {
+        let copied = copy_and_hash(src, dst, src_meta.len, oid, text, mut buffer)?
+        let .Some(refresh) = copied else {
+            linux_unlink_rel(stage_tree, rel)?
+            return .None
+        }
+        let dst_stat = dst.fstat()?
+        let dst_meta = std.sys.stat_meta(dst_stat)
+        if !(dst_meta.kind is .File) || dst_meta.nlink != 1 {
+            linux_unlink_rel(stage_tree, rel)?
+            return .None
+        }
+        if (dst_meta.mode & 0o7777) != mode { std.os.fchmod(dst.borrow().raw_fd(), mode.to_u32())? }
+        .Some(Clone { id, stat: dst.fstat()?, refresh })
+    }
+    copied
+}
+
+priv fn publish_linux(from_path: str, to_path: str)
+    needs { Linux, std.os.Libc } fails { Problem, std.os.Errno } {
+    let from_parent_path = std.path.parent(from_path) ?? fail Problem { why: "invalid source path" }
+    let to_parent_path = std.path.parent(to_path) ?? fail Problem { why: "invalid destination path" }
+    let from_leaf = std.path.file_name_view(from_path) ?? fail Problem { why: "invalid source path" }
+    let to_leaf = std.path.file_name_view(to_path) ?? fail Problem { why: "invalid destination path" }
+    let from_parent = std.os.DirFd.open_dir_nofollow(from_parent_path)?
+    defer from_parent.close_quiet()
+    let to_parent = std.os.DirFd.open_dir_nofollow(to_parent_path)?
+    defer to_parent.close_quiet()
+    let old = null_terminated(from_leaf)?
+    let new = null_terminated(to_leaf)?
+    let _ = try {
+        Linux.renameat2(from_parent.raw_fd(), old.view_of(), to_parent.raw_fd(), new.view_of(), RENAME_NOREPLACE)?
+    } catch {
+        std.os.Errno { code } => fail Problem { why: "cannot install $to_path exclusively (errno $code)" },
+    }
+}
