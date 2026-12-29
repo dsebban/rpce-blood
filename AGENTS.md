@@ -392,7 +392,9 @@ rpce-blood --tools-schema=explore
 rpce-blood -s tools-snapshot.json
 ```
 
-### Installing & Managing RepoPrompt Workflow Skills (`skillsVersion = 68`)
+Use `agent_run` with `worktree_create: true`, a unique `worktree_branch` and a pinned `worktree_base_ref` for each writer. `manage_worktree` and agent launches use embedded Sap by default on macOS/APFS and Git elsewhere. Set `SAP_NO_CLONE=1` to force a Git checkout. Inspect the registered worktrees before retrying a failed creation.
+
+### Installing & Managing RepoPrompt Workflow Skills (`skillsVersion = 69`)
 
 `rpce-blood` bundles all 10 RepoPrompt workflow skills (`rp-orchestrate`, `rp-deep-swarm`, `rp-deep-plan`, `rp-optimize`, `rp-build`, `rp-review`, `rp-refactor`, `rp-investigate`, `rp-oracle-export`, `rp-reminder`) in both **MCP** (`/rp-deep-swarm`, `/rp-build`) and **CLI** (`/rp-deep-swarm-cli`, `/rp-build-cli`) variants:
 

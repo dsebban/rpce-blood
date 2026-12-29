@@ -21,7 +21,7 @@ Coordinate the run. The **brain** is one agy Neon XHigh Oracle chat. Send it the
 | Worker model | `fxBlood:opencode-go/deepseek-v4.1-flash` |
 | FX permissions | Default `--yolo` for scouts and writers. Respect `permissions.fxBlood` in `models.json`. Research-only assignments are instructions, not a sandbox. |
 | Scouts | Batch with `agent_explore` if `roles.explore` matches. Otherwise use `agent_run` with the explicit worker model. |
-| Writers at once | 1 by default, at most 4 |
+| Writers at once | One per independent task. Use up to 20 for isolated trials within quota; limit concurrent builds to machine capacity. |
 | Questions per task | 3, not counting the checkpoint |
 | Fix rounds per task | 2, then one fresh worker, then stop |
 | Turn timeout | `timeout: 3600` on `start`, `timeout_seconds: 3600` on `steer` |
@@ -104,21 +104,20 @@ Choosing this workflow authorises commits, rebases and clean-up on the `swarm/<s
 
 ```sh
 REPO=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
-S="$(dirname "$REPO")/.repoprompt-worktrees/$(basename "$REPO")/swarm-<slug>"
-mkdir -p "$S"
+slug="run-$(date +%s)-$$"
+S="$(dirname "$REPO")/.repoprompt-worktrees/$(basename "$REPO")/swarm-$slug"
 BASE=$(git rev-parse HEAD)
-if command -v git-sap >/dev/null 2>&1; then
-  SAP_TRACE=1 git sap new -b swarm/<slug> "$S/main" "$BASE"
-else
-  git worktree add -b swarm/<slug> "$S/main" "$BASE"
-fi
+rpce-blood --working-dir "$REPO" --raw-json -c manage_worktree -j "$(
+  jq -cn --arg branch "swarm/$slug" --arg path "$S/main" --arg base "$BASE" \
+    '{op:"create",branch:$branch,path:$path,base_ref:$base}'
+)"
 ```
 
 - `$S/main` is the **integration worktree**. Run all later Git and verify commands there or in a task worktree, using full paths.
 - Worktrees contain only committed work. If the user's checkout has uncommitted changes to tracked files that this request depends on, ask the user before starting.
 - If the slug is already taken, pick another. Never reuse a previous run's branches.
-- `git sap` makes ordinary Git worktrees that share unchanged files on APFS. Its trace line says how many files were cloned, or why it used plain Git; both are fine. On Linux or non-APFS volumes, `git worktree add` and `git worktree remove` work identically.
-- Do not use `--include` for build folders, and do not run `git sap warm`.
+- Check `checkout_backend`. Embedded Sap clones eligible files on macOS/APFS and verifies them against the commit. Other cases, including post-checkout hooks, use Git. Set `SAP_NO_CLONE=1` to force Git. Neither path needs a separate Sap installation.
+- If creation fails, inspect `git worktree list --porcelain` and the target before retrying. Registration may have succeeded.
 
 Keep the ledger at `$S/ledger.md` and the shared append-only worklog at `$S/worklog.md`:
 
@@ -130,17 +129,13 @@ Keep the ledger at `$S/ledger.md` and the shared append-only worklog at `$S/work
 
 ### Open
 
-Open worktrees for all ready independent tasks together in **one compound shell command** (alongside `$S/main` setup and initializing `$S/worklog.md`) so workers launch immediately:
+Initialize `$S/worklog.md` once. For each ready task, let `agent_run` create the checkout at launch. Substitute the actual parent SHA, unique branch and absolute path in this request. Use `worktree` instead of the creation fields only when the checkout already exists.
 
-```sh
-printf '# Swarm Worklog\n\n' > "$S/worklog.md"
-if command -v git-sap >/dev/null 2>&1; then
-  (cd "$S/main" && for n in 1 2 3 4; do SAP_TRACE=1 git sap new -b swarm/<slug>-$n "$S/$n" <parent tip>; done)
-else
-  for n in 1 2 3 4; do git -C "$S/main" worktree add -b swarm/<slug>-$n "$S/$n" <parent tip>; done
-fi
+```json
+{"tool":"agent_run","args":{"op":"start","model_id":"fxBlood:opencode-go/deepseek-v4.1-flash","message":"<filled brief>","detach":true,"timeout":3600,"worktree_create":true,"worktree_branch":"swarm/<slug>-<n>","worktree_path":"<absolute path of $S/<n>>","worktree_base_ref":"<parent SHA>"}}
 ```
 
+- Check `session.worktree_path`, the branch and `HEAD` against the ledger before relying on the result.
 - **Independent task:** the parent is `swarm/<slug>`. Run independent tasks in parallel only when their files *and* interfaces do not overlap and the machine can build for them.
 - **Stacked task:** when task 2 needs task 1, start it from `swarm/<slug>-1` once you have reviewed task 1's code. Keep stacks to three levels.
 - **Fresh attempt:** open `swarm/<slug>-<n>-r2` at `$S/<n>-r2` from the current parent tip. Leave the failed worktree alone, mark it abandoned, and never integrate it.
@@ -171,7 +166,7 @@ Close all integrated worktrees once final review passes (in **one batched shell 
 ```sh
 for n in <integrated task numbers>; do
   git -C "$S/main" merge-base --is-ancestor "swarm/<slug>-$n" "swarm/<slug>" && \
-    (if command -v git-sap >/dev/null 2>&1; then (cd "$S/main" && git sap remove "$S/$n"); else git -C "$S/main" worktree remove "$S/$n"; fi) && \
+    git -C "$S/main" worktree remove "$S/$n" && \
     git -C "$S/main" branch -d "swarm/<slug>-$n"
 done
 ```
@@ -179,6 +174,10 @@ done
 Do this only when their sessions are not active and no open task is stacked on them. Never add `--force` or `-D`: a refusal means there is unsaved work, so look at it. Keep abandoned worktrees for the final report.
 
 ## Phase 4: Dispatch
+
+For a **focused patch** with known source, skip the in-place protocol below. Include the pinned path, numbered excerpts, relevant API signatures and flag types. Ask for one turn: `No tools or commentary. Return only a JSON array of {"search":"exact unique original text without line numbers","replace":"new code"} edits inside the excerpts.` The coordinator verifies the original is unchanged, checks every match for uniqueness, scope and overlap before writing, then applies the edits from last to first in the isolated checkout. On rejection, send the original and the failed check for one correction. Run `git diff --check` and the acceptance test independently before committing. Record first-pass and corrected results separately.
+
+For **in-place implementation**, use the following protocol.
 
 Workers get no role instructions and cannot see your conversation or ledger. **Deduplicate the static protocol**: define `RULES` **once** in a shell variable and combine it with a **tight 15–25 line per-task payload** using `jq --arg task ... --arg rules "$RULES"` — never paste the rules footer verbatim into every task JSON!
 
@@ -213,16 +212,10 @@ DEVIATIONS: <differences from brief, or "none">
 CONCERNS: <risks/edge cases, or "none">
 ```
 
-Dispatch all ready independent workers back-to-back in one turn (or one shell loop invoking `rpce-blood -c agent_run -j @start-$n.json --raw-json`), then monitor with a single multi-session `wait`:
-
-```json
-{"tool":"agent_run","args":{"op":"start","model_id":"fxBlood:opencode-go/deepseek-v4.1-flash","session_name":"Swarm <n>: <outcome>","message":"<filled brief>","detach":true,"timeout":3600,"worktree":"<absolute path of $S/<n>>"}}
-```
-
-CLI equivalent:
+Dispatch one [start request](#open) per ready task in parallel, then monitor the returned IDs with a single multi-session `wait`. For the CLI, save just the `args` object for each task:
 
 ```sh
-rpce-blood -c agent_run -j @start-<n>.json --raw-json
+rpce-blood -c agent_run -j "@start-$n.json" --raw-json
 ```
 
 ## Phase 5: Monitor and steer
