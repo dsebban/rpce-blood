@@ -1,5 +1,7 @@
 # Performance
 
+Current figures for every MCP tool operation are in the [README](../README.md#benchmarks). This page keeps before-and-after measurements and what we learned from them.
+
 ## Linux: wide trees and multi-term queries improved most
 
 These are end-to-end timings for `3b976b0` and `0.10.0` on one Linux x86_64 host (4 vCPUs, Blood `0.0.24`, `--lto full --opt 3`). The new Linux build also disables packed relocations for [glibc compatibility](ci-cd.md#linux-tarball-compatibility). Each cell gives the **median in milliseconds (min to max)** for ten alternating runs per build after one warm-up. CLI includes process startup and `/usr/bin/time`. MCP measures a request and reply on an initialized stdio server.
@@ -38,6 +40,19 @@ The porting session reported the Mac measurements below. They used a different c
 | `context_builder` (`clarify`, generic git review) | 2,312.7 ms | **239.5 ms** (23.7 MiB RSS) | N/A | **9.66x faster**; single-walk + zero-open metadata fast path |
 | `file_search` literal (`DirectHeadlessRuntime`) | 788 ms | **788.8 ms** | 6,036.8 ms | **7.65x faster**; whole-buffer seek-first + `u8x32` SIMD |
 | Seven-tool MCP session peak RSS | 26.8 MiB | **26.16 MiB** | 363.52 MiB | **13.9x lower RSS**, **25.3x smaller binary** (`5.93 MiB`) |
+
+## Historical results (live model, prompt cache)
+
+Measured on an earlier release (Blood `0.0.22`) with `litellm-claude-sonnet-5-6` and not repeated since, because they need live provider calls. **Reported.**
+
+Verified via proxy replay forensics across sequential (`chat -> plan -> review`), 4x concurrent `context_builder` (`new_tab: true`), and end-to-end 4-step subagent coding workflows:
+
+| Workload (`litellm-claude-sonnet-5-6`) | `rpce-blood` | `rpce-cli` (`--backend app`) | Key Takeaway |
+| :--- | :--- | :--- | :--- |
+| **`chat -> plan -> review` KV Cache Reuse** | `0%` -> **`99.8%` (`60,413` read)** -> **`77.8%` (`60,413` read)** | `0%` -> `0%` -> `0%` (`189,774` cache-write tokens) | 3-block `cache_control` reuses `<workspace_context>` even in `review` mode! |
+| **4x Concurrent `context_builder` Tasks (same repo)** | **20.1s wall** (`13.0 MiB` RSS/worker, 5/5 tabs preserved) | **24.3s wall** (`363 MiB` App + CLI) | Lockfile-serialized store + parallel autonomous discovery |
+| **3x Concurrent Tasks on Shared `context_pack_ref`** | **`99%` KV cache hit (`249,788 / 249,903` tokens)** across `plan` + `question` + `review` (`9.2 MiB` RSS) | Unsupported (`context_pack_ref` unavailable in app mode) | Zero redundant prompt tokenization across parallel subagents |
+| **4-Step Subagent Pipeline (`search` + `structure` + `builder` + `plan`)** | **40.4s** (`10.4 MiB` peak RSS, `.blood` CodeMaps + `99%` cache hit on Step 4) | **69.8s** (`304.0 MiB` combined RSS, `.blood` unsupported) | **1.73x faster**, **29.2x less memory** |
 
 ## How to find the problem
 
