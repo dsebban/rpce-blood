@@ -180,7 +180,7 @@ def inspect_binary(label, path):
     if ot.returncode != 0:
         ot = run_cmd(["otool", "-L", real_path])
     libs = [line.strip().split(" (")[0] for line in ot.stdout.splitlines()[1:] if line.strip()]
-    ver = run_cmd([path, "--version"]).stdout.strip()
+    ver = (run_cmd([path, "--version"]).stdout.strip().splitlines() or [""])[0]
     return {
         "label": label,
         "path": path,
@@ -880,23 +880,8 @@ def main():
         lines.append(f"| Error | {brss} | {srss} | — |")
     lines.append("")
 
-    # Section 7: Honest Behavioral & Scope Differences
-    lines.append("## 7. Apples-to-Apples Notes & Behavioral Differences Observed")
-    lines.append("")
-    lines.append("Every benchmarked request above returned `isError: false` with non-empty JSON-RPC responses, and four important behavioral differences explain where one side is faster than the other:")
-    lines.append("")
-    lines.append("1. **`get_code_structure` on large repos (Swift wins on Swift files; Blood supports `.blood` files):**")
-    lines.append("   - In `rpce-blood`, `get_code_structure` currently scans and indexes the full workspace on every call (~2.8–3.2 s on 4,122 files, no persistent in-memory codemap cache yet), whereas Swift `rpce-cli` parses only the requested path(s) on first call (~60 ms for 1 file) and caches them in memory (~2 ms on repeat calls). Conversely, Swift `rpce-cli` has no `.blood` grammar (`files: []`, 57 B), whereas `rpce-blood` extracts full Blood signatures (`3,559 B`).")
-    lines.append("2. **`workspace_context` (Swift returns a minimal metadata stub; Blood computes full token breakdown):**")
-    lines.append("   - In headless mode, Swift `rpce-cli`'s `workspace_context` returns only `{context_id, prompt, roots, selection, workspace_id}` (~247 B, ~0.4 ms) without computing token counts or codemaps. `rpce-blood`'s `workspace_context` computes the full token breakdown (`file_tree`, `codemaps`, `file_contents`, `total`), which currently triggers the uncached workspace scan (~3 s on 4,122 files, ~28 ms on 118 files).")
-    lines.append("3. **`file_search` on 4,122 files (Blood wins decisively on literal & regex search):**")
-    lines.append("   - On full-repo literal search (`DirectHeadlessRuntime`, 18 exact matches verified on both sides), `rpce-blood` is ~7.5x faster than Swift `rpce-cli` (~0.83 s vs ~6.22 s), and ~1.5x faster on `.swift`-filtered regex search (`func\\s+resolve\\(`, 50 capped matches verified on both sides).")
-    lines.append("4. **Cold startup & MCP handshake (Blood wins by ~20–40x):**")
-    lines.append("   - Because `rpce-blood` links only `libSystem.B.dylib` (1 dylib, 5.5 MiB) vs Swift's 34 Apple frameworks/dylibs (150 MiB universal / 74 MiB arm64 slice), cold CLI startup (`--version`, `--help`) and cold MCP stdio handshake (`initialize` + `tools/list`) complete in single-digit milliseconds vs ~150–170 ms for Swift `rpce-cli`.")
-    lines.append("")
-
     # Section 8: Blood microbenchmarks
-    lines.append("## 8. Blood Internal Microbenchmarks (`blood bench`)")
+    lines.append("## 7. Blood Internal Microbenchmarks (`blood bench`)")
     lines.append("")
     if blood_bench_output:
         lines.append(blood_bench_note)
