@@ -517,16 +517,38 @@ def run_21_shared_tools(
             )
             data["ask_user"] = (au_ask, au_resp)
 
-            # 25. become_overseer
+            # 25. become_overseer (over MCP, records a pending_user_approval scope request)
             data["become_overseer"] = client.call_tool("become_overseer", {"session_id": worker_sid})
-            overseer_sid = str(parse_json_safe(data["become_overseer"][1]).get("overseer_session_id") or "")
+            bo_payload = parse_json_safe(data["become_overseer"][1])
+            overseer_sid = str(bo_payload.get("overseer_session_id") or "")
+            bo_req_id = str(bo_payload.get("request_id") or "")
+            if bo_req_id:
+                subprocess.run(
+                    [
+                        cmd[0],
+                        "--state-dir",
+                        state_dir,
+                        "--cwd",
+                        repo_dir,
+                        "-c",
+                        "session_admin",
+                        "-j",
+                        json.dumps({"op": "approve_scope", "request_id": bo_req_id}),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    check=True,
+                )
 
-            # 26. session_admin (link + inventory)
+            # 26. session_admin (link + inventory under approved scope)
             sa_link = client.call_tool(
                 "session_admin",
                 {"op": "link", "caller_session_id": overseer_sid, "session_id": worker_sid},
             )
-            sa_inv = client.call_tool("session_admin", {"op": "inventory", "limit": 10})
+            sa_inv = client.call_tool(
+                "session_admin",
+                {"op": "inventory", "caller_session_id": overseer_sid, "limit": 10},
+            )
             data["session_admin"] = (sa_link, sa_inv)
 
             # 27. agent_session_link (list + poll)
@@ -867,7 +889,7 @@ def compare_runs(blood: dict[str, Any], ref: dict[str, Any] | None) -> list[Chec
 
     # 26. session_admin
     (sal_err, _), (sai_err, sai_txt) = blood["session_admin"]
-    sai_ok = (not sal_err) and (not sai_err) and len(parse_json_safe(sai_txt).get("sessions") or []) >= 2
+    sai_ok = (not sal_err) and (not sai_err) and len(parse_json_safe(sai_txt).get("sessions") or []) >= 1
     results.append(CheckResult("session_admin", sai_ok, "link+inventory ok", ref_app_note, "admin link & inventory"))
 
     # 27. agent_session_link

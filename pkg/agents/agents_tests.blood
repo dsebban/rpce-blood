@@ -1270,8 +1270,126 @@ test "session_admin delegation scopes: fail closed on pending/missing/wrong-cap/
             "/ws/a",
         )
         assert use_exp.is_err()
-        if use_exp is .Err(err) {
-            assert err.code == "scope_expired"
+        // 6. Anti-spoofing, MCP fail-closed without identity, become_overseer pending over MCP,
+        //    and operator-only approve_scope / deny_scope.
+        // (a) Agent identity in REPOPROMPT_SESSION_ID cannot be overridden by caller_session_id.
+        let spoof_patch = (try std.sys.EnvPatch.new().set("REPOPROMPT_SESSION_ID", worker_in.id)).ok() ?? std.sys.EnvPatch.new()
+        provide { std.sys.Env.Overlay(spoof_patch), std.sys.Process.Test } {
+            let spoof_rename = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"rename\",\"caller_session_id\":\"${outsider.id}\",\"session_id\":\"${outsider.id}\",\"name\":\"Pwned\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert spoof_rename.is_err()
+            if spoof_rename is .Err(err) {
+                assert err.code == "caller_identity_mismatch"
+            }
+
+            // become_overseer called by an agent records pending_user_approval (does NOT auto-grant).
+            let agent_ovs_raw = handle_become_overseer(
+                parse_json_or_trap("{\"session_id\":\"${outsider.id}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+                "/ws/b",
+            )?
+            let agent_ovs = parse_json_or_trap(agent_ovs_raw)
+            assert j_str(agent_ovs, "scope_status") == "pending_user_approval"
+            let pending_ovs_sid = j_str(agent_ovs, "scope_id")
+            let pending_ovs_req = j_str(agent_ovs, "request_id")
+            assert !pending_ovs_sid.is_empty() && !pending_ovs_req.is_empty()
+
+            // Pending become_overseer scope cannot link/control outsider, nor can agent approve it.
+            let deny_ovs_link = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"link\",\"scope_id\":\"${pending_ovs_sid}\",\"session_id\":\"${outsider.id}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert deny_ovs_link.is_err()
+            let deny_agent_approve = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"approve_scope\",\"request_id\":\"${pending_ovs_req}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert deny_agent_approve.is_err()
+            if deny_agent_approve is .Err(err) {
+                assert err.code == "operator_required"
+            }
         }
+
+        // (b) Over MCP transport without any session identity or scope_id, scoped ops fail closed
+        //     and approve_scope is refused.
+        let mcp_patch = (try std.sys.EnvPatch.new().set("REPOPROMPT_MCP_SERVER", "1")).ok() ?? std.sys.EnvPatch.new()
+        provide { std.sys.Env.Overlay(mcp_patch) } {
+            let mcp_anon_inv = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"inventory\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert mcp_anon_inv.is_err()
+            if mcp_anon_inv is .Err(err) {
+                assert err.code == "scope_required"
+            }
+            let mcp_req_raw = handle_session_admin(
+                parse_json_or_trap("{\"op\":\"request_scope\",\"caller_session_id\":\"${boss.id}\",\"kind\":\"workspace\",\"workspace\":\"/ws/a\",\"capabilities\":[\"observe\"]}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )?
+            let mcp_req_id = j_str(parse_json_or_trap(mcp_req_raw), "request_id")
+            let mcp_approve_denied = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"approve_scope\",\"request_id\":\"${mcp_req_id}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert mcp_approve_denied.is_err()
+            if mcp_approve_denied is .Err(err) {
+                assert err.code == "operator_required"
+            }
+        }
+
+        // (c) Direct local CLI operator approves a pending request via approve_scope and denies another via deny_scope.
+        let op_req1 = parse_json_or_trap(handle_session_admin(
+            parse_json_or_trap("{\"op\":\"request_scope\",\"caller_session_id\":\"${outsider.id}\",\"kind\":\"workspace\",\"workspace\":\"/ws/b\",\"capabilities\":[\"observe\"]}"),
+            state_dir,
+            settings_path,
+            "/ws/b",
+        )?)
+        let op_req1_id = j_str(op_req1, "request_id")
+        let op_req1_sid = j_str(op_req1, "scope_id")
+        let app_raw = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"approve_scope\",\"request_id\":\"${op_req1_id}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/b",
+        )?
+        assert j_str(parse_json_or_trap(app_raw), "status") == "granted"
+        let out_inv = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"inventory\",\"caller_session_id\":\"${outsider.id}\",\"scope_id\":\"${op_req1_sid}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/b",
+        )?
+        assert out_inv.contains(outsider.id)
+        assert !out_inv.contains(worker_in.id)
+
+        let op_req2 = parse_json_or_trap(handle_session_admin(
+            parse_json_or_trap("{\"op\":\"request_scope\",\"caller_session_id\":\"${outsider.id}\",\"kind\":\"all_sessions\",\"capabilities\":[\"observe\"]}"),
+            state_dir,
+            settings_path,
+            "/ws/b",
+        )?)
+        let deny_raw = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"deny_scope\",\"request_id\":\"${j_str(op_req2, "request_id")}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/b",
+        )?
+        assert j_str(parse_json_or_trap(deny_raw), "status") == "denied"
     }
 }

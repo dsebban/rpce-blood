@@ -86,25 +86,22 @@ priv fn workspace_id_from_cwd(cwd: str) -> str {
     std.path.normalize(trimmed)
 }
 
-/// Resolve an optional caller session ID: explicit `caller_session_id` / `session_id` / `REPOPROMPT_SESSION_ID`
-/// or the most recently updated persisted session in `state_dir`.
+/// Resolve an optional caller session ID:
+/// - When `REPOPROMPT_SESSION_ID` is set in the environment, it is authoritative; any conflicting
+///   `caller_session_id` argument is rejected (`caller_identity_mismatch`).
+/// - Otherwise checks explicit `caller_session_id`, optional `session_id`, or the most recently
+///   updated persisted session in `state_dir`.
 priv fn resolve_caller_session(
     args: std.json.Value,
     state_dir: str,
     allow_session_id_arg: bool,
 ) -> Option<AgentSessionRecord> needs { std.sys.Fs, std.sys.Env } fails { rp_core.RpError } {
-    if rp_core.arg_opt_str(args, "caller_session_id") is .Some(cid) {
+    if verified_caller_session_id(args)? is .Some(cid) {
         return load_session_at(state_dir, cid)?
     }
     if allow_session_id_arg {
         if rp_core.arg_opt_str(args, "session_id") is .Some(sid) {
             return load_session_at(state_dir, sid)?
-        }
-    }
-    if std.sys.Env.var("REPOPROMPT_SESSION_ID") is .Some(env_sid) && !env_sid.trim().is_empty() {
-        let loaded = load_session_at(state_dir, env_sid.trim())?
-        if loaded.is_some() {
-            return loaded
         }
     }
     let all = list_all_sessions_at(state_dir)
@@ -1922,6 +1919,30 @@ pub fn handle_agent_manage(
 // ---------------------------------------------------------------------------
 
 /// Handle `become_overseer` (enable oversight on caller session, optionally link & dispatch to `session_id`).
+priv fn upsert_manageable_outbound_link(
+    mut caller: AgentSessionRecord,
+    target_id: str,
+    now: str,
+) {
+    let already = for i in 0..caller.outbound_links.len() {
+        if caller.outbound_links[i].target_session_id == target_id {
+            caller.outbound_links[i].can_manage = true
+            break true
+        }
+    } else {
+        false
+    }
+    if !already {
+        caller.outbound_links.push(SessionLink {
+            target_session_id: target_id.clone(),
+            can_manage: true,
+            created_by_caller: false,
+            snoozed_until: "",
+            created_at: now.clone(),
+        })
+    }
+}
+
 /// `cwd` is the caller's workspace; `target_cwd` is the launch directory of the `session_id` turn.
 pub fn handle_become_overseer(
     args: std.json.Value,
@@ -1969,53 +1990,25 @@ pub fn handle_become_overseer(
 
     let linked_target_id: Option<str> = .None
     let granted_scope_id: Option<str> = .None
+    let granted_scope_status: Option<str> = .None
+    let granted_request_id: Option<str> = .None
     if target_sid_opt is .Some(target_sid) {
         let .Some(target) = load_session_at(state_dir, target_sid)? else {
             fail rp_core.RpError.not_found("target session '$target_sid' not found")
         }
-        let already = for i in 0..caller.outbound_links.len() {
-            if caller.outbound_links[i].target_session_id == target.id {
-                caller.outbound_links[i].can_manage = true
-                break true
-            }
-        } else {
-            false
-        }
-        if !already {
-            caller.outbound_links.push(SessionLink {
-                target_session_id: target.id.clone(),
-                can_manage: true,
-                created_by_caller: false,
-                snoozed_until: "",
-                created_at: now.clone(),
-            })
-        }
-        // Grant one exact-target `session` delegation scope matching become_overseer's
-        // single-target approval contract (observe + control + restructure for this target only).
-        let sid_grant = rp_core.new_uuid()
-        grant_scope_at(
-            state_dir,
-            DelegationScopeRecord {
-                scope_id: sid_grant.clone(),
-                request_id: "",
-                parent_scope_id: "",
-                grantee_session_id: caller.id.clone(),
-                kind: "session",
-                target_session_id: target.id.clone(),
-                workspace_id: target.workspace_id.clone(),
-                status: "granted",
-                capabilities: ["observe", "control", "restructure"],
-                reason: "become_overseer single-target grant",
-                created_at: now.clone(),
-                updated_at: now.clone(),
-                expires_at: "",
-            },
-        )?
+        let (sid_grant, scope_st, req_id) = record_overseer_target_scope(state_dir, caller.id, target, now)?
         granted_scope_id = .Some(move sid_grant)
-        if message_opt is .Some(msg) {
-            run_or_record_turn(mut target, msg, target_cwd, "workspace-write", true, DEFAULT_DETACHED_TURN_TIMEOUT_SECONDS, state_dir)?
+        granted_scope_status = .Some(scope_st.clone())
+        if !req_id.is_empty() {
+            granted_request_id = .Some(move req_id)
         }
-        linked_target_id = .Some(target.id.clone())
+        if scope_st == "granted" {
+            upsert_manageable_outbound_link(mut caller, target.id, now)
+            if message_opt is .Some(msg) {
+                run_or_record_turn(mut target, msg, target_cwd, "workspace-write", true, DEFAULT_DETACHED_TURN_TIMEOUT_SECONDS, state_dir)?
+            }
+            linked_target_id = .Some(target.id.clone())
+        }
     }
 
     save_session_at(state_dir, caller)?
@@ -2032,6 +2025,12 @@ pub fn handle_become_overseer(
     }
     if granted_scope_id is .Some(gid) {
         rp_core.json_push_str_field(mut out, "scope_id", gid, false)
+    }
+    if granted_scope_status is .Some(gst) {
+        rp_core.json_push_str_field(mut out, "scope_status", gst, false)
+    }
+    if granted_request_id is .Some(grid) {
+        rp_core.json_push_str_field(mut out, "request_id", grid, false)
     }
     out.push_byte('}')
     out.into_str_lossy()
