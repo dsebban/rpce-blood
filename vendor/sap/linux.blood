@@ -31,41 +31,10 @@ priv fn linux_is_btrfs(dir_path: str) -> bool needs { Linux, std.os.Libc } {
     fs_type == BTRFS_SUPER_MAGIC
 }
 
-priv fn open_parent(root_dir: str, rel: str) -> (std.os.DirFd, str)
-    needs { std.os.Libc } fails { std.os.Errno, Problem } {
-    let parts = rel.split_views("/")
-    if parts.is_empty() { fail Problem { why: "empty relative path" } }
-    for part in parts {
-        if part.is_empty() || part == "." || part == ".." || part.contains("\0") {
-            fail Problem { why: "unsafe relative path" }
-        }
-    }
-    let cur = std.os.DirFd.open_dir_nofollow(root_dir)?
-    for i in 0..(parts.len() - 1) {
-        let bytes: [u8] = parts[i]
-        let next = cur.open_dir_at_nofollow_bytes(bytes) catch {
-            std.os.Errno { code } => {
-                std.os.DirFd.close_quiet(move cur)
-                fail std.os.Errno { code }
-            },
-        }
-        std.os.DirFd.close_quiet(move cur)
-        cur = move next
-    }
-    (move cur, parts[parts.len() - 1].to_owned())
-}
-
 priv fn linux_open_nofollow_from_dir(dir: std.os.DirFd, leaf: str, flags: i32, mode: u32 = 0)
     -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     let bytes: [u8] = leaf
     dir.open_at_bytes(bytes, flags | std.os.o_nofollow() | std.os.O_CLOEXEC, mode)?
-}
-
-priv fn linux_open_nofollow_rel(root_dir: str, rel: str, flags: i32)
-    -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno, Problem } {
-    let (parent, leaf) = open_parent(root_dir, rel)?
-    defer parent.close_quiet()
-    linux_open_nofollow_from_dir(parent, leaf, flags)?
 }
 
 priv fn null_terminated(path: str) -> std.bytes.Bytes fails { Problem } {
@@ -115,23 +84,6 @@ priv fn linux_probe_cow_and_publish(stage_dir: str, use_ficlone: bool)
     )? } catch { std.os.Errno { code } => code }
     if rename_result == 0 { fail Problem { why: "renameat2 did not enforce no-replace" } }
     if rename_result != std.os.EEXIST { fail Problem { why: "renameat2 no-replace probe failed (errno $rename_result)" } }
-}
-
-priv fn linux_dest_fd(stage_tree: str, rel: str, mode: u16)
-    -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno, Problem } {
-    let (parent, leaf) = open_parent(stage_tree, rel)?
-    defer parent.close_quiet()
-    linux_open_nofollow_from_dir(
-        parent, leaf, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, mode.to_u32(),
-    )?
-}
-
-priv fn linux_unlink_rel(root_dir: str, rel: str)
-    needs { std.os.Libc } fails { Problem, std.os.Errno } {
-    let (parent, leaf) = open_parent(root_dir, rel)?
-    defer parent.close_quiet()
-    let bytes: [u8] = leaf
-    parent.unlink_at_bytes(bytes, 0)?
 }
 
 priv fn stream_copy_blob(src: std.os.Fd, dst: std.os.Fd, size: u64, text: Text,
@@ -332,63 +284,6 @@ priv fn batch_linux(donor: str, width: u64, stage: Stage, entries: Vec<Entry>, i
     kept
 }
 
-priv fn clone_file_linux(id: u64, donor_root: str, stage_tree: str, rel: str, mode: u16, oid: [u8],
-                         text: Text, mut buffer: std.bytes.Bytes, use_ficlone: bool)
-    -> Option<Clone> needs { Linux, std.os.Libc } fails { Problem, std.os.Errno } {
-    let src = linux_open_nofollow_rel(donor_root, rel, std.os.O_RDONLY | std.os.O_NONBLOCK) catch {
-        std.os.Errno { .. } => return .None,
-        Problem { .. } => return .None,
-    }
-    defer std.os.close_quiet(move src)
-    let src_stat = src.fstat()?
-    let src_meta = std.sys.stat_meta(src_stat)
-    if !(src_meta.kind is .File) { return .None }
-    let dst = linux_dest_fd(stage_tree, rel, mode)?
-    defer std.os.close_quiet(move dst)
-    let copied = if use_ficlone {
-        let _ = try { Linux.ioctl_int(dst.borrow().raw_fd(), FICLONE, src.borrow().raw_fd())? } catch {
-            std.os.Errno { .. } => {
-                linux_unlink_rel(stage_tree, rel)?
-                return .None
-            },
-        }
-        let dst_stat = dst.fstat()?
-        let dst_meta = std.sys.stat_meta(dst_stat)
-        if !(dst_meta.kind is .File) || dst_meta.nlink != 1 || dst_meta.len != src_meta.len {
-            linux_unlink_rel(stage_tree, rel)?
-            return .None
-        }
-        let blob = verify_blob(dst, dst_meta.len, oid, text, mut buffer)?
-        if blob is .Mismatch {
-            linux_unlink_rel(stage_tree, rel)?
-            return .None
-        }
-        let after = dst.fstat()?
-        if std.sys.stat_meta(after) != dst_meta {
-            fail Problem { why: "staged file changed while hashing" }
-        }
-        if (dst_meta.mode & 0o7777) != mode {
-            std.os.fchmod(dst.borrow().raw_fd(), mode.to_u32())?
-        }
-        .Some(Clone { id, stat: dst.fstat()?, refresh: blob is .RefreshText })
-    } else {
-        let copied = copy_and_hash(src, dst, src_meta.len, oid, text, mut buffer)?
-        let .Some(refresh) = copied else {
-            linux_unlink_rel(stage_tree, rel)?
-            return .None
-        }
-        let dst_stat = dst.fstat()?
-        let dst_meta = std.sys.stat_meta(dst_stat)
-        if !(dst_meta.kind is .File) || dst_meta.nlink != 1 {
-            linux_unlink_rel(stage_tree, rel)?
-            return .None
-        }
-        if (dst_meta.mode & 0o7777) != mode { std.os.fchmod(dst.borrow().raw_fd(), mode.to_u32())? }
-        .Some(Clone { id, stat: dst.fstat()?, refresh })
-    }
-    copied
-}
-
 priv fn publish_linux(from_path: str, to_path: str)
     needs { Linux, std.os.Libc } fails { Problem, std.os.Errno } {
     let from_parent_path = std.path.parent(from_path) ?? fail Problem { why: "invalid source path" }
@@ -405,5 +300,23 @@ priv fn publish_linux(from_path: str, to_path: str)
         Linux.renameat2(from_parent.raw_fd(), old.view_of(), to_parent.raw_fd(), new.view_of(), RENAME_NOREPLACE)?
     } catch {
         std.os.Errno { code } => fail Problem { why: "cannot install $to_path exclusively (errno $code)" },
+    }
+}
+
+// rename(2) fails across mount points even when st_dev matches (bind mounts).
+// Find out before registration, while Git can still do the checkout.
+priv fn linux_probe_destination(stage_dir: str, dest: str)
+    needs { Linux, std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let parent = std.path.parent_view(dest) ?? fail Problem { why: "invalid destination" }
+    let name = std.path.file_name_view(stage_dir) ?? fail Problem { why: "invalid stage" }
+    let from = "$stage_dir/.sap-probe-dest"
+    let to = "$parent/.$name"
+    std.sys.Fs.create_dir(from)?
+    publish_linux(from, to) catch {
+        std.os.Errno { code } => fail Problem { why: "cannot move files to the destination (errno $code)" },
+        _ => ?,
+    }
+    std.sys.Fs.remove_tree(to) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("sap: retained $to: ${kind.message()}"),
     }
 }
