@@ -1274,64 +1274,129 @@ priv fn find_pending_overseer_scope(
     .None
 }
 
-/// Collect all capabilities held by `session_id` across its live granted scopes.
-priv fn live_capabilities_for_grantee(
-    scopes: [DelegationScopeRecord],
+priv fn session_id_in_scope(
+    scope: DelegationScopeRecord,
     session_id: str,
-    now: str,
-) -> Vec<str> {
-    let caps: Vec<str> = []
-    for i in 0..scopes.len() {
-        let sc = scopes[i]
-        if sc.grantee_session_id == session_id && scope_effective_status(sc, now) == "granted" {
-            for j in 0..sc.capabilities.len() {
-                if !scope_has_cap(caps.view_of(), sc.capabilities[j]) {
-                    caps.push(sc.capabilities[j].clone())
-                }
-            }
+    all_sessions: [AgentSessionRecord],
+) -> bool {
+    if session_id.is_empty() { return true }
+    for i in 0..all_sessions.len() {
+        if all_sessions[i].id == session_id {
+            return session_is_member_of_scope(scope, all_sessions[i], all_sessions)
         }
     }
-    caps
+    false
 }
 
-/// True when `caller_id` holds a live granted scope covering `target` with `control` AND
-/// holds every capability in `target_caps` (so driving `target` cannot escalate authority).
-priv fn caller_dominates_target_authority(
-    scopes: [DelegationScopeRecord],
-    caller_id: str,
-    target: AgentSessionRecord,
+priv fn tree_root_id_of(sc: DelegationScopeRecord) -> str {
+    if sc.target_session_id.is_empty() { sc.grantee_session_id.clone() } else { sc.target_session_id.clone() }
+}
+
+priv fn parent_covers_tree_scope(
+    parent_sc: DelegationScopeRecord,
+    child_sc: DelegationScopeRecord,
     all_sessions: [AgentSessionRecord],
-    target_caps: [str],
-    now: str,
 ) -> bool {
-    let has_control = false
-    for i in 0..scopes.len() {
-        let sc = scopes[i]
-        if sc.grantee_session_id == caller_id
-            && scope_effective_status(sc, now) == "granted"
-            && scope_has_cap(sc.capabilities.view_of(), "control")
-            && session_is_member_of_scope(sc, target, all_sessions)
-        {
-            has_control = true
-            break
-        }
+    if parent_sc.kind == "workspace" {
+        return !child_sc.workspace_id.is_empty() && parent_sc.workspace_id == child_sc.workspace_id
     }
-    if !has_control { return false }
-    let caller_caps = live_capabilities_for_grantee(scopes, caller_id, now)
-    for i in 0..target_caps.len() {
-        if !scope_has_cap(caller_caps.view_of(), target_caps[i]) {
+    if parent_sc.kind != "tree" {
+        return false
+    }
+    if !parent_sc.workspace_id.is_empty() && parent_sc.workspace_id != child_sc.workspace_id {
+        return false
+    }
+    let p_root = tree_root_id_of(parent_sc)
+    let c_root = tree_root_id_of(child_sc)
+    !p_root.is_empty() && !c_root.is_empty() && is_in_session_subtree(all_sessions, p_root, c_root)
+}
+
+/// True when `parent_sc` covers the ENTIRE member extent of `child_sc` (for every session that
+/// `child_sc` could ever act on, `parent_sc` also covers it). Fails closed on any ambiguity.
+priv fn scope_extent_covers_scope(
+    parent_sc: DelegationScopeRecord,
+    child_sc: DelegationScopeRecord,
+    all_sessions: [AgentSessionRecord],
+) -> bool {
+    if parent_sc.kind == "all_sessions" { return true }
+    if child_sc.kind == "all_sessions" { return false }
+    if child_sc.kind == "workspace" {
+        return parent_sc.kind == "workspace"
+            && !parent_sc.workspace_id.is_empty()
+            && parent_sc.workspace_id == child_sc.workspace_id
+    }
+    if child_sc.kind == "tree" {
+        return parent_covers_tree_scope(parent_sc, child_sc, all_sessions)
+    }
+    if child_sc.kind == "session" {
+        return session_id_in_scope(parent_sc, child_sc.grantee_session_id, all_sessions)
+            && session_id_in_scope(parent_sc, child_sc.target_session_id, all_sessions)
+    }
+    false
+}
+
+priv fn scope_caps_cover_scope(parent_sc: DelegationScopeRecord, child_sc: DelegationScopeRecord) -> bool {
+    for i in 0..child_sc.capabilities.len() {
+        if !scope_has_cap(parent_sc.capabilities.view_of(), child_sc.capabilities[i]) {
             return false
         }
     }
     true
 }
 
-/// Refuse steering/sending/responding to a session that holds an active granted delegation scope
+priv fn caller_scope_dominates_one(
+    caller_scopes: [DelegationScopeRecord],
+    target_sc: DelegationScopeRecord,
+    all_sessions: [AgentSessionRecord],
+) -> bool {
+    for i in 0..caller_scopes.len() {
+        let p = caller_scopes[i]
+        if scope_caps_cover_scope(p, target_sc) && scope_extent_covers_scope(p, target_sc, all_sessions) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `caller_id` holds a live granted scope covering `target` with `control` AND, for
+/// EVERY live granted scope `target` holds, `caller_id` holds a live granted scope dominating both
+/// its capabilities AND its full member extent.
+priv fn caller_dominates_target_authority(
+    scopes: [DelegationScopeRecord],
+    caller_id: str,
+    target: AgentSessionRecord,
+    all_sessions: [AgentSessionRecord],
+    target_scopes: [DelegationScopeRecord],
+    now: str,
+) -> bool {
+    let caller_scopes: Vec<DelegationScopeRecord> = []
+    let has_control = false
+    for i in 0..scopes.len() {
+        let sc = scopes[i]
+        if sc.grantee_session_id == caller_id && scope_effective_status(sc, now) == "granted" {
+            if scope_has_cap(sc.capabilities.view_of(), "control")
+                && session_is_member_of_scope(sc, target, all_sessions)
+            {
+                has_control = true
+            }
+            caller_scopes.push(sc.clone())
+        }
+    }
+    if !has_control { return false }
+    for i in 0..target_scopes.len() {
+        if !caller_scope_dominates_one(caller_scopes.view_of(), target_scopes[i], all_sessions) {
+            return false
+        }
+    }
+    true
+}
+
+/// Refuse steering/sending/responding to a session that holds any live granted delegation scope
 /// unless the caller is:
 /// (1) a direct local CLI operator,
 /// (2) the verified target session itself, OR
-/// (3) a verified caller holding a live `control` scope over the target AND at least every
-///     capability the target holds (so driving the target cannot escalate authority).
+/// (3) a verified caller holding a live `control` scope over the target AND dominating both the
+///     capabilities AND full extent of every live scope the target holds.
 priv fn guard_turn_target_scope_authority(
     state_dir: str,
     target: AgentSessionRecord,
@@ -1345,8 +1410,14 @@ priv fn guard_turn_target_scope_authority(
     }
     let store = load_scope_store_at(state_dir)?
     let now = rp_core.now_rfc3339()
-    let target_caps = live_capabilities_for_grantee(store.scopes.view_of(), target.id, now)
-    if target_caps.is_empty() {
+    let target_scopes: Vec<DelegationScopeRecord> = []
+    for i in 0..store.scopes.len() {
+        let sc = store.scopes[i]
+        if sc.grantee_session_id == target.id && scope_effective_status(sc, now) == "granted" {
+            target_scopes.push(sc.clone())
+        }
+    }
+    if target_scopes.is_empty() {
         return
     }
     if env_caller_session_id() is .Some(caller_id) {
@@ -1356,7 +1427,7 @@ priv fn guard_turn_target_scope_authority(
             caller_id,
             target,
             all_sessions.view_of(),
-            target_caps.view_of(),
+            target_scopes.view_of(),
             now,
         ) {
             return
@@ -1364,7 +1435,7 @@ priv fn guard_turn_target_scope_authority(
     }
     fail rp_core.RpError.new(
         "scope_authority_protected",
-        "$op_label cannot drive session '${target.id}' because it holds live delegation capabilities the caller does not dominate",
+        "$op_label cannot drive session '${target.id}' because it holds live delegation scopes the caller does not dominate",
     )
 }
 
