@@ -694,9 +694,134 @@ test "mcp tools/call: oracle_utils, context_builder, ask_oracle, oracle_chat_log
         assert !ewu
         assert twu.contains("waiting_for_input")
 
-        let (esa, tsa) = call_mcp_tool(ctx, 116, "session_admin", "{\"op\":\"inventory\"}")?
+        // Over MCP without REPOPROMPT_SESSION_ID, session_admin fails closed and rejects
+        // unverified caller_session_id assertions.
+        let (esa_deny, tsa_deny) = call_mcp_tool(ctx, 116, "session_admin", "{\"op\":\"inventory\"}")?
+        assert esa_deny
+        assert tsa_deny.contains("caller_identity_required")
+
+        let (esa_spoof, tsa_spoof) = call_mcp_tool(
+            ctx,
+            1159,
+            "session_admin",
+            "{\"op\":\"scope_status\",\"caller_session_id\":\"${sid}\"}",
+        )?
+        assert esa_spoof
+        assert tsa_spoof.contains("caller_identity_required")
+
+        // With verified REPOPROMPT_SESSION_ID, the session requests a scope, operator approves it
+        // via direct CLI dispatch, and inventory succeeds.
+        std.sys.Env.Test.set("REPOPROMPT_SESSION_ID", sid)
+        let (esr, tsr) = call_mcp_tool(
+            ctx,
+            1160,
+            "session_admin",
+            "{\"op\":\"request_scope\",\"kind\":\"all_sessions\",\"capabilities\":[\"observe\"]}",
+        )?
+        assert !esr
+        assert tsr.contains("pending_user_approval")
+        let tsr_val = std.json.Value.parse(tsr)?
+        let scope_req_id = match tsr_val.get_view("request_id") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        std.sys.Env.Test.unset("REPOPROMPT_SESSION_ID")
+
+        // Operator approves the scope via direct CLI/operator dispatch (not MCP, no agent session).
+        let _ = rp_agents.handle_session_admin(
+            std.json.Value.parse("{\"op\":\"approve_scope\",\"request_id\":\"${scope_req_id}\"}")?,
+            ctx.state_dir,
+            ctx.settings_path,
+            ctx.cwd,
+        )?
+
+        std.sys.Env.Test.set("REPOPROMPT_SESSION_ID", sid)
+        let (esa, tsa) = call_mcp_tool(
+            ctx,
+            1161,
+            "session_admin",
+            "{\"op\":\"inventory\"}",
+        )?
         assert !esa
         assert tsa.contains(sid)
+        std.sys.Env.Test.unset("REPOPROMPT_SESSION_ID")
+
+        // apply_edits and file_actions refuse writing to <state_dir>/agents/scopes.json even
+        // when <state_dir> is added as a workspace folder.
+        let (eadd, _) = call_mcp_tool(
+            ctx,
+            1162,
+            "manage_workspaces",
+            "{\"action\":\"create\",\"name\":\"StateDir\",\"folder_path\":\"${ctx.state_dir}\",\"switch_to_created\":true}",
+        )?
+        assert !eadd
+        let (eedit_sc, tedit_sc) = call_mcp_tool(
+            ctx,
+            1163,
+            "apply_edits",
+            "{\"path\":\"agents/scopes.json\",\"rewrite\":\"{}\"}",
+        )?
+        assert eedit_sc
+        assert tedit_sc.contains("protected_state_path")
+        let (efa_sc, tfa_sc) = call_mcp_tool(
+            ctx,
+            1164,
+            "file_actions",
+            "{\"action\":\"delete\",\"path\":\"agents/scopes.json\"}",
+        )?
+        assert efa_sc
+        assert tfa_sc.contains("protected_state_path")
+        // Also refuse moving an ancestor directory containing <state_dir>/agents out from under the guard.
+        let (efa_mv, tfa_mv) = call_mcp_tool(
+            ctx,
+            1165,
+            "file_actions",
+            "{\"action\":\"move\",\"path\":\"agents\",\"new_path\":\"agents-moved\"}",
+        )?
+        assert efa_mv
+        assert tfa_mv.contains("protected_state_path")
+
+        // Also refuse overwriting <state_dir>/agents/scopes.json via extract_handoff or workspace_context export.
+        let (ehf_sc, thf_sc) = call_mcp_tool(
+            ctx,
+            11651,
+            "agent_manage",
+            "{\"op\":\"extract_handoff\",\"session_id\":\"${sid}\",\"output_path\":\"${ctx.state_dir}/agents/scopes.json\"}",
+        )?
+        assert ehf_sc
+        assert thf_sc.contains("protected_state_path")
+        let (eexp_sc, texp_sc) = call_mcp_tool(
+            ctx,
+            11652,
+            "workspace_context",
+            "{\"op\":\"export\",\"path\":\"agents/scopes.json\"}",
+        )?
+        assert eexp_sc
+        assert texp_sc.contains("protected_state_path")
+
+        // Regression: bare-filename `file_actions rename` in a multi-root workspace resolves
+        // beside the source file even when both roots have a top-level file with that name.
+        std.sys.Fs.make_dir_all("/mr-a/docs")?
+        std.sys.Fs.make_dir_all("/mr-b")?
+        std.sys.Fs.write("/mr-a/README.md", std.bytes.of_str("root A\n"))?
+        std.sys.Fs.write("/mr-b/README.md", std.bytes.of_str("root B\n"))?
+        std.sys.Fs.write("/mr-a/docs/notes.md", std.bytes.of_str("notes\n"))?
+        let (ebind_mr, _) = call_mcp_tool(
+            ctx,
+            1166,
+            "bind_context",
+            "{\"op\":\"bind\",\"working_dirs\":[\"/mr-a\",\"/mr-b\"]}",
+        )?
+        assert !ebind_mr
+        let (eren_mr, tren_mr) = call_mcp_tool(
+            ctx,
+            1167,
+            "file_actions",
+            "{\"action\":\"rename\",\"path\":\"mr-a//docs/notes.md\",\"new_path\":\"README.md\"}",
+        )?
+        assert !eren_mr
+        assert tren_mr.contains("docs/README.md")
+        assert std.sys.Fs.exists("/mr-a/docs/README.md")?
 
         let (esl, tsl) = call_mcp_tool(
             ctx,
@@ -1556,7 +1681,11 @@ test "mcp agent_session_link and become_overseer launch the target session's wor
 
         // Any existing file makes `claudeCode` available; the detached runner is this test binary,
         // which ignores `--internal-run-turn`, so no provider is ever launched.
-        let patch = std.sys.EnvPatch.new().set("REPOPROMPT_CLAUDE_COMMAND", "/bin/echo")?
+        let patch = std.sys.EnvPatch.new()
+            .unset("REPOPROMPT_SESSION_ID")
+            .unset("REPOPROMPT_AGENT_CHILD")
+            .unset("REPOPROMPT_MCP_SERVER")
+            .set("REPOPROMPT_CLAUDE_COMMAND", "/bin/echo")?
         provide { std.sys.Env = std.sys.Env.Overlay(move patch) } {
             let send_sid = save_worktree_session(state_dir, wt_target, false)?
             let _ = dispatch_ok(ctx, "agent_session_link", "{\"op\":\"send\",\"session_id\":\"${send_sid}\",\"message\":\"go\"}")?
@@ -1571,7 +1700,8 @@ test "mcp agent_session_link and become_overseer launch the target session's wor
             assert recorded_turn_cwd(state_dir, respond_sid)? == wt_target
 
             let overseen_sid = save_worktree_session(state_dir, wt_target, false)?
-            let _ = dispatch_ok(ctx, "become_overseer", "{\"session_id\":\"${overseen_sid}\",\"message\":\"go\"}")?
+            let overseer_sid = save_worktree_session(state_dir, wt_caller, false)?
+            let _ = dispatch_ok(ctx, "become_overseer", "{\"caller_session_id\":\"${overseer_sid}\",\"session_id\":\"${overseen_sid}\",\"message\":\"go\"}")?
             assert recorded_turn_cwd(state_dir, overseen_sid)? == wt_target
 
             // A target without a worktree runs in the primary checkout, not the caller's worktree.

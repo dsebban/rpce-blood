@@ -339,6 +339,9 @@ def run_21_shared_tools(
     profile: str,
 ) -> dict[str, Any]:
     env = os.environ.copy()
+    env.pop("REPOPROMPT_AGENT_CHILD", None)
+    env.pop("REPOPROMPT_MCP_SERVER", None)
+    env.pop("REPOPROMPT_SESSION_ID", None)
     env["REPOPROMPT_MCP_HEADLESS_PROFILE"] = profile
     env["REPOPROMPT_MCP_HEADLESS_PROFILE_DIR"] = state_dir
     env["REPOPROMPT_STATE_DIR"] = state_dir
@@ -517,16 +520,46 @@ def run_21_shared_tools(
             )
             data["ask_user"] = (au_ask, au_resp)
 
-            # 25. become_overseer
-            data["become_overseer"] = client.call_tool("become_overseer", {"session_id": worker_sid})
-            overseer_sid = str(parse_json_safe(data["become_overseer"][1]).get("overseer_session_id") or "")
-
-            # 26. session_admin (link + inventory)
-            sa_link = client.call_tool(
-                "session_admin",
-                {"op": "link", "caller_session_id": overseer_sid, "session_id": worker_sid},
+            # 25. become_overseer + 26. session_admin (separate authenticated overseer session)
+            ov_create = client.call_tool(
+                "agent_manage",
+                {"op": "create_session", "model_id": "engineer", "session_name": "OverseerLane"},
             )
-            sa_inv = client.call_tool("session_admin", {"op": "inventory", "limit": 10})
+            overseer_sid = str(parse_json_safe(ov_create[1]).get("session_id") or "")
+            overseer_env = dict(env)
+            overseer_env["REPOPROMPT_SESSION_ID"] = overseer_sid
+            with McpClient(f"{label}-overseer", cmd, repo_dir, overseer_env) as ov_client:
+                ov_client.request(
+                    "initialize",
+                    {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "rpce-parity-overseer", "version": "1.0.0"},
+                    },
+                )
+                ov_client.notify("notifications/initialized")
+                data["become_overseer"] = ov_client.call_tool("become_overseer", {"session_id": worker_sid})
+                bo_payload = parse_json_safe(data["become_overseer"][1])
+                bo_req_id = str(bo_payload.get("request_id") or "")
+                if bo_req_id:
+                    subprocess.run(
+                        [
+                            cmd[0],
+                            "--state-dir",
+                            state_dir,
+                            "--cwd",
+                            repo_dir,
+                            "-c",
+                            "session_admin",
+                            "-j",
+                            json.dumps({"op": "approve_scope", "request_id": bo_req_id}),
+                        ],
+                        env=env,
+                        capture_output=True,
+                        check=True,
+                    )
+                sa_link = ov_client.call_tool("session_admin", {"op": "link", "session_id": worker_sid})
+                sa_inv = ov_client.call_tool("session_admin", {"op": "inventory", "limit": 10})
             data["session_admin"] = (sa_link, sa_inv)
 
             # 27. agent_session_link (list + poll)

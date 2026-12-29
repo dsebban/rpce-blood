@@ -86,25 +86,36 @@ priv fn workspace_id_from_cwd(cwd: str) -> str {
     std.path.normalize(trimmed)
 }
 
-/// Resolve an optional caller session ID: explicit `caller_session_id` / `session_id` / `REPOPROMPT_SESSION_ID`
-/// or the most recently updated persisted session in `state_dir`.
+/// Resolve an optional caller session ID:
+/// - When `REPOPROMPT_SESSION_ID` is set in the environment, it is authoritative; any conflicting
+///   `caller_session_id` argument is rejected (`caller_identity_mismatch`).
+/// - Otherwise checks explicit `caller_session_id`, optional `session_id`, or the most recently
+///   updated persisted session in `state_dir`.
 priv fn resolve_caller_session(
     args: std.json.Value,
     state_dir: str,
     allow_session_id_arg: bool,
 ) -> Option<AgentSessionRecord> needs { std.sys.Fs, std.sys.Env } fails { rp_core.RpError } {
-    if rp_core.arg_opt_str(args, "caller_session_id") is .Some(cid) {
+    if resolve_non_admin_caller_session_id(args)? is .Some(cid) {
+        if allow_session_id_arg {
+            if env_caller_session_id() is .Some(env_sid) {
+                if rp_core.arg_opt_str(args, "session_id") is .Some(sid)
+                    && !sid.trim().is_empty()
+                    && sid.trim() != "self"
+                    && sid.trim() != env_sid
+                {
+                    fail rp_core.RpError.new(
+                        "caller_identity_mismatch",
+                        "session_id '${sid.trim()}' does not match verified session identity '$env_sid'",
+                    )
+                }
+            }
+        }
         return load_session_at(state_dir, cid)?
     }
     if allow_session_id_arg {
         if rp_core.arg_opt_str(args, "session_id") is .Some(sid) {
             return load_session_at(state_dir, sid)?
-        }
-    }
-    if std.sys.Env.var("REPOPROMPT_SESSION_ID") is .Some(env_sid) && !env_sid.trim().is_empty() {
-        let loaded = load_session_at(state_dir, env_sid.trim())?
-        if loaded.is_some() {
-            return loaded
         }
     }
     let all = list_all_sessions_at(state_dir)
@@ -1298,6 +1309,7 @@ pub fn handle_agent_run(
         let .Some(rec) = load_session_at(state_dir, sid)? else {
             fail rp_core.RpError.not_found("session '$sid' not found")
         }
+        guard_turn_target_scope_authority(state_dir, rec, "agent_run steer")?
         if rec.status == .WaitingForInput || rec.pending_interaction.is_some() {
             fail rp_core.RpError.conflict("session '$sid' is waiting_for_input; use op='respond' instead of 'steer'")
         }
@@ -1366,6 +1378,7 @@ pub fn handle_agent_run(
         let wait_flag = rp_core.arg_opt_bool(args, "wait") ?? explicit_timeout.is_some()
         let timeout_sec = resolve_turn_timeout_sec(explicit_timeout, !wait_flag)
         let response_msg = "[response:${interaction_id}] ${final_prompt}"
+        guard_turn_target_scope_authority(state_dir, rec, "agent_run respond")?
 
         // Record the response and resume the agent turn (detached unless wait=true).
         run_or_record_turn(mut rec, response_msg, cwd, "workspace-write", !wait_flag, timeout_sec, state_dir)?
@@ -1672,6 +1685,7 @@ pub fn handle_agent_manage(
                 fail rp_core.RpError.invalid_params("output_path must be an absolute path or start with '~/'; got '$raw_p'")
             }
             let normalized = std.path.normalize(expanded)
+            rp_core.reject_protected_agent_state_path(state_dir, normalized, "agent_manage extract_handoff")?
             if !overwrite {
                 let exists = try {
                     std.sys.Fs.exists(normalized)?
@@ -1922,6 +1936,30 @@ pub fn handle_agent_manage(
 // ---------------------------------------------------------------------------
 
 /// Handle `become_overseer` (enable oversight on caller session, optionally link & dispatch to `session_id`).
+priv fn upsert_manageable_outbound_link(
+    mut caller: AgentSessionRecord,
+    target_id: str,
+    now: str,
+) {
+    let already = for i in 0..caller.outbound_links.len() {
+        if caller.outbound_links[i].target_session_id == target_id {
+            caller.outbound_links[i].can_manage = true
+            break true
+        }
+    } else {
+        false
+    }
+    if !already {
+        caller.outbound_links.push(SessionLink {
+            target_session_id: target_id.clone(),
+            can_manage: true,
+            created_by_caller: false,
+            snoozed_until: "",
+            created_at: now.clone(),
+        })
+    }
+}
+
 /// `cwd` is the caller's workspace; `target_cwd` is the launch directory of the `session_id` turn.
 pub fn handle_become_overseer(
     args: std.json.Value,
@@ -1968,31 +2006,34 @@ pub fn handle_become_overseer(
     caller.updated_at = now.clone()
 
     let linked_target_id: Option<str> = .None
+    let granted_scope_id: Option<str> = .None
+    let granted_scope_status: Option<str> = .None
+    let granted_request_id: Option<str> = .None
     if target_sid_opt is .Some(target_sid) {
         let .Some(target) = load_session_at(state_dir, target_sid)? else {
             fail rp_core.RpError.not_found("target session '$target_sid' not found")
         }
-        let already = for i in 0..caller.outbound_links.len() {
-            if caller.outbound_links[i].target_session_id == target.id {
-                caller.outbound_links[i].can_manage = true
-                break true
+        let (sid_grant, scope_st, req_id) = record_overseer_target_scope(
+            args,
+            state_dir,
+            caller.id,
+            target,
+            message_opt.is_some(),
+            now,
+        )?
+        granted_scope_id = .Some(move sid_grant)
+        granted_scope_status = .Some(scope_st.clone())
+        if !req_id.is_empty() {
+            granted_request_id = .Some(move req_id)
+        }
+        if scope_st == "granted" {
+            upsert_manageable_outbound_link(mut caller, target.id, now)
+            if message_opt is .Some(msg) {
+                guard_turn_target_scope_authority(state_dir, target, "become_overseer")?
+                run_or_record_turn(mut target, msg, target_cwd, "workspace-write", true, DEFAULT_DETACHED_TURN_TIMEOUT_SECONDS, state_dir)?
             }
-        } else {
-            false
+            linked_target_id = .Some(target.id.clone())
         }
-        if !already {
-            caller.outbound_links.push(SessionLink {
-                target_session_id: target.id.clone(),
-                can_manage: true,
-                created_by_caller: false,
-                snoozed_until: "",
-                created_at: now.clone(),
-            })
-        }
-        if message_opt is .Some(msg) {
-            run_or_record_turn(mut target, msg, target_cwd, "workspace-write", true, DEFAULT_DETACHED_TURN_TIMEOUT_SECONDS, state_dir)?
-        }
-        linked_target_id = .Some(target.id.clone())
     }
 
     save_session_at(state_dir, caller)?
@@ -2006,6 +2047,15 @@ pub fn handle_become_overseer(
     if linked_target_id is .Some(tid) {
         rp_core.json_push_str_field(mut out, "linked_session_id", tid, false)
         rp_core.json_push_bool_field(mut out, "dispatched", message_opt.is_some(), false)
+    }
+    if granted_scope_id is .Some(gid) {
+        rp_core.json_push_str_field(mut out, "scope_id", gid, false)
+    }
+    if granted_scope_status is .Some(gst) {
+        rp_core.json_push_str_field(mut out, "scope_status", gst, false)
+    }
+    if granted_request_id is .Some(grid) {
+        rp_core.json_push_str_field(mut out, "request_id", grid, false)
     }
     out.push_byte('}')
     out.into_str_lossy()
@@ -2115,6 +2165,7 @@ pub fn handle_agent_session_link(
         let .Some(rec) = load_session_at(state_dir, sid)? else {
             fail rp_core.RpError.not_found("session '$sid' not found")
         }
+        guard_turn_target_scope_authority(state_dir, rec, "agent_session_link $op")?
         if rec.status == .WaitingForInput || rec.pending_interaction.is_some() {
             fail rp_core.RpError.conflict("session '$sid' has a pending prompt; use op='respond' instead of '$op'")
         }
@@ -2406,25 +2457,15 @@ pub fn handle_session_admin(
     }
     let now = rp_core.now_rfc3339()
 
-    if op == "scope_status" || op == "request_scope" || op == "release_scope" || op == "confirmation_status" {
-        let scope_id = rp_core.arg_opt_str(args, "scope_id") ?? rp_core.new_uuid()
-        let out = std.bytes.Bytes.with_capacity(384)
-        out.push_byte('{')
-        rp_core.json_push_bool_field(mut out, "ok", true, true)
-        rp_core.json_push_str_field(mut out, "op", op, false)
-        rp_core.json_push_str_field(mut out, "status", if op == "release_scope" { "released" } else { "granted" }, false)
-        rp_core.json_push_str_field(mut out, "scope_id", scope_id, false)
-        rp_core.json_push_key(mut out, "capabilities", false)
-        let all_caps: Vec<str> = ["observe", "organize", "control", "restructure", "spawn", "worktree"]
-        rp_core.json_push_str_list(mut out, all_caps.view_of())
-        out.push_byte('}')
-        return out.into_str_lossy()
+    if dispatch_session_admin_scope_op(op, args, state_dir, cwd, now)? is .Some(scope_reply) {
+        return scope_reply
     }
 
     if op == "inventory" {
+        let scope_opt = authorize_session_admin_scope("inventory", args, state_dir, now, [])?
         let raw_limit = rp_core.arg_opt_u64(args, "limit") ?? 100
         let limit = if raw_limit == 0 { 1 } else if raw_limit > 500 { 500 } else { raw_limit }
-        let all = list_all_sessions_at(state_dir)
+        let all = filter_sessions_by_scope(list_all_sessions_at(state_dir).view_of(), scope_opt)
         all.sort_by { a, b => compare_ts_desc(a.last_activity_at, b.last_activity_at) }
 
         let matched: Vec<AgentSessionRecord> = []
@@ -2485,6 +2526,7 @@ pub fn handle_session_admin(
 
     if op == "get" {
         let rec = load_required_session(args, state_dir, "session_admin get")?
+        let _ = authorize_session_admin_scope("get", args, state_dir, now, [rec.clone()])?
         let out = std.bytes.Bytes.with_capacity(512)
         out.push_byte('{')
         rp_core.json_push_bool_field(mut out, "ok", true, true)
@@ -2496,8 +2538,9 @@ pub fn handle_session_admin(
     }
 
     if op == "tree" || op == "links" {
+        let scope_opt = authorize_session_admin_scope(op, args, state_dir, now, [])?
         let root_opt = rp_core.arg_opt_str(args, "session_id")
-        let all = list_all_sessions_at(state_dir)
+        let all = filter_sessions_by_scope(list_all_sessions_at(state_dir).view_of(), scope_opt)
         let out = std.bytes.Bytes.with_capacity(1024)
         out.push_byte('{')
         rp_core.json_push_bool_field(mut out, "ok", true, true)
@@ -2565,6 +2608,7 @@ pub fn handle_session_admin(
             }
             r
         }
+        let _ = authorize_session_admin_scope("rename", args, state_dir, now, [rec.clone()])?
         rec.name = new_name
         rec.updated_at = now
         save_session_at(state_dir, rec)?
@@ -2591,12 +2635,11 @@ pub fn handle_session_admin(
         if target_ids.is_empty() {
             fail rp_core.RpError.invalid_params("session_admin $op requires 'session_id' or 'targets'")
         }
+        let target_recs = load_and_authorize_admin_targets(op, args, state_dir, now, target_ids.view_of())?
         let preview = rp_core.arg_opt_bool(args, "preview") ?? false
         let updated_ids: Vec<str> = []
-        for i in 0..target_ids.len() {
-            let .Some(rec) = load_session_at(state_dir, target_ids[i])? else {
-                fail rp_core.RpError.not_found("session '${target_ids[i]}' not found")
-            }
+        for i in 0..target_recs.len() {
+            let rec = target_recs[i].clone()
             if !preview {
                 if op == "set_pin" {
                     let .Some(p) = rp_core.arg_opt_bool(args, "pinned") else {
@@ -2646,9 +2689,10 @@ pub fn handle_session_admin(
             fail rp_core.RpError.not_found("no active observer session found for $op")
         }
         if op == "link" {
-            let .Some(_) = load_session_at(state_dir, target_sid)? else {
+            let .Some(target_rec) = load_session_at(state_dir, target_sid)? else {
                 fail rp_core.RpError.not_found("target session '$target_sid' not found")
             }
+            let _ = authorize_session_admin_scope("link", args, state_dir, now, [target_rec])?
             let exists = for i in 0..caller.outbound_links.len() {
                 if caller.outbound_links[i].target_session_id == target_sid {
                     break true
@@ -2666,6 +2710,7 @@ pub fn handle_session_admin(
                 })
             }
         } else {
+            authorize_unlink_target(args, state_dir, now, target_sid)?
             let kept: Vec<SessionLink> = []
             for i in 0..caller.outbound_links.len() {
                 if caller.outbound_links[i].target_session_id != target_sid {
@@ -2696,6 +2741,7 @@ pub fn handle_session_admin(
         let .Some(rec) = load_session_at(state_dir, sid)? else {
             fail rp_core.RpError.not_found("session '$sid' not found")
         }
+        authorize_reparent_targets(args, state_dir, now, rec, parent_sid)?
         validate_reparent_acyclic(state_dir, sid, parent_sid)?
         rec.parent_session_id = parent_sid.clone()
         rec.updated_at = now
@@ -2717,6 +2763,7 @@ pub fn handle_session_admin(
         let .Some(src) = load_session_at(state_dir, sid)? else {
             fail rp_core.RpError.not_found("session '$sid' not found")
         }
+        let _ = authorize_session_admin_scope("fork", args, state_dir, now, [src.clone()])?
         let new_id = rp_core.new_uuid()
         let forked = src.clone()
         forked.id = new_id.clone()
@@ -2750,6 +2797,8 @@ pub fn handle_session_admin(
     }
 
     if op == "set_model" {
+        let rec = load_required_session(args, state_dir, "session_admin set_model")?
+        let _ = authorize_session_admin_scope("set_model", args, state_dir, now, [rec])?
         return handle_set_model_op(args, state_dir, settings_path, "session_admin set_model", now)?
     }
 

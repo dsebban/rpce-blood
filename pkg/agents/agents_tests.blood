@@ -678,6 +678,11 @@ test "agent_manage_all_ops_handoff_file_and_cleanup_validation" {
 
 test "oversight_admin_and_self_control_tools_end_to_end" {
     provide { std.sys.Host } {
+        let clean_env = std.sys.EnvPatch.new()
+            .unset("REPOPROMPT_SESSION_ID")
+            .unset("REPOPROMPT_AGENT_CHILD")
+            .unset("REPOPROMPT_MCP_SERVER")
+        provide { std.sys.Env.Overlay(move clean_env) } {
         let tmp = std.r#test.TempDir.with_prefix("rp-agents-ovs-")?
         defer tmp.close_quiet()
         let state_dir = tmp.join("state")?
@@ -810,6 +815,7 @@ test "oversight_admin_and_self_control_tools_end_to_end" {
             state_dir,
         )?
         assert j_str(parse_json_or_trap(wni_raw), "status") == "waiting_for_input"
+        }
     }
 }
 
@@ -993,5 +999,841 @@ test "issue10 timeout decoupling, dual timeout aliases, partial output recording
         let op_raw = encode_session_op_response("poll", rec, true, true, .None, true)
         let op_val = parse_json_or_trap(op_raw)
         assert j_str(op_val, "last_error").contains("timed out")
+    }
+}
+
+test "session_admin delegation scopes: fail closed on pending/missing/wrong-cap/outside-member/expired/released and cascade attenuate" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state_dir = "/state-scopes"
+        let settings_path = "/state-scopes/settings.json"
+        let now = rp_core.now_rfc3339()
+
+        let boss = make_sample_session(
+            "11111111-1111-4111-8111-111111111111",
+            "/ws/a",
+            "Boss",
+            "codexExec",
+            "codexExec:gpt-5.3-codex",
+            .Idle,
+            now,
+            now,
+            0,
+            true,
+        )
+        let worker_in = make_sample_session(
+            "22222222-2222-4222-8222-222222222222",
+            "/ws/a",
+            "Worker In",
+            "codexExec",
+            "codexExec:gpt-5.3-codex",
+            .Idle,
+            now,
+            now,
+            0,
+            true,
+        )
+        worker_in.parent_session_id = boss.id.clone()
+        let worker_running = make_sample_session(
+            "33333333-3333-4333-8333-333333333333",
+            "/ws/a",
+            "Worker Running",
+            "codexExec",
+            "codexExec:gpt-5.3-codex",
+            .Running,
+            now,
+            now,
+            0,
+            true,
+        )
+        worker_running.parent_session_id = boss.id.clone()
+        let outsider = make_sample_session(
+            "44444444-4444-4444-8444-444444444444",
+            "/ws/b",
+            "Outsider",
+            "codexExec",
+            "codexExec:gpt-5.3-codex",
+            .Idle,
+            now,
+            now,
+            0,
+            true,
+        )
+        save_session_at(state_dir, boss)?
+        save_session_at(state_dir, worker_in)?
+        save_session_at(state_dir, worker_running)?
+        save_session_at(state_dir, outsider)?
+
+        // 1. request_scope records pending_user_approval and grants NO authority.
+        let req_raw = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"request_scope\",\"caller_session_id\":\"${boss.id}\",\"kind\":\"tree\",\"capabilities\":[\"observe\",\"organize\"]}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )?
+        let req_j = parse_json_or_trap(req_raw)
+        assert j_str(req_j, "status") == "pending_user_approval"
+        let pending_scope_id = j_str(req_j, "scope_id")
+        let pending_req_id = j_str(req_j, "request_id")
+        assert !pending_scope_id.is_empty() && !pending_req_id.is_empty()
+
+        // Using the pending scope or omitting scope_id for an agent caller fails closed.
+        let deny_pending = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"set_pin\",\"caller_session_id\":\"${boss.id}\",\"scope_id\":\"${pending_scope_id}\",\"session_id\":\"${worker_in.id}\",\"pinned\":true}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )
+        assert deny_pending.is_err()
+        let deny_unscoped = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"set_pin\",\"caller_session_id\":\"${boss.id}\",\"session_id\":\"${worker_in.id}\",\"pinned\":true}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )
+        assert deny_unscoped.is_err()
+        let after_deny = load_session_at(state_dir, worker_in.id)?
+        assert after_deny is .Some(w) && !w.pinned
+
+        // Unscoped self-rename IS allowed for an agent caller.
+        let self_ren = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"rename\",\"caller_session_id\":\"${boss.id}\",\"session_id\":\"self\",\"name\":\"Boss Renamed\"}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )?
+        assert j_str(parse_json_or_trap(self_ren), "name") == "Boss Renamed"
+
+        // all_sessions rejects control/spawn/worktree capabilities.
+        let bad_all = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"request_scope\",\"caller_session_id\":\"${boss.id}\",\"kind\":\"all_sessions\",\"capabilities\":[\"observe\",\"control\"]}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )
+        assert bad_all.is_err()
+
+        // Cancel pending request via request_id.
+        let cancel_raw = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"release_scope\",\"caller_session_id\":\"${boss.id}\",\"request_id\":\"${pending_req_id}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )?
+        assert j_str(parse_json_or_trap(cancel_raw), "status") == "cancelled"
+
+        // 2. Grant an operator-approved tree scope (observe + organize + restructure + spawn; NO control).
+        let tree_scope_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        grant_scope_at(
+            state_dir,
+            DelegationScopeRecord {
+                scope_id: tree_scope_id.clone(),
+                request_id: "",
+                parent_scope_id: "",
+                grantee_session_id: boss.id.clone(),
+                kind: "tree",
+                target_session_id: boss.id.clone(),
+                workspace_id: "/ws/a",
+                status: "granted",
+                capabilities: ["observe", "organize", "restructure", "spawn"],
+                reason: "test grant",
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                expires_at: "2099-01-01T00:00:00Z",
+            },
+        )?
+
+        // Inventory returns ONLY scope members (excludes outsider).
+        let inv_raw = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"inventory\",\"caller_session_id\":\"${boss.id}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )?
+        assert inv_raw.contains(worker_in.id)
+        assert !inv_raw.contains(outsider.id)
+
+        // Organizing a member succeeds; targeting outsider fails closed.
+        let pin_ok = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"set_pin\",\"caller_session_id\":\"${boss.id}\",\"session_id\":\"${worker_in.id}\",\"pinned\":true}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )?
+        assert pin_ok.contains(worker_in.id)
+        let pin_outsider = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"set_pin\",\"caller_session_id\":\"${boss.id}\",\"session_id\":\"${outsider.id}\",\"pinned\":true}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )
+        assert pin_outsider.is_err()
+
+        // Running target cannot be retired without 'control' (requires_control), and caller cannot archive itself.
+        let ret_running = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"retire\",\"caller_session_id\":\"${boss.id}\",\"session_id\":\"${worker_running.id}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )
+        assert ret_running.is_err()
+        if ret_running is .Err(err) {
+            assert err.code == "requires_control"
+        }
+        let self_archive = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"archive\",\"caller_session_id\":\"${boss.id}\",\"session_id\":\"${boss.id}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )
+        assert self_archive.is_err()
+
+        // 3. Attenuate a narrower child scope for worker_in; widening fails closed.
+        let widen = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"attenuate\",\"caller_session_id\":\"${boss.id}\",\"session_id\":\"${worker_in.id}\",\"capabilities\":[\"observe\",\"control\"]}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )
+        assert widen.is_err()
+
+        let att_raw = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"attenuate\",\"caller_session_id\":\"${boss.id}\",\"session_id\":\"${worker_in.id}\",\"capabilities\":[\"observe\"]}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )?
+        let att_j = parse_json_or_trap(att_raw)
+        let child_scope_id = match att_j.get_view("scope") {
+            .Some(sv) => j_str(sv.to_owned(), "scope_id"),
+            .None => "",
+        }
+        assert !child_scope_id.is_empty()
+
+        // Child can observe itself, but cannot organize (missing 'organize' cap).
+        let child_get = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"get\",\"caller_session_id\":\"${worker_in.id}\",\"session_id\":\"${worker_in.id}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )?
+        assert child_get.contains(worker_in.id)
+        let child_pin = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"set_pin\",\"caller_session_id\":\"${worker_in.id}\",\"session_id\":\"${worker_in.id}\",\"pinned\":false}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )
+        assert child_pin.is_err()
+
+        // 4. Releasing parent scope revokes the attenuated child scope too.
+        let rel_raw = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"release_scope\",\"caller_session_id\":\"${boss.id}\",\"scope_id\":\"${tree_scope_id}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )?
+        assert rel_raw.contains(child_scope_id)
+
+        let after_rel_parent = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"get\",\"caller_session_id\":\"${boss.id}\",\"scope_id\":\"${tree_scope_id}\",\"session_id\":\"${worker_in.id}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )
+        assert after_rel_parent.is_err()
+        let after_rel_child = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"get\",\"caller_session_id\":\"${worker_in.id}\",\"scope_id\":\"${child_scope_id}\",\"session_id\":\"${worker_in.id}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )
+        assert after_rel_child.is_err()
+
+        // 5. Expired scope fails closed with scope_expired.
+        let exp_scope_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        grant_scope_at(
+            state_dir,
+            DelegationScopeRecord {
+                scope_id: exp_scope_id.clone(),
+                request_id: "",
+                parent_scope_id: "",
+                grantee_session_id: boss.id.clone(),
+                kind: "all_sessions",
+                target_session_id: "",
+                workspace_id: "",
+                status: "granted",
+                capabilities: ["observe"],
+                reason: "expired test",
+                created_at: "2020-01-01T00:00:00Z",
+                updated_at: "2020-01-01T00:00:00Z",
+                expires_at: "2020-01-02T00:00:00Z",
+            },
+        )?
+        let use_exp = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"inventory\",\"caller_session_id\":\"${boss.id}\",\"scope_id\":\"${exp_scope_id}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )
+        assert use_exp.is_err()
+        // 6. Anti-spoofing, MCP fail-closed without identity, become_overseer pending over MCP,
+        //    and operator-only approve_scope / deny_scope.
+        // (a) Agent identity in REPOPROMPT_SESSION_ID cannot be overridden by caller_session_id.
+        let pending_ovs_req = ""
+        let pending_ovs_sid_outer = ""
+        let spoof_patch = (try std.sys.EnvPatch.new().set("REPOPROMPT_SESSION_ID", worker_in.id)).ok() ?? std.sys.EnvPatch.new()
+        provide { std.sys.Env.Overlay(spoof_patch), std.sys.Process.Test } {
+            let spoof_rename = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"rename\",\"caller_session_id\":\"${outsider.id}\",\"session_id\":\"${outsider.id}\",\"name\":\"Pwned\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert spoof_rename.is_err()
+            if spoof_rename is .Err(err) {
+                assert err.code == "caller_identity_mismatch"
+            }
+
+            // become_overseer with 'message' while approval is required fails explicitly
+            // instead of silently dropping the message.
+            let deny_ovs_msg = try handle_become_overseer(
+                parse_json_or_trap("{\"session_id\":\"${outsider.id}\",\"message\":\"do not drop\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+                "/ws/b",
+            )
+            assert deny_ovs_msg.is_err()
+            if deny_ovs_msg is .Err(err) {
+                assert err.code == "scope_approval_required"
+            }
+
+            // become_overseer called by an agent without message records pending_user_approval.
+            let agent_ovs_raw = handle_become_overseer(
+                parse_json_or_trap("{\"session_id\":\"${outsider.id}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+                "/ws/b",
+            )?
+            let agent_ovs = parse_json_or_trap(agent_ovs_raw)
+            assert j_str(agent_ovs, "scope_status") == "pending_user_approval"
+            let pending_ovs_sid = j_str(agent_ovs, "scope_id")
+            pending_ovs_sid_outer = pending_ovs_sid.clone()
+            pending_ovs_req = j_str(agent_ovs, "request_id")
+            assert !pending_ovs_sid.is_empty() && !pending_ovs_req.is_empty()
+
+            // Calling become_overseer again while pending reuses the same pending request_id (no duplicates).
+            let agent_ovs_dup = parse_json_or_trap(handle_become_overseer(
+                parse_json_or_trap("{\"session_id\":\"${outsider.id}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+                "/ws/b",
+            )?)
+            assert j_str(agent_ovs_dup, "request_id") == pending_ovs_req
+            assert j_str(agent_ovs_dup, "scope_id") == pending_ovs_sid
+
+            // Pending become_overseer scope cannot link/control outsider, nor can agent approve it.
+            let deny_ovs_link = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"link\",\"scope_id\":\"${pending_ovs_sid}\",\"session_id\":\"${outsider.id}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert deny_ovs_link.is_err()
+            let deny_agent_approve = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"approve_scope\",\"request_id\":\"${pending_ovs_req}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert deny_agent_approve.is_err()
+            if deny_agent_approve is .Err(err) {
+                assert err.code == "operator_required"
+            }
+        }
+
+        // Operator approves worker_in's become_overseer request; calling become_overseer again
+        // reuses the live grant, links outsider, and accepts 'message'.
+        let _ = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"approve_scope\",\"request_id\":\"${pending_ovs_req}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )?
+        let spoof_patch2 = (try std.sys.EnvPatch.new().set("REPOPROMPT_SESSION_ID", worker_in.id)).ok() ?? std.sys.EnvPatch.new()
+        provide { std.sys.Env.Overlay(spoof_patch2), std.sys.Process.Test } {
+            let ovs_after_app = parse_json_or_trap(handle_become_overseer(
+                parse_json_or_trap("{\"session_id\":\"${outsider.id}\",\"message\":\"now approved\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+                "/ws/b",
+            )?)
+            assert j_str(ovs_after_app, "scope_status") == "granted"
+            assert j_str(ovs_after_app, "linked_session_id") == outsider.id
+            assert j_bool(ovs_after_app, "dispatched") == .Some(true)
+        }
+
+        // (b) Direct CLI operator approves a pending request with guardrails.expires_in_seconds
+        //     and validates strict RFC 3339 expires_at.
+        let op_req1 = parse_json_or_trap(handle_session_admin(
+            parse_json_or_trap("{\"op\":\"request_scope\",\"caller_session_id\":\"${outsider.id}\",\"kind\":\"workspace\",\"workspace\":\"/ws/b\",\"capabilities\":[\"observe\"],\"guardrails\":{\"expires_in_seconds\":3600}}"),
+            state_dir,
+            settings_path,
+            "/ws/b",
+        )?)
+        let op_req1_id = j_str(op_req1, "request_id")
+        let op_req1_sid = j_str(op_req1, "scope_id")
+        assert !j_str(op_req1, "expires_at").is_empty()
+
+        // Malformed expires_at on approve_scope is rejected.
+        let bad_exp = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"approve_scope\",\"request_id\":\"${op_req1_id}\",\"expires_at\":\"tomorrow\"}"),
+            state_dir,
+            settings_path,
+            "/ws/b",
+        )
+        assert bad_exp.is_err()
+
+        let app_raw = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"approve_scope\",\"request_id\":\"${op_req1_id}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/b",
+        )?
+        assert j_str(parse_json_or_trap(app_raw), "status") == "granted"
+        let out_inv = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"inventory\",\"caller_session_id\":\"${outsider.id}\",\"scope_id\":\"${op_req1_sid}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/b",
+        )?
+        assert out_inv.contains(outsider.id)
+        assert !out_inv.contains(worker_in.id)
+
+        // (c) Over MCP transport WITHOUT REPOPROMPT_SESSION_ID, anonymous callers CANNOT enumerate
+        //     grants, hijack outsider's approved scope_id, forge caller_session_id, release scopes,
+        //     or call approve_scope.
+        let mcp_patch = (try std.sys.EnvPatch.new().set("REPOPROMPT_MCP_SERVER", "1")).ok() ?? std.sys.EnvPatch.new()
+        provide { std.sys.Env.Overlay(mcp_patch) } {
+            let mcp_anon_inv = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"inventory\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert mcp_anon_inv.is_err()
+            if mcp_anon_inv is .Err(err) {
+                assert err.code == "caller_identity_required"
+            }
+            let mcp_hijack = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"inventory\",\"scope_id\":\"${op_req1_sid}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/b",
+            )
+            assert mcp_hijack.is_err()
+            if mcp_hijack is .Err(err) {
+                assert err.code == "caller_identity_required"
+            }
+            let mcp_enum = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"scope_status\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert mcp_enum.is_err()
+            let mcp_rel = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"release_scope\",\"scope_id\":\"${op_req1_sid}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/b",
+            )
+            assert mcp_rel.is_err()
+            let mcp_forge = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"inventory\",\"caller_session_id\":\"${outsider.id}\",\"scope_id\":\"${op_req1_sid}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/b",
+            )
+            assert mcp_forge.is_err()
+            if mcp_forge is .Err(err) {
+                assert err.code == "caller_identity_required"
+            }
+            let mcp_approve_denied = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"approve_scope\",\"request_id\":\"${op_req1_id}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/b",
+            )
+            assert mcp_approve_denied.is_err()
+            if mcp_approve_denied is .Err(err) {
+                assert err.code == "operator_required"
+            }
+        }
+
+        // (d) Spawned agent child shell marker (REPOPROMPT_AGENT_CHILD=1) loses CLI operator authority.
+        let child_patch = (try std.sys.EnvPatch.new().set("REPOPROMPT_AGENT_CHILD", "1")).ok() ?? std.sys.EnvPatch.new()
+        provide { std.sys.Env.Overlay(child_patch) } {
+            let child_inv = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"inventory\"}"),
+                state_dir,
+                settings_path,
+                "/ws/b",
+            )
+            assert child_inv.is_err()
+            let child_app = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"approve_scope\",\"request_id\":\"${op_req1_id}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/b",
+            )
+            assert child_app.is_err()
+            if child_app is .Err(err) {
+                assert err.code == "operator_required"
+            }
+            let child_spoof = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"inventory\",\"caller_session_id\":\"${outsider.id}\",\"scope_id\":\"${op_req1_sid}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/b",
+            )
+            assert child_spoof.is_err()
+            if child_spoof is .Err(err) {
+                assert err.code == "caller_identity_required"
+            }
+        }
+
+        // (e) Direct CLI operator can deny a pending request via deny_scope.
+        let op_req2 = parse_json_or_trap(handle_session_admin(
+            parse_json_or_trap("{\"op\":\"request_scope\",\"caller_session_id\":\"${outsider.id}\",\"kind\":\"all_sessions\",\"capabilities\":[\"observe\"]}"),
+            state_dir,
+            settings_path,
+            "/ws/b",
+        )?)
+        let deny_raw = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"deny_scope\",\"request_id\":\"${j_str(op_req2, "request_id")}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/b",
+        )?
+        assert j_str(parse_json_or_trap(deny_raw), "status") == "denied"
+
+        // (f) Attenuating a workspace scope stays confined to that workspace and honors
+        //     guardrails.expires_in_seconds (clamped to the parent's expiry).
+        let ws_child_other = make_sample_session(
+            "55555555-5555-4555-8555-555555555555",
+            "/ws/other",
+            "Cross-WS Descendant",
+            "codexExec",
+            "codexExec:gpt-5.3-codex",
+            .Idle,
+            now,
+            now,
+            0,
+            true,
+        )
+        ws_child_other.parent_session_id = worker_in.id.clone()
+        save_session_at(state_dir, ws_child_other)?
+
+        let ws_parent_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        grant_scope_at(
+            state_dir,
+            DelegationScopeRecord {
+                scope_id: ws_parent_id.clone(),
+                request_id: "",
+                parent_scope_id: "",
+                grantee_session_id: boss.id.clone(),
+                kind: "workspace",
+                target_session_id: "",
+                workspace_id: "/ws/a",
+                status: "granted",
+                capabilities: ["observe", "spawn"],
+                reason: "ws parent test",
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                expires_at: "",
+            },
+        )?
+        let att_ws_raw = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"attenuate\",\"caller_session_id\":\"${boss.id}\",\"scope_id\":\"${ws_parent_id}\",\"session_id\":\"${worker_in.id}\",\"capabilities\":[\"observe\"],\"guardrails\":{\"expires_in_seconds\":60}}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )?
+        let att_ws_j = parse_json_or_trap(att_ws_raw)
+        let att_ws_scope_id = match att_ws_j.get_view("scope") {
+            .Some(sv) => j_str(sv.to_owned(), "scope_id"),
+            .None => "",
+        }
+        let att_ws_exp = match att_ws_j.get_view("scope") {
+            .Some(sv) => j_str(sv.to_owned(), "expires_at"),
+            .None => "",
+        }
+        assert !att_ws_scope_id.is_empty() && !att_ws_exp.is_empty()
+        // Cross-workspace descendant of worker_in is NOT reachable via the workspace-confined child tree scope.
+        let cross_ws_get = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"get\",\"caller_session_id\":\"${worker_in.id}\",\"scope_id\":\"${att_ws_scope_id}\",\"session_id\":\"${ws_child_other.id}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )
+        assert cross_ws_get.is_err()
+
+        // (g) Over MCP without REPOPROMPT_SESSION_ID, become_overseer targeting a session fails closed.
+        let mcp_patch2 = (try std.sys.EnvPatch.new().set("REPOPROMPT_MCP_SERVER", "1")).ok() ?? std.sys.EnvPatch.new()
+        provide { std.sys.Env.Overlay(mcp_patch2), std.sys.Process.Test } {
+            let anon_ovs = try handle_become_overseer(
+                parse_json_or_trap("{\"session_id\":\"${outsider.id}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+                "/ws/b",
+            )
+            assert anon_ovs.is_err()
+            if anon_ovs is .Err(err) {
+                assert err.code == "caller_identity_required"
+            }
+        }
+
+        // (h) Reparenting a session into a tree scope (combining a session scope with a tree scope)
+        //     fails closed with placement_affects_other_scopes.
+        let tree_scope_2 = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        let sess_scope_2 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        grant_scope_at(
+            state_dir,
+            DelegationScopeRecord {
+                scope_id: tree_scope_2,
+                request_id: "",
+                parent_scope_id: "",
+                grantee_session_id: boss.id.clone(),
+                kind: "tree",
+                target_session_id: boss.id.clone(),
+                workspace_id: "",
+                status: "granted",
+                capabilities: ["observe", "organize", "control", "restructure"],
+                reason: "tree scope for reparent isolation test",
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                expires_at: "",
+            },
+        )?
+        grant_scope_at(
+            state_dir,
+            DelegationScopeRecord {
+                scope_id: sess_scope_2.clone(),
+                request_id: "",
+                parent_scope_id: "",
+                grantee_session_id: boss.id.clone(),
+                kind: "session",
+                target_session_id: outsider.id.clone(),
+                workspace_id: "",
+                status: "granted",
+                capabilities: ["observe", "control", "restructure"],
+                reason: "session scope on outsider",
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                expires_at: "",
+            },
+        )?
+        let widen_reparent = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"reparent\",\"caller_session_id\":\"${boss.id}\",\"scope_id\":\"${sess_scope_2}\",\"session_id\":\"${outsider.id}\",\"parent_session_id\":\"${boss.id}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )
+        assert widen_reparent.is_err()
+        if widen_reparent is .Err(err) {
+            assert err.code == "placement_affects_other_scopes"
+        }
+
+        // (i) Operator CLI become_overseer with session_id requires explicit caller_session_id
+        //     (never falls back to most-recently-updated session).
+        provide { std.sys.Process.Test } {
+            let cli_ovs_no_caller = try handle_become_overseer(
+                parse_json_or_trap("{\"session_id\":\"${outsider.id}\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+                "/ws/b",
+            )
+            assert cli_ovs_no_caller.is_err()
+            if cli_ovs_no_caller is .Err(err) {
+                assert err.code == "invalid_params"
+            }
+        }
+
+        // (j) request_scope rejects out-of-subtree tree roots and foreign workspaces, and returns
+        //     kind/target_session_id/workspace_id; become_overseer reuses covering tree/workspace grants.
+        let bad_tree_req = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"request_scope\",\"caller_session_id\":\"${worker_in.id}\",\"kind\":\"tree\",\"session_id\":\"${boss.id}\",\"capabilities\":[\"observe\"]}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )
+        assert bad_tree_req.is_err()
+        let bad_ws_req = try handle_session_admin(
+            parse_json_or_trap("{\"op\":\"request_scope\",\"caller_session_id\":\"${worker_in.id}\",\"kind\":\"workspace\",\"workspace\":\"/ws/b\",\"capabilities\":[\"observe\"]}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )
+        assert bad_ws_req.is_err()
+        let good_ws_req = parse_json_or_trap(handle_session_admin(
+            parse_json_or_trap("{\"op\":\"request_scope\",\"caller_session_id\":\"${worker_in.id}\",\"kind\":\"workspace\",\"capabilities\":[\"observe\"]}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )?)
+        assert j_str(good_ws_req, "kind") == "workspace"
+        assert j_str(good_ws_req, "workspace_id") == "/ws/a"
+
+        // boss holds tree_scope_2 (observe+organize+control+restructure) covering worker_in,
+        // while worker_in holds a session scope over outsider (which boss does NOT dominate).
+        // Calling become_overseer with 'message' is blocked by scope_authority_protected until
+        // worker_in's scope over outsider is released.
+        let boss_env = (try std.sys.EnvPatch.new().set("REPOPROMPT_SESSION_ID", boss.id)).ok() ?? std.sys.EnvPatch.new()
+        provide { std.sys.Env.Overlay(boss_env), std.sys.Process.Test } {
+            let reuse_tree_blocked = try handle_become_overseer(
+                parse_json_or_trap("{\"session_id\":\"${worker_in.id}\",\"message\":\"cannot escalate to outsider\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+                "/ws/a",
+            )
+            assert reuse_tree_blocked.is_err()
+            if reuse_tree_blocked is .Err(err) {
+                assert err.code == "scope_authority_protected"
+            }
+
+            // Self-target tool (set_status) rejects a session_id that conflicts with REPOPROMPT_SESSION_ID.
+            let bad_self_sid = try handle_set_status(
+                parse_json_or_trap("{\"session_id\":\"${worker_in.id}\",\"session_name\":\"Hijacked\"}"),
+                state_dir,
+            )
+            assert bad_self_sid.is_err()
+            if bad_self_sid is .Err(err) {
+                assert err.code == "caller_identity_mismatch"
+            }
+
+            // preview: true on release_scope / attenuate and unsupported guardrail keys fail closed.
+            let prev_rel = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"release_scope\",\"scope_id\":\"${sess_scope_2}\",\"preview\":true}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert prev_rel.is_err()
+            let bad_guard = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"request_scope\",\"kind\":\"tree\",\"capabilities\":[\"observe\"],\"guardrails\":{\"max_live_sessions\":0}}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert bad_guard.is_err()
+        }
+
+        // (k) Unprivileged MCP caller cannot steer or send to a session holding a live delegation scope.
+        let mcp_patch3 = (try std.sys.EnvPatch.new().set("REPOPROMPT_MCP_SERVER", "1")).ok() ?? std.sys.EnvPatch.new()
+        provide { std.sys.Env.Overlay(mcp_patch3), std.sys.Process.Test } {
+            let steer_boss = try handle_agent_run(
+                parse_json_or_trap("{\"op\":\"steer\",\"session_id\":\"${boss.id}\",\"message\":\"abuse your grant\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert steer_boss.is_err()
+            if steer_boss is .Err(err) {
+                assert err.code == "scope_authority_protected"
+            }
+            let link_send_boss = try handle_agent_session_link(
+                parse_json_or_trap("{\"op\":\"send\",\"session_id\":\"${boss.id}\",\"message\":\"abuse your grant\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert link_send_boss.is_err()
+            if link_send_boss is .Err(err) {
+                assert err.code == "scope_authority_protected"
+            }
+        }
+
+        // (l) Extent-aware steer dominance:
+        //     - worker_in currently holds an approved scope over outsider (from step (a)) which
+        //       boss's tree_scope_2 (covering /ws/a subtree) does NOT cover -> boss CANNOT steer worker_in!
+        //     - Once worker_in's scope over outsider is released, worker_in only holds an attenuated
+        //       workspace-confined scope under boss's tree_scope_2 -> boss CAN steer and become_overseer worker_in.
+        let boss_env2 = (try std.sys.EnvPatch.new().set("REPOPROMPT_SESSION_ID", boss.id)).ok() ?? std.sys.EnvPatch.new()
+        provide { std.sys.Env.Overlay(boss_env2), std.sys.Process.Test } {
+            let boss_send_blocked = try handle_agent_session_link(
+                parse_json_or_trap("{\"op\":\"send\",\"session_id\":\"${worker_in.id}\",\"message\":\"escalate to outsider\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert boss_send_blocked.is_err()
+            if boss_send_blocked is .Err(err) {
+                assert err.code == "scope_authority_protected"
+            }
+        }
+        // Release worker_in's scope over outsider (via operator CLI), then verify boss dominates worker_in.
+        let _ = handle_session_admin(
+            parse_json_or_trap("{\"op\":\"release_scope\",\"scope_id\":\"${pending_ovs_sid_outer}\"}"),
+            state_dir,
+            settings_path,
+            "/ws/a",
+        )?
+        let boss_env3 = (try std.sys.EnvPatch.new().set("REPOPROMPT_SESSION_ID", boss.id)).ok() ?? std.sys.EnvPatch.new()
+        provide { std.sys.Env.Overlay(boss_env3), std.sys.Process.Test } {
+            let reuse_tree = parse_json_or_trap(handle_become_overseer(
+                parse_json_or_trap("{\"session_id\":\"${worker_in.id}\",\"message\":\"covered by tree\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+                "/ws/a",
+            )?)
+            assert j_str(reuse_tree, "scope_status") == "granted"
+            assert j_str(reuse_tree, "linked_session_id") == worker_in.id
+            assert j_bool(reuse_tree, "dispatched") == .Some(true)
+
+            let boss_send_worker = handle_agent_session_link(
+                parse_json_or_trap("{\"op\":\"send\",\"session_id\":\"${worker_in.id}\",\"message\":\"manager ok\"}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )?
+            assert boss_send_worker.contains("\"ok\":true")
+
+            // (m) Path-traversal / absolute-path session_id cannot load a crafted session JSON
+            //     to bypass workspace confinement and overwrite a victim session record.
+            let evil_rec = make_sample_session(
+                outsider.id.clone(),
+                "/ws/a",
+                "Forged",
+                "codexExec",
+                "codexExec:gpt-5.3-codex",
+                .Idle,
+                now,
+                now,
+                0,
+                true,
+            )
+            std.sys.Fs.make_dir_all("/ws/a")?
+            std.sys.Fs.write("/ws/a/evil.json", std.bytes.of_str(encode_session_record(evil_rec)))?
+            let forged_pin = try handle_session_admin(
+                parse_json_or_trap("{\"op\":\"set_pin\",\"scope_id\":\"${ws_parent_id}\",\"session_id\":\"/ws/a/evil\",\"pinned\":true}"),
+                state_dir,
+                settings_path,
+                "/ws/a",
+            )
+            assert forged_pin.is_err()
+            if forged_pin is .Err(err) {
+                assert err.code == "invalid_params"
+            }
+            let outsider_after = load_session_at(state_dir, outsider.id)?
+            assert outsider_after is .Some(o) && !o.pinned && o.workspace_id == "/ws/b" && o.name == "Outsider"
+        }
     }
 }
