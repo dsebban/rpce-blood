@@ -1,0 +1,1545 @@
+/// Image helpers for FX, ported from upstream `src/core/images/**`:
+/// image_route (pure per-request routing state machine), image_data
+/// (dimensions, limits, media types, base64 header reads, tool image JSON),
+/// tool_image_display (folder naming, view eligibility, whole-PNG check),
+/// image_attachments (capture budgets, too-large/fitted notices, source
+/// plans, placeholder rewrites, ids, badges), image_commands (Ctrl+V rule,
+/// command texts, pending lists, clipboard notices) and clipboard_read
+/// (outcome mapping and the pure read-phase state machine).
+/// Pure, testable functions: no I/O, no clock, no globals.
+/// OS-specific parts (osascript clipboard, png_downscale/image_fit, file
+/// swapping, terminal image queries) are documented as not ported here.
+namespace fx.core.images
+
+// ---------------------------------------------------------------------------
+// image_route.zig: how images reach the model on one request.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) pub enum Support { Unknown, NonNative, Native }
+
+pub struct CatalogTags { vision: bool, file_input: bool }
+
+pub enum CatalogView {
+    Down,
+    Missing,
+    Listed { tags: CatalogTags },
+}
+
+/// Images reach the model inline exactly when the catalog lists `vision`.
+pub fn support_from_catalog(view: CatalogView) -> Support {
+    match view {
+        .Down => Support.Unknown,
+        .Missing => Support.Unknown,
+        .Listed { tags } => if tags.vision { Support.Native } else { Support.NonNative },
+    }
+}
+
+@derive(Copy, Eq) pub enum Route { Native, Fallback, Unavailable }
+@derive(Copy, Eq) pub enum VisionMode { Unavailable, Optional, Required }
+@derive(Copy, Eq) pub enum ToolImages { None, Attached, WithheldFallback, WithheldDeadEnd, WithheldUnknown }
+@derive(Copy, Eq) pub enum FailReason { CapabilityUnknown, NoNativeImage }
+
+@derive(Copy, Eq) pub struct ImageRequest {
+    user_images: bool,
+    earlier_images: bool,
+    pending_images: bool,
+    tool_images: bool,
+    fallback: bool,
+    catalog_down: bool,
+}
+
+@derive(Copy, Eq) pub struct ImageRouteState {
+    support: Support = .Unknown,
+    resolved: bool = false,
+    notified: bool = false,
+    pending: Option<ImageRequest> = Option.None,
+}
+
+pub enum ImageRouteEvent {
+    TurnStarted { support: Support },
+    RequestReady { request: ImageRequest },
+    CapabilitiesResolved { support: Support },
+    ModelChanged { support: Support },
+}
+
+@derive(Copy, Eq) pub struct ImageDecision {
+    route: Route,
+    mode: VisionMode,
+    tool_images: ToolImages,
+    earlier_images: ToolImages,
+}
+
+@derive(Copy, Eq) pub enum ImageEffect {
+    ResolveCapabilities,
+    NotifyCatalogDown,
+    Send { decision: ImageDecision },
+    Fail { reason: FailReason },
+}
+
+pub struct ImageRouteOutput {
+    state: ImageRouteState,
+    first: Option<ImageEffect>,
+    second: Option<ImageEffect>,
+}
+
+pub fn image_route_effect_count(out: ImageRouteOutput) -> u64 {
+    let n = 0u64
+    match out.first { .Some(_) => n += 1u64, .None => () }
+    match out.second { .Some(_) => n += 1u64, .None => () }
+    n
+}
+
+pub fn image_route_effect(out: ImageRouteOutput, index: u64) -> Option<ImageEffect> {
+    if index == 0u64 { return out.first }
+    if index == 1u64 { return out.second }
+    Option.None
+}
+
+fn image_route_output(state: ImageRouteState, first: Option<ImageEffect>, second: Option<ImageEffect>) -> ImageRouteOutput {
+    ImageRouteOutput { state: state, first: first, second: second }
+}
+
+fn image_route_has_images(request: ImageRequest) -> bool {
+    request.user_images || request.earlier_images || request.tool_images
+}
+
+fn image_route_withholds_unknown(chosen: ImageDecision) -> bool {
+    chosen.tool_images == .WithheldUnknown || chosen.earlier_images == .WithheldUnknown
+}
+
+fn image_route_held(present: bool, support: Support, route: Route) -> ToolImages {
+    if !present { return .None }
+    match support {
+        .Native => .Attached,
+        .Unknown => .WithheldUnknown,
+        .NonNative => if route == .Fallback { .WithheldFallback } else { .WithheldDeadEnd },
+    }
+}
+
+/// The image handling `support` implies for `request`.
+pub fn image_route_decision(support: Support, request: ImageRequest) -> ImageDecision {
+    let route = match support {
+        .Native => Route.Native,
+        .Unknown => Route.Unavailable,
+        .NonNative => if request.fallback { Route.Fallback } else { Route.Unavailable },
+    }
+    let mode = if route != .Fallback {
+        VisionMode.Unavailable
+    } else if request.pending_images {
+        VisionMode.Required
+    } else {
+        VisionMode.Optional
+    }
+    ImageDecision {
+        route: route,
+        mode: mode,
+        tool_images: image_route_held(request.tool_images, support, route),
+        earlier_images: image_route_held(request.earlier_images, support, route),
+    }
+}
+
+fn image_route_decide(state: ImageRouteState, request: ImageRequest) -> ImageRouteOutput {
+    let chosen = image_route_decision(state.support, request)
+    if request.user_images && chosen.route == .Unavailable {
+        let reason = if state.support == .Unknown { FailReason.CapabilityUnknown } else { FailReason.NoNativeImage }
+        return image_route_output(state, Option.Some(ImageEffect.Fail { reason: reason }), Option.None)
+    }
+    if image_route_withholds_unknown(chosen) && request.catalog_down && !state.notified {
+        let next = ImageRouteState { support: state.support, resolved: state.resolved, notified: true, pending: state.pending }
+        return image_route_output(next, Option.Some(ImageEffect.NotifyCatalogDown), Option.Some(ImageEffect.Send { decision: chosen }))
+    }
+    image_route_output(state, Option.Some(ImageEffect.Send { decision: chosen }), Option.None)
+}
+
+fn image_route_on_request(state: ImageRouteState, request: ImageRequest) -> ImageRouteOutput {
+    match state.pending {
+        .Some(_) => {
+            // Delivered while a reply is owed: the reply answers the newest
+            // request, and nothing runs twice.
+            let next = ImageRouteState { support: state.support, resolved: state.resolved, notified: state.notified, pending: Option.Some(request) }
+            return image_route_output(next, Option.None, Option.None)
+        }
+        .None => (),
+    }
+    if state.support == .Unknown && !state.resolved && image_route_has_images(request) {
+        let next = ImageRouteState { support: state.support, resolved: true, notified: state.notified, pending: Option.Some(request) }
+        return image_route_output(next, Option.Some(ImageEffect.ResolveCapabilities), Option.None)
+    }
+    image_route_decide(state, request)
+}
+
+fn image_route_on_resolved(state: ImageRouteState, support: Support) -> ImageRouteOutput {
+    let request = match state.pending {
+        .Some(r) => r,
+        .None => return image_route_output(state, Option.None, Option.None),
+    }
+    let next = ImageRouteState { support: support, resolved: state.resolved, notified: state.notified, pending: Option.None }
+    image_route_decide(next, request)
+}
+
+/// Given the turn's state and one event, returns the next state and the
+/// effects to run. Performs no I/O and reads no clock or global.
+pub fn image_route_step(state: ImageRouteState, event: ImageRouteEvent) -> ImageRouteOutput {
+    match event {
+        .TurnStarted { support } => image_route_output(ImageRouteState { support: support }, Option.None, Option.None),
+        .RequestReady { request } => image_route_on_request(state, request),
+        .CapabilitiesResolved { support } => image_route_on_resolved(state, support),
+        .ModelChanged { support } => image_route_output(
+            ImageRouteState { support: support, resolved: false, notified: state.notified, pending: Option.None },
+            Option.None,
+            Option.None,
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// image_data.zig: dimensions, limits, media types, validation.
+// ---------------------------------------------------------------------------
+
+pub const MAX_ENCODED_IMAGE_BYTES: u64 = 5242880u64
+pub const MAX_RESULT_FRAME_BYTES: u64 = 8388608u64
+pub const MAX_TOOL_IMAGES: u64 = 8u64
+pub const MAX_SOURCE_REF_BYTES: u64 = 512u64
+pub const MAX_IMAGE_DIMENSION: u32 = 2000u32
+pub const MAX_SINGLE_IMAGE_DIMENSION: u32 = 8000u32
+pub const STRICT_IMAGE_COUNT: u64 = 20u64
+pub const MAX_RAW_IMAGE_BYTES: u64 = 3932160u64
+const HEADER_PROBE_BYTES: u64 = 30u64
+const MAX_JPEG_SEGMENTS: u64 = 4096u64
+
+pub fn valid_source_ref(source_ref: str) -> bool {
+    if source_ref.len == 0u64 || source_ref.len > MAX_SOURCE_REF_BYTES { return false }
+    for i in 0..source_ref.len {
+        let byte = source_ref.byte(i)
+        if byte < 32u8 || byte == 127u8 { return false }
+    }
+    true
+}
+
+pub fn supported_media_type(mime_type: str) -> bool {
+    mime_type == "image/png" || mime_type == "image/jpeg" || mime_type == "image/gif" || mime_type == "image/webp"
+}
+
+@derive(Copy, Eq) pub struct Dims { width: u32, height: u32 }
+
+fn non_zero(width: u32, height: u32) -> Option<Dims> {
+    if width == 0u32 || height == 0u32 { return Option.None }
+    Option.Some(Dims { width: width, height: height })
+}
+
+pub fn dims_exceed(d: Dims, limit: u32) -> bool {
+    d.width > limit || d.height > limit
+}
+
+@derive(Copy, Eq) enum ImageFormat { Png, Jpeg, Gif, Webp }
+
+fn detect_format(bytes: [u8]) -> Option<ImageFormat> {
+    if bytes.len >= 8u64 && bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8 &&
+        bytes[4] == 13u8 && bytes[5] == 10u8 && bytes[6] == 26u8 && bytes[7] == 10u8 {
+        return Option.Some(ImageFormat.Png)
+    }
+    if bytes.len >= 3u64 && bytes[0] == 255u8 && bytes[1] == 216u8 && bytes[2] == 255u8 {
+        return Option.Some(ImageFormat.Jpeg)
+    }
+    if bytes.len >= 6u64 && bytes[0] == 71u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 56u8 &&
+        (bytes[4] == 55u8 || bytes[4] == 57u8) && bytes[5] == 97u8 {
+        return Option.Some(ImageFormat.Gif)
+    }
+    if bytes.len >= 12u64 && bytes[0] == 82u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 70u8 &&
+        bytes[8] == 87u8 && bytes[9] == 69u8 && bytes[10] == 66u8 && bytes[11] == 80u8 {
+        return Option.Some(ImageFormat.Webp)
+    }
+    Option.None
+}
+
+pub fn detect_media_type_from_bytes(bytes: [u8]) -> Option<str> {
+    match detect_format(bytes) {
+        .Some(f) => match f {
+            .Png => Option.Some("image/png".clone()),
+            .Jpeg => Option.Some("image/jpeg".clone()),
+            .Gif => Option.Some("image/gif".clone()),
+            .Webp => Option.Some("image/webp".clone()),
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn is_png_header(bytes: [u8]) -> bool {
+    bytes.len >= 8u64 && bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8 &&
+        bytes[4] == 13u8 && bytes[5] == 10u8 && bytes[6] == 26u8 && bytes[7] == 10u8
+}
+
+fn be_u16(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 8u32) | bytes[at + 1u64].to_u32()
+}
+
+fn le_u16(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32)
+}
+
+fn be_u32(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24u32) | (bytes[at + 1u64].to_u32() << 16u32) |
+        (bytes[at + 2u64].to_u32() << 8u32) | bytes[at + 3u64].to_u32()
+}
+
+fn le_u32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) |
+        (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+fn le_u24(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32)
+}
+
+fn png_dimensions(header: [u8]) -> Option<Dims> {
+    if header.len < 24u64 { return Option.None }
+    if header[12] != 73u8 || header[13] != 72u8 || header[14] != 68u8 || header[15] != 82u8 { return Option.None }
+    non_zero(be_u32(header, 16u64), be_u32(header, 20u64))
+}
+
+fn gif_dimensions(header: [u8]) -> Option<Dims> {
+    if header.len < 10u64 { return Option.None }
+    non_zero(le_u16(header, 6u64), le_u16(header, 8u64))
+}
+
+fn webp_dimensions(header: [u8]) -> Option<Dims> {
+    if header.len < 16u64 { return Option.None }
+    if header[12] == 86u8 && header[13] == 80u8 && header[14] == 56u8 && header[15] == 32u8 {
+        // "VP8 "
+        if header.len < 30u64 || header[23] != 157u8 || header[24] != 1u8 || header[25] != 42u8 { return Option.None }
+        return non_zero(le_u16(header, 26u64) & 0x3fffu32, le_u16(header, 28u64) & 0x3fffu32)
+    }
+    if header[12] == 86u8 && header[13] == 80u8 && header[14] == 56u8 && header[15] == 76u8 {
+        // "VP8L"
+        if header.len < 25u64 || header[20] != 47u8 { return Option.None }
+        let bits = le_u32(header, 21u64)
+        return non_zero((bits & 0x3fffu32) + 1u32, ((bits >> 14u32) & 0x3fffu32) + 1u32)
+    }
+    if header[12] == 86u8 && header[13] == 80u8 && header[14] == 56u8 && header[15] == 88u8 {
+        // "VP8X"
+        if header.len < 30u64 { return Option.None }
+        return non_zero(le_u24(header, 24u64) + 1u32, le_u24(header, 27u64) + 1u32)
+    }
+    Option.None
+}
+
+fn is_jpeg_start_of_frame(marker: u8) -> bool {
+    (marker >= 192u8 && marker <= 195u8) || (marker >= 197u8 && marker <= 199u8) ||
+        (marker >= 201u8 && marker <= 203u8) || (marker >= 205u8 && marker <= 207u8)
+}
+
+/// Walks JPEG marker segments to the first frame header.
+fn jpeg_dimensions(bytes: [u8]) -> Option<Dims> {
+    let mut_offset = 2u64
+    let mut_found: Option<Dims> = Option.None
+    let mut_done = false
+    let mut_i = 0u64
+    while mut_i < MAX_JPEG_SEGMENTS && !mut_done {
+        mut_i += 1u64
+        if mut_offset >= bytes.len { mut_done = true; continue }
+        let avail = bytes.len - mut_offset
+        let seg_len = if avail < 9u64 { avail } else { 9u64 }
+        let segment = bytes[mut_offset..(mut_offset + seg_len)]
+        if seg_len < 2u64 || segment[0] != 255u8 { mut_done = true; continue }
+        let marker = segment[1]
+        if marker == 255u8 {
+            mut_offset += 1u64
+        } else if marker == 1u8 || (marker >= 208u8 && marker <= 216u8) {
+            mut_offset += 2u64
+        } else if marker == 217u8 || marker == 218u8 {
+            mut_done = true
+        } else {
+            if seg_len < 4u64 { mut_done = true; continue }
+            let length = be_u16(segment, 2u64)
+            if length < 2u32 { mut_done = true; continue }
+            if is_jpeg_start_of_frame(marker) {
+                if seg_len < 9u64 { mut_done = true; continue }
+                mut_found = non_zero(be_u16(segment, 7u64), be_u16(segment, 5u64))
+                mut_done = true
+            } else {
+                mut_offset += 2u64 + length.to_u64()
+            }
+        }
+    }
+    mut_found
+}
+
+/// Reads pixel dimensions from a PNG, JPEG, GIF, or WebP header without
+/// decoding pixels.
+pub fn image_dimensions(bytes: [u8]) -> Option<Dims> {
+    if bytes.len == 0u64 { return Option.None }
+    let probe_len = if bytes.len < HEADER_PROBE_BYTES { bytes.len } else { HEADER_PROBE_BYTES }
+    let header = bytes[0u64..probe_len]
+    match detect_format(header) {
+        .Some(.Png) => png_dimensions(header),
+        .Some(.Jpeg) => jpeg_dimensions(bytes),
+        .Some(.Gif) => gif_dimensions(header),
+        .Some(.Webp) => webp_dimensions(header),
+        .None => Option.None,
+    }
+}
+
+fn base64_value(c: u8) -> i32 {
+    if c >= 65u8 && c <= 90u8 { return (c - 65u8).to_i32() } // A-Z
+    if c >= 97u8 && c <= 122u8 { return (c - 97u8).to_i32() + 26i32 } // a-z
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() + 52i32 } // 0-9
+    if c == 43u8 { return 62i32 }
+    if c == 47u8 { return 63i32 }
+    -1i32
+}
+
+struct QuadDecoded { bytes: [u8; 3], len: u64 }
+
+fn base64_quad_decode(quad: str) -> Option<QuadDecoded> {
+    if quad.len != 4u64 { return Option.None }
+    let c0 = base64_value(quad.byte(0u64))
+    let c1 = base64_value(quad.byte(1u64))
+    if c0 < 0i32 || c1 < 0i32 { return Option.None }
+    let b3 = quad.byte(3u64)
+    let b2 = quad.byte(2u64)
+    if b2 == 61u8 {
+        if b3 != 61u8 { return Option.None }
+        let first = (c0 << 2i32 | (c1 >> 4i32)).to_u8()
+        return Option.Some(QuadDecoded { bytes: [first, 0u8, 0u8], len: 1u64 })
+    }
+    let c2 = base64_value(b2)
+    if c2 < 0i32 { return Option.None }
+    let first = (c0 << 2i32 | (c1 >> 4i32)).to_u8()
+    let second = (((c1 & 15i32) << 4i32) | (c2 >> 2i32)).to_u8()
+    if b3 == 61u8 {
+        return Option.Some(QuadDecoded { bytes: [first, second, 0u8], len: 2u64 })
+    }
+    let c3 = base64_value(b3)
+    if c3 < 0i32 { return Option.None }
+    let third = (((c2 & 3i32) << 6i32) | c3).to_u8()
+    Option.Some(QuadDecoded { bytes: [first, second, third], len: 3u64 })
+}
+
+pub fn base64_decode(encoded: str) -> Option<Vec<u8>> {
+    if encoded.len % 4u64 != 0u64 { return Option.None }
+    let out: Vec<u8> = []
+    let mut_at = 0u64
+    while mut_at < encoded.len {
+        let quad = encoded[mut_at..(mut_at + 4u64)]
+        match base64_quad_decode(quad) {
+            .Some(d) => {
+                out.push_byte(d.bytes[0])
+                if d.len >= 2u64 { out.push_byte(d.bytes[1]) }
+                if d.len >= 3u64 { out.push_byte(d.bytes[2]) }
+            }
+            .None => return Option.None,
+        }
+        mut_at += 4u64
+    }
+    Option.Some(out)
+}
+
+/// Decoded bytes starting at `offset`, up to `want`; stops early at end of
+/// data or malformed base64, without decoding the whole image.
+fn read_base64_range(encoded: str, offset: u64, want: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let mut_written = 0u64
+    let mut_group = offset / 3u64
+    let mut_skip = offset % 3u64
+    while mut_written < want {
+        if mut_group > 18446744073709551615u64 / 4u64 { break }
+        let start = mut_group * 4u64
+        if start >= encoded.len || encoded.len - start < 4u64 { break }
+        let quad = encoded[start..(start + 4u64)]
+        match base64_quad_decode(quad) {
+            .Some(d) => {
+                if mut_skip < d.len {
+                    let avail = d.len - mut_skip
+                    let room = want - mut_written
+                    let count = if avail < room { avail } else { room }
+                    for k in 0..count {
+                        out.push_byte(d.bytes[mut_skip + k])
+                    }
+                    mut_written += count
+                }
+                mut_skip = 0u64
+                if d.len < 3u64 { break }
+            }
+            .None => break,
+        }
+        mut_group += 1u64
+    }
+    out
+}
+
+fn jpeg_dimensions_base64(encoded: str) -> Option<Dims> {
+    let mut_offset = 2u64
+    let mut_found: Option<Dims> = Option.None
+    let mut_done = false
+    let mut_i = 0u64
+    while mut_i < MAX_JPEG_SEGMENTS && !mut_done {
+        mut_i += 1u64
+        let segment = read_base64_range(encoded, mut_offset, 9u64)
+        let seg_len = segment.len()
+        if seg_len < 2u64 || segment[0] != 255u8 { mut_done = true; continue }
+        let marker = segment[1]
+        if marker == 255u8 {
+            mut_offset += 1u64
+        } else if marker == 1u8 || (marker >= 208u8 && marker <= 216u8) {
+            mut_offset += 2u64
+        } else if marker == 217u8 || marker == 218u8 {
+            mut_done = true
+        } else {
+            if seg_len < 4u64 { mut_done = true; continue }
+            let length = be_u16(segment.view_of(), 2u64)
+            if length < 2u32 { mut_done = true; continue }
+            if is_jpeg_start_of_frame(marker) {
+                if seg_len < 9u64 { mut_done = true; continue }
+                mut_found = non_zero(be_u16(segment.view_of(), 7u64), be_u16(segment.view_of(), 5u64))
+                mut_done = true
+            } else {
+                mut_offset += 2u64 + length.to_u64()
+            }
+        }
+    }
+    mut_found
+}
+
+/// `image_dimensions` for standard base64 image data.
+pub fn encoded_image_dimensions(encoded: str) -> Option<Dims> {
+    let header = read_base64_range(encoded, 0u64, HEADER_PROBE_BYTES)
+    if header.len() == 0u64 { return Option.None }
+    match detect_format(header.view_of()) {
+        .Some(.Png) => png_dimensions(header.view_of()),
+        .Some(.Gif) => gif_dimensions(header.view_of()),
+        .Some(.Webp) => webp_dimensions(header.view_of()),
+        .Some(.Jpeg) => jpeg_dimensions_base64(encoded),
+        .None => Option.None,
+    }
+}
+
+pub fn request_max_dimension(image_count: u64) -> u32 {
+    if image_count > STRICT_IMAGE_COUNT { MAX_IMAGE_DIMENSION } else { MAX_SINGLE_IMAGE_DIMENSION }
+}
+
+/// Padded base64 length of `raw_bytes`, or null when it overflows.
+pub fn encoded_image_bytes(raw_bytes: u64) -> Option<u64> {
+    if raw_bytes > 18446744073709551613u64 { return Option.None }
+    let groups = (raw_bytes + 2u64) / 3u64
+    if groups > 18446744073709551615u64 / 4u64 { return Option.None }
+    Option.Some(groups * 4u64)
+}
+
+pub fn fits_encoded_image_limit(raw_bytes: u64) -> bool {
+    match encoded_image_bytes(raw_bytes) {
+        .Some(encoded) => encoded <= MAX_ENCODED_IMAGE_BYTES,
+        .None => false,
+    }
+}
+
+@derive(Copy, Eq) pub enum ImageValidation { Ok, ImageLimitExceeded, InvalidImage, UnsupportedImageType }
+
+/// Validates base64 data and its declared media type.
+pub fn validate_image(encoded: str, mime_type: str) -> ImageValidation {
+    if encoded.len == 0u64 || encoded.len > MAX_ENCODED_IMAGE_BYTES { return .ImageLimitExceeded }
+    let decoded = match base64_decode(encoded) {
+        .Some(bytes) => bytes,
+        .None => return .InvalidImage,
+    }
+    let detected = match detect_media_type_from_bytes(decoded.view_of()) {
+        .Some(m) => m,
+        .None => return .UnsupportedImageType,
+    }
+    if detected != mime_type { return .InvalidImage }
+    .Ok
+}
+
+pub const TOOL_IMAGE_EXCHANGE_RECOVERY: str = "Host source reference: "
+pub const TOOL_IMAGE_RECOVERY_SUFFIX: str = ". Use an available host-provided tool that accepts this reference to make a new copy at most "
+
+/// The host-image recovery notice (upstream writeHostImageRecoveryNotice)
+/// body without JSON escaping of the source reference.
+pub fn host_image_recovery_notice(source_ref: str, max_dimension: u32) -> str {
+    let out = TOOL_IMAGE_EXCHANGE_RECOVERY.clone()
+    out.push(source_ref)
+    out.push(TOOL_IMAGE_RECOVERY_SUFFIX)
+    out.push_u64(max_dimension.to_u64())
+    out.push(" pixels per side and 5 MiB encoded, then return the copy as image data. If no suitable host tool or source is available, ask the user for a smaller image.]\n")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// image_data.zig: tool image JSON blocks (parseToolImages).
+// ---------------------------------------------------------------------------
+
+pub struct ToolImageSpec {
+    data: str,
+    mime_type: str,
+    source_ref: Option<str>,
+}
+
+pub enum ToolImagesParse {
+    Ok { images: Vec<ToolImageSpec> },
+    InvalidImage,
+    ImageLimitExceeded,
+    UnsupportedImageType,
+}
+
+struct ImageList {
+    items: Vec<ToolImageSpec>,
+    encoded_bytes: u64,
+}
+
+fn image_list_append(mut list: ImageList, data: str, mime_type: str, source_ref: Option<str>) -> ImageValidation {
+    if list.items.len() >= MAX_TOOL_IMAGES || data.len > MAX_RESULT_FRAME_BYTES - list.encoded_bytes {
+        return .ImageLimitExceeded
+    }
+    match source_ref {
+        .Some(value) => { if !valid_source_ref(value) { return .InvalidImage } },
+        .None => (),
+    }
+    if data.len == 0u64 {
+        match source_ref {
+            .None => return .ImageLimitExceeded,
+            .Some(_) => { if !supported_media_type(mime_type) { return .UnsupportedImageType } },
+        }
+    } else {
+        let v = validate_image(data, mime_type)
+        if v != .Ok { return v }
+    }
+    list.items.push(ToolImageSpec {
+        data: data.clone(),
+        mime_type: mime_type.clone(),
+        source_ref: match source_ref { .Some(s) => Option.Some(s.clone()), .None => Option.None },
+    })
+    list.encoded_bytes += data.len
+    .Ok
+}
+
+fn jstr_of(v: std.json.Value, key: str) -> Option<Option<str>> {
+    // Some(None) = missing; Some(Some(s)) = string; None = present but not a string.
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => Option.Some(Option.Some(s.clone())),
+            .None => Option.None,
+        },
+        .None => Option.Some(Option.None),
+    }
+}
+
+/// Parses tool result content blocks holding `image` and `resource` images
+/// (`parseToolImages`). Pure JSON in, specs out.
+pub fn parse_tool_images(content_json: str) -> ToolImagesParse {
+    if content_json.len > MAX_RESULT_FRAME_BYTES { return .ImageLimitExceeded }
+    let root: std.json.Value = try { std.json.Value.parse(content_json)? } catch { std.json.Bad { .. } => return ToolImagesParse.InvalidImage }
+    let items = match root.clone() {
+        .List { items } => items,
+        _ => return ToolImagesParse.InvalidImage,
+    }
+    let list = ImageList { items: [], encoded_bytes: 0u64 }
+    for i in 0..items.len() {
+        let item = std.buf.get(items, i).clone()
+        if !(item.clone() is .Object) { continue }
+        let kind = match jstr_of(item.clone(), "type") {
+            .Some(.Some(s)) => s,
+            _ => continue,
+        }
+        let embedded = kind == "resource"
+        if !embedded && kind != "image" { continue }
+        let block_v = if embedded {
+            match item.clone().get_view("resource") {
+                .Some(v) => v.to_owned(),
+                .None => continue,
+            }
+        } else {
+            item.clone()
+        }
+        if !(block_v.clone() is .Object) { continue }
+        let mut_source_ref: Option<str> = Option.None
+        if !embedded {
+            match block_v.clone().get_view("sourceRef") {
+                .Some(rv) => match rv.as_str() {
+                    .Some(s) => {
+                        if !valid_source_ref(s) { return ToolImagesParse.InvalidImage }
+                        mut_source_ref = Option.Some(s.clone())
+                    }
+                    .None => return ToolImagesParse.InvalidImage,
+                },
+                .None => (),
+            }
+        }
+        let data_key = if embedded { "blob".clone() } else { "data".clone() }
+        let has_data = block_v.clone().get_view(data_key) != Option.None
+        if !has_data {
+            if embedded { continue }
+            if mut_source_ref is .None { return ToolImagesParse.InvalidImage }
+            let mime = match jstr_of(block_v.clone(), "mimeType") {
+                .Some(.Some(s)) => s,
+                _ => return ToolImagesParse.InvalidImage,
+            }
+            match image_list_append(mut list, "", mime, mut_source_ref) {
+                .Ok => continue,
+                .InvalidImage => return ToolImagesParse.InvalidImage,
+                .ImageLimitExceeded => return ToolImagesParse.ImageLimitExceeded,
+                .UnsupportedImageType => return ToolImagesParse.UnsupportedImageType,
+            }
+        }
+        let data = match jstr_of(block_v.clone(), data_key) {
+            .Some(.Some(s)) => s,
+            _ => {
+                if embedded { continue }
+                return ToolImagesParse.InvalidImage
+            }
+        }
+        let mime = match jstr_of(block_v.clone(), "mimeType") {
+            .Some(.Some(s)) => s,
+            .Some(.None) => {
+                if embedded { continue }
+                return ToolImagesParse.InvalidImage
+            }
+            .None => {
+                if embedded { continue }
+                return ToolImagesParse.InvalidImage
+            }
+        }
+        if !supported_media_type(mime) { continue }
+        match image_list_append(mut list, data, mime, mut_source_ref) {
+            .Ok => (),
+            .InvalidImage => return ToolImagesParse.InvalidImage,
+            .ImageLimitExceeded => return ToolImagesParse.ImageLimitExceeded,
+            .UnsupportedImageType => return ToolImagesParse.UnsupportedImageType,
+        }
+    }
+    ToolImagesParse.Ok { images: list.items }
+}
+
+// ---------------------------------------------------------------------------
+// tool_image_display.zig: pure parts (folder naming, header eligibility,
+// whole-PNG check). File writes/locks/sweeps are OS-specific, not ported.
+// ---------------------------------------------------------------------------
+
+pub const DISPLAY_FOLDER_PREFIX: str = "fx-images-"
+pub const DISPLAY_FOLDER_SUFFIX_BYTES: u64 = 8u64
+pub const DISPLAY_MAKING_SUFFIX: str = ".new"
+pub const DISPLAY_MAX_IMAGES: u64 = 64u64
+pub const DISPLAY_HEADER_BYTES: u64 = 24u64
+pub const DISPLAY_HEADER_ENCODED_BYTES: u64 = 32u64
+pub const DISPLAY_NAME_BYTES: u64 = 32u64
+pub const DISPLAY_MAX_SIDE_PX: u32 = 10000u32
+
+/// The store's folder name: `{tmp}/fx-images-{16 lowercase hex}`.
+pub fn display_folder_path(tmp_dir: str, hex_suffix: str) -> str {
+    let base = tmp_dir.clone()
+    while base.len > 0u64 && base.byte(base.len - 1u64) == 47u8 {
+        base = base[0u64..(base.len - 1u64)].clone()
+    }
+    let out = if base.len == 0u64 { "/tmp".clone() } else { base.clone() }
+    out.push("/")
+    out.push(DISPLAY_FOLDER_PREFIX)
+    out.push(hex_suffix)
+    out
+}
+
+/// Whether `name` is a store's folder name: prefix and 16 lowercase hex.
+pub fn is_display_folder_name(name: str) -> bool {
+    if name.len != DISPLAY_FOLDER_PREFIX.len + 2u64 * DISPLAY_FOLDER_SUFFIX_BYTES { return false }
+    if !name.starts_with(DISPLAY_FOLDER_PREFIX) { return false }
+    for i in DISPLAY_FOLDER_PREFIX.len..name.len {
+        let c = name.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq) pub enum DisplayViewError { Ok, ImageTooLarge, NotPng }
+
+pub struct DisplayView {
+    status: DisplayViewError,
+    file_name: str,
+    width_px: u32,
+    height_px: u32,
+}
+
+/// Whether a tool image earns a display view: base64 length, first 24-byte
+/// PNG header, PNG media type from bytes, dimensions 1..=10000. The digest
+/// name is not computed here (see `display_file_name` for a given digest).
+pub fn display_view_for_data(data: str) -> DisplayView {
+    if data.len > MAX_ENCODED_IMAGE_BYTES { return DisplayView { status: .ImageTooLarge, file_name: "", width_px: 0u32, height_px: 0u32 } }
+    if data.len < DISPLAY_HEADER_ENCODED_BYTES { return DisplayView { status: .NotPng, file_name: "", width_px: 0u32, height_px: 0u32 } }
+    let header_vec = match base64_decode(data[0u64..DISPLAY_HEADER_ENCODED_BYTES]) {
+        .Some(v) => v,
+        .None => return DisplayView { status: .NotPng, file_name: "", width_px: 0u32, height_px: 0u32 },
+    }
+    let header = header_vec.view_of()
+    let media = match detect_media_type_from_bytes(header) {
+        .Some(m) => m,
+        .None => return DisplayView { status: .NotPng, file_name: "", width_px: 0u32, height_px: 0u32 },
+    }
+    if media != "image/png" { return DisplayView { status: .NotPng, file_name: "", width_px: 0u32, height_px: 0u32 } }
+    let size = match png_dimensions(header) {
+        .Some(d) => d,
+        .None => return DisplayView { status: .NotPng, file_name: "", width_px: 0u32, height_px: 0u32 },
+    }
+    if size.width == 0u32 || size.height == 0u32 { return DisplayView { status: .NotPng, file_name: "", width_px: 0u32, height_px: 0u32 } }
+    if size.width > DISPLAY_MAX_SIDE_PX || size.height > DISPLAY_MAX_SIDE_PX {
+        return DisplayView { status: .ImageTooLarge, file_name: "", width_px: 0u32, height_px: 0u32 }
+    }
+    DisplayView { status: .Ok, file_name: "", width_px: size.width, height_px: size.height }
+}
+
+/// The view's file name from its 32-hex SHA-256 digest: the first 32 hex
+/// characters (16 bytes) plus `.png`.
+pub fn display_view_file_name(digest_hex: str) -> str {
+    let out = digest_hex[0u64..DISPLAY_NAME_BYTES].clone()
+    out.push(".png")
+    out
+}
+
+/// Whether `bytes` are a whole PNG: signature, chunks whose lengths fit and
+/// whose CRC-32 hold, from IHDR through at least one IDAT to IEND.
+pub fn whole_png(bytes: [u8]) -> bool {
+    if !is_png_header(bytes) { return false }
+    let mut_at = 8u64
+    let mut_has_data = false
+    let mut_first = true
+    while bytes.len - mut_at >= 12u64 {
+        let length = be_u32(bytes, mut_at)
+        if length.to_u64() > bytes.len - mut_at - 12u64 { return false }
+        let len_u64 = length.to_u64()
+        let kind_data = bytes[(mut_at + 4u64)..(mut_at + 8u64 + len_u64)]
+        let crc = be_u32(bytes, mut_at + 8u64 + len_u64)
+        if crc32(kind_data) != crc { return false }
+        let k0 = kind_data[0]
+        let k1 = kind_data[1]
+        let k2 = kind_data[2]
+        let k3 = kind_data[3]
+        if mut_first && !(k0 == 73u8 && k1 == 72u8 && k2 == 68u8 && k3 == 82u8) { return false }
+        mut_first = false
+        if k0 == 73u8 && k1 == 68u8 && k2 == 65u8 && k3 == 84u8 { mut_has_data = true } // IDAT
+        if k0 == 73u8 && k1 == 69u8 && k2 == 78u8 && k3 == 68u8 { return mut_has_data } // IEND
+        mut_at += 12u64 + len_u64
+    }
+    false
+}
+
+pub fn crc32(bytes: [u8]) -> u32 {
+    let mut_crc: u32 = 0xffffffffu32
+    for i in 0..bytes.len {
+        mut_crc = mut_crc ^ bytes[i].to_u32()
+        for _ in 0..8u64 {
+            if (mut_crc & 1u32) != 0u32 {
+                mut_crc = (mut_crc >> 1u32) ^ 0xedb88320u32
+            } else {
+                mut_crc = mut_crc >> 1u32
+            }
+        }
+    }
+    mut_crc ^ 0xffffffffu32
+}
+
+// ---------------------------------------------------------------------------
+// Test fixtures shared with images_tests.blood (upstream image_data helpers).
+// ---------------------------------------------------------------------------
+
+pub fn test_png_header(width: u32, height: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let sig = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8]
+    for b in sig { out.push_byte(b) }
+    out.push_u32_be(width)
+    out.push_u32_be(height)
+    out
+}
+
+pub fn test_jpeg(width: u16, height: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let head = [255u8, 216u8, 255u8, 224u8, 0u8, 16u8, 74u8, 70u8, 73u8, 70u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 255u8, 196u8, 0u8, 4u8, 0u8, 0u8, 255u8, 255u8, 194u8, 0u8, 17u8, 8u8]
+    for b in head { out.push_byte(b) }
+    out.push_u16_be(height)
+    out.push_u16_be(width)
+    let tail = [3u8, 1u8, 34u8, 0u8, 2u8, 17u8, 1u8, 3u8, 17u8, 1u8, 255u8, 217u8]
+    for b in tail { out.push_byte(b) }
+    out
+}
+
+pub fn test_gif(width: u16, height: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let sig = "GIF89a"
+    for i in 0..sig.len { out.push_byte(sig.byte(i)) }
+    out.push_u16_le(width)
+    out.push_u16_le(height)
+    out
+}
+
+fn set_byte(mut v: Vec<u8>, at: u64, value: u8) {
+    v[at] = value
+}
+
+fn set_le_u16(mut v: Vec<u8>, at: u64, value: u16) {
+    v.put_u16_le(at, value)
+}
+
+fn set_le_u32(mut v: Vec<u8>, at: u64, value: u32) {
+    v.put_u32_le(at, value)
+}
+
+fn test_webp_header(chunk: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..30u64 { out.push_byte(0u8) }
+    let riff = "RIFF"
+    for i in 0..4u64 { set_byte(mut out, i, riff.byte(i)) }
+    let webp = "WEBP"
+    for i in 0..4u64 { set_byte(mut out, 8u64 + i, webp.byte(i)) }
+    for i in 0..4u64 { set_byte(mut out, 12u64 + i, chunk.byte(i)) }
+    out
+}
+
+pub fn test_webp_lossy(width: u16, height: u16) -> Vec<u8> {
+    let out = test_webp_header("VP8 ")
+    set_byte(mut out, 23u64, 157u8)
+    set_byte(mut out, 24u64, 1u8)
+    set_byte(mut out, 25u64, 42u8)
+    set_le_u16(mut out, 26u64, width)
+    set_le_u16(mut out, 28u64, height)
+    out
+}
+
+pub fn test_webp_lossless(width: u32, height: u32) -> Vec<u8> {
+    let out = test_webp_header("VP8L")
+    set_byte(mut out, 20u64, 47u8)
+    let bits = (width - 1u32) | ((height - 1u32) << 14u32)
+    set_le_u32(mut out, 21u64, bits)
+    out
+}
+
+pub fn test_webp_extended(width: u32, height: u32) -> Vec<u8> {
+    let out = test_webp_header("VP8X")
+    let w = width - 1u32
+    let h = height - 1u32
+    set_byte(mut out, 24u64, (w & 255u32).to_u8())
+    set_byte(mut out, 25u64, ((w >> 8u32) & 255u32).to_u8())
+    set_byte(mut out, 26u64, ((w >> 16u32) & 255u32).to_u8())
+    set_byte(mut out, 27u64, (h & 255u32).to_u8())
+    set_byte(mut out, 28u64, ((h >> 8u32) & 255u32).to_u8())
+    set_byte(mut out, 29u64, ((h >> 16u32) & 255u32).to_u8())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// image_attachments.zig: pure limits, notices, plans, rewrites, ids.
+// Filesystem snapshot capture, fcntl locks, PNG shrink (image_fit) and
+// clipboard export are OS/host-specific and not ported here.
+// ---------------------------------------------------------------------------
+
+pub const MAX_IMAGE_BYTES: u64 = 20971520u64
+pub const MAX_SOURCE_IMAGE_BYTES: u64 = 67108864u64
+pub const MAX_LIBFX_PROMPT_IMAGES: u64 = 8u64
+pub const MAX_LIBFX_PROMPT_IMAGES_BYTES: u64 = 6291456u64
+pub const IMAGE_TOO_LARGE_NOTICE: str = "image is larger than fx attaches: over 64 MiB, or over 20 MiB and not a PNG fx can shrink"
+pub const IMAGE_PREPARATION_FAILED_NOTICE: str = "Unable to prepare this image for upload. Use a smaller image."
+pub const MODEL_IMAGE_CAPABILITY_UNAVAILABLE_NOTICE: str = "Unable to verify image support for this model, so the image was not sent. Try again later, choose another model, or remove the image."
+
+/// Terminal-safe text: bytes below 0x20 and 0x7f show as `\xHH` (lowercase).
+pub fn terminal_safe(raw: str) -> str {
+    let out = "".clone()
+    for c in raw.chars() {
+        if c < 32u32 || c == 127u32 {
+            let hex = "0123456789abcdef"
+            out.push("\\x")
+            out.push_scalar(((hex.byte(((c >> 4u32) & 15u32).to_u64())).to_u32()))
+            out.push_scalar(((hex.byte((c & 15u32).to_u64())).to_u32()))
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+pub fn trim_space_tab(raw: str) -> str {
+    let mut_start = 0u64
+    let mut_end = raw.len
+    while mut_start < mut_end && (raw.byte(mut_start) == 32u8 || raw.byte(mut_start) == 9u8) { mut_start += 1u64 }
+    while mut_end > mut_start && (raw.byte(mut_end - 1u64) == 32u8 || raw.byte(mut_end - 1u64) == 9u8) { mut_end -= 1u64 }
+    raw[mut_start..mut_end].clone()
+}
+
+pub fn path_basename(path: str) -> str {
+    let mut_i = path.len
+    while mut_i > 0u64 {
+        if path.byte(mut_i - 1u64) == 47u8 { return path[mut_i..path.len].clone() }
+        mut_i -= 1u64
+    }
+    path.clone()
+}
+
+/// A size in MiB with one decimal, or in KiB below 1 MiB.
+pub fn byte_size_text(bytes: u64) -> str {
+    let kib: u64 = 1024u64
+    let mib: u64 = 1048576u64
+    let out = "".clone()
+    if bytes < mib {
+        let rounded = (bytes + kib / 2u64) / kib
+        let n = if rounded < 1u64 { 1u64 } else { rounded }
+        out.push_u64(n)
+        out.push(" KiB")
+        return out
+    }
+    let whole = bytes / mib
+    let rem = bytes % mib
+    let mut_tenths = (rem * 10u64 + mib / 2u64) / mib
+    let mut_whole = whole
+    if mut_tenths >= 10u64 { mut_whole += 1u64; mut_tenths = 0u64 }
+    out.push_u64(mut_whole)
+    out.push(".")
+    out.push_u64(mut_tenths)
+    out.push(" MiB")
+    out
+}
+
+fn image_subject(id: Option<u64>, name: Option<str>) -> str {
+    let out = "".clone()
+    match id {
+        .Some(number) => {
+            out.push("Image #")
+            out.push_u64(number)
+            match name {
+                .Some(file_name) => {
+                    out.push(" (")
+                    out.push(terminal_safe(file_name))
+                    out.push(")")
+                }
+                .None => (),
+            }
+        }
+        .None => match name {
+            .Some(file_name) => out.push(terminal_safe(file_name)),
+            .None => out.push("The clipboard image"),
+        },
+    }
+    out
+}
+
+/// Says which image fx did not attach, its size, the limit it is over, and
+/// what to do (`writeTooLargeNotice`).
+pub fn too_large_notice(id: Option<u64>, name: Option<str>, size_bytes: Option<u64>, is_png: bool) -> str {
+    let out = image_subject(id, name)
+    let size = match size_bytes {
+        .Some(s) => s,
+        .None => {
+            out.push(" is more than the 64 MiB fx reads, so fx did not attach it. Attach a smaller copy.")
+            return out
+        }
+    }
+    if size <= MAX_IMAGE_BYTES {
+        out.push(" is too large to attach. Attach a smaller copy.")
+        return out
+    }
+    out.push(" is ")
+    out.push(byte_size_text(size))
+    if size > MAX_SOURCE_IMAGE_BYTES {
+        out.push(", more than the 64 MiB fx reads")
+    } else if is_png {
+        out.push(", more than a model takes, and fx could not read this PNG to make a smaller copy")
+    } else {
+        out.push(", more than the 20 MiB fx keeps of an image it cannot shrink (fx shrinks only PNG images)")
+    }
+    out.push(", so fx did not attach it. Attach a smaller copy.")
+    out
+}
+
+/// Says that fx stored a smaller copy of an image, and why (`writeFittedNotice`).
+pub fn fitted_notice(
+    id: u64,
+    name: str,
+    original_width: u32,
+    original_height: u32,
+    original_bytes: u64,
+    copy_width: u32,
+    copy_height: u32,
+    copy_bytes: u64,
+) -> str {
+    let out = "".clone()
+    out.push("Image #")
+    out.push_u64(id)
+    out.push(" (")
+    out.push(terminal_safe(name))
+    out.push(") is a ")
+    out.push_u64(original_width.to_u64())
+    out.push("×")
+    out.push_u64(original_height.to_u64())
+    out.push(" PNG of ")
+    out.push(byte_size_text(original_bytes))
+    out.push(", more than a model takes (5 MiB encoded and 8000 pixels per side), so fx attached a ")
+    out.push_u64(copy_width.to_u64())
+    out.push("×")
+    out.push_u64(copy_height.to_u64())
+    out.push(" JPEG copy of ")
+    out.push(byte_size_text(copy_bytes))
+    out.push(".")
+    out
+}
+
+@derive(Copy, Eq) pub enum SourcePlan { Keep, Fit, Refuse }
+
+/// What capture does with a source image (`sourcePlan`).
+pub fn source_plan(media_type: str, size_bytes: u64, dimensions: Option<Dims>) -> SourcePlan {
+    let within_pixels = match dimensions {
+        .Some(size) => !dims_exceed(size, MAX_SINGLE_IMAGE_DIMENSION),
+        .None => true,
+    }
+    if fits_encoded_image_limit(size_bytes) && within_pixels { return .Keep }
+    if media_type == "image/png" { return .Fit }
+    if size_bytes <= MAX_IMAGE_BYTES { .Keep } else { .Refuse }
+}
+
+/// Whether a source is refused before any other work by size alone.
+pub fn refused_by_size(media_type: str, size_bytes: u64, dimensions: Option<Dims>) -> bool {
+    size_bytes > MAX_SOURCE_IMAGE_BYTES || source_plan(media_type, size_bytes, dimensions) == .Refuse
+}
+
+@derive(Copy, Eq) pub enum BudgetCheck { Ok, Cancelled, TimedOut }
+
+/// `CaptureBudget.check`: the cancel flag first, then the deadline.
+pub fn capture_budget_check(cancelled: bool, now_ns: Option<i64>, deadline_ns: Option<i64>) -> BudgetCheck {
+    if cancelled { return .Cancelled }
+    match deadline_ns {
+        .Some(deadline) => match now_ns {
+            .Some(now) => { if now >= deadline { return .TimedOut } },
+            .None => (),
+        },
+        .None => (),
+    }
+    .Ok
+}
+
+@derive(Copy, Eq) pub struct ImageTokenSpan {
+    id: u64,
+    span: fx.core.input.Span,
+}
+
+pub fn project_offset_through_placeholder_rewrite(
+    source_tokens: [ImageTokenSpan],
+    target_tokens: [ImageTokenSpan],
+    source_len: u64,
+    raw_offset: u64,
+) -> Option<u64> {
+    if source_tokens.len != target_tokens.len || raw_offset > source_len { return Option.None }
+    let mut_source_cursor = 0u64
+    let mut_target_cursor = 0u64
+    for i in 0..source_tokens.len {
+        let source = source_tokens[i]
+        let target = target_tokens[i]
+        if !fx.core.input.span_is_valid(source.span, source_len) ||
+            source.span.raw_start < mut_source_cursor ||
+            target.span.raw_start < mut_target_cursor ||
+            target.span.raw_start >= target.span.raw_end {
+            return Option.None
+        }
+        if raw_offset <= source.span.raw_start {
+            if mut_target_cursor > 18446744073709551615u64 - (raw_offset - mut_source_cursor) { return Option.None }
+            return Option.Some(mut_target_cursor + (raw_offset - mut_source_cursor))
+        }
+        if raw_offset < source.span.raw_end { return Option.None }
+        if mut_target_cursor > 18446744073709551615u64 - (source.span.raw_start - mut_source_cursor) { return Option.None }
+        mut_target_cursor += source.span.raw_start - mut_source_cursor
+        if mut_target_cursor > 18446744073709551615u64 - (target.span.raw_end - target.span.raw_start) { return Option.None }
+        mut_target_cursor += target.span.raw_end - target.span.raw_start
+        mut_source_cursor = source.span.raw_end
+    }
+    if mut_target_cursor > 18446744073709551615u64 - (raw_offset - mut_source_cursor) { return Option.None }
+    Option.Some(mut_target_cursor + (raw_offset - mut_source_cursor))
+}
+
+@derive(Copy, Eq) pub struct InlineImageEdit {
+    source: fx.core.input.Span,
+    output: fx.core.input.Span,
+    id: u64,
+}
+
+@derive(Copy, Eq) pub struct InlineImageReplacement {
+    source: fx.core.input.Span,
+    id: u64,
+}
+
+pub enum InlineRewrite {
+    Ok { text: str, edits: Vec<InlineImageEdit> },
+    InvalidImageOccurrence,
+}
+
+/// Replaces each source span with its `[Image #id]` placeholder.
+pub fn rewrite_inline_images(source: str, replacements: [InlineImageReplacement]) -> InlineRewrite {
+    let out = "".clone()
+    let edits: Vec<InlineImageEdit> = []
+    let mut_cursor = 0u64
+    for replacement in replacements {
+        if !fx.core.input.span_is_valid(replacement.source, source.len) ||
+            replacement.source.raw_start < mut_cursor ||
+            replacement.id == 0u64 {
+            return .InvalidImageOccurrence
+        }
+        out.push(source[mut_cursor..replacement.source.raw_start])
+        let start = out.len
+        out.push(fx.core.input.format_image_placeholder(replacement.id))
+        edits.push(InlineImageEdit {
+            source: replacement.source,
+            output: fx.core.input.Span { raw_start: start, raw_end: out.len },
+            id: replacement.id,
+        })
+        mut_cursor = replacement.source.raw_end
+    }
+    out.push(source[mut_cursor..source.len])
+    .Ok { text: out, edits: edits }
+}
+
+/// Projects an existing entity span through admitted edits. Consumed
+/// entities do not survive; interior edits reject.
+pub fn project_inline_image_span(source_len: u64, span: fx.core.input.Span, edits: [InlineImageEdit]) -> Option<fx.core.input.Span> {
+    if !fx.core.input.span_is_valid(span, source_len) { return Option.None }
+    let mut_source_cursor = 0u64
+    let mut_output_cursor = 0u64
+    for edit in edits {
+        if !fx.core.input.span_is_valid(edit.source, source_len) ||
+            edit.source.raw_start < mut_source_cursor ||
+            edit.output.raw_end <= edit.output.raw_start ||
+            edit.id == 0u64 {
+            return Option.None
+        }
+        let start = mut_output_cursor + (edit.source.raw_start - mut_source_cursor)
+        if edit.output.raw_start != start { return Option.None }
+        mut_source_cursor = edit.source.raw_end
+        mut_output_cursor = edit.output.raw_end
+    }
+    if mut_output_cursor > 18446744073709551615u64 - (source_len - mut_source_cursor) { return Option.None }
+    let mut_projected = span
+    let mut_index = edits.len
+    while mut_index > 0u64 {
+        mut_index -= 1u64
+        let edit = edits[mut_index]
+        mut_projected = match fx.core.input.after_delete(mut_projected, edit.source.raw_start, edit.source.raw_end) {
+            .Some(p) => p,
+            .None => return Option.None,
+        }
+        mut_projected = match fx.core.input.after_insert(mut_projected, edit.source.raw_start, edit.output.raw_end - edit.output.raw_start) {
+            .Some(p) => p,
+            .None => return Option.None,
+        }
+    }
+    Option.Some(mut_projected)
+}
+
+pub fn allocate_image_id(mut counter: u64) -> u64 {
+    let id = counter
+    counter += 1u64
+    id
+}
+
+@derive(Copy, Eq) pub enum ValidateIds { Ok, EmptyImageIds, InvalidImageId, DuplicateImageId }
+
+pub fn validate_image_ids(image_ids: [u64]) -> ValidateIds {
+    if image_ids.len == 0u64 { return .EmptyImageIds }
+    for i in 0..image_ids.len {
+        let id = image_ids[i]
+        if id == 0u64 { return .InvalidImageId }
+        for j in 0..i {
+            if image_ids[j] == id { return .DuplicateImageId }
+        }
+    }
+    .Ok
+}
+
+pub fn image_badge_visible_width(image_id: u64) -> u64 {
+    let mut_digits = 1u64
+    let mut_n = image_id
+    while mut_n >= 10u64 {
+        mut_digits += 1u64
+        mut_n /= 10u64
+    }
+    7u64 + mut_digits + 1u64
+}
+
+/// `[Image N]` clipped to `max_cells` cells; empty when `max_cells` is 0.
+pub fn image_badge_text(image_id: u64, max_cells: u64) -> str {
+    if max_cells == 0u64 { return "".clone() }
+    let label = "[Image ".clone()
+    label.push_u64(image_id)
+    label.push("]")
+    if label.len <= max_cells { return label }
+    label[0u64..max_cells].clone()
+}
+
+pub fn image_attachments_sorted_by_id(ids: [u64]) -> bool {
+    let mut_previous: u64 = 0u64
+    let mut_has = false
+    for id in ids {
+        if mut_has && id <= mut_previous { return false }
+        mut_previous = id
+        mut_has = true
+    }
+    true
+}
+
+pub fn find_image_index_by_id_sorted(ids: [u64], id: u64) -> Option<u64> {
+    let mut_left = 0u64
+    let mut_right = ids.len
+    while mut_left < mut_right {
+        let mid = mut_left + (mut_right - mut_left) / 2u64
+        let mid_id = ids[mid]
+        if mid_id == id { return Option.Some(mid) }
+        if mid_id < id {
+            mut_left = mid + 1u64
+        } else {
+            mut_right = mid
+        }
+    }
+    Option.None
+}
+
+pub fn find_image_index_by_id(ids: [u64], id: u64) -> Option<u64> {
+    for i in 0..ids.len {
+        if ids[i] == id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// image_commands.zig: pure command texts and Ctrl+V clipboard rule.
+// ---------------------------------------------------------------------------
+
+pub const NO_CLIPBOARD_IMAGE_NOTICE: str = "no image found on clipboard"
+pub const TERMINAL_CLIPBOARD_BUSY_NOTICE: str = "terminal clipboard is busy; paste again"
+pub const TERMINAL_CLIPBOARD_DENIED_NOTICE: str = "clipboard access denied; allow it in the terminal and paste again"
+pub const IMAGE_USAGE_NOTICE: str = "usage: /image <path>"
+pub const INPUT_FULL_NOTICE: str = "input is full; image not attached"
+pub const NO_PENDING_IMAGES_NOTICE: str = "no pending images"
+pub const CLEARED_PENDING_IMAGES_NOTICE: str = "cleared pending images"
+pub const READING_CLIPBOARD_NOTICE: str = "reading clipboard"
+pub const ALREADY_READING_CLIPBOARD_NOTICE: str = "already reading clipboard"
+pub const CLIPBOARD_IMAGE_CLOSED_NOTICE: str = "clipboard image not attached: the agent that asked has closed"
+
+/// Whether Ctrl+V asks the terminal for its image instead of reading the
+/// clipboard here: local macOS reads it itself; over SSH the terminal must
+/// send it; elsewhere only after the terminal proved paste-event support.
+pub fn ctrl_v_asks_terminal_for_image(on_macos: bool, ssh_session: bool, paste_events_proven: bool) -> bool {
+    let reads_locally = on_macos && !ssh_session
+    !reads_locally && (ssh_session || paste_events_proven)
+}
+
+pub fn image_command_usage(rest: str) -> Option<str> {
+    let trimmed = trim_space_tab(rest)
+    if trimmed.len == 0u64 { return Option.Some(IMAGE_USAGE_NOTICE.clone()) }
+    Option.None
+}
+
+pub fn image_path_arg(rest: str) -> Option<str> {
+    let trimmed = trim_space_tab(rest)
+    if trimmed.len == 0u64 { return Option.None }
+    Option.Some(trimmed)
+}
+
+@derive(Copy, Eq) pub enum AttachErrorKind { UnsupportedImageType, FileNotFound, Other }
+
+pub fn attach_error_text(kind: AttachErrorKind, error_name: str) -> str {
+    match kind {
+        .UnsupportedImageType => "unsupported image type".clone(),
+        .FileNotFound => "image file not found".clone(),
+        .Other => {
+            let out = "failed to attach image: ".clone()
+            out.push(error_name)
+            out
+        }
+    }
+}
+
+pub fn attach_success_text(basename: str) -> str {
+    let out = "attached image: ".clone()
+    out.push(terminal_safe(basename))
+    out
+}
+
+pub struct PendingImage {
+    path: str,
+    media_type: str,
+}
+
+@derive(Copy, Eq) pub enum PendingAction { Clear, List }
+
+pub fn manage_pending_action(rest: str) -> PendingAction {
+    if trim_space_tab(rest) == "clear" { .Clear } else { .List }
+}
+
+/// `"{n} pending\n - {basename} ({media_type})\n..."` (`managePending`).
+pub fn pending_images_text(images: [PendingImage]) -> str {
+    let out = "".clone()
+    out.push_u64(images.len)
+    out.push(" pending\n")
+    for image in images {
+        out.push(" - ")
+        out.push(terminal_safe(path_basename(image.path)))
+        out.push(" (")
+        out.push(image.media_type)
+        out.push(")\n")
+    }
+    out
+}
+
+pub fn terminal_clipboard_unsupported_notice(in_tmux: bool) -> str {
+    if in_tmux {
+        "tmux can't pass clipboard images to fx; run fx outside tmux, or attach a file with /image <path>".clone()
+    } else {
+        "this terminal can't send clipboard images; use kitty or Ghostty 1.4+, or attach a file with /image <path>".clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// clipboard_read.zig: pure outcome mapping and read-phase state machine.
+// osascript/pbpaste/xclip I/O and task spawning are OS-specific, not ported.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) pub enum ClipboardOutcomeKind {
+    Image,
+    NoImage,
+    TimedOut,
+    Failed,
+    Text,
+    NoText,
+    TextFailed,
+    TextRefused,
+}
+
+pub fn clipboard_outcome_is_text(kind: ClipboardOutcomeKind) -> bool {
+    match kind {
+        .Text | .NoText | .TextFailed | .TextRefused => true,
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq) pub enum ClipLoadError { NoClipboardImage, TimedOut, Cancelled, Other }
+
+pub fn clipboard_outcome_of_load(error: Option<ClipLoadError>) -> ClipboardOutcomeKind {
+    match error {
+        .None => .Image,
+        .Some(.NoClipboardImage) => .NoImage,
+        .Some(.TimedOut) => .TimedOut,
+        .Some(_) => .Failed,
+    }
+}
+
+pub fn clipboard_text_outcome(read: Option<str>, failed: bool) -> ClipboardOutcomeKind {
+    if failed { return .TextFailed }
+    match read {
+        .Some(text) => { if text.len == 0u64 { .NoText } else { .Text } },
+        .None => .NoText,
+    }
+}
+
+@derive(Copy, Eq) pub enum ClipNoImage { Notice, PasteText }
+@derive(Copy, Eq) pub enum ClipTarget { Composer, Search }
+@derive(Copy, Eq) pub enum ClipStart { Started, Busy, Unsupported }
+@derive(Copy, Eq) enum ClipPhase { Idle, Reading, Done }
+
+pub struct ClipboardRuntimeState {
+    phase: ClipPhase = .Idle,
+    outcome_kind: ClipboardOutcomeKind = .NoImage,
+    requester_open: bool = false,
+    on_no_image: ClipNoImage = .Notice,
+    target: ClipTarget = .Composer,
+    text_only: bool = false,
+    key_field_opened: bool = false,
+    current_read: u64 = 0u64,
+    key_entries_seen: u32 = 0u32,
+}
+
+@derive(Copy, Eq) pub struct ClipboardFinished {
+    requester_open: bool,
+    on_no_image: ClipNoImage,
+    target: ClipTarget,
+    read: u64,
+    key_field_opened: bool,
+    outcome: ClipboardOutcomeKind,
+}
+
+pub fn clipboard_runtime_new() -> ClipboardRuntimeState {
+    ClipboardRuntimeState {}
+}
+
+/// A secret entry opened since the press: a text read must not start.
+pub fn secret_guard_opened_since_press(opened: u32, at_press: u32) -> bool {
+    opened != at_press
+}
+
+pub fn clipboard_runtime_start(mut s: ClipboardRuntimeState, supported: bool, on_no_image: ClipNoImage) -> ClipStart {
+    if !supported { return .Unsupported }
+    if s.phase != .Idle { return .Busy }
+    s.phase = .Reading
+    s.on_no_image = on_no_image
+    s.text_only = false
+    s.target = .Composer
+    s.requester_open = true
+    s.current_read += 1u64
+    .Started
+}
+
+pub fn clipboard_runtime_start_text(mut s: ClipboardRuntimeState, target: ClipTarget) -> ClipStart {
+    if s.phase != .Idle { return .Busy }
+    s.phase = .Reading
+    s.on_no_image = .PasteText
+    s.text_only = true
+    s.target = target
+    s.requester_open = true
+    s.current_read += 1u64
+    .Started
+}
+
+/// Goes on with Ctrl+V's text read under the same name (`continueWithText`).
+pub fn clipboard_runtime_continue_text(mut s: ClipboardRuntimeState) -> ClipStart {
+    if s.phase != .Idle { return .Busy }
+    s.phase = .Reading
+    s.on_no_image = .PasteText
+    s.text_only = true
+    s.target = .Composer
+    s.requester_open = true
+    .Started
+}
+
+pub fn clipboard_runtime_finish(mut s: ClipboardRuntimeState, outcome: ClipboardOutcomeKind) {
+    if s.phase == .Reading {
+        s.outcome_kind = outcome
+        s.phase = .Done
+    }
+}
+
+/// The finished read, once; None while one runs or none was started.
+pub fn clipboard_runtime_take(mut s: ClipboardRuntimeState) -> Option<ClipboardFinished> {
+    if s.phase != .Done { return Option.None }
+    let finished = ClipboardFinished {
+        requester_open: s.requester_open,
+        on_no_image: s.on_no_image,
+        target: s.target,
+        read: s.current_read,
+        key_field_opened: s.key_field_opened,
+        outcome: s.outcome_kind,
+    }
+    s.phase = .Idle
+    s.requester_open = false
+    s.on_no_image = .Notice
+    s.target = .Composer
+    s.text_only = false
+    s.key_field_opened = false
+    Option.Some(finished)
+}
+
+/// Marks a read running or waiting to be taken when a secret entry opened.
+pub fn clipboard_runtime_note_key_entries_opened(mut s: ClipboardRuntimeState, opened: u32) {
+    if opened == s.key_entries_seen { return }
+    s.key_entries_seen = opened
+    if s.phase == .Idle || s.key_field_opened { return }
+    s.key_field_opened = true
+}
+
+/// The agent that asked closed: a new agent at the same address never takes
+/// its image.
+pub fn clipboard_runtime_forget(mut s: ClipboardRuntimeState, is_requester: bool) {
+    if !is_requester { return }
+    s.requester_open = false
+}
+
+/// Whether a text read's task refuses right before reading: a secret entry
+/// opened since the press.
+pub fn clipboard_text_read_refused(opened: u32, at_press: u32, text_only: bool) -> bool {
+    text_only && secret_guard_opened_since_press(opened, at_press)
+}

@@ -1,0 +1,2940 @@
+/// Git-aware workspace indexer for FX, ported from upstream
+/// `src/core/indexer/**` (Zig): git wildmatch, gitignore rule lists, git
+/// config text parsing and includes, git index (`.git/index`) parsing,
+/// repository layout discovery, bounded metadata reads, saved tree snapshots
+/// and the indexer scan rules (index + ignore + folder rules).
+///
+/// Pure, testable functions; filesystem access goes through `std.sys.Fs`.
+namespace fx.core.indexer
+
+pub const DEFAULT_SKIPPED_NAMES: [str; 8] = [".git", ".zig-cache", "zig-out", "node_modules", ".next", "dist", "build", "coverage"]
+pub const MAX_PATTERN_FILE_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_INDEX_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+pub const MAX_CONFIG_FILE_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_CONFIG_INCLUDE_DEPTH: u64 = 10u64
+pub const MAX_CONFIG_FILES: u64 = 64u64
+pub const MAX_CONFIG_TOTAL_BYTES: u64 = MAX_CONFIG_FILE_BYTES
+pub const MAX_METADATA_BYTES: u64 = 4096u64
+pub const SNAPSHOT_MAGIC: str = "fx-file-index-v4\n"
+pub const SNAPSHOT_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const SNAPSHOT_MAX_PATH_BYTES: u64 = 4096u64
+pub const GRANULARITY_MARGIN_NS: i64 = 2_000_000_000i64
+pub const COLLECT_FACTOR: u64 = 4u64
+pub const DEFAULT_CANDIDATE_CAP: u64 = 100_000u64
+pub const DEFAULT_MAX_PATH_BYTES: u64 = 2048u64
+pub const DEFAULT_MAX_VISITED_FILES: u64 = 2_000_000u64
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+fn is_ascii_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+fn is_ascii_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+fn is_ascii_alnum(b: u8) -> bool { is_ascii_alpha(b) || is_ascii_digit(b) }
+fn is_ascii_hex(b: u8) -> bool { is_ascii_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8) }
+fn is_ascii_space_ws(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+fn eql_fold(a: str, b: str, fold: bool) -> bool {
+    if a.len != b.len { return false }
+    if !fold { return a == b }
+    for i in 0..a.len {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+fn eql_ignore_ascii_case(a: str, b: str) -> bool {
+    eql_fold(a, b, true)
+}
+
+fn rfind_str(s: str, needle: str) -> Option<u64> {
+    let found: Option<u64> = Option.None
+    let from: u64 = 0u64
+    while from <= s.len {
+        let hit: Option<u64> = try { Option.Some(s.find_from(needle, from)?) } catch { std.NotFound { .. } => Option.None }
+        match hit {
+            .Some(at) => {
+                found = Option.Some(at)
+                from = at + 1u64
+            },
+            .None => break,
+        }
+    }
+    found
+}
+
+fn byte_in(c: u8, chars: str) -> bool {
+    for i in 0..chars.len {
+        if chars.byte(i) == c { return true }
+    }
+    false
+}
+
+fn trim_start_chars(s: str, chars: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len && byte_in(s.byte(i), chars) { i += 1u64 }
+    s[i..].clone()
+}
+
+fn trim_end_chars(s: str, chars: str) -> str {
+    let end = s.len
+    while end > 0u64 && byte_in(s.byte(end - 1u64), chars) { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+fn trim_chars(s: str, chars: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len && byte_in(s.byte(i), chars) { i += 1u64 }
+    let end = s.len
+    while end > i && byte_in(s.byte(end - 1u64), chars) { end -= 1u64 }
+    s[i..end].clone()
+}
+
+// ---------------------------------------------------------------------------
+// wildmatch: port of git's wildmatch.c (src/core/indexer/wildmatch.zig)
+// ---------------------------------------------------------------------------
+
+pub struct WildFlags {
+    pub pathname: bool = false,
+    pub casefold: bool = false,
+}
+
+enum WmResult { Match, NoMatch, AbortAll, AbortToStarstar }
+
+const WM_MAX_STEPS: u64 = 20_000u64
+
+pub fn wildmatch(pattern: str, text: str, flags: WildFlags) -> bool {
+    let budget: u64 = WM_MAX_STEPS
+    let result = wm_do(pattern, 0u64, text, 0u64, flags, mut budget)
+    result is WmResult.Match
+}
+
+fn wm_at(s: str, i: u64) -> u8 {
+    if i < s.len { s.byte(i) } else { 0u8 }
+}
+
+fn wm_is_glob_special(c: u8) -> bool {
+    c == 42u8 || c == 63u8 || c == 91u8 || c == 92u8
+}
+
+fn wm_has_slash_from(s: str, start: u64) -> Option<u64> {
+    let i = start
+    while i < s.len && s.byte(i) != 0u8 {
+        if s.byte(i) == 47u8 { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn wm_class_matches(class: str, c: u8, casefold: bool) -> Option<bool> {
+    if class == "alnum" { return Option.Some(is_ascii_alnum(c)) }
+    if class == "alpha" { return Option.Some(is_ascii_alpha(c)) }
+    if class == "blank" { return Option.Some(c == 32u8 || c == 9u8) }
+    if class == "cntrl" { return Option.Some(c < 32u8 || c == 127u8) }
+    if class == "digit" { return Option.Some(is_ascii_digit(c)) }
+    if class == "graph" { return Option.Some(c > 32u8 && c < 127u8) }
+    if class == "lower" { return Option.Some(c >= 97u8 && c <= 122u8) }
+    if class == "print" { return Option.Some(c >= 32u8 && c < 127u8) }
+    if class == "punct" { return Option.Some(c > 32u8 && c < 127u8 && !is_ascii_alnum(c)) }
+    if class == "space" { return Option.Some(c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8) }
+    if class == "upper" { return Option.Some((c >= 65u8 && c <= 90u8) || (casefold && c >= 97u8 && c <= 122u8)) }
+    if class == "xdigit" { return Option.Some(is_ascii_hex(c)) }
+    Option.None
+}
+
+fn wm_do(pattern: str, p_start: u64, text: str, t_start: u64, flags: WildFlags, mut budget: u64) -> WmResult {
+    if budget == 0u64 { return WmResult.AbortAll }
+    budget -= 1u64
+    let p = p_start
+    let t = t_start
+    while wm_at(pattern, p) != 0u8 {
+        let p_ch = wm_at(pattern, p)
+        let t_ch = wm_at(text, t)
+        if t_ch == 0u8 && p_ch != 42u8 { return WmResult.AbortAll }
+        if flags.casefold {
+            t_ch = ascii_lower_byte(t_ch)
+            p_ch = ascii_lower_byte(p_ch)
+        }
+        if p_ch == 92u8 {
+            // Literal match with the following character, which git does not case-fold.
+            let p_next = p + 1u64
+            if t_ch != wm_at(pattern, p_next) { return WmResult.NoMatch }
+            p = p + 2u64
+            t = t + 1u64
+            continue
+        } else if p_ch == 63u8 {
+            if flags.pathname && t_ch == 47u8 { return WmResult.NoMatch }
+        } else if p_ch == 42u8 {
+            let star_p = p + 1u64
+            let match_slash = false
+            let after = star_p
+            if wm_at(pattern, star_p) == 42u8 {
+                let prev_is_boundary = star_p < p_start + 2u64 || wm_at(pattern, star_p - 2u64) == 47u8
+                after = star_p
+                while wm_at(pattern, after) == 42u8 { after += 1u64 }
+                let next = wm_at(pattern, after)
+                if prev_is_boundary && (next == 0u8 || next == 47u8 || (next == 92u8 && wm_at(pattern, after + 1u64) == 47u8)) {
+                    if next == 47u8 && wm_do(pattern, after + 1u64, text, t, flags, mut budget) is WmResult.Match {
+                        return WmResult.Match
+                    }
+                    match_slash = true
+                } else {
+                    match_slash = !flags.pathname
+                }
+            } else {
+                match_slash = !flags.pathname
+            }
+            let next = wm_at(pattern, after)
+            if next == 0u8 {
+                if !match_slash && wm_has_slash_from(text, t) is Option.Some(_) { return WmResult.NoMatch }
+                return WmResult.Match
+            } else if !match_slash && next == 47u8 {
+                let .Some(slash_at) = wm_has_slash_from(text, t) else { return WmResult.NoMatch }
+                // The store advance consumes both slashes.
+                p = after + 1u64
+                t = slash_at + 1u64
+                continue
+            }
+            let tc = t_ch
+            let ok_break = false
+            while true {
+                if tc == 0u8 { break }
+                if !wm_is_glob_special(wm_at(pattern, after)) {
+                    let literal = wm_at(pattern, after)
+                    if flags.casefold { literal = ascii_lower_byte(literal) }
+                    while true {
+                        tc = wm_at(text, t)
+                        if tc == 0u8 { break }
+                        if !match_slash && tc == 47u8 { break }
+                        let folded = if flags.casefold { ascii_lower_byte(tc) } else { tc }
+                        if folded == literal {
+                            tc = folded
+                            break
+                        }
+                        t += 1u64
+                    }
+                    if tc != literal {
+                        if match_slash { return WmResult.AbortAll } else { return WmResult.AbortToStarstar }
+                    }
+                }
+                let matched = wm_do(pattern, after, text, t, flags, mut budget)
+                if !(matched is WmResult.NoMatch) {
+                    if !match_slash || !(matched is WmResult.AbortToStarstar) { return matched }
+                } else if !match_slash && tc == 47u8 {
+                    return WmResult.AbortToStarstar
+                }
+                t += 1u64
+                tc = wm_at(text, t)
+            }
+            return WmResult.AbortAll
+        } else if p_ch == 91u8 {
+            // Bracket expression.
+            let bp = p + 1u64
+            let bc = wm_at(pattern, bp)
+            if bc == 94u8 { bc = 33u8 }
+            let negated = bc == 33u8
+            if negated {
+                bp += 1u64
+                bc = wm_at(pattern, bp)
+            }
+            let prev_ch: u8 = 0u8
+            let matched = false
+            while true {
+                if bc == 0u8 { return WmResult.AbortAll }
+                if bc == 92u8 {
+                    bp += 1u64
+                    bc = wm_at(pattern, bp)
+                    if bc == 0u8 { return WmResult.AbortAll }
+                    if t_ch == bc { matched = true }
+                } else if bc == 45u8 && prev_ch != 0u8 && wm_at(pattern, bp + 1u64) != 0u8 && wm_at(pattern, bp + 1u64) != 93u8 {
+                    bp += 1u64
+                    bc = wm_at(pattern, bp)
+                    if bc == 92u8 {
+                        bp += 1u64
+                        bc = wm_at(pattern, bp)
+                        if bc == 0u8 { return WmResult.AbortAll }
+                    }
+                    if t_ch <= bc && t_ch >= prev_ch {
+                        matched = true
+                    } else if flags.casefold && (t_ch >= 97u8 && t_ch <= 122u8) {
+                        let upper = ascii_upper_byte(t_ch)
+                        if upper <= bc && upper >= prev_ch { matched = true }
+                    }
+                    bc = 0u8
+                } else if bc == 91u8 && wm_at(pattern, bp + 1u64) == 58u8 {
+                    bp += 2u64
+                    let class_start = bp
+                    while wm_at(pattern, bp) != 0u8 && wm_at(pattern, bp) != 93u8 { bp += 1u64 }
+                    bc = wm_at(pattern, bp)
+                    if bc == 0u8 { return WmResult.AbortAll }
+                    if bp < class_start + 1u64 || wm_at(pattern, bp - 1u64) != 58u8 {
+                        bp = class_start - 2u64
+                        bc = 91u8
+                        if t_ch == bc { matched = true }
+                    } else {
+                        let class = pattern[class_start..(bp - 1u64)]
+                        match wm_class_matches(class, t_ch, flags.casefold) {
+                            .Some(in_class) => { if in_class { matched = true } },
+                            .None => return WmResult.AbortAll,
+                        }
+                        bc = 0u8
+                    }
+                } else if t_ch == bc {
+                    matched = true
+                }
+                prev_ch = bc
+                bp += 1u64
+                bc = wm_at(pattern, bp)
+                if bc == 93u8 { break }
+            }
+            if matched == negated || (flags.pathname && t_ch == 47u8) { return WmResult.NoMatch }
+            // The bracket consumed through `]`; advance past it.
+            p = bp + 1u64
+            t = t + 1u64
+            continue
+        } else {
+            if t_ch != p_ch { return WmResult.NoMatch }
+        }
+        p += 1u64
+        t += 1u64
+    }
+    if wm_at(text, t) != 0u8 { return WmResult.NoMatch }
+    WmResult.Match
+}
+
+// ---------------------------------------------------------------------------
+// ignore: gitignore pattern lists (src/core/indexer/ignore.zig)
+// ---------------------------------------------------------------------------
+
+pub struct IgnorePattern {
+    pub text: str,
+    pub literal_len: u64,
+    pub negative: bool,
+    pub must_be_dir: bool,
+    pub basename_only: bool,
+}
+
+pub struct PatternList {
+    pub base: str,
+    pub patterns: Vec<IgnorePattern>,
+}
+
+pub enum IgnoreDecision { None, Excluded, Included }
+
+fn trim_trailing_spaces_len(line: str) -> u64 {
+    let last_space: Option<u64> = Option.None
+    let i: u64 = 0u64
+    while i < line.len {
+        let c = line.byte(i)
+        if c == 32u8 {
+            if last_space is .None { last_space = Option.Some(i) }
+        } else if c == 92u8 {
+            i += 1u64
+            if i >= line.len { return line.len }
+            last_space = Option.None
+        } else {
+            last_space = Option.None
+        }
+        i += 1u64
+    }
+    match last_space {
+        .Some(cut) => cut,
+        .None => line.len,
+    }
+}
+
+fn pattern_literal_length(text: str) -> u64 {
+    let i: u64 = 0u64
+    while i < text.len {
+        let c = text.byte(i)
+        if c == 42u8 || c == 63u8 || c == 91u8 || c == 92u8 { return i }
+        i += 1u64
+    }
+    text.len
+}
+
+fn parse_ignore_pattern(line: str) -> Option<IgnorePattern> {
+    let text = line
+    let negative = false
+    if text.len > 0u64 && text.byte(0u64) == 33u8 {
+        negative = true
+        text = text[1u64..]
+    }
+    let must_be_dir = false
+    if text.len > 0u64 && text.byte(text.len - 1u64) == 47u8 {
+        must_be_dir = true
+        text = text[0u64..(text.len - 1u64)]
+    }
+    if text.len == 0u64 { return Option.None }
+    let has_slash = false
+    for i in 0..text.len {
+        if text.byte(i) == 47u8 { has_slash = true }
+    }
+    let literal = pattern_literal_length(text)
+    let literal_len = if literal < text.len { literal } else { text.len }
+    Option.Some(IgnorePattern {
+        text: text.clone(),
+        literal_len: literal_len,
+        negative: negative,
+        must_be_dir: must_be_dir,
+        basename_only: !has_slash,
+    })
+}
+
+pub fn parse_pattern_list(base: str, contents: str) -> PatternList {
+    let patterns: Vec<IgnorePattern> = []
+    let mut_rest: str = contents.clone()
+    if mut_rest.len >= 3u64 && mut_rest.byte(0u64) == 239u8 && mut_rest.byte(1u64) == 187u8 && mut_rest.byte(2u64) == 191u8 {
+        mut_rest = mut_rest[3u64..].clone()
+    }
+    let lines: Vec<str> = mut_rest.split("\n")
+    for raw_line in lines {
+        let base_line: str = raw_line.clone()
+        let line: str = if base_line.len > 0u64 && base_line.byte(base_line.len - 1u64) == 13u8 {
+            base_line[0u64..(base_line.len - 1u64)].clone()
+        } else { base_line.clone() }
+        // A NUL byte ends the line.
+        let nul_at: Option<u64> = Option.None
+        for i in 0..line.len {
+            if line.byte(i) == 0u8 { nul_at = Option.Some(i) }
+        }
+        let clean: str = match nul_at {
+            .Some(ni) => line[0u64..ni].clone(),
+            .None => line.clone(),
+        }
+        if clean.len == 0u64 || clean.byte(0u64) == 35u8 { continue }
+        let kept = trim_trailing_spaces_len(clean)
+        let trimmed: str = clean[0u64..kept].clone()
+        match parse_ignore_pattern(trimmed) {
+            .Some(pattern) => patterns.push(pattern),
+            .None => (),
+        }
+    }
+    PatternList { base: base.clone(), patterns: patterns }
+}
+
+fn match_basename(pattern: IgnorePattern, basename: str, fold_case: bool) -> bool {
+    if pattern.literal_len == pattern.text.len {
+        return eql_fold(pattern.text, basename, fold_case)
+    }
+    wildmatch(pattern.text, basename, WildFlags { casefold: fold_case })
+}
+
+fn match_pathname(pattern: IgnorePattern, path: str, base: str, fold_case: bool) -> bool {
+    let text = pattern.text
+    let literal_len = pattern.literal_len
+    if text.len > 0u64 && text.byte(0u64) == 47u8 {
+        text = text[1u64..]
+        if literal_len > 0u64 { literal_len -= 1u64 }
+    }
+    let name = path[base.len..]
+    if literal_len > 0u64 {
+        if literal_len > name.len { return false }
+        if !eql_fold(text[0u64..literal_len], name[0u64..literal_len], fold_case) { return false }
+        text = text[literal_len..]
+        name = name[literal_len..]
+        if text.len == 0u64 && name.len == 0u64 { return true }
+    }
+    wildmatch(text, name, WildFlags { pathname: true, casefold: fold_case })
+}
+
+pub fn ignore_decide(lists: [PatternList], path: str, is_dir: bool, fold_case: bool) -> IgnoreDecision {
+    let basename = match rfind_str(path, "/") {
+        .Some(slash) => path[(slash + 1u64)..].clone(),
+        .None => path.clone(),
+    }
+    let result = IgnoreDecision.None
+    for list in lists {
+        if list.base.len > 0u64 {
+            if path.len <= list.base.len || !eql_fold(path[0u64..list.base.len], list.base, fold_case) { continue }
+        }
+        for pattern in list.patterns {
+            if pattern.must_be_dir && !is_dir { continue }
+            let matched = if pattern.basename_only {
+                match_basename(pattern, basename, fold_case)
+            } else {
+                match_pathname(pattern, path, list.base, fold_case)
+            }
+            if matched {
+                result = if pattern.negative { IgnoreDecision.Included } else { IgnoreDecision.Excluded }
+            }
+        }
+    }
+    result
+}
+
+pub fn ignore_is_path_excluded(lists: [PatternList], path: str, is_dir: bool, fold_case: bool) -> bool {
+    let i: u64 = 0u64
+    while i < path.len {
+        let hit: Option<u64> = try { Option.Some(path.find_from("/", i)?) } catch { std.NotFound { .. } => Option.None }
+        match hit {
+            .Some(slash) => {
+                if ignore_decide(lists, path[0u64..slash], true, fold_case) is IgnoreDecision.Excluded { return true }
+                i = slash + 1u64
+            },
+            .None => break,
+        }
+    }
+    ignore_decide(lists, path, is_dir, fold_case) is IgnoreDecision.Excluded
+}
+
+// ---------------------------------------------------------------------------
+// Path helpers (pure, lexical)
+// ---------------------------------------------------------------------------
+
+pub fn is_absolute_path(p: str) -> bool {
+    p.len > 0u64 && p.byte(0u64) == 47u8
+}
+
+/// Joins `child` onto `base` with a single `/`, like `std.Io.Dir.path.join`.
+pub fn path_join(base: str, child: str) -> str {
+    if child.is_empty() { return base.clone() }
+    if is_absolute_path(child) { return child.clone() }
+    if base.is_empty() { return child.clone() }
+    if base.byte(base.len - 1u64) == 47u8 { return "${base}${child}" }
+    "${base}/${child}"
+}
+
+pub fn path_basename(p: str) -> str {
+    let trimmed = trim_end_chars(p, "/")
+    let t = if trimmed.is_empty() && p == "/" { "/".clone() } else { trimmed }
+    match rfind_str(t, "/") {
+        .Some(slash) => t[(slash + 1u64)..].clone(),
+        .None => t.clone(),
+    }
+}
+
+pub fn path_dirname(p: str) -> Option<str> {
+    if p.is_empty() || p == "/" { return Option.None }
+    let end = p.len
+    while end > 1u64 && p.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let trimmed = p[0u64..end]
+    match rfind_str(trimmed, "/") {
+        .Some(slash) => {
+            if slash == 0u64 { Option.Some("/".clone()) } else { Option.Some(trimmed[0u64..slash].clone()) }
+        },
+        .None => Option.None,
+    }
+}
+
+/// Lexical path normalization (drops `.`, folds `..` at or below root),
+/// equivalent to `std.Io.Dir.path.resolve` without following symlinks.
+pub fn path_normalize(p: str) -> str {
+    let absolute = is_absolute_path(p)
+    let parts: Vec<str> = []
+    for seg in p.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if parts.len() > 0u64 && parts[parts.len() - 1u64] != ".." {
+                let _ = try { parts.pop()? } catch { _ => "" }
+            } else if !absolute {
+                parts.push("..".clone())
+            }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    let out: str = if absolute { "/".clone() } else { "".clone() }
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push("/") }
+        out.push(parts[i])
+    }
+    if out.is_empty() { ".".clone() } else { out }
+}
+
+/// Resolves `raw` relative to `base` and normalizes the result.
+pub fn path_resolve_from(base: str, raw: str) -> str {
+    if is_absolute_path(raw) { return path_normalize(raw) }
+    path_normalize(path_join(base, raw))
+}
+
+// ---------------------------------------------------------------------------
+// Bounded metadata reads (src/core/indexer/bounded_read.zig)
+// ---------------------------------------------------------------------------
+
+pub enum BytesOutcome {
+    Content { bytes: Vec<u8> },
+    Missing,
+    Unavailable { reason: str },
+}
+
+/// Reads the absolute `path` when it is an existing regular file of at most
+/// `max_bytes`. `follow_symlinks` follows a final symlink (user config files,
+/// which dotfile managers link); otherwise a final symlink, FIFO, socket,
+/// device or directory is refused without being opened.
+pub fn read_regular_bounded(path: str, max_bytes: u64, follow_symlinks: bool) -> BytesOutcome needs { std.sys.Fs } {
+    if !is_absolute_path(path) { return BytesOutcome.Unavailable { reason: "relative_path".clone() } }
+    for i in 0..path.len {
+        if path.byte(i) == 0u8 { return BytesOutcome.Unavailable { reason: "invalid_path".clone() } }
+    }
+    let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { .. } => return BytesOutcome.Missing,
+    }
+    let .Some(st) = st_opt else { return BytesOutcome.Missing }
+    let read_path = path.clone()
+    if st.kind is std.sys.FileKind.Symlink {
+        if !follow_symlinks { return BytesOutcome.Unavailable { reason: "symlink".clone() } }
+        let resolved_opt: Option<str> = try { Option.Some(std.sys.Fs.resolve(path)?) } catch {
+            std.sys.IoError { .. } => return BytesOutcome.Missing,
+        }
+        let .Some(resolved) = resolved_opt else { return BytesOutcome.Missing }
+        read_path = resolved
+        let target_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(read_path)?) } catch {
+            std.sys.IoError { .. } => return BytesOutcome.Missing,
+        }
+        let .Some(tst) = target_opt else { return BytesOutcome.Missing }
+        if !(tst.kind is std.sys.FileKind.File) { return BytesOutcome.Unavailable { reason: "not_regular".clone() } }
+        if tst.len > max_bytes { return BytesOutcome.Unavailable { reason: "too_large".clone() } }
+    } else if !(st.kind is std.sys.FileKind.File) {
+        return BytesOutcome.Unavailable { reason: "not_regular".clone() }
+    } else if st.len > max_bytes {
+        return BytesOutcome.Unavailable { reason: "too_large".clone() }
+    }
+    let bytes_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(read_path)?) } catch {
+        std.sys.IoError { .. } => return BytesOutcome.Unavailable { reason: "read_failed".clone() },
+    }
+    let .Some(bytes) = bytes_opt else { return BytesOutcome.Unavailable { reason: "read_failed".clone() } }
+    if bytes.len() > max_bytes { return BytesOutcome.Unavailable { reason: "too_large".clone() } }
+    BytesOutcome.Content { bytes: bytes }
+}
+
+pub enum TextOutcome {
+    Content { text: str },
+    Missing,
+    Unavailable { reason: str },
+}
+
+fn bytes_to_utf8(bytes: Vec<u8>) -> Option<str> {
+    let converted: Option<str> = try { Option.Some(std.text.from_utf8(bytes)?) } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    converted
+}
+
+pub fn read_text_bounded(path: str, max_bytes: u64, follow_symlinks: bool) -> TextOutcome needs { std.sys.Fs } {
+    match read_regular_bounded(path, max_bytes, follow_symlinks) {
+        .Content { bytes } => match bytes_to_utf8(bytes) {
+            .Some(text) => TextOutcome.Content { text: text },
+            .None => TextOutcome.Unavailable { reason: "invalid_utf8".clone() },
+        },
+        .Missing => TextOutcome.Missing,
+        .Unavailable { reason } => TextOutcome.Unavailable { reason: reason },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Repository layout discovery (src/core/indexer/layout.zig)
+// ---------------------------------------------------------------------------
+
+pub struct Layout {
+    pub worktree_root: str,
+    pub git_dir: str,
+    pub common_dir: str,
+    pub prefix: str,
+}
+
+pub enum LayoutDiscover {
+    NotFound,
+    InvalidGitFile,
+    Found { layout: Layout },
+}
+
+pub enum NestedRepo { None, Repository, Invalid }
+
+fn stat_follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let resolved_opt: Option<str> = try { Option.Some(std.sys.Fs.resolve(path)?) } catch {
+        std.sys.IoError { .. } => return Option.None,
+    }
+    let .Some(resolved) = resolved_opt else { return Option.None }
+    let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(resolved)?) } catch {
+        std.sys.IoError { .. } => return Option.None,
+    }
+    st_opt
+}
+
+fn stat_follow_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    match stat_follow(path) {
+        .Some(st) => Option.Some(st.kind),
+        .None => Option.None,
+    }
+}
+
+fn hex_prefix(content: str, len: u64) -> bool {
+    if content.len < len { return false }
+    for i in 0..len {
+        if !is_ascii_hex(content.byte(i)) { return false }
+    }
+    true
+}
+
+/// git's validate_headref for a regular file: a symbolic ref into `refs/`,
+/// or a detached object id in either hash format.
+fn valid_head(content: str) -> bool {
+    if content.len < 4u64 { return false }
+    if content.starts_with("ref:") {
+        let rest = content[4u64..]
+        let i: u64 = 0u64
+        while i < rest.len {
+            let c = rest.byte(i)
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8 { i += 1u64 } else { break }
+        }
+        if rest[i..].starts_with("refs/") { return true }
+    }
+    hex_prefix(content, 40u64) || hex_prefix(content, 64u64)
+}
+
+struct GitDirs { git_dir: str, common_dir: str }
+
+fn layout_git_dirs(git_dir: str) -> Option<GitDirs> needs { std.sys.Fs } {
+    let head_path = path_join(git_dir, "HEAD")
+    let head: Option<str> = match read_text_bounded(head_path, MAX_METADATA_BYTES, false) {
+        .Content { text } => Option.Some(text),
+        _ => Option.None,
+    }
+    let .Some(head_text) = head else { return Option.None }
+    let head_checked: str = if head_text.len > 255u64 { head_text[0u64..255u64].clone() } else { head_text.clone() }
+    if !valid_head(head_checked) { return Option.None }
+    let commondir_path = path_join(git_dir, "commondir")
+    let common_dir: str = match read_text_bounded(commondir_path, MAX_METADATA_BYTES, false) {
+        .Content { text } => {
+            let raw = trim_end_chars(text, " \t\r\n")
+            if raw.is_empty() { return Option.None }
+            path_resolve_from(git_dir, raw)
+        },
+        .Missing => git_dir.clone(),
+        _ => return Option.None,
+    }
+    for name in ["objects", "refs"] {
+        let kind_opt = stat_follow_kind(path_join(common_dir, name))
+        let .Some(kind) = kind_opt else { return Option.None }
+        if !(kind is std.sys.FileKind.Dir) { return Option.None }
+    }
+    Option.Some(GitDirs { git_dir: git_dir.clone(), common_dir: common_dir })
+}
+
+fn read_git_file(dir: str, dot_git: str) -> Option<str> needs { std.sys.Fs } {
+    let content: str = match read_text_bounded(dot_git.clone(), MAX_METADATA_BYTES, false) {
+        .Content { text } => text,
+        _ => return Option.None,
+    }
+    if !content.starts_with("gitdir: ") { return Option.None }
+    let raw = trim_end_chars(content[8u64..], " \t\r\n")
+    if raw.is_empty() { return Option.None }
+    Option.Some(path_resolve_from(dir, raw))
+}
+
+enum LayoutAt { None, Found { layout: Layout }, InvalidGitFile }
+
+fn layout_at(dir: str) -> LayoutAt needs { std.sys.Fs } {
+    let dot_git = path_join(dir, ".git")
+    let kind_opt = stat_follow_kind(dot_git.clone())
+    let .Some(kind) = kind_opt else { return LayoutAt.None }
+    if kind is std.sys.FileKind.Dir {
+        let dirs_opt = layout_git_dirs(dot_git)
+        let .Some(dirs) = dirs_opt else { return LayoutAt.None }
+        return LayoutAt.Found { layout: Layout {
+            worktree_root: dir.clone(),
+            git_dir: dirs.git_dir,
+            common_dir: dirs.common_dir,
+            prefix: "",
+        } }
+    }
+    if kind is std.sys.FileKind.File {
+        let target_opt = read_git_file(dir, dot_git.clone())
+        let .Some(target) = target_opt else { return LayoutAt.InvalidGitFile }
+        let dirs_opt = layout_git_dirs(target)
+        let .Some(dirs) = dirs_opt else { return LayoutAt.InvalidGitFile }
+        return LayoutAt.Found { layout: Layout {
+            worktree_root: dir.clone(),
+            git_dir: dirs.git_dir,
+            common_dir: dirs.common_dir,
+            prefix: "",
+        } }
+    }
+    LayoutAt.None
+}
+
+/// Returns the innermost repository containing the absolute directory
+/// `start`, or NotFound when there is none. A `.git` file that is not a valid
+/// `gitdir:` pointer is InvalidGitFile; a `.git` directory that is not a git
+/// directory is skipped.
+pub fn discover_layout(start: str) -> LayoutDiscover needs { std.sys.Fs } {
+    let normalized = path_normalize(start)
+    let candidate = normalized.clone()
+    while true {
+        match layout_at(candidate.clone()) {
+            .Found { layout } => {
+                let prefix = if layout.worktree_root.len == normalized.len {
+                    "".clone()
+                } else if layout.worktree_root == "/" {
+                    normalized[1u64..].clone()
+                } else {
+                    normalized[(layout.worktree_root.len + 1u64)..].clone()
+                }
+                return LayoutDiscover.Found { layout: Layout {
+                    worktree_root: layout.worktree_root,
+                    git_dir: layout.git_dir,
+                    common_dir: layout.common_dir,
+                    prefix: prefix,
+                } }
+            },
+            .InvalidGitFile => return LayoutDiscover.InvalidGitFile,
+            .None => (),
+        }
+        let parent_opt = path_dirname(candidate.clone())
+        let .Some(parent) = parent_opt else { return LayoutDiscover.NotFound }
+        if parent == candidate { return LayoutDiscover.NotFound }
+        candidate = parent
+    }
+    LayoutDiscover.NotFound
+}
+
+/// Classifies whether the absolute directory `dir` holds a repository of its
+/// own, distinguishing a malformed `.git` file.
+pub fn nested_repository(dir: str) -> NestedRepo needs { std.sys.Fs } {
+    match layout_at(dir) {
+        .Found { .. } => NestedRepo.Repository,
+        .InvalidGitFile => NestedRepo.Invalid,
+        .None => NestedRepo.None,
+    }
+}
+
+pub fn has_own_repository(dir: str) -> bool needs { std.sys.Fs } {
+    nested_repository(dir) is NestedRepo.Repository
+}
+
+/// Returns the branch `HEAD` points at (`refs/heads/<name>`), or null when
+/// detached or unreadable.
+pub fn current_branch(layout: Layout) -> Option<str> needs { std.sys.Fs } {
+    let head_path = path_join(layout.git_dir, "HEAD")
+    let content: str = match read_text_bounded(head_path, MAX_METADATA_BYTES, false) {
+        .Content { text } => text,
+        _ => return Option.None,
+    }
+    let trimmed = trim_chars(content, " \t\r\n")
+    let prefix = "ref: refs/heads/"
+    if !trimmed.starts_with(prefix) || trimmed.len == prefix.len { return Option.None }
+    Option.Some(trimmed[prefix.len..].clone())
+}
+
+// ---------------------------------------------------------------------------
+// git index parser (src/core/indexer/git_index.zig)
+// ---------------------------------------------------------------------------
+
+pub enum HashFormat { Sha1, Sha256 }
+
+pub struct IndexEntry {
+    pub path: str,
+    pub gitlink: bool,
+}
+
+pub struct GitIndex {
+    pub entries: Vec<IndexEntry>,
+}
+
+pub enum IndexOutcome {
+    Missing,
+    Index { index: GitIndex },
+    Unavailable { reason: str },
+}
+
+pub struct TestIndexEntry {
+    pub path: str,
+    pub mode: u32 = 0o100644u32,
+    pub stage: u8 = 0u8,
+}
+
+fn gi_u32_be(data: Vec<u8>, pos: u64) -> Option<u32> {
+    if pos + 4u64 > data.len() { return Option.None }
+    let v = (data.byte(pos).to_u32() << 24u32) | (data.byte(pos + 1u64).to_u32() << 16u32) | (data.byte(pos + 2u64).to_u32() << 8u32) | data.byte(pos + 3u64).to_u32()
+    Option.Some(v)
+}
+
+fn gi_u16_be(data: Vec<u8>, pos: u64) -> Option<u16> {
+    if pos + 2u64 > data.len() { return Option.None }
+    let v = (data.byte(pos).to_u32() << 8u32) | data.byte(pos + 1u64).to_u32()
+    Option.Some(v.to_u16())
+}
+
+fn gi_find_nul(data: Vec<u8>, from: u64) -> Option<u64> {
+    let i = from
+    while i < data.len() {
+        if data.byte(i) == 0u8 { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn gi_decode_varint(data: Vec<u8>, mut pos: u64) -> Option<u64> {
+    if pos >= data.len() { return Option.None }
+    let byte = data.byte(pos)
+    pos += 1u64
+    let value: u64 = (byte & 127u8).to_u64()
+    while (byte & 128u8) != 0u8 {
+        value += 1u64
+        if value > (0xffffffffffffffffu64 >> 7u64) { return Option.None }
+        if pos >= data.len() { return Option.None }
+        byte = data.byte(pos)
+        pos += 1u64
+        value = (value << 7u64) | (byte & 127u8).to_u64()
+    }
+    Option.Some(value)
+}
+
+/// Parses `.git/index` bytes. Versions 2 to 4 and SHA-1 or SHA-256 object
+/// ids are supported; every field is bounds-checked. Returns the updated
+/// position and reason through `pos_out`-like use: parse_index is the public
+/// entry, this internal version carries the reader position in a struct.
+struct GiState { pos: u64, reason: str }
+
+fn gi_unreadable(reason: str) -> IndexOutcome {
+    IndexOutcome.Unavailable { reason: reason.clone() }
+}
+
+fn parse_index_body(data: Vec<u8>, hash: HashFormat, version: u32, count: u32) -> IndexOutcome {
+    let hash_len: u64 = if hash is HashFormat.Sha1 { 20u64 } else { 32u64 }
+    let limit = data.len() - hash_len
+    let pos: u64 = 12u64
+    if pos > limit { return gi_unreadable("index_truncated") }
+    // The smallest v4 entry is 40 + hash + 2 + 1 + 1 bytes.
+    let remaining = limit - pos
+    if count.to_u64() > remaining / (44u64 + hash_len) { return gi_unreadable("index_truncated") }
+    let entries: Vec<IndexEntry> = []
+    let previous_bytes: Vec<u8> = []
+    let zero_based: u64 = 0u64
+    while zero_based < count.to_u64() {
+        zero_based += 1u64
+        let start = pos
+        // 24 bytes of per-entry stat data after the entry start.
+        if pos + 24u64 > limit { return gi_unreadable("index_truncated") }
+        let mode_opt = gi_u32_be(data, pos + 24u64)
+        let .Some(mode) = mode_opt else { return gi_unreadable("index_truncated") }
+        // Skip 12 + hash bytes after the mode.
+        if pos + 24u64 + 4u64 + 12u64 + hash_len > limit { return gi_unreadable("index_truncated") }
+        let flags_opt = gi_u16_be(data, pos + 24u64 + 4u64 + 12u64 + hash_len)
+        let .Some(flags) = flags_opt else { return gi_unreadable("index_truncated") }
+        pos = pos + 24u64 + 4u64 + 12u64 + hash_len + 2u64
+        if (flags & 0x4000u16) != 0u16 {
+            if version < 3u32 { return gi_unreadable("index_extended_flags") }
+            if pos + 2u64 > limit { return gi_unreadable("index_truncated") }
+            pos += 2u64
+        }
+        let stage: u32 = (flags.to_u32() >> 12u32) & 3u32
+        let path: str = ""
+        if version == 4u32 {
+            let strip_opt = gi_decode_varint(data, mut pos)
+            let .Some(strip) = strip_opt else { return gi_unreadable("index_prefix") }
+            // gi_decode_varint advanced `pos` past the varint; the suffix starts there.
+            let vpos = pos
+            if strip > previous_bytes.len() { return gi_unreadable("index_prefix") }
+            let nul_opt = gi_find_nul(data, vpos)
+            let .Some(nul) = nul_opt else { return gi_unreadable("index_truncated") }
+            if nul >= limit { return gi_unreadable("index_truncated") }
+            let keep = previous_bytes.len() - strip
+            let combined: Vec<u8> = []
+            let i: u64 = 0u64
+            while i < keep {
+                combined.push_byte(previous_bytes.byte(i))
+                i += 1u64
+            }
+            let j: u64 = vpos
+            while j < nul {
+                combined.push_byte(data.byte(j))
+                j += 1u64
+            }
+            pos = nul + 1u64
+            match bytes_to_utf8(combined.clone()) {
+                .Some(text) => { path = text },
+                .None => return gi_unreadable("index_encoding"),
+            }
+            previous_bytes = combined
+        } else {
+            let nul_opt = gi_find_nul(data, pos)
+            let .Some(nul) = nul_opt else { return gi_unreadable("index_truncated") }
+            if nul >= limit { return gi_unreadable("index_truncated") }
+            let name_len = nul - pos
+            let fixed = pos - start
+            let size = (fixed + name_len + 8u64) & 0xfffffffffffffff8u64
+            if start + size > limit { return gi_unreadable("index_truncated") }
+            let path_bytes: Vec<u8> = []
+            let j: u64 = pos
+            while j < nul {
+                path_bytes.push_byte(data.byte(j))
+                j += 1u64
+            }
+            match bytes_to_utf8(path_bytes.clone()) {
+                .Some(text) => { path = text },
+                .None => return gi_unreadable("index_encoding"),
+            }
+            previous_bytes = path_bytes
+            pos = start + size
+        }
+        if path.is_empty() { return gi_unreadable("index_empty_path") }
+        // Unmerged paths carry stages 1 to 3 in sequence; keep the first.
+        if stage != 0u32 && entries.len() > 0u64 && entries[entries.len() - 1u64].path == path { continue }
+        let gitlink = (mode & 0o170000u32) == 0o160000u32
+        entries.push(IndexEntry { path: path.clone(), gitlink: gitlink })
+    }
+    // Extensions follow the entries. One starting with an upper-case letter
+    // is optional; any other is required and changes how entries must be read.
+    while pos < limit {
+        if pos + 4u64 > limit { return gi_unreadable("index_truncated") }
+        let n0 = data.byte(pos)
+        let n1 = data.byte(pos + 1u64)
+        let n2 = data.byte(pos + 2u64)
+        let n3 = data.byte(pos + 3u64)
+        let size_opt = gi_u32_be(data, pos + 4u64)
+        let .Some(size) = size_opt else { return gi_unreadable("index_truncated") }
+        if !(n0 >= 65u8 && n0 <= 90u8) {
+            if n0 == 108u8 && n1 == 105u8 && n2 == 110u8 && n3 == 107u8 { return gi_unreadable("index_split") }
+            if n0 == 115u8 && n1 == 100u8 && n2 == 105u8 && n3 == 114u8 { return gi_unreadable("index_sparse") }
+            return gi_unreadable("index_required_extension")
+        }
+        pos += 8u64
+        if size.to_u64() > limit - pos { return gi_unreadable("index_truncated") }
+        pos += size.to_u64()
+    }
+    IndexOutcome.Index { index: GitIndex { entries: entries } }
+}
+
+pub fn parse_index(data: Vec<u8>, hash: HashFormat) -> IndexOutcome {
+    let hash_len: u64 = if hash is HashFormat.Sha1 { 20u64 } else { 32u64 }
+    if data.len() < 12u64 + hash_len { return gi_unreadable("index_truncated") }
+    let s0 = data.byte(0u64)
+    let s1 = data.byte(1u64)
+    let s2 = data.byte(2u64)
+    let s3 = data.byte(3u64)
+    if !(s0 == 68u8 && s1 == 73u8 && s2 == 82u8 && s3 == 67u8) { return gi_unreadable("index_signature") }
+    let version_opt = gi_u32_be(data, 4u64)
+    let .Some(version) = version_opt else { return gi_unreadable("index_truncated") }
+    if version < 2u32 || version > 4u32 { return gi_unreadable("index_version") }
+    let count_opt = gi_u32_be(data, 8u64)
+    let .Some(count) = count_opt else { return gi_unreadable("index_truncated") }
+    parse_index_body(data, hash, version, count)
+}
+
+/// Reads `.git/index` at the absolute `path`, bounded by `max_bytes` (capped
+/// at MAX_INDEX_BYTES).
+pub fn read_index(path: str, hash: HashFormat, max_bytes: u64) -> IndexOutcome needs { std.sys.Fs } {
+    let limit = if max_bytes < MAX_INDEX_BYTES { max_bytes } else { MAX_INDEX_BYTES }
+    match read_regular_bounded(path, limit, false) {
+        .Content { bytes } => parse_index(bytes, hash),
+        .Missing => IndexOutcome.Missing,
+        .Unavailable { reason } => IndexOutcome.Unavailable { reason: reason },
+    }
+}
+
+fn gi_append_varint(mut out: Vec<u8>, value: u64) {
+    let digits: Vec<u8> = []
+    let remaining = value
+    digits.push_byte((remaining & 127u64).to_u8())
+    while true {
+        remaining = remaining >> 7u64
+        if remaining == 0u64 { break }
+        remaining -= 1u64
+        digits.push_byte((0x80u64 | (remaining & 127u64)).to_u8())
+    }
+    let k = digits.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push_byte(digits.byte(k))
+    }
+}
+
+/// Builds an index the way git lays it out. Test support only.
+pub fn build_index_for_test(version: u32, hash: HashFormat, entries: Vec<TestIndexEntry>, extensions: Vec<u8>) -> Vec<u8> {
+    let hash_len: u64 = if hash is HashFormat.Sha1 { 20u64 } else { 32u64 }
+    let out: Vec<u8> = []
+    out.push_byte(68u8)
+    out.push_byte(73u8)
+    out.push_byte(82u8)
+    out.push_byte(67u8)
+    out.push_u32_be(version)
+    out.push_u32_be(entries.len().to_u32())
+    let previous: str = ""
+    for entry in entries {
+        let start = out.len()
+        for _ in 0..24u64 { out.push_byte(0u8) }
+        out.push_u32_be(entry.mode)
+        for _ in 0..(12u64 + hash_len) { out.push_byte(0u8) }
+        let name_len: u16 = if entry.path.len < 0xfffu64 { entry.path.len.to_u16() } else { 0xfffu16 }
+        let flags: u16 = ((entry.stage.to_u32() << 12u32) & 0xf000u32).to_u16() | name_len
+        out.push_u16_be(flags)
+        if version == 4u32 {
+            let common: u64 = 0u64
+            while common < previous.len && common < entry.path.len && previous.byte(common) == entry.path.byte(common) { common += 1u64 }
+            gi_append_varint(mut out, previous.len - common)
+            out.push_str_range(entry.path, common, entry.path.len - common)
+            out.push_byte(0u8)
+        } else {
+            out.push_str(entry.path)
+            let fixed = out.len() - start - entry.path.len
+            let size = (fixed + entry.path.len + 8u64) & 0xfffffffffffffff8u64
+            let total = out.len() - start
+            while total < size {
+                out.push_byte(0u8)
+                total += 1u64
+            }
+        }
+        previous = entry.path.clone()
+    }
+    for i in 0..extensions.len() { out.push_byte(extensions.byte(i)) }
+    for _ in 0..hash_len { out.push_byte(0xabu8) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// git config text parser and loader (src/core/indexer/git_config.zig)
+// ---------------------------------------------------------------------------
+
+pub struct ConfigEntry {
+    pub section: str,
+    pub subsection: Option<str>,
+    pub name: str,
+    pub value: Option<str>,
+}
+
+pub fn config_parse_bool(value: Option<str>) -> Option<bool> {
+    let .Some(v) = value else { return Option.Some(true) }
+    if v.is_empty() { return Option.Some(false) }
+    for word in ["true", "yes", "on"] {
+        if eql_ignore_ascii_case(v, word) { return Option.Some(true) }
+    }
+    for word in ["false", "no", "off"] {
+        if eql_ignore_ascii_case(v, word) { return Option.Some(false) }
+    }
+    let num_opt: Option<i64> = try { Option.Some(std.num.parse_i64(v)?) } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    match num_opt {
+        .Some(n) => Option.Some(n != 0i64),
+        .None => Option.None,
+    }
+}
+
+fn cfg_is_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+fn cfg_is_key_char(c: u8) -> bool {
+    is_ascii_alnum(c) || c == 45u8
+}
+
+fn cfg_next(text: str, mut pos: u64, mut eof: bool) -> u8 {
+    if pos >= text.len {
+        eof = true
+        return 10u8
+    }
+    let c = text.byte(pos)
+    pos += 1u64
+    if c == 13u8 && pos < text.len && text.byte(pos) == 10u8 {
+        pos += 1u64
+        return 10u8
+    }
+    c
+}
+
+pub struct CfgHeader {
+    pub section: str,
+    pub subsection: Option<str>,
+}
+
+fn cfg_parse_header(text: str, mut pos: u64, mut eof: bool, mut ok: bool) -> CfgHeader {
+    let base: Vec<u8> = []
+    let quoted: Option<Vec<u8>> = Option.None
+    while true {
+        let c = cfg_next(text, mut pos, mut eof)
+        if eof { ok = false; return CfgHeader { section: "", subsection: Option.None } }
+        if c == 93u8 { break }
+        if cfg_is_space(c) {
+            let ch = c
+            while true {
+                if ch == 10u8 { ok = false; return CfgHeader { section: "", subsection: Option.None } }
+                ch = cfg_next(text, mut pos, mut eof)
+                if !cfg_is_space(ch) { break }
+            }
+            if ch != 34u8 { ok = false; return CfgHeader { section: "", subsection: Option.None } }
+            let sub: Vec<u8> = []
+            while true {
+                let q = cfg_next(text, mut pos, mut eof)
+                if q == 10u8 { ok = false; return CfgHeader { section: "", subsection: Option.None } }
+                if q == 34u8 { break }
+                if q == 92u8 {
+                    q = cfg_next(text, mut pos, mut eof)
+                    if q == 10u8 { ok = false; return CfgHeader { section: "", subsection: Option.None } }
+                }
+                sub.push_byte(q)
+            }
+            if cfg_next(text, mut pos, mut eof) != 93u8 { ok = false; return CfgHeader { section: "", subsection: Option.None } }
+            quoted = Option.Some(sub)
+            break
+        }
+        if !cfg_is_key_char(c) && c != 46u8 { ok = false; return CfgHeader { section: "", subsection: Option.None } }
+        base.push_byte(ascii_lower_byte(c))
+    }
+    if base.len() == 0u64 { ok = false; return CfgHeader { section: "", subsection: Option.None } }
+    let base_str: str = ""
+    match bytes_to_utf8(base.clone()) {
+        .Some(s) => { base_str = s },
+        .None => { ok = false; return CfgHeader { section: "", subsection: Option.None } },
+    }
+    let dot_opt = positions_first(base_str, ".")
+    let section = match dot_opt {
+        .Some(i) => base_str[0u64..i].clone(),
+        .None => base_str.clone(),
+    }
+    if section.is_empty() { ok = false; return CfgHeader { section: "", subsection: Option.None } }
+    let dotted_rest: Option<str> = match dot_opt {
+        .Some(i) => Option.Some(base_str[(i + 1u64)..].clone()),
+        .None => Option.None,
+    }
+    let subsection: Option<str> = match quoted {
+        .Some(qbytes) => {
+            let qopt = bytes_to_utf8(qbytes)
+            let .Some(q) = qopt else { ok = false; return CfgHeader { section: "", subsection: Option.None } }
+            match dotted_rest {
+                .Some(rest) => Option.Some("${rest}.${q}"),
+                .None => Option.Some(q),
+            }
+        },
+        .None => dotted_rest,
+    }
+    CfgHeader { section: section, subsection: subsection }
+}
+
+fn positions_first(s: str, needle: str) -> Option<u64> {
+    let hit: Option<u64> = try { Option.Some(s.find(needle)?) } catch { std.NotFound { .. } => Option.None }
+    hit
+}
+
+pub struct CfgValue {
+    pub ok: bool,
+    pub value: str,
+}
+
+/// git's parse_value: quotes toggle, `\t \b \n \\ \"` escape, a backslash at
+/// line end continues the value, unquoted `#` or `;` starts a comment, and
+/// unquoted trailing whitespace is dropped.
+fn cfg_parse_value(text: str, mut pos: u64, mut eof: bool) -> CfgValue {
+    let value: Vec<u8> = []
+    let quote = false
+    let comment = false
+    let trim_len: u64 = 0u64
+    while true {
+        let c = cfg_next(text, mut pos, mut eof)
+        if c == 10u8 {
+            if quote { return CfgValue { ok: false, value: "" } }
+            if trim_len != 0u64 {
+                while value.len() > trim_len { let _ = try { value.pop()? } catch { _ => 0u8 } }
+            }
+            let sopt = bytes_to_utf8(value.clone())
+            let .Some(s) = sopt else { return CfgValue { ok: false, value: "" } }
+            return CfgValue { ok: true, value: s }
+        }
+        if comment { continue }
+        if cfg_is_space(c) && !quote {
+            if trim_len == 0u64 { trim_len = value.len() }
+            if value.len() != 0u64 { value.push_byte(c) }
+            continue
+        }
+        if !quote && (c == 59u8 || c == 35u8) {
+            comment = true
+            continue
+        }
+        trim_len = 0u64
+        if c == 92u8 {
+            c = cfg_next(text, mut pos, mut eof)
+            if c == 10u8 {
+                continue
+            } else if c == 116u8 {
+                c = 9u8
+            } else if c == 98u8 {
+                c = 8u8
+            } else if c == 110u8 {
+                c = 10u8
+            } else if c == 92u8 || c == 34u8 {
+                c = c
+            } else {
+                return CfgValue { ok: false, value: "" }
+            }
+            value.push_byte(c)
+            continue
+        }
+        if c == 34u8 {
+            quote = !quote
+            continue
+        }
+        value.push_byte(c)
+    }
+    CfgValue { ok: false, value: "" }
+}
+
+/// Parses git config `text` following git's config.c syntax. Returns None on
+/// malformed input (git refuses the whole file).
+pub fn parse_config(text: str) -> Option<Vec<ConfigEntry>> {
+    let entries: Vec<ConfigEntry> = []
+    let pos: u64 = 0u64
+    if text.len >= 3u64 && text.byte(0u64) == 239u8 && text.byte(1u64) == 187u8 && text.byte(2u64) == 191u8 {
+        pos = 3u64
+    }
+    let eof = false
+    let section: Option<str> = Option.None
+    let subsection: Option<str> = Option.None
+    let comment = false
+    while true {
+        let c = cfg_next(text, mut pos, mut eof)
+        if c == 10u8 {
+            if eof { break }
+            comment = false
+            continue
+        }
+        if comment || cfg_is_space(c) { continue }
+        if c == 35u8 || c == 59u8 {
+            comment = true
+            continue
+        }
+        if c == 91u8 {
+            let ok = true
+            let header = cfg_parse_header(text, mut pos, mut eof, mut ok)
+            if !ok { return Option.None }
+            section = Option.Some(header.section)
+            subsection = header.subsection
+            continue
+        }
+        if !is_ascii_alpha(c) { return Option.None }
+        let cur_section = match section.clone() {
+            .Some(s) => s,
+            .None => return Option.None,
+        }
+        let name_bytes: Vec<u8> = []
+        name_bytes.push_byte(ascii_lower_byte(c))
+        let ch: u8 = 0u8
+        while true {
+            ch = cfg_next(text, mut pos, mut eof)
+            if eof || !cfg_is_key_char(ch) { break }
+            name_bytes.push_byte(ascii_lower_byte(ch))
+        }
+        while ch == 32u8 || ch == 9u8 { ch = cfg_next(text, mut pos, mut eof) }
+        let value: Option<str> = Option.None
+        if ch != 10u8 {
+            if ch != 61u8 { return Option.None }
+            let parsed = cfg_parse_value(text, mut pos, mut eof)
+            if !parsed.ok { return Option.None }
+            value = Option.Some(parsed.value)
+        }
+        let name: Option<str> = bytes_to_utf8(name_bytes)
+        let .Some(name_str) = name else { return Option.None }
+        entries.push(ConfigEntry {
+            section: cur_section,
+            subsection: subsection.clone(),
+            name: name_str,
+            value: value,
+        })
+    }
+    Option.Some(entries)
+}
+
+// ---------------------------------------------------------------------------
+// git config loader (includes, scopes, ignore settings)
+// ---------------------------------------------------------------------------
+
+pub enum ConfigScope { System, Global, Local, Worktree }
+pub enum ConfigMode { Values, EveryInclude }
+
+pub struct LoadedEntry {
+    pub entry: ConfigEntry,
+    pub scope: ConfigScope,
+}
+
+pub struct ConfigUnavailable {
+    pub path: str,
+    pub reason: str,
+}
+
+pub struct ConfigReadPath {
+    pub path: str,
+    pub follow_symlinks: bool,
+}
+
+pub struct LoadedConfig {
+    pub entries: Vec<LoadedEntry>,
+    pub unavailable: Vec<ConfigUnavailable>,
+    pub paths: Vec<ConfigReadPath>,
+}
+
+pub struct ConfigContext {
+    pub home: Option<str>,
+    pub xdg_config_home: Option<str>,
+    pub global_override: Option<str>,
+    pub system_path: str,
+    pub no_system: bool,
+    pub layout: Option<Layout>,
+    pub git_dir_real: Option<str>,
+    pub branch: Option<str>,
+}
+
+pub fn config_context_default() -> ConfigContext {
+    ConfigContext {
+        home: Option.None,
+        xdg_config_home: Option.None,
+        global_override: Option.None,
+        system_path: "/etc/gitconfig".clone(),
+        no_system: false,
+        layout: Option.None,
+        git_dir_real: Option.None,
+        branch: Option.None,
+    }
+}
+
+pub fn config_context_from_environment(layout: Option<Layout>) -> ConfigContext needs { std.sys.Env, std.sys.Fs } {
+    let ctx = config_context_default()
+    ctx.home = match std.sys.Env.var("HOME") {
+        .Some(h) => Option.Some(h.clone()),
+        .None => Option.None,
+    }
+    match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(x) => { if !x.is_empty() { ctx.xdg_config_home = Option.Some(x.clone()) } },
+        .None => (),
+    }
+    match std.sys.Env.var("GIT_CONFIG_GLOBAL") {
+        .Some(g) => ctx.global_override = Option.Some(g.clone()),
+        .None => (),
+    }
+    match std.sys.Env.var("GIT_CONFIG_SYSTEM") {
+        .Some(s) => ctx.system_path = s.clone(),
+        .None => (),
+    }
+    match std.sys.Env.var("GIT_CONFIG_NOSYSTEM") {
+        .Some(v) => {
+            match config_parse_bool(Option.Some(v.clone())) {
+                .Some(b) => ctx.no_system = b,
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let layout_opt = layout.clone()
+    match layout_opt {
+        .Some(found) => {
+            let resolved: Option<str> = try { Option.Some(std.sys.Fs.resolve(found.git_dir.clone())?) } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            match resolved {
+                .Some(r) => ctx.git_dir_real = Option.Some(r),
+                .None => (),
+            }
+            ctx.branch = current_branch(found.clone())
+            ctx.layout = Option.Some(found)
+        },
+        .None => (),
+    }
+    ctx
+}
+
+fn config_key_matches(entry: ConfigEntry, section: str, subsection: Option<str>, name: str) -> bool {
+    if !(entry.section == section && entry.name == name) { return false }
+    match subsection.clone() {
+        .Some(want) => match entry.subsection.clone() {
+            .Some(have) => have == want,
+            .None => false,
+        },
+        .None => entry.subsection is .None,
+    }
+}
+
+pub fn loaded_last(loaded: LoadedConfig, section: str, subsection: Option<str>, name: str) -> Option<ConfigEntry> {
+    let i = loaded.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        let le = loaded.entries[i]
+        if config_key_matches(le.entry.clone(), section, subsection.clone(), name) {
+            return Option.Some(le.entry.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn loaded_last_entry(loaded: LoadedConfig, section: str, subsection: Option<str>, name: str) -> Option<LoadedEntry> {
+    let i = loaded.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        let le = loaded.entries[i]
+        if config_key_matches(le.entry.clone(), section, subsection.clone(), name) {
+            return Option.Some(LoadedEntry { entry: le.entry.clone(), scope: le.scope })
+        }
+    }
+    Option.None
+}
+
+struct LoaderState {
+    entries: Vec<LoadedEntry>,
+    unavailable: Vec<ConfigUnavailable>,
+    paths: Vec<ConfigReadPath>,
+    files_seen: u64,
+    bytes_parsed: u64,
+    stopped: bool,
+}
+
+fn loader_expand_home(ctx: ConfigContext, raw: str) -> Option<str> {
+    if raw.is_empty() { return Option.None }
+    if raw.byte(0u64) != 126u8 { return Option.Some(raw.clone()) }
+    if !raw.starts_with("~/") { return Option.None }
+    let .Some(home) = ctx.home.clone() else { return Option.None }
+    let tail: str = raw[2u64..].clone()
+    Option.Some(path_join(home, tail))
+}
+
+fn loader_include_path(ctx: ConfigContext, raw: str, config_path: str) -> Option<str> {
+    let expanded_opt = loader_expand_home(ctx, raw)
+    let .Some(expanded) = expanded_opt else { return Option.None }
+    if is_absolute_path(expanded) { return Option.Some(expanded) }
+    let .Some(dir) = path_dirname(config_path) else { return Option.None }
+    Option.Some(path_join(dir, expanded))
+}
+
+fn loader_mark_unavailable(mut st: LoaderState, path: str, reason: str) {
+    st.unavailable.push(ConfigUnavailable { path: path.clone(), reason: reason.clone() })
+}
+
+fn loader_gitdir_matches(ctx: ConfigContext, raw: str, fold_case: bool, config_path: str) -> bool needs { std.sys.Fs } {
+    let .Some(layout) = ctx.layout.clone() else { return false }
+    let expanded_opt = loader_expand_home(ctx.clone(), raw)
+    let .Some(expanded0) = expanded_opt else { return false }
+    let pattern = expanded0
+    let literal_len: u64 = 0u64
+    if pattern.starts_with("./") {
+        let real_opt: Option<str> = try { Option.Some(std.sys.Fs.resolve(config_path)?) } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let .Some(real_config) = real_opt else { return false }
+        let .Some(dir) = path_dirname(real_config) else { return false }
+        let rest = pattern[1u64..]
+        pattern = "${dir}${rest}"
+        literal_len = dir.len + 1u64
+    } else if !is_absolute_path(pattern) {
+        pattern = "**/${pattern}"
+    }
+    if pattern.ends_with("/") { pattern = "${pattern}**" }
+    let candidates: Vec<Option<str>> = []
+    candidates.push(ctx.git_dir_real.clone())
+    candidates.push(Option.Some(layout.git_dir.clone()))
+    for maybe in candidates {
+        let .Some(text) = maybe else { continue }
+        if literal_len > 0u64 {
+            if text.len < literal_len { continue }
+            let same = if fold_case {
+                eql_fold(pattern[0u64..literal_len], text[0u64..literal_len], true)
+            } else {
+                pattern[0u64..literal_len] == text[0u64..literal_len]
+            }
+            if !same { continue }
+        }
+        if wildmatch(pattern[literal_len..], text[literal_len..], WildFlags { pathname: true, casefold: fold_case }) {
+            return true
+        }
+    }
+    false
+}
+
+fn loader_branch_matches(ctx: ConfigContext, raw: str) -> bool {
+    let .Some(branch) = ctx.branch.clone() else { return false }
+    let pattern: str = if raw.ends_with("/") { "${raw}**" } else { raw.clone() }
+    wildmatch(pattern, branch, WildFlags { pathname: true })
+}
+
+fn loader_condition_matches(ctx: ConfigContext, condition: str, config_path: str) -> bool needs { std.sys.Fs } {
+    if condition.starts_with("gitdir:") { return loader_gitdir_matches(ctx, condition[7u64..], false, config_path) }
+    if condition.starts_with("gitdir/i:") { return loader_gitdir_matches(ctx, condition[9u64..], true, config_path) }
+    if condition.starts_with("onbranch:") { return loader_branch_matches(ctx, condition[9u64..]) }
+    false
+}
+
+fn loader_stop(mut st: LoaderState, path: str, reason: str) {
+    st.stopped = true
+    loader_mark_unavailable(mut st, path, reason)
+}
+
+fn loader_read_file(ctx: ConfigContext, mode: ConfigMode, path: str, scope: ConfigScope, depth: u64, mut st: LoaderState) needs { std.sys.Fs } {
+    if st.stopped { return }
+    if st.files_seen == MAX_CONFIG_FILES { loader_stop(mut st, path, "include_limit"); return }
+    st.files_seen += 1u64
+    if depth > MAX_CONFIG_INCLUDE_DEPTH { loader_mark_unavailable(mut st, path, "include_depth"); return }
+    if path == "/dev/null" { return }
+    let follow = scope is ConfigScope.System || scope is ConfigScope.Global
+    st.paths.push(ConfigReadPath { path: path.clone(), follow_symlinks: follow })
+    let content: str = match read_text_bounded(path, MAX_CONFIG_FILE_BYTES, follow) {
+        .Content { text } => text,
+        .Missing => return,
+        .Unavailable { reason } => { loader_mark_unavailable(mut st, path, reason); return },
+    }
+    if content.len > MAX_CONFIG_TOTAL_BYTES - st.bytes_parsed { loader_stop(mut st, path, "config_bytes_limit"); return }
+    st.bytes_parsed += content.len
+    let parsed_opt = parse_config(content)
+    let .Some(parsed) = parsed_opt else { loader_mark_unavailable(mut st, path, "invalid_config"); return }
+    for entry in parsed {
+        st.entries.push(LoadedEntry { entry: entry.clone(), scope: scope.clone() })
+        if entry.name != "path" { continue }
+        let included = if entry.section == "include" && entry.subsection is .None {
+            true
+        } else if entry.section == "includeif" && (entry.subsection is .Some(_)) {
+            mode is ConfigMode.EveryInclude || loader_condition_matches(ctx.clone(), entry.subsection ?? "", path)
+        } else {
+            false
+        }
+        if !included { continue }
+        let .Some(include_value) = entry.value.clone() else {
+            loader_mark_unavailable(mut st, path, "include_without_value")
+            continue
+        }
+        let target_opt = loader_include_path(ctx.clone(), include_value, path)
+        let .Some(target) = target_opt else {
+            loader_mark_unavailable(mut st, path, "include_unresolved")
+            continue
+        }
+        loader_read_file(ctx.clone(), mode.clone(), target, scope.clone(), depth + 1u64, mut st)
+    }
+}
+
+pub fn config_load_all(ctx: ConfigContext) -> LoadedConfig needs { std.sys.Fs } {
+    let st = LoaderState {
+        entries: [],
+        unavailable: [],
+        paths: [],
+        files_seen: 0u64,
+        bytes_parsed: 0u64,
+        stopped: false,
+    }
+    if !ctx.no_system { loader_read_file(ctx.clone(), ConfigMode.Values, ctx.system_path.clone(), ConfigScope.System, 0u64, mut st) }
+    match ctx.global_override.clone() {
+        .Some(path) => { if !path.is_empty() { loader_read_file(ctx.clone(), ConfigMode.Values, path, ConfigScope.Global, 0u64, mut st) } },
+        .None => {
+            match ctx.xdg_config_home.clone() {
+                .Some(xdg) => { loader_read_file(ctx.clone(), ConfigMode.Values, path_join(path_join(xdg, "git"), "config"), ConfigScope.Global, 0u64, mut st) },
+                .None => match ctx.home.clone() {
+                    .Some(home) => { loader_read_file(ctx.clone(), ConfigMode.Values, path_join(path_join(path_join(home, ".config"), "git"), "config"), ConfigScope.Global, 0u64, mut st) },
+                    .None => (),
+                },
+            }
+            match ctx.home.clone() {
+                .Some(home) => { loader_read_file(ctx.clone(), ConfigMode.Values, path_join(home, ".gitconfig"), ConfigScope.Global, 0u64, mut st) },
+                .None => (),
+            }
+        },
+    }
+    match ctx.layout.clone() {
+        .Some(layout) => {
+            let local_start = st.entries.len()
+            loader_read_file(ctx.clone(), ConfigMode.Values, path_join(layout.common_dir.clone(), "config"), ConfigScope.Local, 0u64, mut st)
+            let worktree_config = false
+            let k = local_start
+            while k < st.entries.len() {
+                let entry = st.entries[k].entry
+                if entry.section == "extensions" && entry.subsection is .None && entry.name == "worktreeconfig" {
+                    match config_parse_bool(entry.value) {
+                        .Some(b) => worktree_config = b,
+                        .None => worktree_config = false,
+                    }
+                }
+                k += 1u64
+            }
+            if worktree_config {
+                loader_read_file(ctx.clone(), ConfigMode.Values, path_join(layout.git_dir, "config.worktree"), ConfigScope.Worktree, 0u64, mut st)
+            }
+        },
+        .None => (),
+    }
+    LoadedConfig { entries: st.entries, unavailable: st.unavailable, paths: st.paths }
+}
+
+pub fn config_load_repository_every_include(ctx: ConfigContext) -> LoadedConfig needs { std.sys.Fs } {
+    let st = LoaderState {
+        entries: [],
+        unavailable: [],
+        paths: [],
+        files_seen: 0u64,
+        bytes_parsed: 0u64,
+        stopped: false,
+    }
+    match ctx.layout.clone() {
+        .Some(layout) => {
+            loader_read_file(ctx.clone(), ConfigMode.EveryInclude, path_join(layout.common_dir.clone(), "config"), ConfigScope.Local, 0u64, mut st)
+            loader_read_file(ctx.clone(), ConfigMode.EveryInclude, path_join(layout.git_dir, "config.worktree"), ConfigScope.Worktree, 0u64, mut st)
+        },
+        .None => (),
+    }
+    LoadedConfig { entries: st.entries, unavailable: st.unavailable, paths: st.paths }
+}
+
+/// Distinct filter driver names with a `clean`, `smudge` or `process` command.
+pub fn config_filter_driver_names(loaded: LoadedConfig) -> Vec<str> {
+    let names: Vec<str> = []
+    for le in loaded.entries {
+        let entry = le.entry
+        if entry.section != "filter" { continue }
+        let .Some(name) = entry.subsection.clone() else { continue }
+        let program = entry.name == "clean" || entry.name == "smudge" || entry.name == "process"
+        if !program { continue }
+        let known = false
+        for existing in names {
+            if existing == name { known = true }
+        }
+        if !known { names.push(name) }
+    }
+    names
+}
+
+pub struct IgnoreSettings {
+    pub excludes_file: Option<str>,
+    pub excludes_file_follows_symlinks: bool,
+    pub ignore_case: bool,
+    pub object_format: HashFormat,
+    pub invalid: Vec<str>,
+}
+
+pub fn config_ignore_settings(loaded: LoadedConfig, ctx: ConfigContext) -> IgnoreSettings {
+    let invalid: Vec<str> = []
+    let ignore_case = false
+    match loaded_last(loaded.clone(), "core", Option.None, "ignorecase") {
+        .Some(entry) => match config_parse_bool(entry.value) {
+            .Some(b) => ignore_case = b,
+            .None => invalid.push("core.ignorecase".clone()),
+        },
+        .None => (),
+    }
+    let object_format = HashFormat.Sha1
+    let i = loaded.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        let le = loaded.entries[i]
+        if !(le.scope is ConfigScope.Local) { continue }
+        if !config_key_matches(le.entry.clone(), "extensions", Option.None, "objectformat") { continue }
+        let value: str = le.entry.value ?? ""
+        if eql_ignore_ascii_case(value, "sha256") {
+            object_format = HashFormat.Sha256
+        } else if !eql_ignore_ascii_case(value, "sha1") {
+            invalid.push("extensions.objectformat".clone())
+        }
+        break
+    }
+    let excludes_file: Option<str> = Option.None
+    let excludes_file_follows_symlinks = true
+    match loaded_last_entry(loaded.clone(), "core", Option.None, "excludesfile") {
+        .Some(le) => {
+            excludes_file_follows_symlinks = le.scope is ConfigScope.System || le.scope is ConfigScope.Global
+            match le.entry.value.clone() {
+                .Some(raw) => {
+                    if !raw.is_empty() {
+                        if raw.starts_with("~/") {
+                            match ctx.home.clone() {
+                                .Some(home) => {
+                                    let tail: str = raw[2u64..].clone()
+                                    excludes_file = Option.Some(path_join(home, tail))
+                                },
+                                .None => excludes_file = Option.None,
+                            }
+                        } else if is_absolute_path(raw) {
+                            excludes_file = Option.Some(raw)
+                        } else {
+                            match ctx.layout.clone() {
+                                .Some(layout) => excludes_file = Option.Some(path_join(layout.worktree_root, raw)),
+                                .None => excludes_file = Option.None,
+                            }
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => {
+            match ctx.xdg_config_home.clone() {
+                .Some(xdg) => excludes_file = Option.Some(path_join(path_join(xdg, "git"), "ignore")),
+                .None => match ctx.home.clone() {
+                    .Some(home) => excludes_file = Option.Some(path_join(path_join(path_join(home, ".config"), "git"), "ignore")),
+                    .None => (),
+                },
+            }
+        },
+    }
+    IgnoreSettings {
+        excludes_file: excludes_file,
+        excludes_file_follows_symlinks: excludes_file_follows_symlinks,
+        ignore_case: ignore_case,
+        object_format: object_format,
+        invalid: invalid,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ignore sources (src/core/indexer/sources.zig)
+// ---------------------------------------------------------------------------
+
+pub fn info_exclude_path(common_dir: str) -> str {
+    path_join(path_join(common_dir, "info"), "exclude")
+}
+
+pub struct RepositoryWide {
+    pub lists: Vec<PatternList>,
+    pub unavailable: Vec<ConfigUnavailable>,
+}
+
+/// Loads the excludes file named by `settings` and `info/exclude` from the
+/// common git directory, lowest precedence first.
+pub fn load_repository_wide(layout: Layout, settings: IgnoreSettings) -> RepositoryWide needs { std.sys.Fs } {
+    let lists: Vec<PatternList> = []
+    let unavailable: Vec<ConfigUnavailable> = []
+    let info_path = info_exclude_path(layout.common_dir)
+    let setting_paths: Vec<Option<str>> = []
+    setting_paths.push(settings.excludes_file.clone())
+    setting_paths.push(Option.Some(info_path.clone()))
+    let idx: u64 = 0u64
+    for maybe_path in setting_paths {
+        let follow = if idx == 0u64 { settings.excludes_file_follows_symlinks } else { false }
+        idx += 1u64
+        let maybe_owned: Option<str> = maybe_path.clone()
+        let .Some(path) = maybe_owned else { continue }
+        let path_owned: str = path.clone()
+        match read_text_bounded(path_owned.clone(), MAX_PATTERN_FILE_BYTES, follow) {
+            .Content { text } => lists.push(parse_pattern_list("".clone(), text)),
+            .Missing => (),
+            .Unavailable { reason } => unavailable.push(ConfigUnavailable { path: path_owned, reason: reason }),
+        }
+    }
+    RepositoryWide { lists: lists, unavailable: unavailable }
+}
+
+pub enum DirectoryList {
+    Absent,
+    List { list: PatternList },
+    Unavailable { reason: str },
+}
+
+/// Loads `.gitignore` from directory `dir_path`, whose path relative to the
+/// worktree root is `rule_dir` (empty at the root, no trailing `/`). A
+/// symlinked `.gitignore` is not followed, as in git.
+pub fn load_directory_gitignore(dir_path: str, rule_dir: str) -> DirectoryList needs { std.sys.Fs } {
+    let path = path_join(dir_path, ".gitignore")
+    match read_text_bounded(path, MAX_PATTERN_FILE_BYTES, false) {
+        .Content { text } => {
+            let base: str = if rule_dir.is_empty() { "" } else { "${rule_dir}/" }
+            DirectoryList.List { list: parse_pattern_list(base, text) }
+        },
+        .Missing => DirectoryList.Absent,
+        .Unavailable { reason } => DirectoryList.Unavailable { reason: reason },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tree listing and stamps (src/core/indexer/tree.zig)
+// ---------------------------------------------------------------------------
+
+pub enum EntryKind { File, Directory }
+
+pub struct TreeEntry {
+    pub path: str,
+    pub kind: EntryKind,
+}
+
+pub struct FolderStamp {
+    pub rel: str,
+    pub inode: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub reusable: bool,
+    pub boundary: bool = false,
+    pub excluded: bool = false,
+}
+
+pub struct SourceStamp {
+    pub path: str,
+    pub exists: bool,
+    pub identity_only: bool,
+    pub inode: u64 = 0u64,
+    pub size: u64 = 0u64,
+    pub mtime_ns: i64 = 0i64,
+    pub ctime_ns: i64 = 0i64,
+    pub reusable: bool = false,
+    pub follow_symlinks: bool = false,
+}
+
+pub struct Tree {
+    pub root: str,
+    pub root_inode: u64,
+    pub scan_started_ns: i64,
+    pub repository: bool,
+    pub incomplete: bool,
+    pub cap_reached: bool,
+    pub visit_limit_reached: bool = false,
+    pub skipped_overlong: u64,
+    pub skipped_names: Vec<str>,
+    pub skipped: Vec<str>,
+    pub entries: Vec<TreeEntry>,
+    pub folders: Vec<FolderStamp>,
+    pub sources: Vec<SourceStamp>,
+}
+
+pub fn reusable_times(mtime_ns: i64, ctime_ns: i64, scan_started_ns: i64) -> bool {
+    if scan_started_ns <= GRANULARITY_MARGIN_NS { return false }
+    let limit = scan_started_ns - GRANULARITY_MARGIN_NS
+    mtime_ns < limit && ctime_ns < limit
+}
+
+pub fn folder_stamp(rel: str, stat: std.sys.Stat, scan_started_ns: i64) -> FolderStamp {
+    let mtime = stat.modified.ns
+    let ctime = stat.changed.ns
+    FolderStamp {
+        rel: rel.clone(),
+        inode: stat.inode,
+        mtime_ns: mtime,
+        ctime_ns: ctime,
+        reusable: reusable_times(mtime, ctime, scan_started_ns),
+    }
+}
+
+/// Stamps the absolute `path` without following a final symlink unless
+/// `follow_symlinks` is set.
+pub fn source_stamp(path: str, identity_only: bool, follow_symlinks: bool, scan_started_ns: i64) -> SourceStamp needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = if follow_symlinks {
+        stat_follow(path.clone())
+    } else {
+        try { Option.Some(std.sys.Fs.lstat(path.clone())?) } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+    }
+    let .Some(st) = st_opt else {
+        return SourceStamp {
+            path: path.clone(),
+            exists: false,
+            identity_only: identity_only,
+            reusable: true,
+            follow_symlinks: follow_symlinks,
+        }
+    }
+    let mtime = st.modified.ns
+    let ctime = st.changed.ns
+    // A `.git` file's contents choose the repository, so only a directory is
+    // stamped by identity alone.
+    let identity = identity_only && (st.kind is std.sys.FileKind.Dir)
+    SourceStamp {
+        path: path.clone(),
+        exists: true,
+        identity_only: identity,
+        inode: st.inode,
+        size: if identity { 0u64 } else { st.len },
+        mtime_ns: if identity { 0i64 } else { mtime },
+        ctime_ns: if identity { 0i64 } else { ctime },
+        reusable: identity || reusable_times(mtime, ctime, scan_started_ns),
+        follow_symlinks: follow_symlinks,
+    }
+}
+
+fn same_source(recorded: SourceStamp, now: SourceStamp) -> bool {
+    if recorded.exists != now.exists { return false }
+    if !recorded.exists { return true }
+    recorded.inode == now.inode && recorded.size == now.size &&
+        recorded.mtime_ns == now.mtime_ns && recorded.ctime_ns == now.ctime_ns
+}
+
+pub fn on_subtree_path(rel: str, sub: str) -> bool {
+    if rel.is_empty() || rel == sub { return true }
+    if rel.len > sub.len { return rel.starts_with(sub) && rel.byte(sub.len) == 47u8 }
+    sub.starts_with(rel) && sub.byte(rel.len) == 47u8
+}
+
+/// Whether `tree` still describes `root` under the same options, so it can be
+/// answered from without a new scan. With `subtree` (relative to the root),
+/// only the folders at, below or above it are checked; every source always is.
+pub fn tree_is_current(tree: Tree, root: str, skipped_names: Vec<str>, subtree: Option<str>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if tree.incomplete || tree.root != root { return false }
+    if tree.skipped_names.len() != skipped_names.len() { return false }
+    for i in 0..skipped_names.len() {
+        if tree.skipped_names[i] != skipped_names[i] { return false }
+    }
+    let now = std.sys.Clock.wall().ns
+    let root_st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(root.clone())?) } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let .Some(root_stat) = root_st_opt else { return false }
+    if root_stat.inode != tree.root_inode { return false }
+    for source in tree.sources {
+        if !source.reusable { return false }
+        let current = source_stamp(source.path.clone(), source.identity_only, source.follow_symlinks, tree.scan_started_ns)
+        if !same_source(source, current) { return false }
+        if current.mtime_ns > now || current.ctime_ns > now { return false }
+    }
+    for folder in tree.folders {
+        match subtree.clone() {
+            .Some(sub) => {
+                if sub.len > 0u64 && !on_subtree_path(folder.rel.clone(), sub) { continue }
+            },
+            .None => (),
+        }
+        if !folder.reusable { return false }
+        let folder_path = if folder.rel.is_empty() { root.clone() } else { path_join(root.clone(), folder.rel.clone()) }
+        let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(folder_path)?) } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let .Some(st) = st_opt else { return false }
+        if !(st.kind is std.sys.FileKind.Dir) { return false }
+        let current = folder_stamp(folder.rel.clone(), st, tree.scan_started_ns)
+        if current.inode != folder.inode || current.mtime_ns != folder.mtime_ns || current.ctime_ns != folder.ctime_ns { return false }
+        if current.mtime_ns > now || current.ctime_ns > now { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Saved tree snapshots (src/core/indexer/snapshot.zig)
+// ---------------------------------------------------------------------------
+
+pub struct Snapshot {
+    pub trees: Vec<Tree>,
+}
+
+fn snapshot_u32(data: Vec<u8>, pos: u64) -> Option<u32> {
+    if pos + 4u64 > data.len() { return Option.None }
+    let v = data.byte(pos).to_u32() | (data.byte(pos + 1u64).to_u32() << 8u32) |
+        (data.byte(pos + 2u64).to_u32() << 16u32) | (data.byte(pos + 3u64).to_u32() << 24u32)
+    Option.Some(v)
+}
+
+fn snapshot_u64(data: Vec<u8>, pos: u64) -> Option<u64> {
+    if pos + 8u64 > data.len() { return Option.None }
+    let v: u64 = 0u64
+    for i in 0..8u64 {
+        v = v | (data.byte(pos + i).to_u64() << ((i * 8u64).to_u32()))
+    }
+    Option.Some(v)
+}
+
+fn snapshot_i64(data: Vec<u8>, pos: u64) -> Option<i64> {
+    match snapshot_u64(data, pos) {
+        .Some(u) => Option.Some(u.to_i64()),
+        .None => Option.None,
+    }
+}
+
+/// A decoder state stored in one struct so helpers can share the position.
+struct SnapReader {
+    data: Vec<u8>,
+    pos: u64,
+    ok: bool,
+}
+
+fn snap_take_u8(mut r: SnapReader) -> u8 {
+    if r.pos + 1u64 > r.data.len() { r.ok = false; return 0u8 }
+    let v = r.data.byte(r.pos)
+    r.pos += 1u64
+    v
+}
+
+fn snap_take_u32(mut r: SnapReader) -> u32 {
+    let v_opt = snapshot_u32(r.data, r.pos)
+    let .Some(v) = v_opt else { r.ok = false; return 0u32 }
+    r.pos += 4u64
+    v
+}
+
+fn snap_take_u64(mut r: SnapReader) -> u64 {
+    let v_opt = snapshot_u64(r.data, r.pos)
+    let .Some(v) = v_opt else { r.ok = false; return 0u64 }
+    r.pos += 8u64
+    v
+}
+
+fn snap_take_i64(mut r: SnapReader) -> i64 {
+    let u = snap_take_u64(mut r)
+    u.to_i64()
+}
+
+fn snap_count(mut r: SnapReader, min_item_bytes: u64) -> u64 {
+    let value = snap_take_u32(mut r).to_u64()
+    if !r.ok { return 0u64 }
+    if value > (r.data.len() - r.pos) / min_item_bytes { r.ok = false; return 0u64 }
+    value
+}
+
+fn snap_string(mut r: SnapReader, max: u64, allow_empty: bool) -> str {
+    let len = snap_take_u32(mut r).to_u64()
+    if !r.ok { return "" }
+    if len > max || (len == 0u64 && !allow_empty) { r.ok = false; return "" }
+    if len > r.data.len() - r.pos { r.ok = false; return "" }
+    let bytes: Vec<u8> = []
+    for i in 0..len {
+        let b = r.data.byte(r.pos + i)
+        if b == 0u8 { r.ok = false; return "" }
+        bytes.push_byte(b)
+    }
+    r.pos += len
+    match bytes_to_utf8(bytes) {
+        .Some(text) => text,
+        .None => { r.ok = false; return "" },
+    }
+}
+
+fn snapshot_decode(bytes: Vec<u8>, roots: Vec<str>) -> Option<Vec<Tree>> {
+    let r = SnapReader { data: bytes.clone(), pos: 0u64, ok: true }
+    let tree_count = snap_count(mut r, 1u64)
+    if !r.ok || tree_count != roots.len() { return Option.None }
+    let trees: Vec<Tree> = []
+    for expected_root in roots {
+        let root = snap_string(mut r, SNAPSHOT_MAX_PATH_BYTES, false)
+        if !r.ok { return Option.None }
+        if root != expected_root { return Option.None }
+        let root_inode = snap_take_u64(mut r)
+        let scan_started_ns = snap_take_i64(mut r)
+        let flags = snap_take_u8(mut r)
+        if !r.ok || (flags & 0xf8u8) != 0u8 { return Option.None }
+        let skipped_overlong = snap_take_u64(mut r)
+        let name_count = snap_count(mut r, 4u64)
+        if !r.ok { return Option.None }
+        let names: Vec<str> = []
+        for _ in 0..name_count {
+            let name = snap_string(mut r, 255u64, false)
+            if !r.ok { return Option.None }
+            names.push(name)
+        }
+        let skipped_count = snap_count(mut r, 4u64)
+        if !r.ok { return Option.None }
+        let skipped: Vec<str> = []
+        for _ in 0..skipped_count {
+            let path = snap_string(mut r, SNAPSHOT_MAX_PATH_BYTES, false)
+            if !r.ok { return Option.None }
+            skipped.push(path)
+        }
+        let entry_count = snap_count(mut r, 5u64)
+        if !r.ok { return Option.None }
+        let entries: Vec<TreeEntry> = []
+        for _ in 0..entry_count {
+            let kind_byte = snap_take_u8(mut r)
+            if !r.ok || kind_byte > 1u8 { return Option.None }
+            let path = snap_string(mut r, SNAPSHOT_MAX_PATH_BYTES, false)
+            if !r.ok { return Option.None }
+            entries.push(TreeEntry { path: path, kind: if kind_byte == 0u8 { EntryKind.File } else { EntryKind.Directory } })
+        }
+        let folder_count = snap_count(mut r, 29u64)
+        if !r.ok { return Option.None }
+        let folders: Vec<FolderStamp> = []
+        for _ in 0..folder_count {
+            let rel = snap_string(mut r, SNAPSHOT_MAX_PATH_BYTES, true)
+            let inode = snap_take_u64(mut r)
+            let mtime_ns = snap_take_i64(mut r)
+            let ctime_ns = snap_take_i64(mut r)
+            let folder_flags = snap_take_u8(mut r)
+            if !r.ok || (folder_flags & 0xf8u8) != 0u8 { return Option.None }
+            folders.push(FolderStamp {
+                rel: rel,
+                inode: inode,
+                mtime_ns: mtime_ns,
+                ctime_ns: ctime_ns,
+                reusable: (folder_flags & 1u8) != 0u8,
+                boundary: (folder_flags & 2u8) != 0u8,
+                excluded: (folder_flags & 4u8) != 0u8,
+            })
+        }
+        let source_count = snap_count(mut r, 37u64)
+        if !r.ok { return Option.None }
+        let sources: Vec<SourceStamp> = []
+        for _ in 0..source_count {
+            let path = snap_string(mut r, SNAPSHOT_MAX_PATH_BYTES, false)
+            let source_flags = snap_take_u8(mut r)
+            if !r.ok || (source_flags & 0xf0u8) != 0u8 { return Option.None }
+            sources.push(SourceStamp {
+                path: path,
+                exists: (source_flags & 1u8) != 0u8,
+                identity_only: (source_flags & 2u8) != 0u8,
+                reusable: (source_flags & 4u8) != 0u8,
+                follow_symlinks: (source_flags & 8u8) != 0u8,
+                inode: snap_take_u64(mut r),
+                size: snap_take_u64(mut r),
+                mtime_ns: snap_take_i64(mut r),
+                ctime_ns: snap_take_i64(mut r),
+            })
+        }
+        if !r.ok { return Option.None }
+        trees.push(Tree {
+            root: root,
+            root_inode: root_inode,
+            scan_started_ns: scan_started_ns,
+            repository: (flags & 1u8) != 0u8,
+            incomplete: (flags & 2u8) != 0u8,
+            cap_reached: (flags & 4u8) != 0u8,
+            skipped_overlong: skipped_overlong,
+            skipped_names: names,
+            skipped: skipped,
+            entries: entries,
+            folders: folders,
+            sources: sources,
+        })
+    }
+    if r.pos != r.data.len() { return Option.None }
+    Option.Some(trees)
+}
+
+fn snapshot_encode(trees: Vec<Tree>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(trees.len().to_u32())
+    for tree in trees {
+        out.push_u32_le(tree.root.len.to_u32())
+        out.push_str(tree.root.clone())
+        out.push_u64_le(tree.root_inode)
+        out.push_u64_le(tree.scan_started_ns.to_u64())
+        let flags: u8 = (if tree.repository { 1u8 } else { 0u8 }) | (if tree.incomplete { 2u8 } else { 0u8 }) | (if tree.cap_reached { 4u8 } else { 0u8 })
+        out.push_byte(flags)
+        out.push_u64_le(tree.skipped_overlong)
+        out.push_u32_le(tree.skipped_names.len().to_u32())
+        for name in tree.skipped_names {
+            out.push_u32_le(name.len.to_u32())
+            out.push_str(name)
+        }
+        out.push_u32_le(tree.skipped.len().to_u32())
+        for path in tree.skipped {
+            out.push_u32_le(path.len.to_u32())
+            out.push_str(path)
+        }
+        out.push_u32_le(tree.entries.len().to_u32())
+        for entry in tree.entries {
+            out.push_byte(if entry.kind is EntryKind.File { 0u8 } else { 1u8 })
+            out.push_u32_le(entry.path.len.to_u32())
+            out.push_str(entry.path)
+        }
+        out.push_u32_le(tree.folders.len().to_u32())
+        for folder in tree.folders {
+            out.push_u32_le(folder.rel.len.to_u32())
+            out.push_str(folder.rel)
+            out.push_u64_le(folder.inode)
+            out.push_u64_le(folder.mtime_ns.to_u64())
+            out.push_u64_le(folder.ctime_ns.to_u64())
+            let ff: u8 = (if folder.reusable { 1u8 } else { 0u8 }) | (if folder.boundary { 2u8 } else { 0u8 }) | (if folder.excluded { 4u8 } else { 0u8 })
+            out.push_byte(ff)
+        }
+        out.push_u32_le(tree.sources.len().to_u32())
+        for source in tree.sources {
+            out.push_u32_le(source.path.len.to_u32())
+            out.push_str(source.path)
+            let sf: u8 = (if source.exists { 1u8 } else { 0u8 }) | (if source.identity_only { 2u8 } else { 0u8 }) | (if source.reusable { 4u8 } else { 0u8 }) | (if source.follow_symlinks { 8u8 } else { 0u8 })
+            out.push_byte(sf)
+            out.push_u64_le(source.inode)
+            out.push_u64_le(source.size)
+            out.push_u64_le(source.mtime_ns.to_u64())
+            out.push_u64_le(source.ctime_ns.to_u64())
+        }
+    }
+    out
+}
+
+fn snapshot_bytes_match_magic(bytes: Vec<u8>) -> bool {
+    let mlen = SNAPSHOT_MAGIC.len
+    if bytes.len() < mlen { return false }
+    for i in 0..mlen {
+        if bytes.byte(i) != SNAPSHOT_MAGIC.byte(i) { return false }
+    }
+    true
+}
+
+/// Loads the snapshot at the absolute `path` for exactly `roots`, or null
+/// when it is missing or not admissible (regular file, one link, private
+/// permissions, within the size cap, matching magic and SHA-256 digest, exact
+/// roots and well-formed contents).
+pub fn snapshot_load(path: str, roots: Vec<str>) -> Option<Snapshot> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(path.clone())?) } catch {
+        std.sys.IoError { .. } => return Option.None,
+    }
+    let .Some(st) = st_opt else { return Option.None }
+    if !(st.kind is std.sys.FileKind.File) { return Option.None }
+    if st.nlink != 1u64 { return Option.None }
+    if (st.mode & 0o077u16) != 0u16 { return Option.None }
+    if st.len > SNAPSHOT_MAX_BYTES { return Option.None }
+    let bytes: Vec<u8> = match read_regular_bounded(path, SNAPSHOT_MAX_BYTES, false) {
+        .Content { bytes } => bytes,
+        _ => return Option.None,
+    }
+    let magic_len = SNAPSHOT_MAGIC.len
+    if bytes.len() < magic_len + 32u64 || !snapshot_bytes_match_magic(bytes.clone()) { return Option.None }
+    let payload_start = magic_len + 32u64
+    let payload: Vec<u8> = []
+    for i in payload_start..bytes.len() { payload.push_byte(bytes.byte(i)) }
+    let digest = std.crypto.sha256(payload.view_of())
+    for i in 0..32u64 {
+        if bytes.byte(magic_len + i) != digest[i] { return Option.None }
+    }
+    match snapshot_decode(payload, roots) {
+        .Some(trees) => Option.Some(Snapshot { trees: trees }),
+        .None => Option.None,
+    }
+}
+
+/// Saves `trees` to the absolute `path`, replacing it atomically with a
+/// private file. When every tree is empty the file is deleted instead.
+pub fn snapshot_save(path: str, trees: Vec<Tree>) -> bool needs { std.sys.Fs } {
+    let empty = true
+    for tree in trees {
+        if tree.entries.len() > 0u64 { empty = false }
+    }
+    if empty {
+        let _ = try { std.sys.Fs.remove(path.clone())? } catch { std.sys.IoError { .. } => () }
+        return true
+    }
+    let payload = snapshot_encode(trees)
+    let magic_len = SNAPSHOT_MAGIC.len
+    if payload.len() > SNAPSHOT_MAX_BYTES - magic_len - 32u64 { return false }
+    let digest = std.crypto.sha256(payload.view_of())
+    let out: Vec<u8> = []
+    out.push_str(SNAPSHOT_MAGIC)
+    for i in 0..32u64 { out.push_byte(digest[i]) }
+    for i in 0..payload.len() { out.push_byte(payload.byte(i)) }
+    match path_dirname(path.clone()) {
+        .Some(dir) => { let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () } },
+        .None => (),
+    }
+    let af_opt: Option<std.sys.AtomicFile> = try { Option.Some(std.sys.AtomicFile.create(path, 0o600u32)?) } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let .Some(af) = af_opt else { return false }
+    let wrote: bool = try { af.write_all(out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { std.sys.AtomicFile.abort(move af); return false }
+    try { std.sys.AtomicFile.commit(move af)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// ---------------------------------------------------------------------------
+// Scan: git-aware listing (src/core/indexer/scan.zig)
+// ---------------------------------------------------------------------------
+
+pub struct ScanOptions {
+    pub candidate_cap: u64,
+    pub max_path_bytes: u64,
+    pub max_depth: Option<u64>,
+    pub skipped_names: Vec<str>,
+}
+
+pub fn scan_options_default() -> ScanOptions {
+    let names: Vec<str> = []
+    for name in DEFAULT_SKIPPED_NAMES { names.push(name.clone()) }
+    ScanOptions {
+        candidate_cap: DEFAULT_CANDIDATE_CAP,
+        max_path_bytes: DEFAULT_MAX_PATH_BYTES,
+        max_depth: Option.None,
+        skipped_names: names,
+    }
+}
+
+pub fn default_skipped_names() -> Vec<str> {
+    let names: Vec<str> = []
+    for name in DEFAULT_SKIPPED_NAMES { names.push(name.clone()) }
+    names
+}
+
+struct SourceRequest {
+    path: str,
+    identity_only: bool,
+    follow_symlinks: bool,
+}
+
+struct ScanRules {
+    repository: bool,
+    fold_case: bool,
+    prefix: str,
+    tracked_files: std.Set<str>,
+    tracked_dirs: std.Set<str>,
+    gitlinks: std.Set<str>,
+    skipped_names: Vec<str>,
+    max_path_bytes: u64,
+    sources: Vec<SourceRequest>,
+}
+
+struct ScanChild {
+    rel: str,
+    boundary: bool,
+}
+
+struct ScanJob {
+    rel: str,
+    rule_path: str,
+    depth: u64,
+    lists: Vec<u64>,
+    excluded: bool,
+    tracked: bool,
+}
+
+struct ScanListing {
+    rel: str,
+    tracked: bool,
+    excluded: bool,
+    boundary: bool,
+    has_entries: bool,
+    unlisted: bool,
+    stamp: Option<FolderStamp>,
+    ignore_file: Option<str>,
+    files: Vec<str>,
+    children: Vec<ScanChild>,
+    skipped: Vec<str>,
+}
+
+struct ScanState {
+    all_lists: Vec<PatternList>,
+    listings: Vec<ScanListing>,
+    queue: Vec<ScanJob>,
+    root: str,
+    rules: ScanRules,
+    options: ScanOptions,
+    scan_started_ns: i64,
+    incomplete: bool,
+    limit_reached: bool,
+    collected: u64,
+    collect_limit: u64,
+    overlong: u64,
+    any_entries: bool,
+}
+
+fn ignore_decide_indices(lists: Vec<PatternList>, indices: Vec<u64>, path: str, is_dir: bool, fold_case: bool) -> IgnoreDecision {
+    let basename = match rfind_str(path, "/") {
+        .Some(slash) => path[(slash + 1u64)..].clone(),
+        .None => path.clone(),
+    }
+    let result = IgnoreDecision.None
+    for idx in indices {
+        let list = lists[idx]
+        if list.base.len > 0u64 {
+            if path.len <= list.base.len || !eql_fold(path[0u64..list.base.len], list.base.clone(), fold_case) { continue }
+        }
+        for pattern in list.patterns {
+            if pattern.must_be_dir && !is_dir { continue }
+            let matched = if pattern.basename_only {
+                match_basename(pattern.clone(), basename.clone(), fold_case)
+            } else {
+                match_pathname(pattern.clone(), path.clone(), list.base.clone(), fold_case)
+            }
+            if matched {
+                result = if pattern.negative { IgnoreDecision.Included } else { IgnoreDecision.Excluded }
+            }
+        }
+    }
+    result
+}
+
+fn excluded_path_indices(lists: Vec<PatternList>, indices: Vec<u64>, path: str, is_dir: bool, fold_case: bool) -> bool {
+    ignore_decide_indices(lists, indices, path.clone(), is_dir, fold_case) is IgnoreDecision.Excluded
+}
+
+fn scan_skipped(rules: ScanRules, name: str) -> bool {
+    for skip in rules.skipped_names {
+        if skip == name { return true }
+    }
+    false
+}
+
+fn scan_joined_len(parent: str, name: str) -> u64 {
+    if parent.is_empty() { name.len } else { parent.len + 1u64 + name.len }
+}
+
+fn scan_join(parent: str, name: str) -> str {
+    if parent.is_empty() { name.clone() } else { "${parent}/${name}" }
+}
+
+fn scan_slash_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.len {
+        if s.byte(i) == 47u8 { n += 1u64 }
+    }
+    n
+}
+
+fn scan_repository_rules(root: str, mut rules: ScanRules, mut incomplete: bool) -> Option<Vec<PatternList>> needs { std.sys.Fs, std.sys.Env } {
+    let found_opt: Option<Layout> = match discover_layout(root.clone()) {
+        .Found { layout } => Option.Some(layout),
+        .InvalidGitFile => return Option.None,
+        .NotFound => Option.None,
+    }
+    let top: str = match found_opt.clone() {
+        .Some(found) => found.worktree_root.clone(),
+        .None => "/".clone(),
+    }
+    let ancestor = root.clone()
+    while true {
+        rules.sources.push(SourceRequest { path: path_join(ancestor.clone(), ".git"), identity_only: true, follow_symlinks: false })
+        if ancestor == top { break }
+        let .Some(parent) = path_dirname(ancestor.clone()) else { break }
+        ancestor = parent
+    }
+    let .Some(found) = found_opt else { return Option.None }
+    let ctx = config_context_from_environment(Option.Some(found.clone()))
+    let loaded = config_load_all(ctx.clone())
+    let settings = config_ignore_settings(loaded.clone(), ctx.clone())
+    if loaded.unavailable.len() > 0u64 || settings.invalid.len() > 0u64 { incomplete = true }
+    let wide = load_repository_wide(found.clone(), settings.clone())
+    if wide.unavailable.len() > 0u64 { incomplete = true }
+    for read in loaded.paths {
+        rules.sources.push(SourceRequest { path: read.path.clone(), identity_only: false, follow_symlinks: read.follow_symlinks })
+    }
+    match settings.excludes_file.clone() {
+        .Some(path) => rules.sources.push(SourceRequest { path: path, identity_only: false, follow_symlinks: settings.excludes_file_follows_symlinks }),
+        .None => (),
+    }
+    rules.sources.push(SourceRequest { path: info_exclude_path(found.common_dir.clone()), identity_only: false, follow_symlinks: false })
+    for name in ["index", "HEAD", "commondir"] {
+        rules.sources.push(SourceRequest { path: path_join(found.git_dir.clone(), name), identity_only: false, follow_symlinks: false })
+    }
+    let lists: Vec<PatternList> = []
+    for pl in wide.lists { lists.push(pl.clone()) }
+    if !found.prefix.is_empty() {
+        let ancestors: Vec<str> = []
+        ancestors.push("".clone())
+        let start: u64 = 0u64
+        while start <= found.prefix.len {
+            let hit: Option<u64> = try { Option.Some(found.prefix.find_from("/", start)?) } catch { std.NotFound { .. } => Option.None }
+            let .Some(slash) = hit else { break }
+            ancestors.push(found.prefix[0u64..slash].clone())
+            start = slash + 1u64
+        }
+        for rule_dir in ancestors {
+            let absolute = if rule_dir.is_empty() { found.worktree_root.clone() } else { path_join(found.worktree_root.clone(), rule_dir.clone()) }
+            let kind_opt = stat_follow_kind(absolute.clone())
+            match kind_opt {
+                .Some(kind) => { if !(kind is std.sys.FileKind.Dir) { incomplete = true; continue } },
+                .None => { incomplete = true; continue },
+            }
+            rules.sources.push(SourceRequest { path: path_join(absolute.clone(), ".gitignore"), identity_only: false, follow_symlinks: false })
+            match load_directory_gitignore(absolute, rule_dir) {
+                .List { list } => lists.push(list),
+                .Absent => (),
+                .Unavailable { reason } => { let _ = reason; incomplete = true },
+            }
+        }
+        // Below an ignored root, plain rules apply.
+        if ignore_is_path_excluded(lists, found.prefix.clone(), true, settings.ignore_case) {
+            return Option.None
+        }
+    }
+    rules.repository = true
+    rules.fold_case = settings.ignore_case
+    rules.prefix = found.prefix.clone()
+    let index_path = path_join(found.git_dir.clone(), "index")
+    let hash = settings.object_format.clone()
+    match read_index(index_path, hash, MAX_INDEX_BYTES) {
+        .Missing => (),
+        .Unavailable { reason } => { let _ = reason; incomplete = true },
+        .Index { index } => {
+            for entry in index.entries {
+                let p = entry.path.clone()
+                if entry.gitlink {
+                    rules.gitlinks.insert(p.clone())
+                } else {
+                    rules.tracked_files.insert(p.clone())
+                }
+                let slash_opt = rfind_str(p.clone(), "/")
+                match slash_opt {
+                    .Some(first_end) => {
+                        let end = first_end
+                        while true {
+                            let parent = p[0u64..end].clone()
+                            if rules.tracked_dirs.contains(parent.clone()) { break }
+                            rules.tracked_dirs.insert(parent.clone())
+                            let next_opt = rfind_str(parent.clone(), "/")
+                            let .Some(next_end) = next_opt else { break }
+                            end = next_end
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+    }
+    Option.Some(lists)
+}
+
+fn scan_list_dir(mut st: ScanState, job: ScanJob) needs { std.sys.Fs } {
+    let incomplete = st.incomplete
+    let dir_path = if job.rel.is_empty() { st.root.clone() } else { path_join(st.root.clone(), job.rel.clone()) }
+    let listing = ScanListing {
+        rel: job.rel.clone(),
+        tracked: job.tracked,
+        excluded: job.excluded,
+        boundary: false,
+        has_entries: false,
+        unlisted: false,
+        stamp: Option.None,
+        ignore_file: Option.None,
+        files: [],
+        children: [],
+        skipped: [],
+    }
+    let dir_st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(dir_path.clone())?) } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let .Some(dir_st) = dir_st_opt else {
+        st.incomplete = true
+        st.listings.push(listing)
+        return
+    }
+    listing.stamp = Option.Some(folder_stamp(job.rel.clone(), dir_st, st.scan_started_ns))
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(dir_path.clone())?) } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let .Some(entries) = entries_opt else {
+        st.incomplete = true
+        listing.ignore_file = Option.None
+        st.listings.push(listing)
+        return
+    }
+    let chain = job.lists.clone()
+    if !job.excluded {
+        match load_directory_gitignore(dir_path.clone(), job.rule_path.clone()) {
+            .List { list } => {
+                let new_idx = st.all_lists.len()
+                st.all_lists.push(list)
+                chain.push(new_idx)
+                listing.ignore_file = Option.Some(path_join(dir_path.clone(), ".gitignore"))
+            },
+            .Absent => (),
+            .Unavailable { reason } => {
+                let _ = reason
+                incomplete = true
+                listing.ignore_file = Option.Some(path_join(dir_path.clone(), ".gitignore"))
+            },
+        }
+    }
+    let shares_rule_path = !st.rules.repository || job.rule_path == job.rel
+    let can_descend: bool = match st.options.max_depth.clone() {
+        .Some(limit) => limit > 0u64 && job.depth < limit - 1u64,
+        .None => true,
+    }
+    let saw_dot_git = false
+    let stopped_early = false
+    let children_jobs: Vec<ScanJob> = Vec.with_capacity<ScanJob>(entries.len())
+    let child_entries: Vec<ScanChild> = Vec.with_capacity<ScanChild>(entries.len())
+    let files: Vec<str> = Vec.with_capacity<str>(entries.len())
+    let skipped: Vec<str> = []
+    for e in entries {
+        let name = e.name.clone()
+        if name == ".git" {
+            saw_dot_git = true
+            continue
+        }
+        listing.has_entries = true
+        let kind = e.kind
+        if !can_descend && (kind is std.sys.FileKind.Dir) { continue }
+        let overlong = scan_joined_len(job.rel, name) > st.rules.max_path_bytes
+        if !st.rules.repository && scan_skipped(st.rules, name) {
+            if overlong {
+                st.overlong += 1u64
+            } else {
+                skipped.push(scan_join(job.rel.clone(), name.clone()))
+            }
+            continue
+        }
+        let rel = scan_join(job.rel.clone(), name.clone())
+        let rule_path = if shares_rule_path { rel.clone() } else { scan_join(job.rule_path.clone(), name.clone()) }
+        if kind is std.sys.FileKind.File || kind is std.sys.FileKind.Symlink {
+            let tracked = st.rules.repository && st.rules.tracked_files.contains(rule_path.clone())
+            if !tracked && (job.excluded || excluded_path_indices(st.all_lists, chain, rule_path, false, st.rules.fold_case)) { continue }
+            if overlong {
+                st.overlong += 1u64
+                listing.unlisted = true
+                continue
+            }
+            files.push(rel)
+        } else if kind is std.sys.FileKind.Dir {
+            let gitlink = st.rules.repository && st.rules.gitlinks.contains(rule_path.clone())
+            let tracked = st.rules.repository && st.rules.tracked_dirs.contains(rule_path.clone())
+            let excluded = !gitlink && (job.excluded || excluded_path_indices(st.all_lists, chain, rule_path, true, st.rules.fold_case))
+            if excluded && !tracked { continue }
+            if overlong {
+                st.overlong += 1u64
+                listing.unlisted = true
+                continue
+            }
+            if gitlink {
+                child_entries.push(ScanChild { rel: rel.clone(), boundary: true })
+                continue
+            }
+            children_jobs.push(ScanJob {
+                rel: rel.clone(),
+                rule_path: rule_path.clone(),
+                depth: job.depth + 1u64,
+                lists: chain.clone(),
+                excluded: excluded,
+                tracked: tracked,
+            })
+            child_entries.push(ScanChild { rel: rel.clone(), boundary: false })
+        } else {
+            // FIFOs, sockets and devices are filtered out.
+        }
+    }
+    let total_here = files.len() + child_entries.len()
+    st.collected += total_here
+    if st.collected > st.collect_limit {
+        st.limit_reached = true
+        children_jobs.clear()
+    }
+    if st.rules.repository && (saw_dot_git || stopped_early) && !job.tracked && job.rel.len > 0u64 {
+        if has_own_repository(path_join(st.root.clone(), job.rel.clone())) {
+            listing.boundary = true
+            children_jobs.clear()
+            st.incomplete = incomplete
+            st.listings.push(listing)
+            return
+        }
+    }
+    listing.files = files
+    listing.children = child_entries
+    listing.skipped = skipped
+    st.incomplete = incomplete
+    st.listings.push(listing)
+    for cj in move children_jobs { st.queue.push(move cj) }
+}
+
+fn scan_child_shown(child: ScanChild, by_path: std.Map<str, u64>, visible: Vec<bool>) -> bool {
+    if child.boundary { return true }
+    match by_path.lookup_str(child.rel) {
+        .Some(child_index) => visible[child_index],
+        .None => true,
+    }
+}
+
+/// Scans the absolute `root` with the indexer's rules: inside a repository
+/// the list is what git shows (index + untracked not ignored + folder rules);
+/// outside, `.gitignore` files and `skipped_names` decide. Symlinks are listed
+/// and never followed; submodules and nested repositories are listed and
+/// never entered. Returns null when the root cannot be read. The walk is
+/// sequential (the upstream worker pool is not ported); ordering, dedup,
+/// ignore, folder rules and caps are identical.
+pub fn scan(root: str, options: ScanOptions) -> Option<Tree> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !is_absolute_path(root) { return Option.None }
+    let scan_started_ns = std.sys.Clock.wall().ns
+    let root_st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(root.clone())?) } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let .Some(root_stat) = root_st_opt else { return Option.None }
+    let skipped_names_out: Vec<str> = []
+    for name in options.skipped_names { skipped_names_out.push(name.clone()) }
+    match options.max_depth.clone() {
+        .Some(0u64) => {
+            return Option.Some(Tree {
+                root: root.clone(),
+                root_inode: root_stat.inode,
+                scan_started_ns: scan_started_ns,
+                repository: false,
+                incomplete: false,
+                cap_reached: false,
+                skipped_overlong: 0u64,
+                skipped_names: skipped_names_out,
+                skipped: [],
+                entries: [],
+                folders: [],
+                sources: [],
+            })
+        },
+        _ => (),
+    }
+    let rules = ScanRules {
+        repository: false,
+        fold_case: false,
+        prefix: "".clone(),
+        tracked_files: std.Set.new<str>(),
+        tracked_dirs: std.Set.new<str>(),
+        gitlinks: std.Set.new<str>(),
+        skipped_names: options.skipped_names.clone(),
+        max_path_bytes: options.max_path_bytes,
+        sources: [],
+    }
+    let incomplete = false
+    let collect_limit = if options.candidate_cap > 0x3fffffffffffffffu64 { 0xffffffffffffffffu64 } else { options.candidate_cap * COLLECT_FACTOR }
+    let st = ScanState {
+        all_lists: [],
+        listings: [],
+        queue: [],
+        root: root.clone(),
+        rules: rules.clone(),
+        options: options.clone(),
+        scan_started_ns: scan_started_ns,
+        incomplete: false,
+        limit_reached: false,
+        collected: 0u64,
+        collect_limit: collect_limit,
+        overlong: 0u64,
+        any_entries: false,
+    }
+    let root_lists_opt = scan_repository_rules(root.clone(), mut rules, mut incomplete)
+    let root_chain: Vec<u64> = []
+    match root_lists_opt {
+        .Some(lists) => {
+            for pl in lists {
+                let idx = st.all_lists.len()
+                st.all_lists.push(pl.clone())
+                root_chain.push(idx)
+            }
+        },
+        .None => (),
+    }
+    st.rules = move rules
+    st.incomplete = incomplete
+    st.queue.push(ScanJob {
+        rel: "".clone(),
+        rule_path: st.rules.prefix.clone(),
+        depth: 0u64,
+        lists: move root_chain,
+        excluded: false,
+        tracked: true,
+    })
+    let qi: u64 = 0u64
+    while qi < st.queue.len() {
+        let job = st.queue[qi].clone()
+        qi += 1u64
+        scan_list_dir(mut st, job)
+    }
+    let repository = st.rules.repository
+    let listings = move st.listings
+    // by_path map
+    let by_path = std.Map.with_capacity<str, u64>(listings.len())
+    for i in 0..listings.len() {
+        by_path.insert_str_view(listings[i].rel, i)
+    }
+    // Deeper folders first, so each folder sees its children's visibility.
+    // Bucket by slash count in one pass (O(n)) instead of an O(n^2) insertion
+    // sort that rescanned every path on each comparison.
+    let depths: Vec<u64> = Vec.with_capacity<u64>(listings.len())
+    let max_depth: u64 = 0u64
+    for i in 0..listings.len() {
+        let d = scan_slash_count(listings[i].rel)
+        if d > max_depth { max_depth = d }
+        depths.push(d)
+    }
+    let buckets: Vec<Vec<u64>> = []
+    for _ in 0..(max_depth + 1u64) { buckets.push([]) }
+    for i in 0..listings.len() { buckets[depths[i]].push(i) }
+    let order: Vec<u64> = Vec.with_capacity<u64>(listings.len())
+    let d: u64 = max_depth
+    while true {
+        for idx in buckets[d] { order.push(idx) }
+        if d == 0u64 { break }
+        d -= 1u64
+    }
+    let visible: Vec<bool> = Vec.with_capacity<bool>(listings.len())
+    for i in 0..listings.len() { visible.push(true) }
+    for oi in 0..order.len() {
+        let index = order[oi]
+        let listing = listings[index]
+        let vis = if !repository || listing.tracked || listing.boundary || !listing.has_entries {
+            true
+        } else if listing.excluded {
+            false
+        } else if listing.files.len() > 0u64 || listing.unlisted {
+            true
+        } else {
+            let found = false
+            for child in listing.children {
+                if child.boundary { found = true; break }
+                match by_path.lookup_str(child.rel) {
+                    .Some(child_index) => { if visible[child_index] { found = true; break } },
+                    .None => { found = true; break },
+                }
+            }
+            found
+        }
+        visible[index] = vis
+    }
+    // Emit entries.
+    let mut_entry_count: u64 = 0u64
+    for i in 0..listings.len() { mut_entry_count += listings[i].files.len() + listings[i].children.len() }
+    let entries: Vec<TreeEntry> = Vec.with_capacity<TreeEntry>(mut_entry_count)
+    for i in 0..listings.len() {
+        if !visible[i] { continue }
+        let listing = listings[i]
+        for path in listing.files {
+            entries.push(TreeEntry { path: path.clone(), kind: EntryKind.File })
+        }
+        for child in listing.children {
+            if scan_child_shown(child, by_path, visible) {
+                entries.push(TreeEntry { path: child.rel.clone(), kind: EntryKind.Directory })
+            }
+        }
+    }
+    entries.sort_by({ left, right => {
+        let c = std.text.cmp(left.path, right.path)
+        if !(c is .Equal) { return c }
+        let lk: u8 = if left.kind is EntryKind.File { 0u8 } else { 1u8 }
+        let rk: u8 = if right.kind is EntryKind.File { 0u8 } else { 1u8 }
+        if lk < rk { .Less } else if lk > rk { .Greater } else { .Equal }
+    } })
+    let cap_reached = false
+    match cap_cut(entries, options.candidate_cap) {
+        .Some(len) => { entries.truncate(len); cap_reached = true },
+        .None => (),
+    }
+    if st.limit_reached { cap_reached = true }
+    let incomplete_out = st.incomplete || st.limit_reached
+    let folders: Vec<FolderStamp> = Vec.with_capacity<FolderStamp>(listings.len())
+    let listing_idx: u64 = 0u64
+    while listing_idx < listings.len() {
+        let listing = listings[listing_idx]
+        listing_idx += 1u64
+        match listing.stamp {
+            .Some(stamp) => {
+                folders.push(FolderStamp {
+                    rel: stamp.rel.clone(),
+                    inode: stamp.inode,
+                    mtime_ns: stamp.mtime_ns,
+                    ctime_ns: stamp.ctime_ns,
+                    reusable: stamp.reusable,
+                    boundary: listing.boundary,
+                    excluded: listing.excluded,
+                })
+                match listing.ignore_file {
+                    .Some(path) => st.rules.sources.push(SourceRequest { path: path.clone(), identity_only: false, follow_symlinks: false }),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    let stamps: Vec<SourceStamp> = []
+    for request in st.rules.sources {
+        stamps.push(source_stamp(request.path.clone(), request.identity_only, request.follow_symlinks, scan_started_ns))
+    }
+    let skipped_all: Vec<str> = []
+    for listing in listings {
+        for path in listing.skipped { skipped_all.push(path.clone()) }
+    }
+    skipped_all.sort_by({ left, right => std.text.cmp(left, right) })
+    Option.Some(Tree {
+        root: root.clone(),
+        root_inode: root_stat.inode,
+        scan_started_ns: scan_started_ns,
+        repository: repository,
+        incomplete: incomplete_out,
+        cap_reached: cap_reached,
+        skipped_overlong: st.overlong,
+        skipped_names: skipped_names_out,
+        skipped: skipped_all,
+        entries: entries,
+        folders: folders,
+        sources: stamps,
+    })
+}
+
+/// Length of the sorted prefix that holds the first `cap` files, or null when
+/// `entries` has no more than `cap` files. Folder rows do not count.
+pub fn cap_cut(entries: Vec<TreeEntry>, cap: u64) -> Option<u64> {
+    let files: u64 = 0u64
+    for i in 0..entries.len() {
+        if !(entries[i].kind is EntryKind.File) { continue }
+        if files == cap { return Option.Some(i) }
+        files += 1u64
+    }
+    Option.None
+}
+
+/// Entry ordering used by the scan: by path bytewise, files before folders
+/// with the same path.
+pub fn tree_entry_less(left: TreeEntry, right: TreeEntry) -> bool {
+    let c = std.text.cmp(left.path.clone(), right.path.clone())
+    if c is .Less { return true }
+    if c is .Greater { return false }
+    let lk: u8 = if left.kind is EntryKind.File { 0u8 } else { 1u8 }
+    let rk: u8 = if right.kind is EntryKind.File { 0u8 } else { 1u8 }
+    lk < rk
+}

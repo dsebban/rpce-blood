@@ -1,0 +1,4370 @@
+/// Execution core for FX (port of upstream `src/core/execution/**` and the pure
+/// parts of `src/core/runner/**`): the command contract, managed-execution
+/// state machine and delivery reservations, quiet-wait notice, command
+/// environment and permission identities, child environment (`src/core/child_env`),
+/// shell routing and provider launch invocation, sandbox config parse/decide/
+/// fingerprint, locked config write decision rules, runner setup state machine,
+/// and the pure process-tree / managed-execution / command-runner decisions.
+/// I/O is injected or uses `std.sys` only where needed.
+namespace fx.core.execution
+
+// ===========================================================================
+// 1. Command contract (src/core/execution/command_contract.zig)
+// ===========================================================================
+
+/// `CommandStatus` union: how a command ended.
+@derive(Copy, Eq) pub enum CommandStatus {
+    ExitCode { code: i64 },
+    Signal { signal: u32 },
+    Finished,
+    Indeterminate,
+}
+
+@derive(Copy, Eq) pub struct StatusProjection {
+    pub exit_code: Option<i64> = Option.None,
+    pub signal: Option<u32> = Option.None,
+    pub termination_indeterminate: bool = false,
+}
+
+pub fn project_status(status: CommandStatus) -> StatusProjection {
+    match status {
+        .ExitCode { code } => StatusProjection { exit_code: Option.Some(code), signal: Option.None, termination_indeterminate: false },
+        .Signal { signal } => StatusProjection { exit_code: Option.None, signal: Option.Some(signal), termination_indeterminate: false },
+        .Finished => StatusProjection { exit_code: Option.None, signal: Option.None, termination_indeterminate: false },
+        .Indeterminate => StatusProjection { exit_code: Option.None, signal: Option.None, termination_indeterminate: true },
+    }
+}
+
+pub fn command_status_eql(a: CommandStatus, b: CommandStatus) -> bool {
+    match a {
+        .ExitCode { code } => match b {
+            .ExitCode { code: other } => code == other,
+            _ => false,
+        },
+        .Signal { signal } => match b {
+            .Signal { signal: other } => signal == other,
+            _ => false,
+        },
+        .Finished => b is .Finished,
+        .Indeterminate => b is .Indeterminate,
+    }
+}
+
+pub const INDETERMINATE_MESSAGE: str = "message=the command was started, but fx could not confirm its final process status; do not retry unchanged because side effects may already exist"
+
+/// `writeStatusLine`: `exit_code=N\n`, `signal=N\n`, `process finished\n`, or
+/// the two-line indeterminate report.
+pub fn status_line(status: CommandStatus) -> str {
+    match status {
+        .ExitCode { code } => "exit_code=${code}\n",
+        .Signal { signal } => "signal=${signal}\n",
+        .Finished => "process finished\n",
+        .Indeterminate => "termination_indeterminate=true\n${INDETERMINATE_MESSAGE}\n",
+    }
+}
+
+/// `CommandResult` (the JSON shape of a foreground command result).
+pub struct CommandResult {
+    pub command: str = "",
+    pub cwd: str = "",
+    pub exit_code: Option<i64> = Option.None,
+    pub signal: Option<u32> = Option.None,
+    pub timed_out: bool = false,
+    pub termination_indeterminate: bool = false,
+    pub output_incomplete: bool = false,
+    pub duration_ms: Option<u64> = Option.None,
+    pub stdout_bytes: u64 = 0u64,
+    pub stderr_bytes: u64 = 0u64,
+    pub truncated: bool = false,
+    pub output_file: Option<str> = Option.None,
+    pub stdout_file: Option<str> = Option.None,
+    pub stderr_file: Option<str> = Option.None,
+}
+
+pub struct RunCommandResult {
+    pub output: str = "",
+    pub command_result: Option<CommandResult> = Option.None,
+    pub cancelled: bool = false,
+}
+
+pub struct CommandResultSnapshot {
+    pub command: str = "",
+    pub cwd: str = "",
+    pub status: CommandStatus = CommandStatus.ExitCode { code: 0i64 },
+    pub stdout_display: str = "",
+    pub stderr_display: str = "",
+    pub stdout_bytes: u64 = 0u64,
+    pub stderr_bytes: u64 = 0u64,
+    pub output_incomplete: bool = false,
+    pub duration_ms: Option<u64> = Option.None,
+}
+
+/// Trims `text` of spaces, CR, LF and tabs (upstream `std.mem.trim(" \r\n\t")`).
+pub fn trim_command_display(text: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = text.len
+    while start < end {
+        let b = text.byte(start)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 { start += 1u64 } else { break }
+    }
+    while end > start {
+        let b = text.byte(end - 1u64)
+        if b == 32u8 || b == 13u8 || b == 10u8 || b == 9u8 { end -= 1u64 } else { break }
+    }
+    text[start..end].clone()
+}
+
+/// `writeOutputEnvelopes`: trimmed stdout/stderr in envelopes, or `(no output)`.
+pub fn output_envelopes(stdout_text: str, stderr_text: str) -> str {
+    let out: str = ""
+    if stdout_text.len > 0u64 {
+        out.push("<stdout>\n")
+        out.push(stdout_text.clone())
+        out.push("\n</stdout>\n")
+    }
+    if stderr_text.len > 0u64 {
+        out.push("<stderr>\n")
+        out.push(stderr_text.clone())
+        out.push("\n</stderr>\n")
+    }
+    if stdout_text.len == 0u64 && stderr_text.len == 0u64 {
+        out.push("(no output)\n")
+    }
+    out
+}
+
+/// `formatCommandResult`: the status line, the trimmed output envelopes, and
+/// the projected command metadata.
+pub fn format_command_result(snapshot: CommandResultSnapshot) -> RunCommandResult {
+    let stdout_text = trim_command_display(snapshot.stdout_display.clone())
+    let stderr_text = trim_command_display(snapshot.stderr_display.clone())
+    let output = "${status_line(snapshot.status.clone())}${output_envelopes(stdout_text, stderr_text)}"
+    let status = project_status(snapshot.status.clone())
+    RunCommandResult {
+        output: output,
+        command_result: Option.Some(CommandResult {
+            command: snapshot.command.clone(),
+            cwd: snapshot.cwd.clone(),
+            exit_code: status.exit_code,
+            signal: status.signal,
+            timed_out: false,
+            termination_indeterminate: status.termination_indeterminate,
+            output_incomplete: snapshot.output_incomplete,
+            duration_ms: snapshot.duration_ms,
+            stdout_bytes: snapshot.stdout_bytes,
+            stderr_bytes: snapshot.stderr_bytes,
+            truncated: false,
+            output_file: Option.None,
+            stdout_file: Option.None,
+            stderr_file: Option.None,
+        }),
+        cancelled: false,
+    }
+}
+
+fn json_quote(text: str) -> str {
+    fx.core.util.jstr(text.clone()).encode()
+}
+
+fn json_opt_int_u64(v: Option<u64>) -> str {
+    match v {
+        .Some(n) => "${n}",
+        .None => "null".clone(),
+    }
+}
+
+fn json_opt_int_i64(v: Option<i64>) -> str {
+    match v {
+        .Some(n) => "${n}",
+        .None => "null".clone(),
+    }
+}
+
+fn json_opt_int_u32(v: Option<u32>) -> str {
+    match v {
+        .Some(n) => "${n}",
+        .None => "null".clone(),
+    }
+}
+
+fn json_opt_str(v: Option<str>) -> str {
+    match v {
+        .Some(s) => json_quote(s),
+        .None => "null".clone(),
+    }
+}
+
+fn json_bool(b: bool) -> str {
+    if b { "true".clone() } else { "false".clone() }
+}
+
+/// `CommandResult.toJson`: compact JSON in upstream field order:
+/// `kind`, `command`, `cwd`, `exit_code`, `signal`, `timed_out`,
+/// [`termination_indeterminate`], [`output_incomplete`], `duration_ms`,
+/// `stdout_bytes`, `stderr_bytes`, `truncated`, `output_file`, `stdout_file`,
+/// `stderr_file`. Optional booleans are omitted when false.
+pub fn command_result_to_json(r: CommandResult) -> str {
+    let out: str = "{\"kind\":\"command\""
+    out.push(",\"command\":${json_quote(r.command)}")
+    out.push(",\"cwd\":${json_quote(r.cwd)}")
+    out.push(",\"exit_code\":${json_opt_int_i64(r.exit_code)}")
+    out.push(",\"signal\":${json_opt_int_u32(r.signal)}")
+    out.push(",\"timed_out\":${json_bool(r.timed_out)}")
+    if r.termination_indeterminate { out.push(",\"termination_indeterminate\":true") }
+    if r.output_incomplete { out.push(",\"output_incomplete\":true") }
+    out.push(",\"duration_ms\":${json_opt_int_u64(r.duration_ms)}")
+    out.push(",\"stdout_bytes\":${r.stdout_bytes}")
+    out.push(",\"stderr_bytes\":${r.stderr_bytes}")
+    out.push(",\"truncated\":${json_bool(r.truncated)}")
+    out.push(",\"output_file\":${json_opt_str(r.output_file)}")
+    out.push(",\"stdout_file\":${json_opt_str(r.stdout_file)}")
+    out.push(",\"stderr_file\":${json_opt_str(r.stderr_file)}")
+    out.push("}")
+    out
+}
+
+// ===========================================================================
+// 2. Managed execution contract (src/core/execution/managed_execution_contract.zig)
+// ===========================================================================
+
+pub const MAX_LIVE_ENTRIES: u64 = 64u64
+pub const MAX_TOMBSTONES: u64 = 32u64
+pub const DEFAULT_YIELD_TIME_MS: u64 = 30000u64
+pub const MAX_YIELD_TIME_MS: u64 = 30000u64
+pub const MIN_CAPTURED_RUN_YIELD_TIME_MS: u64 = 10000u64
+pub const DEFAULT_WAIT_CEILING_MS: u64 = 5000u64
+pub const MAX_WAIT_CEILING_MS: u64 = 300000u64
+pub const MIN_CAPTURED_INTERACT_YIELD_TIME_MS: u64 = 30000u64
+
+@derive(Copy, Eq) pub enum Backend { Captured, Tty }
+@derive(Copy, Eq) pub enum Persistence { Process, Session }
+@derive(Copy, Eq) pub enum TerminalState { Completed, Stopped, Lost }
+
+pub enum State {
+    Starting,
+    Running,
+    Stopping,
+    Completed { status: CommandStatus },
+    Stopped { status: Option<CommandStatus> },
+    Lost,
+}
+
+pub fn state_is_terminal(state: State) -> bool {
+    match state {
+        .Completed { .. } => true,
+        .Stopped { .. } => true,
+        .Lost => true,
+        .Starting => false,
+        .Running => false,
+        .Stopping => false,
+    }
+}
+
+pub enum Event {
+    ChildStarted,
+    StopRequested,
+    ProcessTerminated { status: CommandStatus },
+    OutputDrained,
+    BackendLost,
+}
+
+pub struct CompletionBarrier {
+    pub status: Option<CommandStatus> = Option.None,
+    pub output_drained: bool = false,
+}
+
+pub fn barrier_observe(barrier: CompletionBarrier, event: Event) -> CompletionBarrier {
+    let next = CompletionBarrier { status: barrier.status.clone(), output_drained: barrier.output_drained }
+    match event {
+        .ProcessTerminated { status } => { next.status = Option.Some(status) },
+        .OutputDrained => { next.output_drained = true },
+        .ChildStarted => (),
+        .StopRequested => (),
+        .BackendLost => (),
+    }
+    next
+}
+
+pub fn barrier_completed_status(barrier: CompletionBarrier) -> Option<CommandStatus> {
+    if !barrier.output_drained { return Option.None }
+    match barrier.status {
+        .Some(s) => Option.Some(s),
+        .None => Option.None,
+    }
+}
+
+pub struct Transition {
+    pub state: State = State.Starting,
+    pub barrier: CompletionBarrier = CompletionBarrier {},
+}
+
+/// `transition`: terminal states absorb later events; completion needs both
+/// process status and output drain, in either order; a stop during starting or
+/// running moves to stopping; `backend_lost` moves to lost.
+pub fn transition(state: State, barrier: CompletionBarrier, event: Event) -> Transition {
+    if state_is_terminal(state) { return Transition { state: state.clone(), barrier: barrier.clone() } }
+    let next_barrier = barrier_observe(barrier, event)
+    match barrier_completed_status(next_barrier) {
+        .Some(status) => {
+            let next_state = match state {
+                .Stopping => State.Stopped { status: Option.Some(status) },
+                .Starting => State.Completed { status: status },
+                .Running => State.Completed { status: status },
+                .Completed { .. } => state,
+                .Stopped { .. } => state,
+                .Lost => state,
+            }
+            return Transition { state: next_state, barrier: next_barrier }
+        },
+        .None => (),
+    }
+    let next_state = match event {
+        .ChildStarted => match state {
+            .Starting => State.Running,
+            _ => state,
+        },
+        .StopRequested => match state {
+            .Starting => State.Stopping,
+            .Running => State.Stopping,
+            .Stopping => State.Stopping,
+            _ => state,
+        },
+        .BackendLost => State.Lost,
+        .ProcessTerminated { .. } => state,
+        .OutputDrained => state,
+    }
+    Transition { state: next_state, barrier: next_barrier }
+}
+
+@derive(Copy, Eq) pub enum Admission { Admit, CapacityExhausted }
+
+pub fn decide_admission(live_count: u64) -> Admission {
+    if live_count < MAX_LIVE_ENTRIES { Admission.Admit } else { Admission.CapacityExhausted }
+}
+
+@derive(Copy, Eq) pub enum Presentation { ObserveInitially, ReturnRunning }
+
+pub fn initial_presentation(yield_time_ms: u64) -> Presentation {
+    if yield_time_ms == 0u64 { Presentation.ReturnRunning } else { Presentation.ObserveInitially }
+}
+
+@derive(Copy, Eq) pub enum CancellationPoint { BeforeSpawn, AfterSpawnBeforePublication, PublishedWait }
+@derive(Copy, Eq) pub enum CancellationDecision { NoProcessEffect, StopAndJoinUnpublished, DetachWaiter }
+
+pub fn cancellation_decision(point: CancellationPoint) -> CancellationDecision {
+    match point {
+        .BeforeSpawn => CancellationDecision.NoProcessEffect,
+        .AfterSpawnBeforePublication => CancellationDecision.StopAndJoinUnpublished,
+        .PublishedWait => CancellationDecision.DetachWaiter,
+    }
+}
+
+pub struct OutputRange {
+    pub start: u64 = 0u64,
+    pub end: u64 = 0u64,
+}
+
+pub struct Reservation {
+    pub waiter_id: u64 = 0u64,
+    pub range: OutputRange = OutputRange {},
+}
+
+pub struct DeliveryState {
+    pub committed: u64 = 0u64,
+    pub reservation: Option<Reservation> = Option.None,
+}
+
+@derive(Copy, Eq) pub enum DeliveryError { ExecutionBusy, InvalidOutputRange, UnknownReservation }
+
+pub struct DeliveryTransition {
+    pub state: DeliveryState = DeliveryState {},
+    pub error: Option<DeliveryError> = Option.None,
+}
+
+/// `DeliveryState.prepare`: reserves `[committed, observed_end)` for
+/// `waiter_id`; fails busy when a reservation is held, invalid when
+/// `observed_end < committed`.
+pub fn delivery_prepare(state: DeliveryState, waiter_id: u64, observed_end: u64) -> DeliveryTransition {
+    match state.reservation {
+        .Some(_) => return DeliveryTransition { state: state.clone(), error: Option.Some(DeliveryError.ExecutionBusy) },
+        .None => (),
+    }
+    if observed_end < state.committed { return DeliveryTransition { state: state.clone(), error: Option.Some(DeliveryError.InvalidOutputRange) } }
+    DeliveryTransition {
+        state: DeliveryState {
+            committed: state.committed,
+            reservation: Option.Some(Reservation {
+                waiter_id: waiter_id,
+                range: OutputRange { start: state.committed, end: observed_end },
+            }),
+        },
+        error: Option.None,
+    }
+}
+
+/// `DeliveryState.commit`: commits the reservation for `waiter_id`.
+pub fn delivery_commit(state: DeliveryState, waiter_id: u64) -> DeliveryTransition {
+    match state.reservation.clone() {
+        .None => DeliveryTransition { state: state.clone(), error: Option.Some(DeliveryError.UnknownReservation) },
+        .Some(res) => {
+            if res.waiter_id != waiter_id { return DeliveryTransition { state: state.clone(), error: Option.Some(DeliveryError.UnknownReservation) } }
+            DeliveryTransition { state: DeliveryState { committed: res.range.end, reservation: Option.None }, error: Option.None }
+        },
+    }
+}
+
+/// `DeliveryState.cancel`: releases the reservation without committing.
+pub fn delivery_cancel(state: DeliveryState, waiter_id: u64) -> DeliveryTransition {
+    match state.reservation.clone() {
+        .None => DeliveryTransition { state: state.clone(), error: Option.Some(DeliveryError.UnknownReservation) },
+        .Some(res) => {
+            if res.waiter_id != waiter_id { return DeliveryTransition { state: state.clone(), error: Option.Some(DeliveryError.UnknownReservation) } }
+            DeliveryTransition { state: DeliveryState { committed: state.committed, reservation: Option.None }, error: Option.None }
+        },
+    }
+}
+
+pub struct Tombstone {
+    pub terminal_state: TerminalState = TerminalState.Completed,
+    pub status: Option<CommandStatus> = Option.None,
+    pub delivered_output_end: u64 = 0u64,
+}
+
+@derive(Copy, Eq) pub enum TombstoneError { NotTerminal, DeliveryPending }
+
+pub struct TombstoneResult {
+    pub tombstone: Option<Tombstone> = Option.None,
+    pub error: Option<TombstoneError> = Option.None,
+}
+
+/// `toTombstone`: terminal facts only; a pending delivery reservation fails.
+pub fn to_tombstone(state: State, delivery: DeliveryState) -> TombstoneResult {
+    match delivery.reservation {
+        .Some(_) => return TombstoneResult { tombstone: Option.None, error: Option.Some(TombstoneError.DeliveryPending) },
+        .None => (),
+    }
+    match state {
+        .Completed { status } => TombstoneResult {
+            tombstone: Option.Some(Tombstone { terminal_state: TerminalState.Completed, status: Option.Some(status), delivered_output_end: delivery.committed }),
+            error: Option.None,
+        },
+        .Stopped { status } => TombstoneResult {
+            tombstone: Option.Some(Tombstone { terminal_state: TerminalState.Stopped, status: status, delivered_output_end: delivery.committed }),
+            error: Option.None,
+        },
+        .Lost => TombstoneResult {
+            tombstone: Option.Some(Tombstone { terminal_state: TerminalState.Lost, status: Option.None, delivered_output_end: delivery.committed }),
+            error: Option.None,
+        },
+        _ => TombstoneResult { tombstone: Option.None, error: Option.Some(TombstoneError.NotTerminal) },
+    }
+}
+
+// ===========================================================================
+// 3. Quiet notice (src/core/execution/quiet_notice.zig)
+// ===========================================================================
+
+/// How long a command may print nothing before its result asks the model to
+/// check it: 2 minutes.
+pub const QUIET_DEFAULT_LIMIT_MS: u64 = 120000u64
+pub const QUIET_MIN_TEST_LIMIT_MS: u64 = 100u64
+
+pub struct QuietWait {
+    pub started_ms: i64 = 0i64,
+    pub ceiling_ms: u64 = 0u64,
+    pub armed: bool = false,
+}
+
+@derive(Copy, Eq) pub enum QuietEnd { Ceiling }
+
+pub struct QuietPoll {
+    pub wait: QuietWait = QuietWait {},
+    pub end: Option<QuietEnd> = Option.None,
+    pub crossed: bool = false,
+}
+
+fn elapsed_ms(from_ms: i64, to_ms: i64) -> u64 {
+    if to_ms <= from_ms { return 0u64 }
+    (to_ms - from_ms).to_u64()
+}
+
+/// `quietMs`: time since last output; a clock moving back reads as no time.
+pub fn quiet_ms(now_ms: i64, last_output_ms: i64) -> u64 {
+    elapsed_ms(last_output_ms, now_ms)
+}
+
+fn quiet_running_ms(now_ms: i64, started_ms: i64) -> u64 {
+    elapsed_ms(started_ms, now_ms)
+}
+
+/// `noticeDue`: the result asks the model to check the command.
+pub fn quiet_notice_due(quiet: u64, limit_ms: u64) -> bool {
+    quiet >= limit_ms
+}
+
+pub struct QuietActivity {
+    pub cpu: bool = false,
+    pub writes: bool = false,
+}
+
+/// `activityDetail`: short description after the quiet duration, or None.
+pub fn quiet_activity_detail(activity: QuietActivity) -> Option<str> {
+    if activity.cpu && activity.writes { return Option.Some("still active (using CPU and writing files)".clone()) }
+    if activity.cpu { return Option.Some("still active (using CPU)".clone()) }
+    if activity.writes { return Option.Some("still active (writing files)".clone()) }
+    Option.None
+}
+
+pub struct QuietTimes {
+    pub running_ms: u64 = 0u64,
+    pub quiet_ms: u64 = 0u64,
+    pub notice: bool = false,
+}
+
+/// `timesFor`: time fields of a result; only a running command has them.
+pub fn quiet_times_for(running: bool, now_ms: i64, started_ms: i64, last_output_ms: i64, limit_ms: u64) -> Option<QuietTimes> {
+    if !running { return Option.None }
+    let q = quiet_ms(now_ms, last_output_ms)
+    Option.Some(QuietTimes {
+        running_ms: quiet_running_ms(now_ms, started_ms),
+        quiet_ms: q,
+        notice: quiet_notice_due(q, limit_ms),
+    })
+}
+
+/// `beginWait`: a wait begins armed only when the command is under the limit.
+pub fn quiet_begin_wait(now_ms: i64, last_output_ms: i64, ceiling_ms: u64, limit_ms: u64) -> QuietWait {
+    QuietWait {
+        started_ms: now_ms,
+        ceiling_ms: ceiling_ms,
+        armed: !quiet_notice_due(quiet_ms(now_ms, last_output_ms), limit_ms),
+    }
+}
+
+/// `crossedAt`: an armed wait ending at or past the limit counts as crossing.
+pub fn quiet_crossed_at(wait: QuietWait, now_ms: i64, last_output_ms: i64, limit_ms: u64) -> bool {
+    wait.armed && quiet_notice_due(quiet_ms(now_ms, last_output_ms), limit_ms)
+}
+
+/// `poll`: one look at a running command during a wait.
+pub fn quiet_poll(wait: QuietWait, now_ms: i64, last_output_ms: i64, limit_ms: u64) -> QuietPoll {
+    let due = quiet_notice_due(quiet_ms(now_ms, last_output_ms), limit_ms)
+    let next = QuietWait { started_ms: wait.started_ms, ceiling_ms: wait.ceiling_ms, armed: wait.armed }
+    if !due { next.armed = true }
+    if elapsed_ms(wait.started_ms, now_ms) >= wait.ceiling_ms {
+        return QuietPoll {
+            wait: next,
+            end: Option.Some(QuietEnd.Ceiling),
+            crossed: quiet_crossed_at(next, now_ms, last_output_ms, limit_ms),
+        }
+    }
+    QuietPoll { wait: next, end: Option.None, crossed: false }
+}
+
+/// `limitFromValue`: the value of `FX_TEST_SHELL_QUIET_NOTICE_MS` when it is a
+/// whole number of milliseconds from 100 to 120000; else the default.
+pub fn quiet_limit_from_value(value: Option<str>) -> u64 {
+    let text = match value {
+        .Some(v) => v.trim(),
+        .None => return QUIET_DEFAULT_LIMIT_MS,
+    }
+    if text.is_empty() { return QUIET_DEFAULT_LIMIT_MS }
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { return QUIET_DEFAULT_LIMIT_MS }
+    }
+    match fx.core.util.parse_u64_opt(text.clone()) {
+        .Some(n) => {
+            if n < QUIET_MIN_TEST_LIMIT_MS || n > QUIET_DEFAULT_LIMIT_MS { return QUIET_DEFAULT_LIMIT_MS }
+            n
+        },
+        .None => QUIET_DEFAULT_LIMIT_MS,
+    }
+}
+
+// ===========================================================================
+// 4. Command environment and permission identities
+//    (src/core/execution/command_environment.zig, src/core/permissions/command_admission.zig)
+// ===========================================================================
+
+pub const ENV_PERMISSION_IDENTITY_PREFIX: str = "@fx-terminal-env:"
+pub const ENV_TTY_PERMISSION_IDENTITY_PREFIX: str = "@fx-shell-mode:tty:"
+pub const ENV_PLACEMENT_PERMISSION_IDENTITY_PREFIX: str = "@fx-placement:"
+pub const ENV_REMOTE_PLACEMENT_TAG: str = "remote:"
+pub const ENV_ISOLATED_PLACEMENT_TAG: str = "isolated/"
+pub const DEFAULT_PROFILE_NAME: str = "default"
+pub const MAX_PROFILE_NAME_LEN: u64 = 40u64
+
+pub enum CommandEnvironment {
+    Legacy,
+    Clean { path: str },
+    User { path: str },
+    WorkspaceClean,
+}
+
+pub fn command_environment_eql(a: CommandEnvironment, b: CommandEnvironment) -> bool {
+    match a {
+        .Legacy => b is .Legacy,
+        .WorkspaceClean => b is .WorkspaceClean,
+        .Clean { path } => match b {
+            .Clean { path: other } => path == other,
+            _ => false,
+        },
+        .User { path } => match b {
+            .User { path: other } => path == other,
+            _ => false,
+        },
+    }
+}
+
+/// `Environment.requiresShellRoute`: explicit native profiles (`clean`, `user`)
+/// require the selected shell route.
+pub fn requires_shell_route(environment: CommandEnvironment) -> bool {
+    match environment {
+        .Clean { .. } => true,
+        .User { .. } => true,
+        .Legacy => false,
+        .WorkspaceClean => false,
+    }
+}
+
+@derive(Copy, Eq) pub enum Placement { Local, Remote, Isolated }
+
+pub fn placement_name(placement: Placement) -> str {
+    match placement {
+        .Local => "local".clone(),
+        .Remote => "remote".clone(),
+        .Isolated => "isolated".clone(),
+    }
+}
+
+@derive(Copy, Eq) pub enum MonitorKind { None, Stream, Scheduled }
+@derive(Copy, Eq) pub enum CommandExecutionMode { Captured, Tty }
+
+pub struct CommandContext {
+    pub command: str = "",
+    pub resolved_cwd: str = "",
+    pub target_os: str = "linux",
+    pub environment: CommandEnvironment = CommandEnvironment.Legacy,
+    pub execution_mode: CommandExecutionMode = CommandExecutionMode.Captured,
+    pub placement: Placement = Placement.Local,
+    pub placement_profile: Option<str> = Option.None,
+    pub timeout_ms: Option<u64> = Option.None,
+    pub monitor_kind: MonitorKind = MonitorKind.None,
+    pub monitor_every: Option<str> = Option.None,
+    pub monitor_until: Option<str> = Option.None,
+    pub sandbox: Option<RunnerLaunch> = Option.None,
+}
+
+/// `AdmissionFingerprint`: the identity admission binds. `sandbox`,
+/// `timeout_ms` and `monitor_until` are configuration, not identity.
+pub struct AdmissionFingerprint {
+    pub command: str = "",
+    pub resolved_cwd: str = "",
+    pub target_os: str = "linux",
+    pub environment: CommandEnvironment = CommandEnvironment.Legacy,
+    pub execution_mode: CommandExecutionMode = CommandExecutionMode.Captured,
+    pub placement: Placement = Placement.Local,
+    pub placement_profile: Option<str> = Option.None,
+    pub monitor_kind: MonitorKind = MonitorKind.None,
+    pub monitor_every: Option<str> = Option.None,
+}
+
+fn same_optional_str(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false,
+        },
+        .None => b is .None,
+    }
+}
+
+/// A null profile is the profile named `default`, so the two match.
+fn same_profile(a: Option<str>, b: Option<str>) -> bool {
+    let pa = match a { .Some(p) => p.clone(), .None => DEFAULT_PROFILE_NAME.clone() }
+    let pb = match b { .Some(p) => p.clone(), .None => DEFAULT_PROFILE_NAME.clone() }
+    pa == pb
+}
+
+pub fn admission_fingerprint_init(ctx: CommandContext) -> AdmissionFingerprint {
+    AdmissionFingerprint {
+        command: ctx.command.clone(),
+        resolved_cwd: ctx.resolved_cwd.clone(),
+        target_os: ctx.target_os.clone(),
+        environment: ctx.environment.clone(),
+        execution_mode: ctx.execution_mode,
+        placement: ctx.placement,
+        placement_profile: ctx.placement_profile.clone(),
+        monitor_kind: ctx.monitor_kind,
+        monitor_every: ctx.monitor_every.clone(),
+    }
+}
+
+pub fn execution_mode_eql(a: CommandExecutionMode, b: CommandExecutionMode) -> bool {
+    match a {
+        .Captured => b is .Captured,
+        .Tty => b is .Tty,
+    }
+}
+
+pub fn placement_eql(a: Placement, b: Placement) -> bool {
+    match a {
+        .Local => b is .Local,
+        .Remote => b is .Remote,
+        .Isolated => b is .Isolated,
+    }
+}
+
+pub fn monitor_kind_eql(a: MonitorKind, b: MonitorKind) -> bool {
+    match a {
+        .None => b is .None,
+        .Stream => b is .Stream,
+        .Scheduled => b is .Scheduled,
+    }
+}
+
+pub fn fingerprint_matches(fp: AdmissionFingerprint, ctx: CommandContext) -> bool {
+    fp.command == ctx.command &&
+        fp.resolved_cwd == ctx.resolved_cwd &&
+        fp.target_os == ctx.target_os &&
+        command_environment_eql(fp.environment.clone(), ctx.environment.clone()) &&
+        execution_mode_eql(fp.execution_mode, ctx.execution_mode) &&
+        placement_eql(fp.placement, ctx.placement) &&
+        same_profile(fp.placement_profile.clone(), ctx.placement_profile.clone()) &&
+        monitor_kind_eql(fp.monitor_kind, ctx.monitor_kind) &&
+        same_optional_str(fp.monitor_every.clone(), ctx.monitor_every.clone())
+}
+
+@derive(Copy, Eq) pub enum ShellAuthorizationSource {
+    ConfiguredRule,
+    SessionState,
+    SessionGrant,
+    InteractiveOnce,
+    InteractiveAlways,
+    AutoMode,
+    AutoClassifier,
+    Yolo,
+    JsHost,
+    Hook,
+    MonitorStart,
+}
+
+/// `CommandExecutionAuthority`.
+pub enum ExecutionAuthority {
+    DirectOnly { fingerprint: AdmissionFingerprint },
+    ShellAllowed { fingerprint: AdmissionFingerprint, source: ShellAuthorizationSource, grant_epoch: Option<u64> },
+}
+
+pub fn authority_fingerprint(authority: ExecutionAuthority) -> AdmissionFingerprint {
+    match authority {
+        .DirectOnly { fingerprint } => fingerprint.clone(),
+        .ShellAllowed { fingerprint, .. } => fingerprint.clone(),
+    }
+}
+
+pub fn is_explicit_permission_command_identity(value: str) -> bool {
+    value.starts_with(ENV_PERMISSION_IDENTITY_PREFIX.clone()) ||
+        value.starts_with(ENV_TTY_PERMISSION_IDENTITY_PREFIX.clone()) ||
+        value.starts_with(ENV_PLACEMENT_PERMISSION_IDENTITY_PREFIX.clone())
+}
+
+fn format_permission_command_identity(profile: str, shell_path: str, command: str) -> str {
+    "${ENV_PERMISSION_IDENTITY_PREFIX}${profile}:${shell_path.len}:${shell_path}::${command}"
+}
+
+/// `permissionCommandIdentity`: legacy and workspace_clean keep the plain
+/// command; clean and user bind the profile and exact shell path.
+pub fn permission_command_identity(environment: CommandEnvironment, command: str) -> str {
+    match environment {
+        .Legacy => command.clone(),
+        .WorkspaceClean => command.clone(),
+        .Clean { path } => format_permission_command_identity("clean".clone(), path, command),
+        .User { path } => format_permission_command_identity("user".clone(), path, command),
+    }
+}
+
+pub fn tty_permission_command_identity(environment: CommandEnvironment, command: str) -> str {
+    let identity = permission_command_identity(environment, command.clone())
+    "${ENV_TTY_PERMISSION_IDENTITY_PREFIX}${identity}"
+}
+
+pub enum PermissionDestination {
+    Project { id: str },
+    Setup,
+    Provider,
+}
+
+fn hex_lower2(b: u8) -> str {
+    let digits = "0123456789abcdef".clone()
+    let hi = (b / 16u8).to_u64()
+    let lo = (b % 16u8).to_u64()
+    "${digits[hi..hi + 1u64]}${digits[lo..lo + 1u64]}"
+}
+
+fn write_project_id(id: str) -> str {
+    let out: str = ""
+    for i in 0..id.len {
+        let byte = id.byte(i)
+        let alnum = (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8) || (byte >= 48u8 && byte <= 57u8)
+        if alnum || byte == 95u8 || byte == 45u8 {
+            out.push(id[i..i + 1u64].clone())
+        } else {
+            out.push("%${hex_lower2(byte)}")
+        }
+    }
+    out
+}
+
+/// `placementPermissionCommandIdentity`: a local command keeps its identity;
+/// remote binds `remote:<destination>:`; isolated binds
+/// `isolated/<profile-or-default>:<destination>:`.
+pub fn placement_permission_command_identity(placement: Placement, profile: Option<str>, destination: PermissionDestination, identity: str) -> str {
+    if placement is .Local { return identity.clone() }
+    let destination_text = match destination {
+        .Project { id } => write_project_id(id),
+        .Setup => "setup".clone(),
+        .Provider => "provider".clone(),
+    }
+    match placement {
+        .Local => identity.clone(),
+        .Remote => "${ENV_PLACEMENT_PERMISSION_IDENTITY_PREFIX}${ENV_REMOTE_PLACEMENT_TAG}${destination_text}:${identity}",
+        .Isolated => {
+            let name = match profile { .Some(p) => p, .None => DEFAULT_PROFILE_NAME.clone() }
+            "${ENV_PLACEMENT_PERMISSION_IDENTITY_PREFIX}${ENV_ISOLATED_PLACEMENT_TAG}${name}:${destination_text}:${identity}"
+        },
+    }
+}
+
+/// A profile name is 1 to 40 characters of `a-z`, `0-9`, `_`, and `-`.
+pub fn is_profile_name(name: str) -> bool {
+    if name.len == 0u64 || name.len > MAX_PROFILE_NAME_LEN { return false }
+    for i in 0..name.len {
+        let byte = name.byte(i)
+        let allowed = (byte >= 97u8 && byte <= 122u8) || (byte >= 48u8 && byte <= 57u8) || byte == 95u8 || byte == 45u8
+        if !allowed { return false }
+    }
+    true
+}
+
+fn without_destination(text: str, unchanged: str) -> str {
+    match fx.core.util.find_opt(text.clone(), ":".clone()) {
+        .Some(end) => text[end + 1u64..].clone(),
+        .None => unchanged.clone(),
+    }
+}
+
+fn without_placement(identity: str) -> str {
+    if !identity.starts_with(ENV_PLACEMENT_PERMISSION_IDENTITY_PREFIX.clone()) { return identity.clone() }
+    let rest = identity[ENV_PLACEMENT_PERMISSION_IDENTITY_PREFIX.len..].clone()
+    if rest.starts_with(ENV_REMOTE_PLACEMENT_TAG.clone()) {
+        return without_destination(rest[ENV_REMOTE_PLACEMENT_TAG.len..].clone(), identity)
+    }
+    if rest.starts_with(ENV_ISOLATED_PLACEMENT_TAG.clone()) {
+        let after_tag = rest[ENV_ISOLATED_PLACEMENT_TAG.len..].clone()
+        match fx.core.util.find_opt(after_tag.clone(), ":".clone()) {
+            .Some(name_end) => {
+                if !is_profile_name(after_tag[0..name_end].clone()) { return identity.clone() }
+                return without_destination(after_tag[name_end + 1u64..].clone(), identity)
+            },
+            .None => return identity.clone(),
+        }
+    }
+    identity.clone()
+}
+
+/// `commandFromPermissionIdentity`: strips the opaque placement, tty and
+/// environment prefixes for rule matching and policy display. An unparseable
+/// identity is returned unchanged.
+pub fn command_from_permission_identity(identity: str) -> str {
+    let placed = without_placement(identity.clone())
+    let environment_identity = if placed.starts_with(ENV_TTY_PERMISSION_IDENTITY_PREFIX.clone()) {
+        placed[ENV_TTY_PERMISSION_IDENTITY_PREFIX.len..].clone()
+    } else {
+        placed.clone()
+    }
+    if !environment_identity.starts_with(ENV_PERMISSION_IDENTITY_PREFIX.clone()) {
+        return environment_identity
+    }
+    let rest0 = environment_identity[ENV_PERMISSION_IDENTITY_PREFIX.len..].clone()
+    let profile_end = match fx.core.util.find_opt(rest0.clone(), ":".clone()) { .Some(e) => e, .None => return identity.clone() }
+    let rest1 = rest0[profile_end + 1u64..].clone()
+    let length_end = match fx.core.util.find_opt(rest1.clone(), ":".clone()) { .Some(e) => e, .None => return identity.clone() }
+    let shell_len = match fx.core.util.parse_u64_opt(rest1[0..length_end].clone()) {
+        .Some(n) => n,
+        .None => return identity.clone(),
+    }
+    let rest2 = rest1[length_end + 1u64..].clone()
+    if shell_len > rest2.len || rest2.len - shell_len < 2u64 { return identity.clone() }
+    if rest2[shell_len..shell_len + 2u64] != "::" { return identity.clone() }
+    rest2[shell_len + 2u64..].clone()
+}
+
+pub const APPROVAL_LEGACY_LINE: str = "# shell.run profile=omitted (legacy)"
+pub const APPROVAL_WORKSPACE_CLEAN_LINE: str = "# shell.run profile=clean workspace=root-fixed"
+pub const APPROVAL_CLEAN_PREFIX: str = "# shell.run profile=clean shell="
+pub const APPROVAL_USER_PREFIX: str = "# shell.run profile=user shell="
+
+/// `formatApprovalCommand`: the command an approval names, after a line that
+/// binds its environment. The bytes are the approval identity.
+pub fn format_approval_command(environment: CommandEnvironment, command: str) -> str {
+    match environment {
+        .Legacy => "${APPROVAL_LEGACY_LINE}\n${command}",
+        .WorkspaceClean => "${APPROVAL_WORKSPACE_CLEAN_LINE}\n${command}",
+        .Clean { path } => "${APPROVAL_CLEAN_PREFIX}${path}\n${command}",
+        .User { path } => "${APPROVAL_USER_PREFIX}${path}\n${command}",
+    }
+}
+
+pub struct ApprovalEnvironmentLine {
+    pub environment: CommandEnvironment = CommandEnvironment.Legacy,
+    pub line_end: u64 = 0u64,
+}
+
+/// `approvalEnvironmentLine`: parse the first line when it is one of the
+/// environment lines `format_approval_command` writes.
+pub fn approval_environment_line(approval_command: str) -> Option<ApprovalEnvironmentLine> {
+    let line_end = match fx.core.util.find_opt(approval_command.clone(), "\n".clone()) { .Some(e) => e, .None => return Option.None }
+    let line = approval_command[0..line_end].clone()
+    if line == APPROVAL_LEGACY_LINE { return Option.Some(ApprovalEnvironmentLine { environment: CommandEnvironment.Legacy, line_end: line_end }) }
+    if line == APPROVAL_WORKSPACE_CLEAN_LINE { return Option.Some(ApprovalEnvironmentLine { environment: CommandEnvironment.WorkspaceClean, line_end: line_end }) }
+    if line.starts_with(APPROVAL_CLEAN_PREFIX.clone()) {
+        return Option.Some(ApprovalEnvironmentLine { environment: CommandEnvironment.Clean { path: line[APPROVAL_CLEAN_PREFIX.len..].clone() }, line_end: line_end })
+    }
+    if line.starts_with(APPROVAL_USER_PREFIX.clone()) {
+        return Option.Some(ApprovalEnvironmentLine { environment: CommandEnvironment.User { path: line[APPROVAL_USER_PREFIX.len..].clone() }, line_end: line_end })
+    }
+    Option.None
+}
+
+pub fn has_approval_environment_line(approval_command: str) -> bool {
+    match approval_environment_line(approval_command) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// `writeApprovalDisplay`: the environment line in words, then the rest of
+/// the command; text without such a line is returned as it is.
+pub fn approval_display(approval_command: str) -> str {
+    let line = match approval_environment_line(approval_command.clone()) {
+        .Some(l) => l,
+        .None => return approval_command.clone(),
+    }
+    let prefix = match line.environment {
+        .Legacy => "# runs in the default shell".clone(),
+        .WorkspaceClean => "# runs in a clean shell at the workspace root".clone(),
+        .Clean { path } => "# runs in a clean shell (${path})",
+        .User { path } => "# runs in your shell (${path})",
+    }
+    "${prefix}${approval_command[line.line_end..].clone()}"
+}
+
+// ===========================================================================
+// 5. Child environment (src/core/child_env/child_env.zig)
+// ===========================================================================
+
+pub const CHILD_ENV_AI_AGENT_NAME: str = "AI_AGENT"
+pub const CHILD_ENV_AI_AGENT_VALUE: str = "fx"
+pub const CHILD_ENV_SESSION_ID_NAME: str = "FX_SESSION_ID"
+pub const CHILD_ENV_AGENT_NAME: str = "FX_AGENT"
+pub const CHILD_ENV_PARENT_SESSION_ID_NAME: str = "FX_PARENT_SESSION_ID"
+pub const CHILD_ENV_EXECUTABLE_NAME: str = "FX_BIN"
+pub const CHILD_ENV_COLORFGBG_NAME: str = "COLORFGBG"
+pub const CHILD_ENV_BRIDGE_SOCKET_NAME: str = "FX_SOCKET"
+pub const CHILD_ENV_BRIDGE_TOKEN_NAME: str = "FX_TOKEN"
+pub const CHILD_ENV_MCP_CALL_SOCKET_NAME: str = "FX_MCP_CALL_SOCKET"
+pub const CHILD_ENV_MCP_CALL_TOKEN_NAME: str = "FX_MCP_CALL_TOKEN"
+
+pub struct ChildIdentity {
+    pub session_id: Option<str> = Option.None,
+    pub agent: Option<str> = Option.None,
+    pub parent_session_id: Option<str> = Option.None,
+    pub executable: Option<str> = Option.None,
+    pub terminal_light: Option<bool> = Option.None,
+}
+
+pub struct ChildTell {
+    pub identity: bool = false,
+}
+
+pub struct ChildVariable {
+    pub name: str = "",
+    pub value: Option<str> = Option.None,
+    pub keep_inherited: bool = false,
+}
+
+pub struct BridgeNames {
+    pub socket: str = "",
+    pub token: str = "",
+}
+
+/// `bridge_names`: `FX_SOCKET`/`FX_TOKEN`, then `FX_MCP_CALL_SOCKET`/`FX_MCP_CALL_TOKEN`.
+pub fn bridge_names() -> Vec<BridgeNames> {
+    let out: Vec<BridgeNames> = []
+    out.push(BridgeNames { socket: CHILD_ENV_BRIDGE_SOCKET_NAME.clone(), token: CHILD_ENV_BRIDGE_TOKEN_NAME.clone() })
+    out.push(BridgeNames { socket: CHILD_ENV_MCP_CALL_SOCKET_NAME.clone(), token: CHILD_ENV_MCP_CALL_TOKEN_NAME.clone() })
+    out
+}
+
+/// `bridge_variable_names`: each socket before its token.
+pub fn bridge_variable_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(CHILD_ENV_BRIDGE_SOCKET_NAME.clone())
+    out.push(CHILD_ENV_BRIDGE_TOKEN_NAME.clone())
+    out.push(CHILD_ENV_MCP_CALL_SOCKET_NAME.clone())
+    out.push(CHILD_ENV_MCP_CALL_TOKEN_NAME.clone())
+    out
+}
+
+/// `givenBridgeNames`: the older names always, and `FX_SOCKET`/`FX_TOKEN`
+/// too while `tell.identity` is on.
+pub fn given_bridge_names(tell: ChildTell) -> Vec<BridgeNames> {
+    let all = bridge_names()
+    if tell.identity { return all }
+    let out: Vec<BridgeNames> = []
+    out.push(all[1].clone())
+    out
+}
+
+fn owned_bridge_names(tell: ChildTell) -> Vec<str> {
+    if tell.identity {
+        bridge_variable_names()
+    } else {
+        let out: Vec<str> = []
+        out.push(CHILD_ENV_MCP_CALL_SOCKET_NAME.clone())
+        out.push(CHILD_ENV_MCP_CALL_TOKEN_NAME.clone())
+        out
+    }
+}
+
+fn non_empty(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => if text.len == 0u64 { Option.None } else { Option.Some(text.clone()) },
+        .None => Option.None,
+    }
+}
+
+/// `variables`: every variable a program of fx's agent gets, in order:
+/// `AI_AGENT`, session/agent/parent/exe names, `COLORFGBG`, then the four
+/// bridge names.
+pub fn child_variables(identity: ChildIdentity, tell: ChildTell) -> Vec<ChildVariable> {
+    let told = if tell.identity { identity } else { ChildIdentity {} }
+    let out: Vec<ChildVariable> = []
+    out.push(ChildVariable { name: CHILD_ENV_AI_AGENT_NAME.clone(), value: Option.Some(CHILD_ENV_AI_AGENT_VALUE.clone()), keep_inherited: false })
+    out.push(ChildVariable { name: CHILD_ENV_SESSION_ID_NAME.clone(), value: non_empty(told.session_id), keep_inherited: false })
+    out.push(ChildVariable { name: CHILD_ENV_AGENT_NAME.clone(), value: non_empty(told.agent), keep_inherited: false })
+    out.push(ChildVariable { name: CHILD_ENV_PARENT_SESSION_ID_NAME.clone(), value: non_empty(told.parent_session_id), keep_inherited: false })
+    out.push(ChildVariable { name: CHILD_ENV_EXECUTABLE_NAME.clone(), value: non_empty(told.executable), keep_inherited: false })
+    match identity.terminal_light {
+        .Some(light) => out.push(ChildVariable {
+            name: CHILD_ENV_COLORFGBG_NAME.clone(),
+            value: Option.Some(if light { "0;15".clone() } else { "15;0".clone() }),
+            keep_inherited: false,
+        }),
+        .None => out.push(ChildVariable { name: CHILD_ENV_COLORFGBG_NAME.clone(), value: Option.None, keep_inherited: true }),
+    }
+    out.push(ChildVariable { name: CHILD_ENV_BRIDGE_SOCKET_NAME.clone(), value: Option.None, keep_inherited: !tell.identity })
+    out.push(ChildVariable { name: CHILD_ENV_BRIDGE_TOKEN_NAME.clone(), value: Option.None, keep_inherited: !tell.identity })
+    out.push(ChildVariable { name: CHILD_ENV_MCP_CALL_SOCKET_NAME.clone(), value: Option.None, keep_inherited: false })
+    out.push(ChildVariable { name: CHILD_ENV_MCP_CALL_TOKEN_NAME.clone(), value: Option.None, keep_inherited: false })
+    out
+}
+
+pub enum SessionTargetOutcome {
+    Ok { target: Option<str> },
+    InvalidSessionId,
+}
+
+/// `sessionTarget`: `<session>` at the top, `<session>/<names>` for a
+/// subagent; null when it names no session; invalid when the id holds `/`.
+pub fn child_session_target(identity: ChildIdentity) -> SessionTargetOutcome {
+    let session_id = match non_empty(identity.session_id) {
+        .Some(id) => id,
+        .None => return SessionTargetOutcome.Ok { target: Option.None },
+    }
+    match fx.core.util.find_opt(session_id.clone(), "/".clone()) {
+        .Some(_) => return SessionTargetOutcome.InvalidSessionId,
+        .None => (),
+    }
+    match non_empty(identity.agent) {
+        .Some(names) => SessionTargetOutcome.Ok { target: Option.Some("${session_id}/${names}") },
+        .None => SessionTargetOutcome.Ok { target: Option.Some(session_id) },
+    }
+}
+
+// --- Ordered environment as `Vec<(name, value)>` pairs (pure helpers) ---
+
+pub fn env_lookup(env: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in env {
+        if pair.0 == name { return Option.Some(pair.1.clone()) }
+    }
+    Option.None
+}
+
+/// `Environ.Map.put`: replace the value in place when the name is present,
+/// else append it.
+pub fn env_put(env: Vec<(str, str)>, name: str, value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let replaced = false
+    for pair in env {
+        if pair.0 == name && !replaced {
+            out.push((pair.0.clone(), value.clone()))
+            replaced = true
+        } else {
+            out.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    if !replaced { out.push((name.clone(), value.clone())) }
+    out
+}
+
+/// Remove the first entry named `name`, keeping the order of the rest.
+pub fn env_remove(env: Vec<(str, str)>, name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let removed = false
+    for pair in env {
+        if pair.0 == name && !removed {
+            removed = true
+        } else {
+            out.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    out
+}
+
+/// `holdsAccess`: which of `bridge_variable_names` (in that order, `values`
+/// index 0..3) hold fx's access under `tell`.
+pub fn child_holds_access(tell: ChildTell, values: Vec<Option<str>>) -> Vec<bool> {
+    let held: Vec<bool> = []
+    let owned = owned_bridge_names(tell)
+    let owned_from = 4u64 - owned.len()
+    // The older names, whose values the new ones are checked against.
+    let older_from = 2u64
+    for index in 0..4u64 {
+        if index >= owned_from {
+            held.push(true)
+            continue
+        }
+        let older_slot = older_from + index % 2u64
+        let older = match values[older_slot] {
+            .Some(v) => v,
+            .None => { held.push(false); continue },
+        }
+        let value = match values[index] {
+            .Some(v) => v,
+            .None => { held.push(false); continue },
+        }
+        held.push(value == older)
+    }
+    held
+}
+
+pub fn child_is_bridge_name(name: str, tell: ChildTell) -> bool {
+    for bridge_name in owned_bridge_names(tell) {
+        if bridge_name == name { return true }
+    }
+    false
+}
+
+/// `removeBridgeNames`: drops every bridge name that holds fx's access.
+pub fn child_remove_bridge_names(env: Vec<(str, str)>, tell: ChildTell) -> Vec<(str, str)> {
+    let names = bridge_variable_names()
+    let values: Vec<Option<str>> = []
+    for name in names {
+        values.push(env_lookup(env.clone(), name))
+    }
+    let held = child_holds_access(tell, values)
+    let out: Vec<(str, str)> = []
+    for pair in env {
+        let mut_drop = false
+        for i in 0..names.len() {
+            if names[i] == pair.0 && held[i] { mut_drop = true }
+        }
+        if !mut_drop { out.push((pair.0.clone(), pair.1.clone())) }
+    }
+    out
+}
+
+/// `apply`: removes bridge access, then sets or removes every variable of
+/// `child_variables(identity, tell)` except the keep-inherited ones.
+pub fn child_env_apply(env: Vec<(str, str)>, identity: ChildIdentity, tell: ChildTell) -> Vec<(str, str)> {
+    let cleaned = child_remove_bridge_names(env, tell)
+    let vars = child_variables(identity, tell)
+    let out: Vec<(str, str)> = []
+    for pair in cleaned { out.push((pair.0.clone(), pair.1.clone())) }
+    let result = out
+    for variable in vars {
+        if variable.keep_inherited { continue }
+        match variable.value {
+            .Some(value) => { result = env_put(result, variable.name.clone(), value) },
+            .None => { result = env_remove(result, variable.name.clone()) },
+        }
+    }
+    result
+}
+
+pub struct SecretRule {
+    pub remove: bool = false,
+    pub keep: Vec<str> = [],
+}
+
+pub const SECRET_NAME_WORDS: [str; 4] = ["KEY", "SECRET", "TOKEN", "PASSWORD"]
+pub const SNAPSHOT_MAX_KEPT_NAME_BYTES: u64 = 128u64
+pub const GIT_CONFIG_KEY_PREFIX: str = "GIT_CONFIG_KEY_"
+
+@derive(Copy, Eq) pub enum SecretVerdict {
+    Pass,
+    KeptByFx,
+    KeptByYou,
+    Removed,
+}
+
+pub fn is_ascii_digit(byte: u8) -> bool {
+    byte >= 48u8 && byte <= 57u8
+}
+
+fn ascii_lower_byte(byte: u8) -> u8 {
+    if byte >= 65u8 && byte <= 90u8 { byte + 32u8 } else { byte }
+}
+
+fn find_ignore_case(hay: str, needle: str) -> bool {
+    if needle.len == 0u64 { return true }
+    if needle.len > hay.len { return false }
+    for i in 0..(hay.len - needle.len + 1u64) {
+        let mut_match = true
+        for j in 0..needle.len {
+            if ascii_lower_byte(hay.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                mut_match = false
+                break
+            }
+        }
+        if mut_match { return true }
+    }
+    false
+}
+
+/// `isSecretName`: `name` holds one of KEY, SECRET, TOKEN, PASSWORD in any
+/// ASCII case.
+pub fn is_secret_name(name: str) -> bool {
+    for word in SECRET_NAME_WORDS {
+        if find_ignore_case(name.clone(), word.clone()) { return true }
+    }
+    false
+}
+
+/// `isKeepableName`: 1 to 128 ASCII letters, digits, and `_`, not starting
+/// with a digit.
+pub fn is_keepable_name(name: str) -> bool {
+    if name.len == 0u64 || name.len > SNAPSHOT_MAX_KEPT_NAME_BYTES { return false }
+    let first = name.byte(0u64)
+    if is_ascii_digit(first) { return false }
+    for i in 0..name.len {
+        let byte = name.byte(i)
+        let alnum = is_ascii_digit(byte) || (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8)
+        if !alnum && byte != 95u8 { return false }
+    }
+    true
+}
+
+fn is_kept_by_fx(name: str) -> bool {
+    if !name.starts_with(GIT_CONFIG_KEY_PREFIX.clone()) { return false }
+    let number = name[GIT_CONFIG_KEY_PREFIX.len..].clone()
+    if number.len == 0u64 { return false }
+    for i in 0..number.len {
+        if !is_ascii_digit(number.byte(i)) { return false }
+    }
+    true
+}
+
+/// `secretVerdict`: first matching rule wins: rule off, kept by fx, kept by
+/// the person, secret name.
+pub fn secret_verdict(secrets: SecretRule, name: str) -> SecretVerdict {
+    if !secrets.remove { return SecretVerdict.Pass }
+    if is_kept_by_fx(name.clone()) { return SecretVerdict.KeptByFx }
+    for kept in secrets.keep {
+        if kept == name { return SecretVerdict.KeptByYou }
+    }
+    if is_secret_name(name) { return SecretVerdict.Removed }
+    SecretVerdict.Pass
+}
+
+pub struct RemovedCounts {
+    pub removed: u64 = 0u64,
+    pub kept_by_fx: u64 = 0u64,
+    pub kept_by_you: u64 = 0u64,
+}
+
+pub struct RemoveSecretsResult {
+    pub env: Vec<(str, str)> = [],
+    pub counts: RemovedCounts = RemovedCounts {},
+}
+
+/// `removeSecrets`: removes each variable the rule removes; the rest stay in
+/// order. With the rule off nothing is touched.
+pub fn child_remove_secrets(env: Vec<(str, str)>, secrets: SecretRule) -> RemoveSecretsResult {
+    let counts = RemovedCounts {}
+    if !secrets.remove { return RemoveSecretsResult { env: env.clone(), counts: counts } }
+    let out: Vec<(str, str)> = []
+    for pair in env {
+        match secret_verdict(SecretRule { remove: true, keep: secrets.keep.clone() }, pair.0.clone()) {
+            .Pass => out.push((pair.0.clone(), pair.1.clone())),
+            .KeptByFx => { counts.kept_by_fx += 1u64; out.push((pair.0.clone(), pair.1.clone())) },
+            .KeptByYou => { counts.kept_by_you += 1u64; out.push((pair.0.clone(), pair.1.clone())) },
+            .Removed => { counts.removed += 1u64 },
+        }
+    }
+    RemoveSecretsResult { env: out, counts: counts }
+}
+
+// ===========================================================================
+// 6. Shell command planner, router and provider launch
+//    (src/core/shell_command/command_effect.zig plan, src/core/execution/router.zig,
+//     src/core/runner/launch.zig, src/core/execution/local_executor.zig)
+// ===========================================================================
+
+pub const MAX_COMMAND_BYTES: u64 = 8u64 * 1024u64
+pub const MAX_DIRECT_PIPELINE_STAGES: u64 = 8u64
+pub const MAX_LS_OPERANDS: u64 = 64u64
+pub const MAX_GIT_PATHSPECS: u64 = 64u64
+pub const MAX_LINE_COUNT: u64 = 10000u64
+pub const MAX_GIT_LOG_COUNT: u64 = 1000u64
+pub const RUNNER_CONTRACT_VERSION: str = "1"
+pub const RUNNER_SUBCOMMAND: str = "__fx_runner__"
+pub const DIRECT_OUTPUT_LIMIT_BYTES: u64 = 4096u64
+
+@derive(Copy, Eq) pub enum ApprovalReason {
+    FilesystemWrite,
+    NetworkAccess,
+    ProcessOrSystem,
+    BackgroundProcess,
+    DynamicShell,
+    UnsupportedShell,
+    UnsupportedPlatform,
+    UnsupportedInputRedirect,
+    UnsupportedArgument,
+    CommandOwnedInput,
+    UnknownCommand,
+    PlanningFailure,
+    UnsafeGit,
+}
+
+pub struct DirectStage {
+    pub executable: str = "",
+    pub argv: Vec<str> = [],
+    pub git_read_only: bool = false,
+}
+
+pub struct DirectReadOnlyPlan {
+    pub command: str = "",
+    pub cwd: str = "",
+    pub stages: Vec<DirectStage> = [],
+}
+
+pub struct PlanAdmission {
+    pub direct: Option<DirectReadOnlyPlan> = Option.None,
+    pub reason: Option<ApprovalReason> = Option.None,
+}
+
+fn plan_approval(reason: ApprovalReason) -> PlanAdmission {
+    PlanAdmission { direct: Option.None, reason: Option.Some(reason) }
+}
+
+fn plan_direct(command: str, cwd: str, stages: Vec<DirectStage>) -> PlanAdmission {
+    PlanAdmission { direct: Option.Some(DirectReadOnlyPlan { command: command.clone(), cwd: cwd.clone(), stages: stages.clone() }), reason: Option.None }
+}
+
+/// `validateShellShape`: rejects dynamic shell syntax and most operators;
+/// `>`/`&>`/`<>` need approval as filesystem writes; bare `|` is allowed.
+pub fn validate_shell_shape(command: str) -> Option<ApprovalReason> {
+    for i in 0..command.len {
+        if command.byte(i) == 0u8 { return Option.Some(ApprovalReason.UnsupportedShell) }
+        if command.byte(i) == 13u8 { return Option.Some(ApprovalReason.UnsupportedShell) }
+    }
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0u64
+    while i < command.len {
+        let ch = command.byte(i)
+        if in_single {
+            if ch == 39u8 { in_single = false }
+            i += 1u64
+            continue
+        }
+        if in_double {
+            if ch == 34u8 { in_double = false; i += 1u64; continue }
+            if ch == 36u8 || ch == 96u8 { return Option.Some(ApprovalReason.DynamicShell) }
+            if ch == 92u8 || ch == 10u8 { return Option.Some(ApprovalReason.UnsupportedShell) }
+            i += 1u64
+            continue
+        }
+        if ch == 39u8 { in_single = true }
+        else if ch == 34u8 { in_double = true }
+        else if ch == 36u8 || ch == 96u8 || ch == 42u8 || ch == 63u8 || ch == 91u8 || ch == 126u8 { return Option.Some(ApprovalReason.DynamicShell) }
+        else if ch == 92u8 || ch == 35u8 || ch == 59u8 || ch == 10u8 || ch == 40u8 || ch == 41u8 || ch == 123u8 || ch == 125u8 { return Option.Some(ApprovalReason.UnsupportedShell) }
+        else if ch == 38u8 {
+            if i + 1u64 < command.len && command.byte(i + 1u64) == 62u8 { return Option.Some(ApprovalReason.FilesystemWrite) }
+            return Option.Some(ApprovalReason.UnsupportedShell)
+        } else if ch == 124u8 {
+            if i + 1u64 < command.len && command.byte(i + 1u64) == 124u8 { return Option.Some(ApprovalReason.UnsupportedShell) }
+        } else if ch == 62u8 { return Option.Some(ApprovalReason.FilesystemWrite) }
+        else if ch == 60u8 {
+            if i + 1u64 < command.len {
+                let next = command.byte(i + 1u64)
+                if next == 40u8 { return Option.Some(ApprovalReason.DynamicShell) }
+                if next == 62u8 { return Option.Some(ApprovalReason.FilesystemWrite) }
+                if next == 60u8 || next == 38u8 { return Option.Some(ApprovalReason.UnsupportedShell) }
+            }
+        }
+        i += 1u64
+    }
+    if in_single || in_double { return Option.Some(ApprovalReason.UnsupportedShell) }
+    Option.None
+}
+
+fn is_blank_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8
+}
+
+/// Splits the command into unquoted pipe segments and tokenizes each into
+/// words with quotes removed (shape already rejected escapes and expansions).
+fn shell_pipe_words(command: str) -> Option<Vec<Vec<str>>> {
+    let stages: Vec<Vec<str>> = []
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let has_word = false
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < command.len {
+        let c = command.byte(i)
+        if quote != 0u8 {
+            if c == quote {
+                quote = 0u8
+            } else {
+                word.push_byte(c)
+            }
+            has_word = true
+            i += 1u64
+            continue
+        }
+        if c == 39u8 || c == 34u8 {
+            quote = c
+            has_word = true
+            i += 1u64
+            continue
+        }
+        if is_blank_byte(c) {
+            if has_word {
+                words.push(std.text.from_utf8_lossy(word.view_of()))
+                word.clear()
+                has_word = false
+            }
+            i += 1u64
+            continue
+        }
+        if c == 124u8 {
+            if has_word {
+                words.push(std.text.from_utf8_lossy(word.view_of()))
+                word.clear()
+                has_word = false
+            }
+            if words.len() == 0u64 { return Option.None }
+            stages.push(words.clone())
+            words = []
+            i += 1u64
+            continue
+        }
+        word.push_byte(c)
+        has_word = true
+        i += 1u64
+    }
+    if quote != 0u8 { return Option.None }
+    if has_word { words.push(std.text.from_utf8_lossy(word.view_of())) }
+    if words.len() == 0u64 { return Option.None }
+    stages.push(words.clone())
+    Option.Some(stages)
+}
+
+fn bounded_decimal(value: str, maximum: u64) -> bool {
+    if value.len == 0u64 { return false }
+    for i in 0..value.len {
+        if !is_ascii_digit(value.byte(i)) { return false }
+    }
+    match fx.core.util.parse_u64_opt(value.clone()) {
+        .Some(n) => n <= maximum,
+        .None => false,
+    }
+}
+
+fn is_filesystem_mutation(command: str) -> bool {
+    command == "touch" || command == "rm" || command == "mkdir" || command == "rmdir" || command == "mv" ||
+        command == "cp" || command == "install" || command == "chmod" || command == "chown" || command == "ln"
+}
+
+fn is_network_command(command: str) -> bool {
+    command == "curl" || command == "wget" || command == "ssh" || command == "scp" || command == "nc"
+}
+
+fn is_process_or_system_command(command: str) -> bool {
+    command == "sh" || command == "bash" || command == "zsh" || command == "dash" || command == "env" ||
+        command == "xargs" || command == "sudo" || command == "doas" || command == "kill" ||
+        command == "pkill" || command == "nohup"
+}
+
+fn printf_string_conversion_count(format: str) -> Option<u64> {
+    if format.len == 0u64 || format.byte(0u64) == 45u8 { return Option.None }
+    let count: u64 = 0u64
+    let index: u64 = 0u64
+    while index < format.len {
+        let ch = format.byte(index)
+        if ch < 32u8 || ch > 126u8 { return Option.None }
+        if ch == 92u8 {
+            if index + 1u64 >= format.len || format.byte(index + 1u64) != 110u8 { return Option.None }
+            index += 2u64
+            continue
+        }
+        if ch == 37u8 {
+            if index + 1u64 >= format.len { return Option.None }
+            let next = format.byte(index + 1u64)
+            if next == 37u8 {
+                ()
+            } else if next == 115u8 {
+                count += 1u64
+            } else {
+                return Option.None
+            }
+            index += 2u64
+            continue
+        }
+        index += 1u64
+    }
+    Option.Some(count)
+}
+
+fn plan_stage(words: Vec<str>, git_ready: bool) -> PlanAdmission {
+    let command = words[0].clone()
+    if is_filesystem_mutation(command.clone()) { return plan_approval(ApprovalReason.FilesystemWrite) }
+    if is_network_command(command.clone()) { return plan_approval(ApprovalReason.NetworkAccess) }
+    if is_process_or_system_command(command.clone()) { return plan_approval(ApprovalReason.ProcessOrSystem) }
+    if command == "printf" {
+        if words.len() < 2u64 { return plan_approval(ApprovalReason.UnsupportedArgument) }
+        let format = words[1].clone()
+        let conversions = match printf_string_conversion_count(format.clone()) { .Some(n) => n, .None => return plan_approval(ApprovalReason.UnsupportedArgument) }
+        if words.len() - 2u64 != conversions { return plan_approval(ApprovalReason.UnsupportedArgument) }
+        for i in 2..words.len() {
+            if words[i].starts_with("--".clone()) { return plan_approval(ApprovalReason.UnsupportedArgument) }
+        }
+        let argv: Vec<str> = []
+        argv.push("/usr/bin/printf".clone())
+        for i in 1..words.len() { argv.push(words[i].clone()) }
+        let stages: Vec<DirectStage> = []
+        stages.push(DirectStage { executable: "/usr/bin/printf".clone(), argv: argv, git_read_only: false })
+        return plan_direct("".clone(), "".clone(), stages)
+    }
+    if command == "pwd" {
+        if words.len() > 2u64 || (words.len() == 2u64 && words[1] != "-P") { return plan_approval(ApprovalReason.UnsupportedArgument) }
+        let argv: Vec<str> = []
+        argv.push("/bin/pwd".clone())
+        argv.push("-P".clone())
+        let stages: Vec<DirectStage> = []
+        stages.push(DirectStage { executable: "/bin/pwd".clone(), argv: argv, git_read_only: false })
+        return plan_direct("".clone(), "".clone(), stages)
+    }
+    if command == "ls" {
+        let argv: Vec<str> = []
+        argv.push("/bin/ls".clone())
+        argv.push("-q".clone())
+        let operands: Vec<str> = []
+        let parsing_options = true
+        let explicit_separator = false
+        for i in 1..words.len() {
+            let word = words[i].clone()
+            if parsing_options && word == "--" {
+                parsing_options = false
+                explicit_separator = true
+                continue
+            }
+            if parsing_options && word.len > 1u64 && word.byte(0u64) == 45u8 {
+                for j in 1..word.len {
+                    let flag = word.byte(j)
+                    if flag == 49u8 { argv.push("-1".clone()) }
+                    else if flag == 97u8 { argv.push("-a".clone()) }
+                    else if flag == 65u8 { argv.push("-A".clone()) }
+                    else if flag == 100u8 { argv.push("-d".clone()) }
+                    else if flag == 70u8 { argv.push("-F".clone()) }
+                    else if flag == 108u8 || flag == 110u8 { argv.push("-n".clone()) }
+                    else if flag == 112u8 { argv.push("-p".clone()) }
+                    else { return plan_approval(ApprovalReason.UnsupportedArgument) }
+                }
+                continue
+            }
+            parsing_options = false
+            if !explicit_separator && word.len > 1u64 && word.byte(0u64) == 45u8 { return plan_approval(ApprovalReason.UnsupportedArgument) }
+            operands.push(word.clone())
+        }
+        if operands.len() > MAX_LS_OPERANDS { return plan_approval(ApprovalReason.UnsupportedArgument) }
+        argv.push("--".clone())
+        for operand in operands { argv.push(operand.clone()) }
+        let stages: Vec<DirectStage> = []
+        stages.push(DirectStage { executable: "/bin/ls".clone(), argv: argv, git_read_only: false })
+        return plan_direct("".clone(), "".clone(), stages)
+    }
+    if command == "wc" {
+        let argv: Vec<str> = []
+        argv.push("/usr/bin/wc".clone())
+        for i in 1..words.len() {
+            let word = words[i].clone()
+            if word.len < 2u64 || word.byte(0u64) != 45u8 { return plan_approval(ApprovalReason.UnsupportedArgument) }
+            for j in 1..word.len {
+                let flag = word.byte(j)
+                if flag == 76u8 { argv.push("-L".clone()) }
+                else if flag == 99u8 { argv.push("-c".clone()) }
+                else if flag == 108u8 { argv.push("-l".clone()) }
+                else if flag == 109u8 { argv.push("-m".clone()) }
+                else if flag == 119u8 { argv.push("-w".clone()) }
+                else { return plan_approval(ApprovalReason.UnsupportedArgument) }
+            }
+        }
+        let stages: Vec<DirectStage> = []
+        stages.push(DirectStage { executable: "/usr/bin/wc".clone(), argv: argv, git_read_only: false })
+        return plan_direct("".clone(), "".clone(), stages)
+    }
+    if command == "cat" {
+        if words.len() != 1u64 { return plan_approval(ApprovalReason.UnsupportedArgument) }
+        let argv: Vec<str> = []
+        argv.push("/bin/cat".clone())
+        let stages: Vec<DirectStage> = []
+        stages.push(DirectStage { executable: "/bin/cat".clone(), argv: argv, git_read_only: false })
+        return plan_direct("".clone(), "".clone(), stages)
+    }
+    if command == "head" || command == "tail" {
+        let executable = if command == "head" { "/usr/bin/head".clone() } else { "/usr/bin/tail".clone() }
+        let index: u64 = 1u64
+        let count = "10".clone()
+        if index < words.len() && words[index] == "-n" {
+            if index + 1u64 >= words.len() || !bounded_decimal(words[index + 1u64].clone(), MAX_LINE_COUNT) {
+                return plan_approval(ApprovalReason.UnsupportedArgument)
+            }
+            count = words[index + 1u64].clone()
+            index += 2u64
+        }
+        if index != words.len() { return plan_approval(ApprovalReason.UnsupportedArgument) }
+        let argv: Vec<str> = []
+        argv.push(executable.clone())
+        argv.push("-n".clone())
+        argv.push(count.clone())
+        let stages: Vec<DirectStage> = []
+        stages.push(DirectStage { executable: executable, argv: argv, git_read_only: false })
+        return plan_direct("".clone(), "".clone(), stages)
+    }
+    if command == "grep" {
+        let argv: Vec<str> = []
+        argv.push("/usr/bin/grep".clone())
+        let index: u64 = 1u64
+        while index < words.len() {
+            let word = words[index].clone()
+            if word == "--" { index += 1u64; break }
+            if word.len <= 1u64 || word.byte(0u64) != 45u8 { break }
+            for j in 1..word.len {
+                let flag = word.byte(j)
+                if flag == 69u8 { argv.push("-E".clone()) }
+                else if flag == 70u8 { argv.push("-F".clone()) }
+                else if flag == 105u8 { argv.push("-i".clone()) }
+                else if flag == 110u8 { argv.push("-n".clone()) }
+                else if flag == 118u8 { argv.push("-v".clone()) }
+                else { return plan_approval(ApprovalReason.UnsupportedArgument) }
+            }
+            index += 1u64
+        }
+        if index >= words.len() { return plan_approval(ApprovalReason.UnsupportedArgument) }
+        if words.len() - index != 1u64 { return plan_approval(ApprovalReason.UnsupportedArgument) }
+        argv.push("--".clone())
+        argv.push(words[index].clone())
+        let stages: Vec<DirectStage> = []
+        stages.push(DirectStage { executable: "/usr/bin/grep".clone(), argv: argv, git_read_only: false })
+        return plan_direct("".clone(), "".clone(), stages)
+    }
+    if command == "git" {
+        if words.len() < 2u64 { return plan_approval(ApprovalReason.CommandOwnedInput) }
+        let sub = words[1].clone()
+        if sub != "status" && sub != "diff" && sub != "log" { return plan_approval(ApprovalReason.CommandOwnedInput) }
+        if !git_ready { return plan_approval(ApprovalReason.UnsafeGit) }
+        let index: u64 = 2u64
+        if sub == "status" {
+            for i in 2..words.len() {
+                let a = words[i].clone()
+                let ok = a == "-s" || a == "-b" || a == "--short" || a == "--branch" || a == "--porcelain" ||
+                    a == "--porcelain=v1" || a == "--untracked-files=no" || a == "--untracked-files=normal" ||
+                    a == "--untracked-files=all"
+                if !ok { return plan_approval(ApprovalReason.UnsupportedArgument) }
+            }
+        } else if sub == "diff" {
+            while index < words.len() && words[index] != "--" {
+                let a = words[index].clone()
+                let ok = a == "--cached" || a == "--staged" || a == "--stat" || a == "--shortstat" ||
+                    a == "--numstat" || a == "--name-only" || a == "--name-status" || a == "--check" || a == "--no-renames"
+                if !ok { return plan_approval(ApprovalReason.UnsupportedArgument) }
+                index += 1u64
+            }
+            let operands = if index < words.len() { words.len() - index - 1u64 } else { 0u64 }
+            if operands > MAX_GIT_PATHSPECS { return plan_approval(ApprovalReason.UnsupportedArgument) }
+        } else {
+            while index < words.len() && words[index] != "--" {
+                let a = words[index].clone()
+                if a == "-n" {
+                    if index + 1u64 >= words.len() || !bounded_decimal(words[index + 1u64].clone(), MAX_GIT_LOG_COUNT) {
+                        return plan_approval(ApprovalReason.UnsupportedArgument)
+                    }
+                    index += 2u64
+                    continue
+                }
+                if a.starts_with("--max-count=".clone()) {
+                    if !bounded_decimal(a["--max-count=".len..].clone(), MAX_GIT_LOG_COUNT) { return plan_approval(ApprovalReason.UnsupportedArgument) }
+                    index += 1u64
+                    continue
+                }
+                let ok = a == "--oneline" || a == "--stat" || a == "--shortstat" || a == "--name-only" ||
+                    a == "--name-status" || a == "--no-merges" || a == "--decorate" || a == "--decorate=short" || a == "--decorate=no"
+                if !ok { return plan_approval(ApprovalReason.UnsupportedArgument) }
+                index += 1u64
+            }
+            let operands = if index < words.len() { words.len() - index - 1u64 } else { 0u64 }
+            if operands > MAX_GIT_PATHSPECS { return plan_approval(ApprovalReason.UnsupportedArgument) }
+        }
+        let argv: Vec<str> = []
+        argv.push("git".clone())
+        argv.push(sub.clone())
+        let stages: Vec<DirectStage> = []
+        stages.push(DirectStage { executable: "git".clone(), argv: argv, git_read_only: true })
+        return plan_direct("".clone(), "".clone(), stages)
+    }
+    plan_approval(ApprovalReason.UnknownCommand)
+}
+
+/// `command_effect.plan`: direct-read-only plan or the approval reason. `git`
+/// readiness is passed in (`git_ready`) because preparing safe git needs I/O.
+pub fn plan_command(command: str, cwd: str, background: bool, target_os: str, git_ready: bool) -> PlanAdmission {
+    if background { return plan_approval(ApprovalReason.BackgroundProcess) }
+    if target_os != "macos" && target_os != "linux" { return plan_approval(ApprovalReason.UnsupportedPlatform) }
+    let trimmed = trim_shell_whitespace(command)
+    if trimmed.len == 0u64 { return plan_approval(ApprovalReason.UnknownCommand) }
+    if trimmed.len > MAX_COMMAND_BYTES { return plan_approval(ApprovalReason.UnsupportedArgument) }
+    match validate_shell_shape(trimmed.clone()) {
+        .Some(reason) => return plan_approval(reason),
+        .None => (),
+    }
+    let segments = match shell_pipe_words(trimmed.clone()) {
+        .Some(s) => s,
+        .None => return plan_approval(ApprovalReason.UnsupportedShell),
+    }
+    if segments.len() == 0u64 { return plan_approval(ApprovalReason.UnknownCommand) }
+    if segments.len() > MAX_DIRECT_PIPELINE_STAGES { return plan_approval(ApprovalReason.ProcessOrSystem) }
+    let stages: Vec<DirectStage> = []
+    for segment in segments {
+        let admission = plan_stage(segment, git_ready)
+        match admission.reason.clone() {
+            .Some(reason) => return plan_approval(reason),
+            .None => (),
+        }
+        match admission.direct.clone() {
+            .Some(plan) => {
+                for stage in plan.stages { stages.push(stage.clone()) }
+            },
+            .None => return plan_approval(ApprovalReason.PlanningFailure),
+        }
+    }
+    plan_direct(trimmed.clone(), cwd.clone(), stages)
+}
+
+pub fn trim_shell_whitespace(text: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = text.len
+    while start < end {
+        let b = text.byte(start)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 { start += 1u64 } else { break }
+    }
+    while end > start {
+        let b = text.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 { end -= 1u64 } else { break }
+    }
+    text[start..end].clone()
+}
+
+// --- Provider launch invocation (src/core/runner/launch.zig) ---
+
+pub struct RunnerProfile {
+    pub name: str = "",
+    pub args: Vec<str> = [],
+}
+
+pub struct RunnerBuiltin {
+    pub team_id: str = "",
+    pub team_slug: str = "",
+    pub project_id: str = "",
+    pub project_name: str = "",
+    pub user_id: str = "",
+    pub token_sha256: str = "",
+    pub include: Vec<str> = [],
+    pub bring_back: Vec<str> = [],
+    pub vcpus: Option<u8> = Option.None,
+}
+
+pub struct RunnerLaunch {
+    pub provider: Vec<str> = [],
+    pub provider_args: Vec<str> = [],
+    pub state_dir: str = "",
+    pub workspace_root: str = "",
+    pub env: Vec<str> = [],
+    pub profiles: Vec<RunnerProfile> = [],
+    pub grace_ms: u32 = 5000u32,
+    pub builtin: Option<RunnerBuiltin> = Option.None,
+}
+
+pub enum InvocationError { LocalPlacement, UnknownProfile }
+
+/// `command_lex.quoteWord`: leaves a word bare only when it is non-empty and
+/// made of ASCII alphanumerics or `._/-`; otherwise single-quotes it.
+pub fn quote_word(word: str) -> str {
+    let bare = word.len > 0u64
+    if bare {
+        for i in 0..word.len {
+            let byte = word.byte(i)
+            let alnum = (byte >= 48u8 && byte <= 57u8) || (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8)
+            let safe = alnum || byte == 46u8 || byte == 95u8 || byte == 47u8 || byte == 45u8
+            if !safe { bare = false; break }
+        }
+    }
+    if bare { return word.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(39u8)
+    for i in 0..word.len {
+        let b = word.byte(i)
+        if b == 39u8 {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(39u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn append_word(mut out: str, word: str) {
+    out.push(" ".clone())
+    out.push(quote_word(word.clone()))
+}
+
+fn append_words(mut out: str, words: Vec<str>) {
+    for word in words { append_word(mut out, word.clone()) }
+}
+
+fn append_pair(mut out: str, flag: str, value: str) {
+    append_word(mut out, flag.clone())
+    append_word(mut out, value.clone())
+}
+
+pub enum ProfileArgsOutcome {
+    Ok { args: Vec<str> },
+    UnknownProfile,
+}
+
+fn profile_args(launch: RunnerLaunch, name: str) -> ProfileArgsOutcome {
+    if name == DEFAULT_PROFILE_NAME { return ProfileArgsOutcome.Ok { args: [] } }
+    for profile in launch.profiles {
+        if profile.name == name { return ProfileArgsOutcome.Ok { args: profile.args.clone() } }
+    }
+    ProfileArgsOutcome.UnknownProfile
+}
+
+pub struct InvocationOutcome {
+    pub command: Option<str> = Option.None,
+    pub error: Option<InvocationError> = Option.None,
+}
+
+/// `launch.invocation`: the one POSIX shell string that starts the runner as
+/// a local command (`exec` bare, every other word quoted). A local placement
+/// has no runner, so it fails `LocalPlacement`.
+pub fn build_invocation(launch: RunnerLaunch, command: str, cwd: str, placement: Placement, profile: Option<str>, timeout_ms: Option<u64>) -> InvocationOutcome {
+    if placement is .Local { return InvocationOutcome { command: Option.None, error: Option.Some(InvocationError.LocalPlacement) } }
+    let mode = if placement is .Remote { "remote".clone() } else { "isolated".clone() }
+    let out: str = "exec"
+    for word in launch.provider { append_word(mut out, word.clone()) }
+    match launch.builtin.clone() {
+        .Some(b) => {
+            append_words(mut out, ["run".clone(), "--contract".clone(), RUNNER_CONTRACT_VERSION.clone()])
+            append_words(mut out, ["--mode".clone(), mode.clone(), "--root".clone(), launch.workspace_root.clone(), "--cwd".clone(), cwd.clone(), "--state".clone(), launch.state_dir.clone()])
+            append_pair(mut out, "--team".clone(), b.team_id.clone())
+            append_pair(mut out, "--project".clone(), b.project_id.clone())
+            append_pair(mut out, "--token-sha256".clone(), b.token_sha256.clone())
+            append_pair(mut out, "--team-slug".clone(), b.team_slug.clone())
+            append_pair(mut out, "--project-name".clone(), b.project_name.clone())
+            append_pair(mut out, "--user-id".clone(), b.user_id.clone())
+            append_pair(mut out, "--grace-ms".clone(), "${launch.grace_ms}")
+            match timeout_ms {
+                .Some(value) => append_pair(mut out, "--timeout-ms".clone(), "${value}"),
+                .None => (),
+            }
+            for path in b.include { append_pair(mut out, "--include".clone(), path.clone()) }
+            for path in b.bring_back { append_pair(mut out, "--bring-back".clone(), path.clone()) }
+            match b.vcpus {
+                .Some(count) => append_pair(mut out, "--vcpus".clone(), "${count}"),
+                .None => (),
+            }
+        },
+        .None => {
+            for word in launch.provider_args { append_word(mut out, word.clone()) }
+            append_words(mut out, ["run".clone(), "--mode".clone(), mode.clone(), "--root".clone(), launch.workspace_root.clone(), "--cwd".clone(), cwd.clone(), "--state".clone(), launch.state_dir.clone()])
+        },
+    }
+    if placement is .Remote {
+        for name in launch.env { append_pair(mut out, "--env".clone(), name.clone()) }
+    } else {
+        let name = match profile.clone() { .Some(p) => p, .None => DEFAULT_PROFILE_NAME.clone() }
+        append_pair(mut out, "--profile".clone(), name.clone())
+        match profile_args(launch, name) {
+            .Ok { args } => { for word in args { append_word(mut out, word.clone()) } },
+            .UnknownProfile => return InvocationOutcome { command: Option.None, error: Option.Some(InvocationError.UnknownProfile) },
+        }
+    }
+    append_word(mut out, "--".clone())
+    append_word(mut out, command)
+    InvocationOutcome { command: Option.Some(out), error: Option.None }
+}
+
+// --- Router (src/core/execution/router.zig, local_executor.zig) ---
+
+pub const HOST_TARGET_OS: str = "linux"
+
+@derive(Copy, Eq) pub enum RouteFailure {
+    CommandTargetMismatch,
+    CommandAdmissionChanged,
+    CommandAuthorityContextMismatch,
+    SandboxUnavailable,
+}
+
+pub struct ApprovedShell {
+    pub command_ctx: CommandContext = CommandContext {},
+    pub reason: ApprovalReason = ApprovalReason.DynamicShell,
+    pub source: Option<ShellAuthorizationSource> = Option.None,
+    pub grant_epoch: Option<u64> = Option.None,
+    pub run_command: Option<str> = Option.None,
+    pub termination_grace_ms: Option<i64> = Option.None,
+    pub route_plan: Option<DirectReadOnlyPlan> = Option.None,
+}
+
+pub struct PreparedRoute {
+    pub direct_read_only: Option<DirectReadOnlyPlan> = Option.None,
+    pub approved_shell: Option<ApprovedShell> = Option.None,
+}
+
+pub struct RouteResult {
+    pub route: Option<PreparedRoute> = Option.None,
+    pub error: Option<RouteFailure> = Option.None,
+}
+
+/// `validateConfigContext`: the command context's target must be this host.
+pub fn route_validate_config_context(ctx: CommandContext) -> Option<RouteFailure> {
+    if ctx.target_os != HOST_TARGET_OS { return Option.Some(RouteFailure.CommandTargetMismatch) }
+    Option.None
+}
+
+/// `foregroundResultComparisonLimit`: direct plans use the fixed direct
+/// output limit; approved shells use the caller's limit.
+pub fn foreground_result_comparison_limit(route: PreparedRoute, approved_shell_limit: u64) -> u64 {
+    match route.direct_read_only {
+        .Some(_) => DIRECT_OUTPUT_LIMIT_BYTES,
+        .None => approved_shell_limit,
+    }
+}
+
+fn placed_route(ctx: CommandContext, source: Option<ShellAuthorizationSource>, grant_epoch: Option<u64>) -> RouteResult {
+    let launch = match ctx.sandbox.clone() {
+        .Some(l) => l,
+        .None => return RouteResult { route: Option.None, error: Option.Some(RouteFailure.SandboxUnavailable) },
+    }
+    let grace_ms = launch.grace_ms
+    let invocation = build_invocation(launch, ctx.command.clone(), ctx.resolved_cwd.clone(), ctx.placement, ctx.placement_profile.clone(), ctx.timeout_ms)
+    match invocation.command {
+        .Some(run_command) => RouteResult {
+            route: Option.Some(PreparedRoute {
+                direct_read_only: Option.None,
+                approved_shell: Option.Some(ApprovedShell {
+                    command_ctx: ctx.clone(),
+                    reason: ApprovalReason.DynamicShell,
+                    source: source,
+                    grant_epoch: grant_epoch,
+                    run_command: Option.Some(run_command),
+                    termination_grace_ms: Option.Some(grace_ms.to_i64()),
+                    route_plan: Option.None,
+                }),
+            }),
+            error: Option.None,
+        },
+        .None => RouteResult { route: Option.None, error: Option.Some(RouteFailure.SandboxUnavailable) },
+    }
+}
+
+/// `router.prepareAuthorizedRoute`: revalidates the admission fingerprint and
+/// picks the direct read-only plan or the approved shell route; a placed
+/// command runs its provider invocation and never the direct route.
+pub fn prepare_authorized_route(ctx: CommandContext, authority: ExecutionAuthority, git_ready: bool) -> RouteResult {
+    match route_validate_config_context(ctx.clone()) {
+        .Some(err) => return RouteResult { route: Option.None, error: Option.Some(err) },
+        .None => (),
+    }
+    match authority {
+        .DirectOnly { fingerprint } => {
+            if !fingerprint_matches(fingerprint.clone(), ctx.clone()) {
+                return RouteResult { route: Option.None, error: Option.Some(RouteFailure.CommandAdmissionChanged) }
+            }
+            if !(ctx.placement is .Local) {
+                return placed_route(ctx.clone(), Option.None, Option.None)
+            }
+            let admission = plan_command(ctx.command.clone(), ctx.resolved_cwd.clone(), false, ctx.target_os.clone(), git_ready)
+            match admission.direct.clone() {
+                .Some(plan) => RouteResult {
+                    route: Option.Some(PreparedRoute { direct_read_only: Option.Some(plan), approved_shell: Option.None }),
+                    error: Option.None,
+                },
+                .None => RouteResult { route: Option.None, error: Option.Some(RouteFailure.CommandAdmissionChanged) },
+            }
+        },
+        .ShellAllowed { fingerprint, source, grant_epoch } => {
+            if !fingerprint_matches(fingerprint.clone(), ctx.clone()) {
+                return RouteResult { route: Option.None, error: Option.Some(RouteFailure.CommandAuthorityContextMismatch) }
+            }
+            if !(ctx.placement is .Local) {
+                return placed_route(ctx.clone(), Option.Some(source), grant_epoch.clone())
+            }
+            if requires_shell_route(ctx.environment.clone()) {
+                return RouteResult {
+                    route: Option.Some(PreparedRoute {
+                        direct_read_only: Option.None,
+                        approved_shell: Option.Some(ApprovedShell {
+                            command_ctx: ctx.clone(),
+                            reason: ApprovalReason.DynamicShell,
+                            source: Option.Some(source),
+                            grant_epoch: grant_epoch.clone(),
+                            run_command: Option.None,
+                            termination_grace_ms: Option.None,
+                            route_plan: Option.None,
+                        }),
+                    }),
+                    error: Option.None,
+                }
+            }
+            let admission = plan_command(ctx.command.clone(), ctx.resolved_cwd.clone(), false, ctx.target_os.clone(), git_ready)
+            match admission.direct.clone() {
+                .Some(plan) => RouteResult {
+                    route: Option.Some(PreparedRoute { direct_read_only: Option.Some(plan), approved_shell: Option.None }),
+                    error: Option.None,
+                },
+                .None => RouteResult {
+                    route: Option.Some(PreparedRoute {
+                        direct_read_only: Option.None,
+                        approved_shell: Option.Some(ApprovedShell {
+                            command_ctx: ctx.clone(),
+                            reason: match admission.reason { .Some(r) => r, .None => ApprovalReason.PlanningFailure },
+                            source: Option.Some(source),
+                            grant_epoch: grant_epoch.clone(),
+                            run_command: Option.None,
+                            termination_grace_ms: Option.None,
+                            route_plan: Option.None,
+                        }),
+                    }),
+                    error: Option.None,
+                },
+            }
+        },
+    }
+}
+
+// ===========================================================================
+// 7. Sandbox config, placement decision and fingerprint
+//    (src/core/runner/config.zig, src/core/runner/decide.zig)
+// ===========================================================================
+
+pub const SANDBOX_CONFIG_MAX_BYTES: u64 = 256u64 * 1024u64
+pub const SANDBOX_DEFAULT_GRACE_MS: u32 = 5000u32
+pub const SANDBOX_MIN_GRACE_MS: i64 = 1000i64
+pub const SANDBOX_MAX_GRACE_MS: i64 = 60000i64
+pub const SANDBOX_MAX_ENV_NAME_LEN: u64 = 64u64
+pub const SANDBOX_MAX_PATH_ENTRIES: u64 = 50u64
+pub const SANDBOX_MAX_PATH_BYTES: u64 = 1024u64
+pub const SANDBOX_PROJECT_NAME: str = "fx-sandbox"
+
+pub struct SandboxTarget {
+    pub placement: Placement = Placement.Local,
+    pub profile: Option<str> = Option.None,
+}
+
+pub struct SandboxRule {
+    pub pattern: str = "",
+    pub target: SandboxTarget = SandboxTarget {},
+}
+
+pub struct SandboxWorkspace {
+    pub folder: str = "",
+    pub target: SandboxTarget = SandboxTarget {},
+}
+
+pub struct SandboxProfile {
+    pub name: str = "",
+    pub args: Vec<str> = [],
+}
+
+pub struct SandboxRemote {
+    pub team_id: str = "",
+    pub team_slug: str = "",
+    pub project_id: str = "",
+    pub project_name: str = "",
+    pub user_id: str = "",
+    pub confirmed_at: str = "",
+}
+
+pub struct SandboxFolderPaths {
+    pub folder: str = "",
+    pub paths: Vec<str> = [],
+}
+
+pub struct SandboxConfig {
+    pub provider: Option<Vec<str>> = Option.None,
+    pub provider_args: Vec<str> = [],
+    pub grace_ms: u32 = SANDBOX_DEFAULT_GRACE_MS,
+    pub rules: Vec<SandboxRule> = [],
+    pub workspaces: Vec<SandboxWorkspace> = [],
+    pub env: Vec<str> = [],
+    pub profiles: Vec<SandboxProfile> = [],
+    pub remote: Option<SandboxRemote> = Option.None,
+    pub include: Vec<SandboxFolderPaths> = [],
+    pub bring_back: Vec<SandboxFolderPaths> = [],
+    pub vcpus: Option<u8> = Option.None,
+}
+
+pub struct SandboxConfigParse {
+    pub config: SandboxConfig = SandboxConfig {},
+    pub ok: bool = false,
+    pub diagnostic: str = "",
+}
+
+struct ConfigParseState {
+    ok: bool = false,
+    diagnostic: str = "",
+}
+
+fn cfg_fail(text: str) -> SandboxConfigParse {
+    SandboxConfigParse { config: SandboxConfig {}, ok: false, diagnostic: text.clone() }
+}
+
+fn is_known_sandbox_key(key: str) -> bool {
+    key == "provider" || key == "provider_args" || key == "grace_ms" || key == "rules" || key == "workspaces" ||
+        key == "env" || key == "profiles" || key == "remote" || key == "include" || key == "bring_back" || key == "vcpus"
+}
+
+fn is_known_remote_key(key: str) -> bool {
+    key == "backend" || key == "team_id" || key == "team_slug" || key == "project_id" || key == "project_name" ||
+        key == "user_id" || key == "confirmed_at"
+}
+
+fn json_int_i64(v: std.json.Value) -> Option<i64> {
+    match v.clone() {
+        .Number { value } => {
+            let text = value.text.trim().clone()
+            if text.is_empty() { return Option.None }
+            for i in 0..text.len {
+                let b = text.byte(i)
+                if b == 46u8 || b == 101u8 || b == 69u8 { return Option.None }
+                if i == 0u64 && b == 43u8 { return Option.None }
+            }
+            match fx.core.util.parse_i64_opt(text.clone()) {
+                .Some(n) => Option.Some(n),
+                .None => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+fn json_str_opt(v: std.json.Value) -> Option<str> {
+    match v.clone() {
+        .Str { value } => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+fn json_object_entries(v: std.json.Value) -> Option<(Vec<str>, Vec<std.json.Value>)> {
+    match v.clone() {
+        .Object { keys, values } => {
+            let out_keys: Vec<str> = []
+            let out_values: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                out_keys.push(keys[i].clone())
+                out_values.push(values[i].clone())
+            }
+            Option.Some((out_keys, out_values))
+        },
+        _ => Option.None,
+    }
+}
+
+fn json_array_items(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v.clone() {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(items[i].clone())
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+fn obj_value(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    fx.core.util.obj_get(v.clone(), key.clone())
+}
+
+fn expand_home_text(home: str, text: str) -> Option<str> {
+    if !text.starts_with("~/".clone()) { return Option.Some(text.clone()) }
+    if home.len == 0u64 { return Option.None }
+    let mut_end = home.len
+    while mut_end > 0u64 && home.byte(mut_end - 1u64) == 47u8 { mut_end -= 1u64 }
+    let trimmed_home = home[0..mut_end].clone()
+    Option.Some("${trimmed_home}/${text[2u64..].clone()}")
+}
+
+fn string_array(v: std.json.Value, label: str) -> Result<Vec<str>, str> {
+    match json_array_items(v.clone()) {
+        .Some(items) => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                match json_str_opt(items[i].clone()) {
+                    .Some(text) => out.push(text),
+                    .None => return Result.Err("${label}[${i}]: must be a string".clone()),
+                }
+            }
+            Result.Ok(out)
+        },
+        .None => Result.Err("${label}: must be an array of strings".clone()),
+    }
+}
+
+fn required_string(fields_keys: Vec<str>, fields_values: Vec<std.json.Value>, label: str, key: str) -> Result<str, str> {
+    for i in 0..fields_keys.len() {
+        if fields_keys[i] == key {
+            match json_str_opt(fields_values[i].clone()) {
+                .Some(text) => return Result.Ok(text),
+                .None => return Result.Err("${label}.${key}: must be a string".clone()),
+            }
+        }
+    }
+    Result.Err("${label}.${key}: required".clone())
+}
+
+fn parse_profiles_config(v: std.json.Value) -> Result<Vec<SandboxProfile>, str> {
+    let entries = match json_object_entries(v.clone()) {
+        .Some(e) => e,
+        .None => return Result.Err("profiles: must be an object".clone()),
+    }
+    let out: Vec<SandboxProfile> = []
+    for i in 0..entries.0.len() {
+        let name = entries.0[i].clone()
+        let label = "profiles[\"${name}\"]"
+        if !is_profile_name(name.clone()) {
+            return Result.Err("${label}: name must be 1 to 40 characters of a-z, 0-9, _, or -".clone())
+        }
+        let args = match string_array(entries.1[i].clone(), label.clone()) {
+            .Ok(args) => args,
+            .Err(msg) => return Result.Err(msg),
+        }
+        out.push(SandboxProfile { name: name, args: args })
+    }
+    Result.Ok(out)
+}
+
+fn parse_provider_config(v: std.json.Value, home: str) -> Result<Vec<str>, str> {
+    let argv = match string_array(v.clone(), "provider".clone()) {
+        .Ok(a) => a,
+        .Err(msg) => return Result.Err(msg),
+    }
+    if argv.len() == 0u64 { return Result.Err("provider: must name a program".clone()) }
+    for i in 0..argv.len() {
+        if argv[i].len == 0u64 { return Result.Err("provider[${i}]: must not be empty".clone()) }
+    }
+    let raw_program = argv[0].clone()
+    let program = match expand_home_text(home.clone(), raw_program.clone()) {
+        .Some(p) => p,
+        .None => return Result.Err("provider[0]: ~/ needs a home folder".clone()),
+    }
+    if program.ends_with("/".clone()) { return Result.Err("provider[0]: must name a program".clone()) }
+    match fx.core.util.find_opt(program.clone(), "/".clone()) {
+        .Some(_) => if !program.starts_with("/".clone()) { return Result.Err("provider[0]: must be an absolute path or a bare program name".clone()) },
+        .None => (),
+    }
+    let out: Vec<str> = []
+    out.push(program)
+    for i in 1..argv.len() { out.push(argv[i].clone()) }
+    Result.Ok(out)
+}
+
+fn parse_grace_ms_config(v: std.json.Value) -> Result<u32, str> {
+    match json_int_i64(v.clone()) {
+        .Some(number) => {
+            if number < SANDBOX_MIN_GRACE_MS || number > SANDBOX_MAX_GRACE_MS {
+                return Result.Err("grace_ms: must be from 1000 to 60000".clone())
+            }
+            Result.Ok(number.to_u32())
+        },
+        .None => Result.Err("grace_ms: must be an integer".clone()),
+    }
+}
+
+fn has_profile_config(profiles: Vec<SandboxProfile>, name: str) -> bool {
+    for profile in profiles {
+        if profile.name == name { return true }
+    }
+    false
+}
+
+fn parse_target_config(profiles: Vec<SandboxProfile>, text: str, label: str) -> Result<SandboxTarget, str> {
+    if text == "local" { return Result.Ok(SandboxTarget { placement: Placement.Local, profile: Option.None }) }
+    if text == "remote" { return Result.Ok(SandboxTarget { placement: Placement.Remote, profile: Option.None }) }
+    if text == "isolated" { return Result.Ok(SandboxTarget { placement: Placement.Isolated, profile: Option.None }) }
+    if !text.starts_with("isolated:".clone()) {
+        return Result.Err("${label}: unknown runner \"${text}\"".clone())
+    }
+    let name = text["isolated:".len..].clone()
+    if !is_profile_name(name.clone()) {
+        return Result.Err("${label}: profile name \"${name}\" must be 1 to 40 characters of a-z, 0-9, _, or -".clone())
+    }
+    if name == DEFAULT_PROFILE_NAME { return Result.Ok(SandboxTarget { placement: Placement.Isolated, profile: Option.None }) }
+    if !has_profile_config(profiles.clone(), name.clone()) {
+        return Result.Err("${label}: profile \"${name}\" is not in profiles".clone())
+    }
+    Result.Ok(SandboxTarget { placement: Placement.Isolated, profile: Option.Some(name) })
+}
+
+fn parse_rule_config(profiles: Vec<SandboxProfile>, v: std.json.Value, label: str) -> Result<SandboxRule, str> {
+    let entries = match json_object_entries(v.clone()) {
+        .Some(e) => e,
+        .None => return Result.Err("${label}: must be an object".clone()),
+    }
+    for i in 0..entries.0.len() {
+        let key = entries.0[i].clone()
+        if key != "command" && key != "runner" {
+            return Result.Err("${label}.${key}: unknown key".clone())
+        }
+    }
+    let command = match required_string(entries.0.clone(), entries.1.clone(), label.clone(), "command".clone()) {
+        .Ok(s) => s,
+        .Err(msg) => return Result.Err(msg),
+    }
+    let pattern = trim_shell_whitespace(command)
+    if pattern.len == 0u64 { return Result.Err("${label}.command: must not be empty".clone()) }
+    let runner_text = match required_string(entries.0.clone(), entries.1.clone(), label.clone(), "runner".clone()) {
+        .Ok(s) => s,
+        .Err(msg) => return Result.Err(msg),
+    }
+    let target = match parse_target_config(profiles, runner_text, "${label}.runner") {
+        .Ok(t) => t,
+        .Err(msg) => return Result.Err(msg),
+    }
+    Result.Ok(SandboxRule { pattern: pattern, target: target })
+}
+
+fn parse_rules_config(profiles: Vec<SandboxProfile>, v: std.json.Value) -> Result<Vec<SandboxRule>, str> {
+    match json_array_items(v.clone()) {
+        .Some(items) => {
+            let out: Vec<SandboxRule> = []
+            for i in 0..items.len() {
+                match parse_rule_config(profiles.clone(), items[i].clone(), "rules[${i}]".clone()) {
+                    .Ok(rule) => out.push(rule),
+                    .Err(msg) => return Result.Err(msg),
+                }
+            }
+            Result.Ok(out)
+        },
+        .None => Result.Err("rules: must be an array".clone()),
+    }
+}
+
+fn normalize_folder_config(home: str, raw: str, label: str) -> Result<str, str> {
+    let expanded = match expand_home_text(home.clone(), raw.clone()) {
+        .Some(e) => e,
+        .None => return Result.Err("${label}: ~/ needs a home folder".clone()),
+    }
+    if !expanded.starts_with("/".clone()) {
+        return Result.Err("${label}: folder must be absolute or start with ~/".clone())
+    }
+    let folder: str = ""
+    for part in expanded.split("/".clone()) {
+        if part.len == 0u64 || part == "." { continue }
+        if part == ".." { return Result.Err("${label}: folder must not contain .. segments".clone()) }
+        folder.push("/")
+        folder.push(part.clone())
+    }
+    if folder.len == 0u64 { return Result.Ok("/".clone()) }
+    Result.Ok(folder)
+}
+
+fn parse_workspaces_config(home: str, profiles: Vec<SandboxProfile>, v: std.json.Value) -> Result<Vec<SandboxWorkspace>, str> {
+    let entries = match json_object_entries(v.clone()) {
+        .Some(e) => e,
+        .None => return Result.Err("workspaces: must be an object".clone()),
+    }
+    let out: Vec<SandboxWorkspace> = []
+    let seen: Vec<str> = []
+    for i in 0..entries.0.len() {
+        let raw = entries.0[i].clone()
+        let label = "workspaces[\"${raw}\"]"
+        let folder = match normalize_folder_config(home.clone(), raw.clone(), label.clone()) {
+            .Ok(f) => f,
+            .Err(msg) => return Result.Err(msg),
+        }
+        if seen.contains(folder.clone()) { return Result.Err("${label}: duplicate folder".clone()) }
+        seen.push(folder.clone())
+        let text = match json_str_opt(entries.1[i].clone()) {
+            .Some(s) => s,
+            .None => return Result.Err("${label}: must be a runner string".clone()),
+        }
+        let target = match parse_target_config(profiles.clone(), text, label.clone()) {
+            .Ok(t) => t,
+            .Err(msg) => return Result.Err(msg),
+        }
+        out.push(SandboxWorkspace { folder: folder, target: target })
+    }
+    Result.Ok(out)
+}
+
+fn is_env_name_config(name: str) -> bool {
+    if name.len == 0u64 { return false }
+    for i in 0..name.len {
+        let byte = name.byte(i)
+        let alpha = (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8) || byte == 95u8
+        if alpha { continue }
+        if byte >= 48u8 && byte <= 57u8 && i > 0u64 { continue }
+        return false
+    }
+    true
+}
+
+fn is_vercel_token_name(name: str) -> bool {
+    name == "VERCEL_TOKEN" || name == "VERCEL_AUTH_TOKEN" || name == "VERCEL_OIDC_TOKEN"
+}
+
+fn parse_env_config(v: std.json.Value) -> Result<Vec<str>, str> {
+    let names = match string_array(v.clone(), "env".clone()) {
+        .Ok(n) => n,
+        .Err(msg) => return Result.Err(msg),
+    }
+    let seen: Vec<str> = []
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        if name.len > SANDBOX_MAX_ENV_NAME_LEN {
+            return Result.Err("env[${i}]: longer than 64 characters".clone())
+        }
+        if !is_env_name_config(name.clone()) {
+            return Result.Err("env[${i}]: \"${name}\" is not an environment variable name".clone())
+        }
+        if is_vercel_token_name(name.clone()) {
+            return Result.Err("env[${i}]: \"${name}\" is a Vercel token name, and env refuses it".clone())
+        }
+        if seen.contains(name.clone()) {
+            return Result.Err("env[${i}]: duplicate \"${name}\"".clone())
+        }
+        seen.push(name.clone())
+    }
+    Result.Ok(names)
+}
+
+fn parse_remote_config(v: std.json.Value) -> Result<SandboxRemote, str> {
+    let entries = match json_object_entries(v.clone()) {
+        .Some(e) => e,
+        .None => return Result.Err("remote: must be an object".clone()),
+    }
+    for i in 0..entries.0.len() {
+        let key = entries.0[i].clone()
+        if !is_known_remote_key(key.clone()) {
+            return Result.Err("remote.${key}: unknown key".clone())
+        }
+    }
+    let backend = match required_string(entries.0.clone(), entries.1.clone(), "remote".clone(), "backend".clone()) {
+        .Ok(s) => s,
+        .Err(msg) => return Result.Err(msg),
+    }
+    if backend != "vercel" { return Result.Err("remote.backend: must be \"vercel\"".clone()) }
+    let fields: [str; 6] = ["team_id".clone(), "team_slug".clone(), "project_id".clone(), "project_name".clone(), "user_id".clone(), "confirmed_at".clone()]
+    let got: Vec<str> = []
+    for field in fields {
+        match required_string(entries.0.clone(), entries.1.clone(), "remote".clone(), field.clone()) {
+            .Ok(s) => got.push(s),
+            .Err(msg) => return Result.Err(msg),
+        }
+    }
+    Result.Ok(SandboxRemote {
+        team_id: got[0].clone(),
+        team_slug: got[1].clone(),
+        project_id: got[2].clone(),
+        project_name: got[3].clone(),
+        user_id: got[4].clone(),
+        confirmed_at: got[5].clone(),
+    })
+}
+
+fn validate_config_path(text: str, label: str) -> Result<bool, str> {
+    if text.len == 0u64 { return Result.Err("${label}: must not be empty".clone()) }
+    if text.len > SANDBOX_MAX_PATH_BYTES { return Result.Err("${label}: longer than 1024 bytes".clone()) }
+    if text.starts_with("/".clone()) { return Result.Err("${label}: must be a relative path".clone()) }
+    if text.ends_with("/".clone()) { return Result.Err("${label}: must not end with /".clone()) }
+    for part in text.split("/".clone()) {
+        if part.len == 0u64 { return Result.Err("${label}: must not contain empty segments".clone()) }
+        if part == "." { return Result.Err("${label}: must not contain . segments".clone()) }
+        if part == ".." { return Result.Err("${label}: must not contain .. segments".clone()) }
+        if find_ignore_case(part.clone(), ".git".clone()) && part.len == 4u64 {
+            return Result.Err("${label}: must not contain a .git component".clone())
+        }
+    }
+    Result.Ok(true)
+}
+
+fn parse_paths_config(v: std.json.Value, label: str) -> Result<Vec<str>, str> {
+    let paths = match string_array(v.clone(), label.clone()) {
+        .Ok(p) => p,
+        .Err(msg) => return Result.Err(msg),
+    }
+    if paths.len() > SANDBOX_MAX_PATH_ENTRIES {
+        return Result.Err("${label}: must have at most 50 entries".clone())
+    }
+    for i in 0..paths.len() {
+        match validate_config_path(paths[i].clone(), "${label}[${i}]") {
+            .Ok(x) => (),
+            .Err(msg) => return Result.Err(msg),
+        }
+    }
+    Result.Ok(paths)
+}
+
+fn parse_folder_paths_config(home: str, field: str, v: std.json.Value) -> Result<Vec<SandboxFolderPaths>, str> {
+    let entries = match json_object_entries(v.clone()) {
+        .Some(e) => e,
+        .None => return Result.Err("${field}: must be an object".clone()),
+    }
+    let out: Vec<SandboxFolderPaths> = []
+    let seen: Vec<str> = []
+    for i in 0..entries.0.len() {
+        let raw = entries.0[i].clone()
+        let label = "${field}[\"${raw}\"]"
+        let folder = match normalize_folder_config(home.clone(), raw.clone(), label.clone()) {
+            .Ok(f) => f,
+            .Err(msg) => return Result.Err(msg),
+        }
+        if seen.contains(folder.clone()) { return Result.Err("${label}: duplicate folder".clone()) }
+        seen.push(folder.clone())
+        let paths = match parse_paths_config(entries.1[i].clone(), label.clone()) {
+            .Ok(p) => p,
+            .Err(msg) => return Result.Err(msg),
+        }
+        out.push(SandboxFolderPaths { folder: folder, paths: paths })
+    }
+    Result.Ok(out)
+}
+
+fn parse_vcpus_config(v: std.json.Value) -> Result<u8, str> {
+    match json_int_i64(v.clone()) {
+        .Some(number) => {
+            if number == 1i64 || number == 2i64 || number == 4i64 || number == 6i64 || number == 8i64 {
+                return Result.Ok(number.to_u8())
+            }
+            Result.Err("vcpus: must be 1, 2, 4, 6, or 8".clone())
+        },
+        .None => Result.Err("vcpus: must be 1, 2, 4, 6, or 8".clone()),
+    }
+}
+
+/// `config.parse`: parses `~/.fx/sandbox/config.json`; on failure the
+/// diagnostic names the field that failed, in upstream wording.
+pub fn sandbox_config_parse(text: str, home: str) -> SandboxConfigParse {
+    let root = match fx.core.util.parse_json_opt(text) {
+        .Some(v) => v,
+        .None => return cfg_fail("config: not valid JSON".clone()),
+    }
+    let entries = match json_object_entries(root.clone()) {
+        .Some(e) => e,
+        .None => return cfg_fail("config: must be a JSON object".clone()),
+    }
+    for i in 0..entries.0.len() {
+        if !is_known_sandbox_key(entries.0[i].clone()) {
+            return cfg_fail("${entries.0[i]}: unknown key".clone())
+        }
+    }
+    let cfg = SandboxConfig {}
+    let _ = entries
+    // Profiles come first, because a target must name a defined profile.
+    match obj_value(root.clone(), "profiles".clone()) {
+        .Some(v) => match parse_profiles_config(v.clone()) {
+            .Ok(p) => { cfg.profiles = p },
+            .Err(msg) => return cfg_fail(msg),
+        },
+        .None => (),
+    }
+    match obj_value(root.clone(), "provider".clone()) {
+        .Some(v) => match parse_provider_config(v.clone(), home.clone()) {
+            .Ok(p) => { cfg.provider = Option.Some(p) },
+            .Err(msg) => return cfg_fail(msg),
+        },
+        .None => (),
+    }
+    match obj_value(root.clone(), "provider_args".clone()) {
+        .Some(v) => match string_array(v.clone(), "provider_args".clone()) {
+            .Ok(a) => { cfg.provider_args = a },
+            .Err(msg) => return cfg_fail(msg),
+        },
+        .None => (),
+    }
+    match obj_value(root.clone(), "grace_ms".clone()) {
+        .Some(v) => match parse_grace_ms_config(v.clone()) {
+            .Ok(g) => { cfg.grace_ms = g },
+            .Err(msg) => return cfg_fail(msg),
+        },
+        .None => (),
+    }
+    match obj_value(root.clone(), "rules".clone()) {
+        .Some(v) => match parse_rules_config(cfg.profiles.clone(), v.clone()) {
+            .Ok(r) => { cfg.rules = r },
+            .Err(msg) => return cfg_fail(msg),
+        },
+        .None => (),
+    }
+    match obj_value(root.clone(), "workspaces".clone()) {
+        .Some(v) => match parse_workspaces_config(home.clone(), cfg.profiles.clone(), v.clone()) {
+            .Ok(w) => { cfg.workspaces = w },
+            .Err(msg) => return cfg_fail(msg),
+        },
+        .None => (),
+    }
+    match obj_value(root.clone(), "env".clone()) {
+        .Some(v) => match parse_env_config(v.clone()) {
+            .Ok(e) => { cfg.env = e },
+            .Err(msg) => return cfg_fail(msg),
+        },
+        .None => (),
+    }
+    match obj_value(root.clone(), "remote".clone()) {
+        .Some(v) => match parse_remote_config(v.clone()) {
+            .Ok(r) => { cfg.remote = Option.Some(r) },
+            .Err(msg) => return cfg_fail(msg),
+        },
+        .None => (),
+    }
+    match obj_value(root.clone(), "include".clone()) {
+        .Some(v) => match parse_folder_paths_config(home.clone(), "include".clone(), v.clone()) {
+            .Ok(l) => { cfg.include = l },
+            .Err(msg) => return cfg_fail(msg),
+        },
+        .None => (),
+    }
+    match obj_value(root.clone(), "bring_back".clone()) {
+        .Some(v) => match parse_folder_paths_config(home.clone(), "bring_back".clone(), v.clone()) {
+            .Ok(l) => { cfg.bring_back = l },
+            .Err(msg) => return cfg_fail(msg),
+        },
+        .None => (),
+    }
+    match obj_value(root.clone(), "vcpus".clone()) {
+        .Some(v) => match parse_vcpus_config(v.clone()) {
+            .Ok(n) => { cfg.vcpus = Option.Some(n) },
+            .Err(msg) => return cfg_fail(msg),
+        },
+        .None => (),
+    }
+    SandboxConfigParse { config: cfg, ok: true, diagnostic: "" }
+}
+
+// --- Fingerprint (canonical JSON without `remote`, SHA-256 hex) ---
+
+fn str_less(a: str, b: str) -> bool {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+    }
+    a.len < b.len
+}
+
+fn canonical_json(v: std.json.Value) -> str {
+    match v.clone() {
+        .Object { keys, values } => {
+            let order: Vec<u64> = []
+            for i in 0..keys.len() { order.push(i) }
+            // insertion sort by key byte order
+            for i in 1..order.len() {
+                let cur = order[i]
+                let mut_j = i
+                while mut_j > 0u64 {
+                    let prev = order[mut_j - 1u64]
+                    if str_less(keys[cur].clone(), keys[prev].clone()) {
+                        order[mut_j - 1u64] = cur
+                        order[mut_j] = prev
+                        mut_j -= 1u64
+                    } else {
+                        break
+                    }
+                }
+            }
+            let out: str = "{"
+            for pos in 0..order.len() {
+                if pos > 0u64 { out.push(",") }
+                let idx = order[pos]
+                out.push(json_quote(keys[idx].clone()))
+                out.push(":")
+                out.push(canonical_json(values[idx].clone()))
+            }
+            out.push("}")
+            out
+        },
+        .List { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(canonical_json(items[i].clone()))
+            }
+            out.push("]")
+            out
+        },
+        .Number { value } => value.text.trim().clone(),
+        .Str { value } => json_quote(value.clone()),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Null => "null".clone(),
+    }
+}
+
+pub struct FingerprintResult {
+    pub ok: bool = false,
+    pub hex: str = "",
+}
+
+/// The fingerprint of a missing config file: SHA-256 of `{}`.
+pub fn sandbox_absent_fingerprint() -> str {
+    fx.core.util.sha256_hex("{}".clone())
+}
+
+/// `fingerprintWithoutRemote`: SHA-256 hex over canonical JSON (keys sorted
+/// at every level, no whitespace) with the `remote` key removed. A missing
+/// file is `None`; invalid JSON or a non-object fails.
+pub fn sandbox_fingerprint_without_remote(bytes: Option<str>) -> FingerprintResult {
+    match bytes {
+        .None => FingerprintResult { ok: true, hex: sandbox_absent_fingerprint() },
+        .Some(text) => {
+            let root = match fx.core.util.parse_json_opt(text) {
+                .Some(v) => v,
+                .None => return FingerprintResult { ok: false, hex: "" },
+            }
+            match root.clone() {
+                .Object { keys, values } => {
+                    let ob = std.json.object()
+                    for i in 0..keys.len() {
+                        if keys[i] == "remote" { continue }
+                        ob.push(keys[i].clone(), values[i].clone())
+                    }
+                    let stripped = ob.finish()
+                    let canonical = canonical_json(stripped)
+                    FingerprintResult { ok: true, hex: fx.core.util.sha256_hex(canonical) }
+                },
+                _ => FingerprintResult { ok: false, hex: "" },
+            }
+        },
+    }
+}
+
+/// `pathInside`: `root` equals `folder` or is inside it (not a sibling that
+/// shares a prefix).
+pub fn path_inside_folder(folder: str, root: str) -> bool {
+    if root == folder { return true }
+    if !root.starts_with(folder.clone()) { return false }
+    if folder == "/" { return true }
+    if root.len > folder.len && root.byte(folder.len) == 47u8 { return true }
+    false
+}
+
+pub fn longest_covering_workspace(folders: Vec<SandboxWorkspace>, root: str) -> Option<u64> {
+    let best: Option<u64> = Option.None
+    for i in 0..folders.len() {
+        if !path_inside_folder(folders[i].folder.clone(), root.clone()) { continue }
+        match best.clone() {
+            .Some(current) => if folders[current].folder.len >= folders[i].folder.len { continue },
+            .None => (),
+        }
+        best = Option.Some(i)
+    }
+    best
+}
+
+pub fn longest_covering_paths(lists: Vec<SandboxFolderPaths>, root: str) -> Option<u64> {
+    let best: Option<u64> = Option.None
+    for i in 0..lists.len() {
+        if !path_inside_folder(lists[i].folder.clone(), root.clone()) { continue }
+        match best.clone() {
+            .Some(current) => if lists[current].folder.len >= lists[i].folder.len { continue },
+            .None => (),
+        }
+        best = Option.Some(i)
+    }
+    best
+}
+
+pub fn sandbox_include_for(cfg: SandboxConfig, workspace_root: str) -> Vec<str> {
+    match longest_covering_paths(cfg.include.clone(), workspace_root) {
+        .Some(index) => cfg.include[index].paths.clone(),
+        .None => [],
+    }
+}
+
+pub fn sandbox_bring_back_for(cfg: SandboxConfig, workspace_root: str) -> Vec<str> {
+    match longest_covering_paths(cfg.bring_back.clone(), workspace_root) {
+        .Some(index) => cfg.bring_back[index].paths.clone(),
+        .None => [],
+    }
+}
+
+// --- Placement decision (src/core/runner/decide.zig) ---
+
+@derive(Copy, Eq) pub enum DecideRequest { Local, Remote }
+
+pub enum DecideReason {
+    Floor { folder: str },
+    Rule { pattern: str },
+}
+
+pub struct DecideDecision {
+    pub target: SandboxTarget = SandboxTarget {},
+    pub reason: Option<DecideReason> = Option.None,
+}
+
+fn decide_target_name(target: SandboxTarget) -> str {
+    match target.placement {
+        .Local => "local".clone(),
+        .Remote => "remote".clone(),
+        .Isolated => match target.profile {
+            .Some(name) => "isolated:${name}",
+            .None => "isolated".clone(),
+        },
+    }
+}
+
+/// `reasonLine`: the line that says why a run went where it went, or null
+/// when the model's request did not decide it.
+pub fn decide_reason_line(reason: Option<DecideReason>, placement: str) -> Option<str> {
+    match reason {
+        .None => Option.None,
+        .Some(r) => match r {
+            .Floor { folder } => Option.Some("fx: ran isolated because of your folder rule for ${folder}"),
+            .Rule { pattern } => Option.Some("fx: ran on ${placement} because of your rule for ${pattern}"),
+        },
+    }
+}
+
+/// `timeoutLine`: the host's line for a placed run its own timeout stopped.
+pub fn decide_timeout_line(timeout_ms: u64) -> str {
+    "fx: timed out after ${timeout_ms} ms"
+}
+
+/// `forceStopLine`: the host's line for a placed command a force stop ended.
+pub fn decide_force_stop_line() -> str {
+    "fx: force stop: the remote command may still run in the sandbox".clone()
+}
+
+fn decide_first_match(cfg: SandboxConfig, trimmed: str, isolated_only: bool) -> Option<u64> {
+    for i in 0..cfg.rules.len() {
+        if isolated_only && !(cfg.rules[i].target.placement is .Isolated) { continue }
+        if fx.core.permissions.wildcard_match(cfg.rules[i].pattern.clone(), trimmed.clone()) { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn decide_requested(asked: DecideRequest) -> SandboxTarget {
+    match asked {
+        .Local => SandboxTarget { placement: Placement.Local, profile: Option.None },
+        .Remote => SandboxTarget { placement: Placement.Remote, profile: Option.None },
+    }
+}
+
+fn decide_differs(asked: DecideRequest, target: SandboxTarget) -> bool {
+    match asked {
+        .Local => !(target.placement is .Local),
+        .Remote => !(target.placement is .Remote),
+    }
+}
+
+fn decide_rule_reason(request: Option<DecideRequest>, pattern: str, target: SandboxTarget) -> Option<DecideReason> {
+    let asked = match request.clone() {
+        .Some(a) => a,
+        .None => return Option.None,
+    }
+    if !decide_differs(asked, target) { return Option.None }
+    Option.Some(DecideReason.Rule { pattern: pattern.clone() })
+}
+
+/// `decide`: D1 the folder default is the target of the longest `workspaces`
+/// folder containing the root. D2 an isolated folder default is a floor: only
+/// isolated rules apply. D3 the first matching rule sets the target. D4 the
+/// request sets it. D5 the folder default, else local.
+pub fn decide_command(cfg: SandboxConfig, workspace_root: str, command: str, request: Option<DecideRequest>) -> DecideDecision {
+    let trimmed = trim_shell_whitespace(command)
+    let folder = longest_covering_workspace(cfg.workspaces.clone(), workspace_root.clone())
+    match folder.clone() {
+        .Some(index) => {
+            if cfg.workspaces[index].target.placement is .Isolated {
+                let reason: Option<DecideReason> = match request.clone() {
+                    .Some(_) => Option.Some(DecideReason.Floor { folder: cfg.workspaces[index].folder.clone() }),
+                    .None => Option.None,
+                }
+                match decide_first_match(cfg.clone(), trimmed.clone(), true) {
+                    .Some(rule_index) => return DecideDecision { target: cfg.rules[rule_index].target.clone(), reason: reason },
+                    .None => return DecideDecision { target: cfg.workspaces[index].target.clone(), reason: reason },
+                }
+            }
+        },
+        .None => (),
+    }
+    match decide_first_match(cfg.clone(), trimmed.clone(), false) {
+        .Some(rule_index) => {
+            let rule = cfg.rules[rule_index].clone()
+            return DecideDecision { target: rule.target.clone(), reason: decide_rule_reason(request.clone(), rule.pattern.clone(), rule.target.clone()) }
+        },
+        .None => (),
+    }
+    match request {
+        .Some(asked) => DecideDecision { target: decide_requested(asked), reason: Option.None },
+        .None => match folder {
+            .Some(index) => DecideDecision { target: cfg.workspaces[index].target.clone(), reason: Option.None },
+            .None => DecideDecision { target: SandboxTarget { placement: Placement.Local, profile: Option.None }, reason: Option.None },
+        },
+    }
+}
+
+pub fn decide_describe_target(target: SandboxTarget) -> str {
+    decide_target_name(target)
+}
+
+pub fn decide_describe_reason(reason: Option<DecideReason>) -> str {
+    match reason {
+        .None => "none".clone(),
+        .Some(r) => match r {
+            .Floor { folder } => "floor ${folder}",
+            .Rule { pattern } => "rule ${pattern}",
+        },
+    }
+}
+
+// ===========================================================================
+// 8. Runner setup state machine (src/core/runner/setup.zig)
+// ===========================================================================
+
+pub const SETUP_QUESTION_LIMIT_MS: i64 = 15i64 * 60i64 * 1000i64
+
+pub struct VercelTeam {
+    pub id: str = "",
+    pub slug: str = "",
+    pub name: str = "",
+}
+
+pub struct VercelProject {
+    pub id: str = "",
+    pub name: str = "",
+}
+
+@derive(Copy, Eq) pub enum VercelFailureReason {
+    Status { code: u16 },
+    Timeout,
+    Transport,
+    TooLarge,
+    BadReply,
+}
+
+pub struct VercelFailure {
+    pub step: str = "",
+    pub reason: VercelFailureReason = VercelFailureReason.Transport,
+}
+
+@derive(Copy, Eq) pub enum SetupCaller { Main, SubAgent }
+@derive(Copy, Eq) pub enum SetupChannel { Form, None }
+
+pub struct SetupIntent {
+    pub team: Option<str> = Option.None,
+    pub project: Option<str> = Option.None,
+}
+
+pub enum SetupLogin {
+    None,
+    Expired,
+    Present,
+    Rejected,
+    User { id: str },
+}
+
+@derive(Copy, Eq) pub enum SetupConsent { Missing, Matches }
+
+pub struct RemoteState {
+    pub user_id: str = "",
+    pub matches_intent: bool = false,
+    pub consent: SetupConsent = SetupConsent.Missing,
+}
+
+pub enum SetupConfig {
+    Absent,
+    Remote { state: RemoteState },
+}
+
+pub struct SetupArrival {
+    pub caller: SetupCaller = SetupCaller.Main,
+    pub channel: SetupChannel = SetupChannel.Form,
+    pub login: SetupLogin = SetupLogin.None,
+    pub config: SetupConfig = SetupConfig.Absent,
+}
+
+@derive(Copy, Eq) pub enum SetupMark { None, Declined, NoAnswer }
+
+pub struct SetupOwner {
+    pub user_id: str = "",
+}
+
+pub struct SetupOwnerState {
+    pub user_id: str = "",
+}
+
+pub struct SetupCopyPromptState {
+    pub owner: SetupOwner = SetupOwner {},
+    pub team: VercelTeam = VercelTeam {},
+    pub project: Option<VercelProject> = Option.None,
+    pub asked_at_ms: i64 = 0i64,
+}
+
+pub struct SetupCreatingState {
+    pub owner: SetupOwner = SetupOwner {},
+    pub team: VercelTeam = VercelTeam {},
+}
+
+pub struct SetupChosenState {
+    pub owner: SetupOwner = SetupOwner {},
+    pub team: VercelTeam = VercelTeam {},
+    pub project: VercelProject = VercelProject {},
+}
+
+pub enum SetupState {
+    Idle { mark: SetupMark },
+    Discovering { owner: SetupOwnerState },
+    CopyPrompt { prompt: SetupCopyPromptState },
+    Creating { creating: SetupCreatingState },
+    Writing { chosen: SetupChosenState },
+    WritingCanceled { chosen: SetupChosenState },
+}
+
+@derive(Copy, Eq) pub enum SetupAnswer { Yes, No, Dismissed, Invalid }
+
+pub enum SetupReason {
+    Api { reason: VercelFailureReason },
+    BadAnswer,
+    WriteFailed,
+    WriteLockBusy,
+    PromptFailed,
+}
+
+pub struct SetupStepFailure {
+    pub step: str = "",
+    pub reason: SetupReason = SetupReason.BadAnswer,
+}
+
+pub struct SetupTeamMissing {
+    pub setting_slug: Option<str> = Option.None,
+    pub available: Vec<VercelTeam> = [],
+}
+
+pub struct SetupProjectMissing {
+    pub team: VercelTeam = VercelTeam {},
+    pub name: str = "",
+}
+
+pub struct SetupDestination {
+    pub team: VercelTeam = VercelTeam {},
+    pub project: VercelProject = VercelProject {},
+    pub user_id: str = "",
+}
+
+pub enum SetupWriteResult {
+    Written,
+    Kept,
+    ConfigChanged,
+    Invalid { message: str },
+    Failed { reason: SetupReason },
+    Canceled,
+}
+
+pub enum SetupRefusal {
+    NoLogin,
+    LoginExpired,
+    SubAgent,
+    NoChannel,
+    Declined,
+    NoAnswer,
+    ConfigChanged,
+    ConfigInvalid { message: str },
+    WorkspaceUnresolved { message: str },
+    NoTeam { missing: SetupTeamMissing },
+    ProjectNotFound { missing: SetupProjectMissing },
+    ProjectCreateFailed { failure: VercelFailure },
+    SetupFailed { failure: SetupStepFailure },
+}
+
+pub struct SetupCopyAsk {
+    pub team: VercelTeam = VercelTeam {},
+    pub project_name: str = "",
+}
+
+pub enum SetupEvent {
+    Arrival { arrival: SetupArrival },
+    Discovered { team: VercelTeam, project: Option<VercelProject>, now_ms: i64 },
+    DiscoverRefused { refusal: SetupRefusal },
+    ProjectCreated { project: VercelProject },
+    RestFailed { failure: VercelFailure },
+    RestRejected,
+    Answered { answer: SetupAnswer },
+    Tick { now_ms: i64 },
+    WriteDone { result: SetupWriteResult },
+    OwnerCanceled,
+    WaiterCanceled,
+    PromptFailed,
+    TerminalHungUp,
+    NewTurn,
+}
+
+pub enum SetupDecision {
+    None,
+    Wait,
+    Ready,
+    NeedUser,
+    Discover { owner: SetupOwnerState },
+    AskCopy { ask: SetupCopyAsk },
+    CreateProject { team: VercelTeam },
+    Write { destination: SetupDestination },
+    Refuse { refusal: SetupRefusal },
+    Canceled,
+    HungUp,
+}
+
+pub struct SetupTransition {
+    pub state: SetupState = SetupState.Idle { mark: SetupMark.None },
+    pub decision: SetupDecision = SetupDecision.None,
+}
+
+pub fn setup_initial_state() -> SetupState {
+    SetupState.Idle { mark: SetupMark.None }
+}
+
+fn setup_stay(state: SetupState, decision: SetupDecision) -> SetupTransition {
+    SetupTransition { state: state.clone(), decision: decision.clone() }
+}
+
+fn setup_refuse(state: SetupState, reason: SetupRefusal) -> SetupTransition {
+    SetupTransition { state: state.clone(), decision: SetupDecision.Refuse { refusal: reason.clone() } }
+}
+
+fn setup_end_with(mark: SetupMark, decision: SetupDecision) -> SetupTransition {
+    SetupTransition { state: SetupState.Idle { mark: mark }, decision: decision.clone() }
+}
+
+fn setup_end(reason: SetupRefusal) -> SetupTransition {
+    setup_end_with(SetupMark.None, SetupDecision.Refuse { refusal: reason.clone() })
+}
+
+fn setup_fail(step_name: str, reason: SetupReason) -> SetupTransition {
+    setup_end(SetupRefusal.SetupFailed { failure: SetupStepFailure { step: step_name.clone(), reason: reason.clone() } })
+}
+
+fn setup_api_fail(failure: VercelFailure) -> SetupTransition {
+    setup_fail(failure.step.clone(), SetupReason.Api { reason: failure.reason })
+}
+
+fn setup_declined() -> SetupTransition {
+    setup_end_with(SetupMark.Declined, SetupDecision.Refuse { refusal: SetupRefusal.Declined })
+}
+
+fn setup_no_answer() -> SetupTransition {
+    setup_end_with(SetupMark.NoAnswer, SetupDecision.Refuse { refusal: SetupRefusal.NoAnswer })
+}
+
+fn setup_cancel() -> SetupTransition {
+    setup_end_with(SetupMark.None, SetupDecision.Canceled)
+}
+
+fn setup_need_user(state: SetupState) -> SetupTransition {
+    setup_stay(state, SetupDecision.NeedUser)
+}
+
+fn setup_prompt_timed_out(asked_at_ms: i64, now_ms: i64) -> bool {
+    now_ms - asked_at_ms >= SETUP_QUESTION_LIMIT_MS
+}
+
+fn setup_start_setup(mark: SetupMark, owner: Option<str>) -> SetupTransition {
+    match mark {
+        .None => match owner.clone() {
+            .Some(user) => SetupTransition {
+                state: SetupState.Discovering { owner: SetupOwnerState { user_id: user.clone() } },
+                decision: SetupDecision.Discover { owner: SetupOwnerState { user_id: user.clone() } },
+            },
+            .None => setup_need_user(SetupState.Idle { mark: SetupMark.None }),
+        },
+        .Declined => setup_refuse(SetupState.Idle { mark: SetupMark.Declined }, SetupRefusal.Declined),
+        .NoAnswer => setup_refuse(SetupState.Idle { mark: SetupMark.NoAnswer }, SetupRefusal.NoAnswer),
+    }
+}
+
+fn setup_arrive(state: SetupState, arrival: SetupArrival) -> SetupTransition {
+    let known: Option<str> = match arrival.login {
+        .None => return setup_refuse(state, SetupRefusal.NoLogin),
+        .Expired => return setup_refuse(state, SetupRefusal.LoginExpired),
+        .Rejected => return setup_refuse(state, SetupRefusal.LoginExpired),
+        .Present => Option.None,
+        .User { id } => Option.Some(id.clone()),
+    }
+    match arrival.config {
+        .Absent => (),
+        .Remote { state: remote } => {
+            let user = match known.clone() {
+                .Some(u) => u,
+                .None => return setup_need_user(state),
+            }
+            if remote.user_id == user && remote.matches_intent && remote.consent is .Matches {
+                return setup_stay(state, SetupDecision.Ready)
+            }
+        },
+    }
+    if arrival.caller is .SubAgent { return setup_refuse(state, SetupRefusal.SubAgent) }
+    if arrival.channel is .None { return setup_refuse(state, SetupRefusal.NoChannel) }
+    match state {
+        .Idle { mark } => setup_start_setup(mark, known),
+        _ => setup_stay(state, SetupDecision.Wait),
+    }
+}
+
+fn setup_start_write(owner: SetupOwner, team: VercelTeam, project: VercelProject) -> SetupTransition {
+    SetupTransition {
+        state: SetupState.Writing { chosen: SetupChosenState { owner: owner.clone(), team: team.clone(), project: project.clone() } },
+        decision: SetupDecision.Write { destination: SetupDestination { team: team.clone(), project: project.clone(), user_id: owner.user_id.clone() } },
+    }
+}
+
+fn setup_discovering(owner: SetupOwnerState, event: SetupEvent) -> SetupTransition {
+    match event.clone() {
+        .Discovered { team, project, now_ms } => {
+            let project_name = match project.clone() {
+                .Some(p) => p.name.clone(),
+                .None => SANDBOX_PROJECT_NAME.clone(),
+            }
+            SetupTransition {
+                state: SetupState.CopyPrompt { prompt: SetupCopyPromptState { owner: SetupOwner { user_id: owner.user_id.clone() }, team: team.clone(), project: project, asked_at_ms: now_ms } },
+                decision: SetupDecision.AskCopy { ask: SetupCopyAsk { team: team, project_name: project_name } },
+            }
+        },
+        .DiscoverRefused { refusal } => setup_end(refusal),
+        .RestFailed { failure } => setup_api_fail(failure),
+        .RestRejected => setup_end(SetupRefusal.LoginExpired),
+        .OwnerCanceled => setup_cancel(),
+        _ => setup_stay(SetupState.Discovering { owner: owner.clone() }, SetupDecision.None),
+    }
+}
+
+fn setup_copy_prompt(prompt: SetupCopyPromptState, event: SetupEvent) -> SetupTransition {
+    match event.clone() {
+        .Answered { answer } => match answer {
+            .Yes => match prompt.project.clone() {
+                .Some(proj) => setup_start_write(prompt.owner.clone(), prompt.team.clone(), proj),
+                .None => SetupTransition {
+                    state: SetupState.Creating { creating: SetupCreatingState { owner: prompt.owner.clone(), team: prompt.team.clone() } },
+                    decision: SetupDecision.CreateProject { team: prompt.team.clone() },
+                },
+            },
+            .No => setup_declined(),
+            .Dismissed => setup_declined(),
+            .Invalid => setup_fail("copy".clone(), SetupReason.BadAnswer),
+        },
+        .Tick { now_ms } => if setup_prompt_timed_out(prompt.asked_at_ms, now_ms) {
+            setup_no_answer()
+        } else {
+            setup_stay(SetupState.CopyPrompt { prompt: prompt.clone() }, SetupDecision.None)
+        },
+        .OwnerCanceled => setup_cancel(),
+        .PromptFailed => setup_fail("copy".clone(), SetupReason.PromptFailed),
+        .TerminalHungUp => setup_end_with(SetupMark.None, SetupDecision.HungUp),
+        _ => setup_stay(SetupState.CopyPrompt { prompt: prompt.clone() }, SetupDecision.None),
+    }
+}
+
+fn setup_creating(creating: SetupCreatingState, event: SetupEvent) -> SetupTransition {
+    match event.clone() {
+        .ProjectCreated { project } => setup_start_write(creating.owner.clone(), creating.team.clone(), project.clone()),
+        .RestFailed { failure } => setup_end(SetupRefusal.ProjectCreateFailed { failure: failure.clone() }),
+        .RestRejected => setup_end(SetupRefusal.LoginExpired),
+        .OwnerCanceled => setup_cancel(),
+        _ => setup_stay(SetupState.Creating { creating: creating.clone() }, SetupDecision.None),
+    }
+}
+
+fn setup_writing(chosen: SetupChosenState, event: SetupEvent) -> SetupTransition {
+    match event.clone() {
+        .WriteDone { result } => setup_write_result(result),
+        .OwnerCanceled => setup_stay(SetupState.WritingCanceled { chosen: chosen.clone() }, SetupDecision.None),
+        _ => setup_stay(SetupState.Writing { chosen: chosen.clone() }, SetupDecision.None),
+    }
+}
+
+fn setup_write_result(result: SetupWriteResult) -> SetupTransition {
+    match result {
+        .Written => setup_end_with(SetupMark.None, SetupDecision.Ready),
+        .Kept => setup_end_with(SetupMark.None, SetupDecision.Ready),
+        .ConfigChanged => setup_end(SetupRefusal.ConfigChanged),
+        .Invalid { message } => setup_end(SetupRefusal.ConfigInvalid { message: message.clone() }),
+        .Failed { reason } => setup_fail("write".clone(), reason),
+        .Canceled => setup_cancel(),
+    }
+}
+
+fn setup_writing_canceled(chosen: SetupChosenState, event: SetupEvent) -> SetupTransition {
+    match event.clone() {
+        .WriteDone { result } => setup_cancel(),
+        _ => setup_stay(SetupState.WritingCanceled { chosen: chosen.clone() }, SetupDecision.None),
+    }
+}
+
+/// `setup.step`: the next state and decision for one event.
+pub fn setup_step(state: SetupState, event: SetupEvent) -> SetupTransition {
+    match event.clone() {
+        .Arrival { arrival } => return setup_arrive(state, arrival),
+        .WaiterCanceled => return setup_stay(state, SetupDecision.Canceled),
+        .NewTurn => {
+            return match state {
+                .Idle { mark } => setup_stay(SetupState.Idle { mark: SetupMark.None }, SetupDecision.None),
+                _ => setup_stay(state, SetupDecision.None),
+            }
+        },
+        _ => (),
+    }
+    match state {
+        .Idle { mark } => setup_stay(SetupState.Idle { mark: mark }, SetupDecision.None),
+        .Discovering { owner } => setup_discovering(owner, event),
+        .CopyPrompt { prompt } => setup_copy_prompt(prompt, event),
+        .Creating { creating } => setup_creating(creating, event),
+        .Writing { chosen } => setup_writing(chosen, event),
+        .WritingCanceled { chosen } => setup_writing_canceled(chosen, event),
+    }
+}
+
+// ===========================================================================
+// 9. Locked write of `remote` into ~/.fx/sandbox/config.json
+//    (src/core/runner/config_write.zig, spec U9)
+// ===========================================================================
+
+pub const CONFIG_LOCK_WAIT_MS: u64 = 60u64 * 1000u64
+pub const CONFIG_STALE_TEMP_AGE_S: i64 = 60i64 * 60i64
+pub const CONFIG_SANDBOX_DIR_NAME: str = "sandbox"
+pub const CONFIG_FILE_NAME: str = "config.json"
+pub const CONFIG_LOCK_NAME: str = "config.lock"
+pub const CONFIG_TEMP_PREFIX: str = ".config.json.tmp."
+pub const ISO_MAX_TIMESTAMP_SECONDS: i64 = 253402300799i64
+
+pub struct ConfigWritePaths {
+    pub fx_home: str = "",
+    pub home: str = "",
+}
+
+pub struct LoadedRemote {
+    pub team_id: str = "",
+    pub team_slug: str = "",
+    pub project_id: str = "",
+    pub project_name: str = "",
+    pub user_id: str = "",
+}
+
+/// Whether two remotes name the same team, project and user.
+pub fn same_remote_ids(team_a: str, project_a: str, user_a: str, team_b: str, project_b: str, user_b: str) -> bool {
+    team_a == team_b && project_a == project_b && user_a == user_b
+}
+
+/// The refusal text for a symlinked `config.json`.
+pub fn config_symlink_refusal_text(config_path: str) -> str {
+    "${config_path} is a symbolic link; fx does not write through links. Replace it with a regular file, or add the remote section by hand."
+}
+
+/// `isoTime`: `now_s` as an ISO 8601 UTC time in whole seconds, e.g.
+/// `2026-11-21T10:00:00Z`. Null for a negative or out-of-range clock.
+pub fn iso_time(now_s: i64) -> Option<str> {
+    if now_s < 0i64 || now_s > ISO_MAX_TIMESTAMP_SECONDS { return Option.None }
+    let days = now_s / 86400i64
+    let rem = now_s % 86400i64
+    let hour = rem / 3600i64
+    let minute = (rem % 3600i64) / 60i64
+    let second = rem % 60i64
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0 = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if month <= 2i64 { y0 + 1i64 } else { y0 }
+    Option.Some("${pad_num(year, 4u64)}-${pad_num(month, 2u64)}-${pad_num(day, 2u64)}T${pad_num(hour, 2u64)}:${pad_num(minute, 2u64)}:${pad_num(second, 2u64)}Z")
+}
+
+fn pad_num(value: i64, width: u64) -> str {
+    let digits = "${value}"
+    while digits.len < width { digits = "0${digits}" }
+    digits
+}
+
+fn remote_value_json(destination: SetupDestination, confirmed_at: str) -> std.json.Value {
+    let ob = std.json.object()
+    ob.push("backend".clone(), fx.core.util.jstr("vercel".clone()))
+    ob.push("team_id".clone(), fx.core.util.jstr(destination.team.id.clone()))
+    ob.push("team_slug".clone(), fx.core.util.jstr(destination.team.slug.clone()))
+    ob.push("project_id".clone(), fx.core.util.jstr(destination.project.id.clone()))
+    ob.push("project_name".clone(), fx.core.util.jstr(destination.project.name.clone()))
+    ob.push("user_id".clone(), fx.core.util.jstr(destination.user_id.clone()))
+    ob.push("confirmed_at".clone(), fx.core.util.jstr(confirmed_at.clone()))
+    ob.finish()
+}
+
+pub struct ConfigWithRemote {
+    pub ok: bool = false,
+    pub text: str = "",
+}
+
+/// `configWithRemote`: the config text with `remote` set to `destination`.
+/// Every other key keeps its value and its place; the file is written with
+/// two-space indentation and a trailing newline.
+pub fn config_with_remote(existing: Option<str>, destination: SetupDestination, confirmed_at: str) -> ConfigWithRemote {
+    let ob = std.json.object()
+    match existing {
+        .Some(bytes) => {
+            let root = match fx.core.util.parse_json_opt(bytes) {
+                .Some(v) => v,
+                .None => return ConfigWithRemote { ok: false, text: "" },
+            }
+            let entries = match json_object_entries(root.clone()) {
+                .Some(e) => e,
+                .None => return ConfigWithRemote { ok: false, text: "" },
+            }
+            let replaced = false
+            for i in 0..entries.0.len() {
+                if entries.0[i] == "remote" {
+                    ob.push("remote".clone(), remote_value_json(destination.clone(), confirmed_at.clone()))
+                    replaced = true
+                } else {
+                    ob.push(entries.0[i].clone(), entries.1[i].clone())
+                }
+            }
+            if !replaced {
+                ob.push("remote".clone(), remote_value_json(destination, confirmed_at))
+            }
+        },
+        .None => {
+            ob.push("remote".clone(), remote_value_json(destination, confirmed_at))
+        },
+    }
+    let compact = ob.finish().encode()
+    let pretty = try { std.json.format_pretty(compact.clone())? } catch { _ => return ConfigWithRemote { ok: false, text: "" } }
+    ConfigWithRemote { ok: true, text: "${trim_end_ws(pretty.clone())}\n" }
+}
+
+pub struct WriteRemoteDecision {
+    pub result: SetupWriteResult = SetupWriteResult.Failed { reason: SetupReason.WriteFailed },
+    pub text: Option<str> = Option.None,
+}
+
+/// `writeUnderLock` decision rules as a pure function. `loaded_hex` is
+/// `sandbox_fingerprint_without_remote` of what this process loaded;
+/// `current_text` is what the file holds now (None when missing).
+pub fn write_remote_decision(
+    loaded_hex: str,
+    loaded_remote: Option<LoadedRemote>,
+    destination: SetupDestination,
+    current_text: Option<str>,
+    home: str,
+    config_path: str,
+    confirmed_at: str,
+) -> WriteRemoteDecision {
+    let parsed = match current_text.clone() {
+        .Some(bytes) => {
+            let p = sandbox_config_parse(bytes.clone(), home.clone())
+            if !p.ok {
+                return WriteRemoteDecision {
+                    result: SetupWriteResult.Invalid { message: "${config_path}: ${p.diagnostic}" },
+                    text: Option.None,
+                }
+            }
+            p
+        },
+        .None => SandboxConfigParse { config: SandboxConfig {}, ok: true, diagnostic: "" },
+    }
+    let fp = sandbox_fingerprint_without_remote(current_text.clone())
+    if !fp.ok {
+        return WriteRemoteDecision { result: SetupWriteResult.Invalid { message: "${config_path}: the keys could not be read" }, text: Option.None }
+    }
+    if fp.hex != loaded_hex { return WriteRemoteDecision { result: SetupWriteResult.ConfigChanged, text: Option.None } }
+    match parsed.config.remote.clone() {
+        .Some(remote) => {
+            let has_loaded_remote = match loaded_remote.clone() {
+                .Some(known) => same_remote_ids(remote.team_id.clone(), remote.project_id.clone(), remote.user_id.clone(), known.team_id.clone(), known.project_id.clone(), known.user_id.clone()),
+                .None => false,
+            }
+            if !has_loaded_remote {
+                let same = same_remote_ids(remote.team_id.clone(), remote.project_id.clone(), remote.user_id.clone(), destination.team.id.clone(), destination.project.id.clone(), destination.user_id.clone())
+                if same { return WriteRemoteDecision { result: SetupWriteResult.Kept, text: Option.None } }
+                return WriteRemoteDecision { result: SetupWriteResult.ConfigChanged, text: Option.None }
+            }
+        },
+        .None => (),
+    }
+    let built = config_with_remote(current_text.clone(), destination.clone(), confirmed_at)
+    if !built.ok {
+        return WriteRemoteDecision { result: SetupWriteResult.Invalid { message: "${config_path}: the keys could not be read" }, text: Option.None }
+    }
+    let check = sandbox_config_parse(built.text.clone(), home)
+    if !check.ok { return WriteRemoteDecision { result: SetupWriteResult.Failed { reason: SetupReason.WriteFailed }, text: Option.None } }
+    if built.text.len > SANDBOX_CONFIG_MAX_BYTES {
+        return WriteRemoteDecision {
+            result: SetupWriteResult.Invalid { message: "${config_path}: written back, it would be over 256 KiB, the most fx reads; make it smaller by hand first" },
+            text: Option.None,
+        }
+    }
+    WriteRemoteDecision { result: SetupWriteResult.Written, text: Option.Some(built.text) }
+}
+
+fn trim_end_ws(text: str) -> str {
+    let end: u64 = text.len
+    while end > 0u64 {
+        let b = text.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { end -= 1u64 } else { break }
+    }
+    text[0..end].clone()
+}
+
+fn config_file_path(paths: ConfigWritePaths) -> str {
+    "${paths.fx_home}/${CONFIG_SANDBOX_DIR_NAME}/${CONFIG_FILE_NAME}"
+}
+
+fn sandbox_dir_path(paths: ConfigWritePaths) -> str {
+    "${paths.fx_home}/${CONFIG_SANDBOX_DIR_NAME}"
+}
+
+fn acquire_config_lock(lock_path: str, wait_ms: u64) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } {
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(lock_path.clone(), std.sys.OpenHow.ReadWriteCreate)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(fd) = fd_opt else { return Option.None }
+    let locked: bool = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if locked { return Option.Some(move fd) }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    if wait_ms == 0u64 { return Option.None }
+    fx.core.util.sleep_ms(5i64)
+    let left = if wait_ms > 5u64 { wait_ms - 5u64 } else { 0u64 }
+    acquire_config_lock(lock_path, left)
+}
+
+/// `removeStaleTemps`: deletes leftover `.config.json.tmp.*` regular files
+/// with one link, older than one hour. Returns how many were removed.
+pub fn remove_stale_config_temps(dir_path: str, now_s: i64) -> u64 needs { std.sys.Fs } {
+    let removed: u64 = 0u64
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir_path.clone())? } catch { std.sys.IoError { .. } => return 0u64 }
+    let cutoff_s = now_s - CONFIG_STALE_TEMP_AGE_S
+    for entry in entries {
+        let name = entry.name.clone()
+        if !name.starts_with(CONFIG_TEMP_PREFIX.clone()) { continue }
+        let full = "${dir_path}/${name}"
+        let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(full.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+        let .Some(st) = st_opt else { continue }
+        if !(st.kind is std.sys.FileKind.File) || st.nlink != 1u64 { continue }
+        let mtime_s = st.modified.ns / 1000000000i64
+        if mtime_s > cutoff_s { continue }
+        let ok: bool = try { std.sys.Fs.remove(full.clone())?; true } catch { std.sys.IoError { .. } => false }
+        if ok { removed += 1u64 }
+    }
+    removed
+}
+
+/// The I/O wrapper for `writeRemote`: creates `<fx_home>/sandbox`, takes
+/// `config.lock` (waiting `lock_limit_ms`), refuses a symlinked config, reads
+/// the file without following links, applies `write_remote_decision`, writes
+/// atomically, and deletes stale temp files. On `Written`/`Kept`/`ConfigChanged`
+/// the lock is released; `Invalid`'s message is owned.
+pub fn write_remote_file(paths: ConfigWritePaths, loaded_hex: str, loaded_remote: Option<LoadedRemote>, destination: SetupDestination, now_s: i64, lock_limit_ms: u64) -> SetupWriteResult needs { std.sys.Fs, std.sys.Clock } {
+    let confirmed_at = match iso_time(now_s) {
+        .Some(t) => t,
+        .None => return SetupWriteResult.Failed { reason: SetupReason.WriteFailed },
+    }
+    let dir = sandbox_dir_path(paths.clone())
+    let config_path = config_file_path(paths.clone())
+    let made: bool = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return SetupWriteResult.Failed { reason: SetupReason.WriteFailed } }
+    let lock_path = "${dir}/${CONFIG_LOCK_NAME}"
+    let lock_opt = acquire_config_lock(lock_path.clone(), lock_limit_ms)
+    let .Some(fd) = lock_opt else { return SetupWriteResult.Failed { reason: SetupReason.WriteLockBusy } }
+    defer {
+        let _ = try { std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)? } catch { _ => () }
+        let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    }
+    let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(config_path.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+    let text_opt: Option<str> = Option.None
+    match st_opt {
+        .None => (),
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink {
+                return SetupWriteResult.Invalid { message: config_symlink_refusal_text(config_path) }
+            }
+            if !(st.kind is std.sys.FileKind.File) {
+                return SetupWriteResult.Invalid { message: "${config_path}: could not be read: not a regular file" }
+            }
+            let read_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(config_path.clone())?) } catch {
+                std.sys.IoError { .. } => return SetupWriteResult.Invalid { message: "${config_path}: could not be read: io error" },
+                std.Malformed { .. } => return SetupWriteResult.Invalid { message: "${config_path}: could not be read: invalid utf8" },
+            }
+            text_opt = read_opt
+        },
+    }
+    let decision = write_remote_decision(loaded_hex, loaded_remote, destination, text_opt.clone(), paths.home.clone(), config_path.clone(), confirmed_at)
+    match decision.result.clone() {
+        .Written => {
+            match decision.text {
+                .Some(new_text) => {
+                    let ok: bool = try { std.sys.Fs.write_atomic(config_path.clone(), std.bytes.of_str(new_text))?; true } catch { std.sys.IoError { .. } => false }
+                    if !ok { return SetupWriteResult.Failed { reason: SetupReason.WriteFailed } }
+                    let _ = remove_stale_config_temps(dir, now_s)
+                },
+                .None => return SetupWriteResult.Failed { reason: SetupReason.WriteFailed },
+            }
+        },
+        _ => (),
+    }
+    decision.result
+}
+
+// ===========================================================================
+// 10. Process identity and pure process-tree decisions
+//     (src/core/execution/process_identity.zig, process_tree.zig)
+// ===========================================================================
+
+pub struct MacosStart {
+    pub seconds: u64 = 0u64,
+    pub microseconds: u64 = 0u64,
+}
+
+pub struct ProcessToken {
+    pub text: str = "",
+    pub macos_start: Option<MacosStart> = Option.None,
+}
+
+@derive(Copy, Eq) pub enum TokenMatch { Matched, Missing, Mismatched, Unavailable }
+
+fn is_lower_hex(value: str, expected_len: u64) -> bool {
+    if value.len != expected_len { return false }
+    for i in 0..value.len {
+        let byte = value.byte(i)
+        if !is_ascii_digit(byte) && (byte < 97u8 || byte > 102u8) { return false }
+    }
+    true
+}
+
+fn is_canonical_decimal(value: str) -> bool {
+    if value.len == 0u64 { return false }
+    if value.len > 1u64 && value.byte(0u64) == 48u8 { return false }
+    for i in 0..value.len {
+        if !is_ascii_digit(value.byte(i)) { return false }
+    }
+    match fx.core.util.parse_u64_opt(value.clone()) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// `ProcessInstanceToken.parse`: `<platform>:<boot_id_32_lowerhex>:<rest>`.
+/// Linux carries one canonical decimal start tick; macOS carries start
+/// seconds and microseconds. Bytes must be printable ASCII, non-uppercase,
+/// and non-blank; length 1..128.
+pub fn parse_process_instance_token(text: str) -> Option<ProcessToken> {
+    if text.len == 0u64 || text.len > 128u64 { return Option.None }
+    for i in 0..text.len {
+        let byte = text.byte(i)
+        if byte >= 128u8 { return Option.None }
+        if byte >= 65u8 && byte <= 90u8 { return Option.None }
+        if byte == 32u8 || byte == 9u8 || byte == 10u8 || byte == 13u8 || byte == 11u8 || byte == 12u8 { return Option.None }
+        if byte < 32u8 || byte == 127u8 { return Option.None }
+    }
+    let parts = text.split(":".clone())
+    if parts.len() < 2u64 { return Option.None }
+    let platform = parts[0].clone()
+    let boot_id = parts[1].clone()
+    if !is_lower_hex(boot_id.clone(), 32u64) { return Option.None }
+    if platform == "linux" {
+        if parts.len() != 3u64 { return Option.None }
+        let start_ticks = parts[2].clone()
+        if !is_canonical_decimal(start_ticks) { return Option.None }
+        return Option.Some(ProcessToken { text: text.clone(), macos_start: Option.None })
+    }
+    if platform == "macos" {
+        if parts.len() != 4u64 { return Option.None }
+        let start_sec = parts[2].clone()
+        let start_usec = parts[3].clone()
+        if !is_canonical_decimal(start_sec.clone()) || !is_canonical_decimal(start_usec.clone()) { return Option.None }
+        let seconds = match fx.core.util.parse_u64_opt(start_sec) { .Some(n) => n, .None => return Option.None }
+        let microseconds = match fx.core.util.parse_u64_opt(start_usec) { .Some(n) => n, .None => return Option.None }
+        return Option.Some(ProcessToken { text: text.clone(), macos_start: Option.Some(MacosStart { seconds: seconds, microseconds: microseconds }) })
+    }
+    Option.None
+}
+
+pub fn process_token_eql(a: ProcessToken, b: ProcessToken) -> bool {
+    a.text == b.text
+}
+
+pub const PROC_MIN_CPU_GROWTH_NS: u64 = 10_000_000u64
+
+pub struct ActivitySample {
+    pub cpu_time: u64 = 0u64,
+    pub write_bytes: u64 = 0u64,
+}
+
+pub struct ActivityGrowth {
+    pub cpu: bool = false,
+    pub writes: bool = false,
+}
+
+/// `compareActivity`: CPU growth of at least 10 ms or any write growth.
+pub fn compare_activity(previous: ActivitySample, current: ActivitySample) -> ActivityGrowth {
+    let cpu_growth = if current.cpu_time >= previous.cpu_time { current.cpu_time - previous.cpu_time } else { 0u64 }
+    ActivityGrowth {
+        cpu: cpu_growth >= PROC_MIN_CPU_GROWTH_NS,
+        writes: current.write_bytes > previous.write_bytes,
+    }
+}
+
+@derive(Copy, Eq) pub enum CompletionStanding { Attached, Detached, Gone }
+
+pub enum SessionInspection {
+    Found { pid: i64 },
+    Vanished,
+    Unavailable,
+}
+
+/// `completionStanding`: a process still in the command's session is stopped
+/// at natural completion; one in its own session is a daemon and left
+/// running; a vanished one is gone; an unreadable session stays attached.
+pub fn completion_standing(command_session: i64, session: SessionInspection) -> CompletionStanding {
+    match session {
+        .Found { pid } => if pid == command_session { CompletionStanding.Attached } else { CompletionStanding.Detached },
+        .Vanished => CompletionStanding.Gone,
+        .Unavailable => CompletionStanding.Attached,
+    }
+}
+
+/// `couldBelongByStart`: a candidate belongs when the root's start time is
+/// unknown or the candidate started at or after the root.
+pub fn could_belong_by_start(root_started_at_us: Option<u64>, candidate_started_at_us: Option<u64>) -> bool {
+    let root = match root_started_at_us {
+        .Some(v) => v,
+        .None => return true,
+    }
+    let candidate = match candidate_started_at_us {
+        .Some(v) => v,
+        .None => return false,
+    }
+    candidate >= root
+}
+
+/// `darwinStartTimeUs`: seconds * 1,000,000 + microseconds, saturating.
+pub fn darwin_start_time_us(seconds: u64, microseconds: u64) -> u64 {
+    if seconds > 18446744073709u64 { return 18446744073709551615u64 }
+    let scaled = seconds * 1000000u64
+    if scaled > 18446744073709551615u64 - microseconds { return 18446744073709551615u64 }
+    scaled + microseconds
+}
+
+/// `shouldSignalProcess`: with no preserved group, signal; with one, signal
+/// only a process whose group differs from it.
+pub fn should_signal_process(process_group: Option<i64>, preserved_group: Option<i64>) -> bool {
+    let preserved = match preserved_group {
+        .Some(p) => p,
+        .None => return true,
+    }
+    let actual = match process_group {
+        .Some(p) => p,
+        .None => return false,
+    }
+    actual != preserved
+}
+
+/// `linuxStateHasExited`: `Z`, `X` (reaping), or `x` (old kernels) means the
+/// process has exited.
+pub fn linux_state_has_exited(state: u8) -> bool {
+    state == 90u8 || state == 88u8 || state == 120u8
+}
+
+pub struct ParsedLinuxStat {
+    pub parent_pid: i64 = 0i64,
+    pub start_ticks: u64 = 0u64,
+    pub zombie: bool = false,
+    pub utime_ticks: u64 = 0u64,
+    pub stime_ticks: u64 = 0u64,
+    pub cutime_ticks: u64 = 0u64,
+    pub cstime_ticks: u64 = 0u64,
+}
+
+/// `parseLinuxStat`: reads `/proc/<pid>/stat` fields after the last `)`:
+/// state (3), ppid (4), utime/stime/cutime/cstime (14..17), starttime (22).
+pub fn parse_linux_stat(stat: str) -> Option<ParsedLinuxStat> {
+    let close_paren = match fx.core.util.rfind_opt(stat.clone(), ")".clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let rest = stat[close_paren + 1u64..].clone()
+    let fields = rest.split(" ".clone())
+    let field_numbers: Vec<u64> = []
+    let field_texts: Vec<str> = []
+    for token in fields {
+        if token.len == 0u64 { continue }
+        field_numbers.push(3u64 + field_texts.len())
+        field_texts.push(token.clone())
+    }
+    let mut_parent_pid: Option<i64> = Option.None
+    let mut_zombie = false
+    let mut_utime: u64 = 0u64
+    let mut_stime: u64 = 0u64
+    let mut_cutime: u64 = 0u64
+    let mut_cstime: u64 = 0u64
+    for i in 0..field_texts.len() {
+        let number = field_numbers[i]
+        let text = field_texts[i].clone()
+        if number == 3u64 {
+            if text.len == 1u64 && linux_state_has_exited(text.byte(0u64)) { mut_zombie = true }
+        }
+        if number == 4u64 {
+            mut_parent_pid = match fx.core.util.parse_i64_opt(text.clone()) { .Some(n) => Option.Some(n), .None => return Option.None }
+        }
+        if number == 14u64 { mut_utime = match fx.core.util.parse_u64_opt(text) { .Some(n) => n, .None => 0u64 } }
+        if number == 15u64 { mut_stime = match fx.core.util.parse_u64_opt(text) { .Some(n) => n, .None => 0u64 } }
+        if number == 16u64 { mut_cutime = match fx.core.util.parse_u64_opt(text) { .Some(n) => n, .None => 0u64 } }
+        if number == 17u64 { mut_cstime = match fx.core.util.parse_u64_opt(text) { .Some(n) => n, .None => 0u64 } }
+        if number == 22u64 {
+            let start_ticks = match fx.core.util.parse_u64_opt(text) { .Some(n) => n, .None => return Option.None }
+            let ppid = match mut_parent_pid {
+                .Some(p) => p,
+                .None => return Option.None,
+            }
+            return Option.Some(ParsedLinuxStat {
+                parent_pid: ppid,
+                start_ticks: start_ticks,
+                zombie: mut_zombie,
+                utime_ticks: mut_utime,
+                stime_ticks: mut_stime,
+                cutime_ticks: mut_cutime,
+                cstime_ticks: mut_cstime,
+            })
+        }
+    }
+    Option.None
+}
+
+/// `parseLinuxProcIoWriteBytes`: the `write_bytes:` value of `/proc/<pid>/io`.
+pub fn parse_linux_proc_io_write_bytes(text: str) -> u64 {
+    let prefix = "write_bytes:"
+    for line in text.split("\n".clone()) {
+        if !line.starts_with(prefix.clone()) { continue }
+        let trimmed = line[prefix.len..].clone()
+        let mut_start: u64 = 0u64
+        let mut_end: u64 = trimmed.len
+        while mut_start < mut_end {
+            let b = trimmed.byte(mut_start)
+            if b == 32u8 || b == 9u8 || b == 13u8 { mut_start += 1u64 } else { break }
+        }
+        while mut_end > mut_start {
+            let b = trimmed.byte(mut_end - 1u64)
+            if b == 32u8 || b == 9u8 || b == 13u8 { mut_end -= 1u64 } else { break }
+        }
+        let value = trimmed[mut_start..mut_end].clone()
+        return match fx.core.util.parse_u64_opt(value) { .Some(n) => n, .None => 0u64 }
+    }
+    0u64
+}
+
+/// `linuxClockTicksToNs`: ticks * 1e9 / ticks_per_sec, saturating at u64
+/// max. `ticks_per_sec` is a Linux clock-tick rate (<= 1e9 in upstream's
+/// `linuxTicksPerSecond`), so `rem * 1e9` fits u64.
+pub fn linux_clock_ticks_to_ns(ticks: u64, ticks_per_sec: u64) -> u64 {
+    if ticks == 0u64 || ticks_per_sec == 0u64 { return 0u64 }
+    let whole = ticks / ticks_per_sec
+    let rem = ticks % ticks_per_sec
+    if whole > 18446744073u64 { return 18446744073709551615u64 }
+    let ns_whole = whole * 1000000000u64
+    let tps = if ticks_per_sec > 1000000000u64 { 1000000000u64 } else { ticks_per_sec }
+    let rem_ns = (rem * 1000000000u64) / tps
+    if ns_whole > 18446744073709551615u64 - rem_ns { return 18446744073709551615u64 }
+    ns_whole + rem_ns
+}
+
+/// `machTicksToNs`: ticks * numer / denom, saturating at u64 max.
+pub fn mach_ticks_to_ns(ticks: u64, numer: u32, denom: u32) -> u64 {
+    if ticks == 0u64 || denom == 0u32 { return 0u64 }
+    let num = numer.to_u64()
+    let den = denom.to_u64()
+    let whole = ticks / den
+    let rem = ticks % den
+    if num != 0u64 && whole > 18446744073709551615u64 / num { return 18446744073709551615u64 }
+    let ns_whole = whole * num
+    let ns_rem = (rem * num) / den
+    if ns_whole > 18446744073709551615u64 - ns_rem { return 18446744073709551615u64 }
+    ns_whole + ns_rem
+}
+
+/// `reportsExit`: CLD_EXITED (1), CLD_KILLED (2), CLD_DUMPED (3).
+pub fn reports_exit(code: i32) -> bool {
+    code == 1i32 || code == 2i32 || code == 3i32
+}
+
+@derive(Copy, Eq) pub enum GroupProbeResult { Alive, NotFound, PermissionDenied, OtherError }
+
+/// `processGroupAliveFromProbe`: alive stays alive; not found is not; an
+/// EPERM probe trusts the macOS live member count when known, else alive.
+pub fn process_group_alive_from_probe(probe: GroupProbeResult, live_members: Option<u64>) -> bool {
+    match probe {
+        .Alive => true,
+        .NotFound => false,
+        .PermissionDenied => match live_members {
+            .Some(count) => count > 0u64,
+            .None => true,
+        },
+        .OtherError => true,
+    }
+}
+
+// ===========================================================================
+// 11. Managed execution and command runner pure decisions
+//     (src/core/execution/managed_execution.zig, command_runner.zig)
+// ===========================================================================
+
+pub const CAPTURED_WAIT_POLL_MS: i64 = 10i64
+pub const DEFAULT_STEER_YIELD_GRACE_MS: i64 = 1000i64
+pub const TERMINATION_SETTLE_TIMEOUT_MS: i64 = 5000i64
+pub const FOREGROUND_TARGET_TERMINATION_GRACE_MS: i64 = 700i64
+pub const FOREGROUND_TARGET_CLEANUP_WAIT_MS: i64 = 250i64
+pub const PARENT_TERMINATION_ESCALATION_MARGIN_MS: i64 = 100i64
+pub const FOREGROUND_SUPERVISOR_HANDOFF_MS: i64 = 200i64
+pub const SIG_TERM: i32 = 15i32
+pub const SIG_KILL: i32 = 9i32
+pub const SIG_USR1: i32 = 10i32
+
+/// `steerYieldGraceFromValue`: whole milliseconds, or the default (1000) when
+/// missing, not a number, or negative.
+pub fn steer_yield_grace_from_value(value: Option<str>) -> i64 {
+    let raw = match value {
+        .Some(v) => v.trim().clone(),
+        .None => return DEFAULT_STEER_YIELD_GRACE_MS,
+    }
+    match fx.core.util.parse_i64_opt(raw) {
+        .Some(parsed) => if parsed < 0i64 { DEFAULT_STEER_YIELD_GRACE_MS } else { parsed },
+        .None => DEFAULT_STEER_YIELD_GRACE_MS,
+    }
+}
+
+/// `steerYieldDue`: the yield flag is set and `grace_ms` has passed since the
+/// wait began. Callers pass the atomic's loaded value as `yield_flag`.
+pub fn steer_yield_due(yield_flag: bool, started_ms: i64, now_ms: i64, grace_ms: i64) -> bool {
+    if !yield_flag { return false }
+    now_ms - started_ms >= grace_ms
+}
+
+pub enum HostNote {
+    TimedOut { timeout_ms: u64 },
+    ForceStopped,
+}
+
+/// `timeoutNote`: only a placed command leaves one, and only with a timeout.
+pub fn timeout_note(placement: Placement, timeout_ms: Option<u64>) -> Option<HostNote> {
+    if placement is .Local { return Option.None }
+    match timeout_ms {
+        .Some(ms) => Option.Some(HostNote.TimedOut { timeout_ms: ms }),
+        .None => Option.None,
+    }
+}
+
+/// `forceStopNote`: only a placed command leaves one.
+pub fn force_stop_note(placement: Placement) -> Option<HostNote> {
+    if placement is .Local { return Option.None }
+    Option.Some(HostNote.ForceStopped)
+}
+
+/// `modelOutputDelta`: reads `output_delta` (a string) from a JSON snapshot.
+pub fn model_output_delta(encoded: str) -> Option<str> {
+    let root = match fx.core.util.parse_json_opt(encoded) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    match root.clone() {
+        .Object { .. } => (),
+        _ => return Option.None,
+    }
+    match obj_value(root, "output_delta".clone()) {
+        .Some(v) => match json_str_opt(v) {
+            .Some(s) => Option.Some(s),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+/// `withoutCutSequence`: `text` without the UTF-8 sequence its end cuts short.
+pub fn without_cut_sequence(text: str) -> str {
+    let mut_start = text.len
+    while mut_start > 0u64 && text.len - mut_start < 4u64 {
+        mut_start -= 1u64
+        let b = text.byte(mut_start)
+        if b & 0xc0u8 == 0x80u8 { continue }
+        let seq_len = if b < 0x80u8 { 1u64 }
+            else if b & 0xe0u8 == 0xc0u8 { 2u64 }
+            else if b & 0xf0u8 == 0xe0u8 { 3u64 }
+            else if b & 0xf8u8 == 0xf0u8 { 4u64 }
+            else { return text.clone() }
+        if text.len - mut_start < seq_len { return text[0..mut_start].clone() }
+        return text.clone()
+    }
+    text.clone()
+}
+
+/// `statusFromResult`: missing result or `termination_indeterminate` means
+/// indeterminate; else exit code, signal, or finished.
+pub struct ForegroundStatusProjection {
+    pub termination_indeterminate: bool = false,
+    pub exit_code: Option<i64> = Option.None,
+    pub signal: Option<u32> = Option.None,
+}
+
+pub fn status_from_result(result: Option<ForegroundStatusProjection>) -> CommandStatus {
+    let command = match result {
+        .Some(c) => c,
+        .None => return CommandStatus.Indeterminate,
+    }
+    if command.termination_indeterminate { return CommandStatus.Indeterminate }
+    match command.exit_code {
+        .Some(code) => return CommandStatus.ExitCode { code: code },
+        .None => (),
+    }
+    match command.signal {
+        .Some(signal) => return CommandStatus.Signal { signal: signal },
+        .None => (),
+    }
+    CommandStatus.Finished
+}
+
+@derive(Copy, Eq) pub enum WorkerError { TimeoutExpired, CancelledBeforeExecution, Cancelled, Unexpected }
+
+/// `state_for_worker_error`: a timeout is a clean stop; a pre-execution
+/// cancellation during a requested stop is a clean stop; anything else loses
+/// the final status.
+pub fn state_for_worker_error(err: WorkerError, current: State) -> State {
+    if err is .TimeoutExpired { return State.Stopped { status: Option.None } }
+    if err is .CancelledBeforeExecution && current is .Stopping { return State.Stopped { status: Option.None } }
+    State.Lost
+}
+
+/// `stop_wait_expired`: the settle bound is reached only at or past it.
+pub fn stop_wait_expired(started_ms: i64, now_ms: i64, settle_timeout_ms: i64) -> bool {
+    now_ms >= started_ms && now_ms - started_ms >= settle_timeout_ms
+}
+
+pub enum SnapshotState {
+    Running,
+    Completed { status: CommandStatus },
+    Stopped { status: Option<CommandStatus> },
+    Lost,
+}
+
+pub fn contract_state_from_snapshot(state: SnapshotState) -> State {
+    match state {
+        .Running => State.Running,
+        .Completed { status } => State.Completed { status: status },
+        .Stopped { status } => State.Stopped { status: status },
+        .Lost => State.Lost,
+    }
+}
+
+/// `streamPreviewLimit`: half of the output cap, at least one byte; zero
+/// stays zero.
+pub fn stream_preview_limit(max_command_output_bytes: u64) -> u64 {
+    if max_command_output_bytes == 0u64 { return 0u64 }
+    let half = max_command_output_bytes / 2u64
+    if half < 1u64 { 1u64 } else { half }
+}
+
+/// `env_settings.testSwitchOn`: on unless empty, `0`, or `false` in any case.
+pub fn test_switch_on(raw: Option<str>) -> bool {
+    let value = match raw {
+        .Some(v) => v.trim().clone(),
+        .None => return false,
+    }
+    if value.is_empty() { return false }
+    if value == "0" { return false }
+    if find_ignore_case(value.clone(), "false".clone()) && value.len == 5u64 { return false }
+    true
+}
+
+/// `indeterminateAfterExitForced` / `outputIncompleteAfterExitForced`:
+/// whether a test switch turns the finished command's status indeterminate or
+/// its output incomplete.
+pub fn indeterminate_after_exit_forced(raw: Option<str>) -> bool {
+    test_switch_on(raw)
+}
+
+pub fn output_incomplete_after_exit_forced(raw: Option<str>) -> bool {
+    test_switch_on(raw)
+}
+
+@derive(Copy, Eq) pub enum TerminationProtocol { ProcessGroup, ForegroundSupervisor }
+@derive(Copy, Eq) pub enum TerminationIntent { Cooperative, Force }
+@derive(Copy, Eq) pub enum TerminationSource { Natural, Cancelled, TimedOut }
+@derive(Copy, Eq) pub enum TimeoutStop { Force, Graceful }
+@derive(Copy, Eq) pub enum ForegroundTerminationRequest { None, Graceful, Force }
+@derive(Copy, Eq) pub enum SignalScope { ProcessGroup, Supervisor }
+
+pub struct TerminationSignalPlan {
+    pub scope: SignalScope = SignalScope.ProcessGroup,
+    pub signal: i32 = SIG_TERM,
+}
+
+/// `terminationSignalPlan`: process groups get TERM/KILL; the foreground
+/// supervisor gets TERM on the group for cooperative stops and the force
+/// signal (SIGUSR1) to the supervisor for force stops.
+pub fn termination_signal_plan(protocol: TerminationProtocol, intent: TerminationIntent) -> TerminationSignalPlan {
+    match protocol {
+        .ProcessGroup => TerminationSignalPlan {
+            scope: SignalScope.ProcessGroup,
+            signal: if intent is .Force { SIG_KILL } else { SIG_TERM },
+        },
+        .ForegroundSupervisor => match intent {
+            .Cooperative => TerminationSignalPlan { scope: SignalScope.ProcessGroup, signal: SIG_TERM },
+            .Force => TerminationSignalPlan { scope: SignalScope.Supervisor, signal: SIG_USR1 },
+        },
+    }
+}
+
+/// `deadlineRequest`: graceful for a runner launch, force for a local command.
+pub fn deadline_request(stop: TimeoutStop) -> ForegroundTerminationRequest {
+    match stop {
+        .Force => ForegroundTerminationRequest.Force,
+        .Graceful => ForegroundTerminationRequest.Graceful,
+    }
+}
+
+/// `timeoutIntent`: force kills; graceful is a cooperative stop.
+pub fn timeout_intent(stop: TimeoutStop) -> TerminationIntent {
+    match stop {
+        .Force => TerminationIntent.Force,
+        .Graceful => TerminationIntent.Cooperative,
+    }
+}
+
+/// `mergeForegroundSessionTerminationRequest`: force is sticky, and SIGTERM
+/// upgrades none to graceful.
+pub fn merge_foreground_session_termination_request(current: ForegroundTerminationRequest, signal_code: i32) -> ForegroundTerminationRequest {
+    if current is .Force || signal_code == SIG_USR1 { return ForegroundTerminationRequest.Force }
+    if current is .None && signal_code == SIG_TERM { return ForegroundTerminationRequest.Graceful }
+    current
+}
+
+pub enum ForegroundTerminationAction { None, BeginGraceful, Force }
+
+/// `decideForegroundTerminationAction`: forced or no request does nothing; a
+/// force request forces; otherwise the grace starts once and forces after
+/// `termination_grace_ms`.
+pub fn decide_foreground_termination_action(request: ForegroundTerminationRequest, termination_started_ms: Option<i64>, forced: bool, now_ms: i64, termination_grace_ms: i64) -> ForegroundTerminationAction {
+    if forced || request is .None { return ForegroundTerminationAction.None }
+    if request is .Force { return ForegroundTerminationAction.Force }
+    let started_ms = match termination_started_ms {
+        .Some(v) => v,
+        .None => return ForegroundTerminationAction.BeginGraceful,
+    }
+    if now_ms >= started_ms && now_ms - started_ms >= termination_grace_ms {
+        return ForegroundTerminationAction.Force
+    }
+    ForegroundTerminationAction.None
+}
+
+/// `foregroundRequestAtDeadline`: a dead owner forces; an observed request
+/// stands; at the deadline the deadline's request applies.
+pub fn foreground_request_at_deadline(observed: ForegroundTerminationRequest, owner_alive: bool, deadline_ms: Option<i64>, now_ms: i64, at_deadline: ForegroundTerminationRequest) -> ForegroundTerminationRequest {
+    if !owner_alive { return ForegroundTerminationRequest.Force }
+    if !(observed is .None) { return observed }
+    let deadline = match deadline_ms {
+        .Some(d) => d,
+        .None => return ForegroundTerminationRequest.None,
+    }
+    if now_ms >= deadline { at_deadline } else { ForegroundTerminationRequest.None }
+}
+
+/// `parentTerminationEscalationMs`: the supervisor's grace plus 100 ms, so
+/// the supervisor's SIGKILL comes first.
+pub fn parent_termination_escalation_ms(termination_grace_ms: Option<i64>) -> i64 {
+    let grace = match termination_grace_ms {
+        .Some(v) => v,
+        .None => FOREGROUND_TARGET_TERMINATION_GRACE_MS,
+    }
+    grace + PARENT_TERMINATION_ESCALATION_MARGIN_MS
+}
+
+/// `foreground_supervisor_fallback_deadline_ms`: the deadline plus the 200 ms
+/// supervisor handoff (saturating).
+pub fn foreground_supervisor_fallback_deadline_ms(deadline_ms: Option<i64>) -> Option<i64> {
+    let deadline = match deadline_ms {
+        .Some(d) => d,
+        .None => return Option.None,
+    }
+    Option.Some(deadline + FOREGROUND_SUPERVISOR_HANDOFF_MS)
+}
+
+pub struct ForegroundSessionControl {
+    pub deadline_ms: Option<i64> = Option.None,
+    pub termination_grace_ms: i64 = FOREGROUND_TARGET_TERMINATION_GRACE_MS,
+    pub at_deadline: ForegroundTerminationRequest = ForegroundTerminationRequest.Force,
+}
+
+/// `parseForegroundSessionControl`: `<deadline|none>[:<grace_ms>[:graceful|force]]`.
+pub fn parse_foreground_session_control(text: str) -> Option<ForegroundSessionControl> {
+    let fields = text.split(":".clone())
+    if fields.len() == 0u64 || fields.len() > 3u64 { return Option.None }
+    let deadline_text = fields[0].clone()
+    let deadline_ms: Option<i64> = if deadline_text == "none" {
+        Option.None
+    } else {
+        match fx.core.util.parse_i64_opt(deadline_text.clone()) {
+            .Some(v) => Option.Some(v),
+            .None => return Option.None,
+        }
+    }
+    let termination_grace_ms: i64 = if fields.len() >= 2u64 {
+        let grace = match fx.core.util.parse_i64_opt(fields[1].clone()) {
+            .Some(v) => v,
+            .None => return Option.None,
+        }
+        if grace <= 0i64 { return Option.None }
+        grace
+    } else {
+        FOREGROUND_TARGET_TERMINATION_GRACE_MS
+    }
+    let at_deadline: ForegroundTerminationRequest = if fields.len() == 3u64 {
+        let mode = fields[2].clone()
+        if mode == "force" { ForegroundTerminationRequest.Force }
+        else if mode == "graceful" { ForegroundTerminationRequest.Graceful }
+        else { return Option.None }
+    } else {
+        ForegroundTerminationRequest.Force
+    }
+    Option.Some(ForegroundSessionControl { deadline_ms: deadline_ms, termination_grace_ms: termination_grace_ms, at_deadline: at_deadline })
+}
+
+/// `formatForegroundSessionControl`: the control argument the parser reads.
+/// A null grace writes the deadline alone for a force deadline, and the
+/// built-in grace for a graceful one.
+pub fn format_foreground_session_control(deadline_ms: Option<i64>, termination_grace_ms: Option<i64>, at_deadline: ForegroundTerminationRequest) -> Option<str> {
+    let deadline_text = match deadline_ms {
+        .Some(v) => "${v}",
+        .None => "none".clone(),
+    }
+    if at_deadline is .Graceful {
+        let grace = match termination_grace_ms {
+            .Some(g) => g,
+            .None => FOREGROUND_TARGET_TERMINATION_GRACE_MS,
+        }
+        if grace <= 0i64 { return Option.None }
+        return Option.Some("${deadline_text}:${grace}:graceful")
+    }
+    match termination_grace_ms {
+        .None => Option.Some(deadline_text),
+        .Some(grace) => {
+            if grace <= 0i64 { return Option.None }
+            Option.Some("${deadline_text}:${grace}")
+        },
+    }
+}
+
+/// `termination_settle_expired`: only after SIGKILL was sent and the settle
+/// timeout elapsed.
+pub fn termination_settle_expired(signal_started_ms: Option<i64>, force_kill_sent: bool, now_ms: i64) -> bool {
+    let started_ms = match signal_started_ms {
+        .Some(v) => v,
+        .None => return false,
+    }
+    force_kill_sent && now_ms >= started_ms && now_ms - started_ms >= TERMINATION_SETTLE_TIMEOUT_MS
+}
+
+/// `shellQuote`: single-quotes shell-quotes a value (`'` becomes `'\''`).
+pub fn shell_quote(input: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(39u8)
+    for i in 0..input.len {
+        let b = input.byte(i)
+        if b == 39u8 {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(39u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub enum TerminationError {
+    Cancelled,
+    TimeoutExpired,
+    Other { name: str },
+}
+
+/// `mapTerminationError`: a cancel flag turned on during a natural failure
+/// makes it Cancelled; a stop source maps to its error, else the error stays.
+pub fn map_termination_error(source: TerminationSource, cancel_requested: bool, err: TerminationError) -> TerminationError {
+    let effective: TerminationSource = if source is .Natural && cancel_requested { TerminationSource.Cancelled } else { source }
+    match effective {
+        .Natural => err,
+        .Cancelled => TerminationError.Cancelled,
+        .TimedOut => TerminationError.TimeoutExpired,
+    }
+}
+
+/// `reconcileForegroundTerminationSource`: a natural source becomes timed_out
+/// at or past the deadline.
+pub fn reconcile_foreground_termination_source(source: TerminationSource, deadline_ms: Option<i64>, now_ms: i64) -> TerminationSource {
+    if !(source is .Natural) { return source }
+    let deadline = match deadline_ms {
+        .Some(d) => d,
+        .None => return TerminationSource.Natural,
+    }
+    if now_ms >= deadline { TerminationSource.TimedOut } else { TerminationSource.Natural }
+}
+
+/// `pending_termination_source`: a foreground supervisor fallback deadline
+/// counts as timed_out; else cancel wins; else the deadline.
+pub fn pending_termination_source(protocol: TerminationProtocol, cancel_requested: bool, deadline_ms: Option<i64>, now_ms: i64) -> TerminationSource {
+    if protocol is .ForegroundSupervisor {
+        match foreground_supervisor_fallback_deadline_ms(deadline_ms.clone()) {
+            .Some(fallback) => if now_ms >= fallback { return TerminationSource.TimedOut },
+            .None => (),
+        }
+    }
+    if cancel_requested { return TerminationSource.Cancelled }
+    let deadline = match deadline_ms {
+        .Some(d) => d,
+        .None => return TerminationSource.Natural,
+    }
+    if now_ms >= deadline { TerminationSource.TimedOut } else { TerminationSource.Natural }
+}
+
+// EXECUTION_APPEND_MARKER

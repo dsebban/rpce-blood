@@ -1,0 +1,1620 @@
+/// Context compaction checkpoints, saved M/T records, full-text search and
+/// bounded tool-result reads for the FX Blood port.
+namespace fx.core.compactor
+
+pub const MARKER: str = "fx-compactor-v1\n"
+/// checkpoint.zig open_turn_marker: `open.text` when `last_part` holds it.
+pub const OPEN_TURN_MARKER: str = "[This saved turn is partial: its earlier part is in part records that this fx could not read. The session log holds the whole turn, and each of its tool calls is saved as its own T record.]\n\n"
+pub const SEARCH_PHRASE_LIMIT: u64 = 6
+pub const SEARCH_TERM_LIMIT: u64 = 32
+pub const SEARCH_RESULT_LIMIT: u64 = 5
+pub const MAX_SEARCH_FILE_BYTES: u64 = 8 * 1024 * 1024
+pub const READ_DEFAULT_BYTES: u64 = 8192
+pub const READ_MAX_BYTES: u64 = 65536
+pub const QUERY_MAX_MATCHES: u64 = 50
+/// A clipped query hit shows a short window around the match so the queried
+/// text survives the CLI's 4096-byte tool-result preview.
+pub const QUERY_SNIPPET_WINDOW: u64 = 2048
+/// Query results stay inside the CLI's 4096-byte tool-result preview.
+pub const QUERY_OUTPUT_LIMIT: u64 = 3900
+pub const KEEP_TURNS: u64 = 4
+/// records.zig `max_number`: no session numbers this high; a saved record
+/// above it is damage and left out of numbering.
+pub const MAX_RECORD_NUMBER: u64 = 1073741824u64
+/// records.zig `shown_bytes`: a search result shows at most this much.
+pub const RESULT_SHOWN_BYTES: u64 = 3000u64
+/// window.zig `kept_percent` / `after_percent`: kept turns share of the room
+/// after compaction, and the room's share of the compaction point.
+pub const KEPT_PERCENT: u64 = 40u64
+pub const AFTER_PERCENT: u64 = 20u64
+
+pub struct Checkpoint {
+    pub summary: str,
+    pub kept: Vec<std.json.Value>,
+    pub record_handles: Vec<str>,
+}
+
+pub struct CompactionResult {
+    pub messages: Vec<std.json.Value>,
+    pub summary: str,
+    pub record_handles: Vec<str>,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+}
+
+pub struct Phrase {
+    pub raw: str,
+    pub tokens: Vec<str>,
+}
+
+pub struct Query {
+    pub terms: Vec<str>,
+    pub phrases: Vec<Phrase>,
+    pub raw: Vec<str>,
+    pub omitted: Vec<str>,
+}
+
+pub struct Doc {
+    pub handle: str,
+    pub file: str,
+    pub text: str,
+    pub tokens: Vec<str>,
+    pub counts: Vec<u64>,
+    pub phrase_hits: Vec<u64>,
+    pub score: f64,
+}
+
+pub fn parse_checkpoint(summary: str) -> Option<std.json.Value> {
+    if !summary.starts_with(MARKER) { return Option.None }
+    let rest = summary[MARKER.len()..]
+    match fx.core.util.parse_json_opt(rest) {
+        .Some(v) => Option.Some(v),
+        .None => Option.None,
+    }
+}
+
+fn clone_opt(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => Option.Some(s.clone()),
+        .None => Option.None,
+    }
+}
+
+fn clone_messages(messages: [std.json.Value]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..messages.len() { out.push(messages[i].clone()) }
+    out
+}
+
+pub fn msg_role(v: std.json.Value) -> str {
+    let r = fx.core.util.get_str(v, "role", "")
+    if r.is_empty() { return "user".clone() }
+    r
+}
+
+fn parts_text(v: std.json.Value) -> str {
+    let out: str = ""
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let part = std.buf.get(items, i)
+                let text = fx.core.util.get_str(part, "text", "")
+                if !text.is_empty() {
+                    if !out.is_empty() { out.push("\n") }
+                    out.push(text)
+                } else {
+                    let c = fx.core.util.get_str(part, "content", "")
+                    if !c.is_empty() {
+                        if !out.is_empty() { out.push("\n") }
+                        out.push(c)
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+pub fn msg_content(v: std.json.Value) -> str {
+    match v.get_view("content") {
+        .Some(c) => match c {
+            .Str { value } => value.clone(),
+            .List { .. } => parts_text(c.to_owned()),
+            .Null => "".clone(),
+            _ => c.encode(),
+        },
+        .None => match v.get_view("text") {
+            .Some(t) => match t { .Str { value } => value.clone(), _ => t.encode() },
+            .None => v.encode(),
+        },
+    }
+}
+
+fn is_tool_message(v: std.json.Value) -> bool {
+    let role = msg_role(v)
+    if role == "tool" || role == "tool_result" || role == "tool_call" || role == "function" { return true }
+    if role == "assistant" {
+        if v.get_view("tool_calls") is .Some { return true }
+        if v.get_view("tool_call_id") is .Some { return true }
+    }
+    if v.get_view("tool_call_id") is .Some { return true }
+    false
+}
+
+pub fn estimate_message_tokens(v: std.json.Value) -> u64 {
+    let text = msg_content(v)
+    (text.len() + 3u64) / 4u64 + 4u64
+}
+
+pub fn estimate_tokens(messages: Vec<std.json.Value>) -> u64 {
+    let total: u64 = 0
+    for m in messages {
+        total += estimate_message_tokens(m)
+    }
+    total
+}
+
+fn collapse_ws(s: str) -> str {
+    let out: str = ""
+    let prev_space = false
+    for line in s.split("\n") {
+        let l = line.trim()
+        if l.is_empty() {
+            if !out.is_empty() && !prev_space { out.push(" ") ; prev_space = true }
+            continue
+        }
+        if !out.is_empty() && !prev_space { out.push(" ") }
+        out.push(l)
+        prev_space = false
+    }
+    out.trim().clone()
+}
+
+fn clip_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let mut_end = max_bytes
+    while mut_end > 0u64 && !s.is_char_boundary(mut_end) { mut_end -= 1u64 }
+    if mut_end == 0u64 { return "".clone() }
+    "${s[0..mut_end]}..."
+}
+
+fn one_line_preview(s: str, max_bytes: u64) -> str {
+    clip_text(collapse_ws(s), max_bytes)
+}
+
+fn append_flat(mut out: str, s: str, max_bytes: u64) {
+    for c in s.chars() {
+        if out.len() >= max_bytes { return }
+        let is_ws = c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32
+        if is_ws {
+            if out.is_empty() { continue }
+            if out.ends_with(" ") { continue }
+            out.push(" ")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+}
+
+fn append_json_values(mut out: str, v: std.json.Value, depth: u64, max_bytes: u64) {
+    if out.len() >= max_bytes || depth > 4u64 { return }
+    match v {
+        .Str { value } => {
+            if !out.is_empty() && !out.ends_with(" ") { out.push(" ") }
+            append_flat(mut out, value, max_bytes)
+        },
+        .Object { keys, values } => {
+            let _ = keys
+            for i in 0..values.len() { append_json_values(mut out, values[i], depth + 1u64, max_bytes) }
+        },
+        .List { items } => {
+            for i in 0..items.len() { append_json_values(mut out, items[i], depth + 1u64, max_bytes) }
+        },
+        _ => (),
+    }
+}
+
+/// summarize.zig `indexLine`: the text values in a call's arguments, in
+/// order, on one line, cut to about `max_bytes` bytes with an ellipsis.
+fn record_index_line(arguments: str, max_bytes: u64) -> str {
+    if arguments.is_empty() { return "".clone() }
+    let flat: str = ""
+    match fx.core.util.parse_json_opt(arguments) {
+        .Some(v) => append_json_values(mut flat, v, 0u64, max_bytes),
+        .None => append_flat(mut flat, arguments.clone(), max_bytes),
+    }
+    let t = flat.trim().clone()
+    if t.len() <= max_bytes { return t }
+    let mut_end = max_bytes
+    while mut_end > 0u64 && !t.is_char_boundary(mut_end) { mut_end -= 1u64 }
+    "${t[0..mut_end].trim()}…"
+}
+
+fn find_call_arguments(messages: Vec<std.json.Value>, upto: u64, call_id: str) -> str {
+    let found: str = ""
+    if call_id.is_empty() { return found }
+    for j in 0..upto {
+        match messages[j].get_view("tool_calls") {
+            .Some(tcs) => match tcs {
+                .List { items } => {
+                    for k in 0..items.len() {
+                        let tc = std.buf.get(items, k)
+                        if fx.core.util.get_str(tc.clone(), "id", "") == call_id {
+                            found = fx.core.util.get_str(tc.clone(), "arguments", "")
+                        }
+                    }
+                },
+                _ => (),
+            },
+            .None => (),
+        }
+    }
+    found
+}
+
+fn message_record_body(messages: Vec<std.json.Value>, start: u64, end: u64) -> str {
+    let out: str = ""
+    for i in start..end {
+        let v = messages[i]
+        let role = msg_role(v)
+        let text = msg_content(v)
+        out.push("${role}:\n")
+        out.push(text)
+        out.push("\n")
+        if v.get_view("tool_name") is .Some {
+            let name = fx.core.util.get_str(v, "tool_name", "")
+            if !name.is_empty() { out.push("tool: ${name}\n") }
+        }
+        if v.get_view("args") is .Some { out.push("args: ${fx.core.util.get_str(v, "args", "")}\n") }
+        out.push("\n")
+    }
+    out
+}
+
+/// summarize.zig `toolFile`: an index line, then the call's id, arguments
+/// and result unchanged.
+fn tool_record_body(v: std.json.Value, args: str) -> str {
+    let out: str = ""
+    let call_id = fx.core.util.get_str(v.clone(), "tool_call_id", fx.core.util.get_str(v, "id", ""))
+    out.push("Call ID: ${call_id}\n\n")
+    if args.is_empty() {
+        out.push("Arguments: (not recorded)\n")
+    } else {
+        out.push("Arguments:\n${args}\n")
+    }
+    out.push("\nResult:\n")
+    out.push(msg_content(v))
+    out.push("\n")
+    out
+}
+
+fn list_compacted_files(id: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let dir = fx.core.sessions.tool_results_dir(id)
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        let name = e.name
+        if name.starts_with("compacted-") { out.push(name.clone()) }
+    }
+    out
+}
+
+fn next_record_number(id: str, letter: str) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let highest: u64 = 0
+    let prefix = "compacted-${letter}"
+    for name in list_compacted_files(id) {
+        if name.starts_with(prefix) && name.ends_with(".txt") && name.len() > prefix.len() + 4u64 {
+            let digits = name[prefix.len()..name.len() - 4u64]
+            match fx.core.util.parse_u64_opt(digits) {
+                .Some(n) => if n <= MAX_RECORD_NUMBER && n > highest { highest = n },
+                .None => (),
+            }
+        }
+    }
+    highest + 1u64
+}
+
+/// The text of the previous compaction, when `messages` starts from a
+/// checkpoint written by an earlier compaction (upstream `checkpoint.encode`).
+fn earlier_checkpoint_of(messages: Vec<std.json.Value>) -> Option<str> {
+    for i in 0..messages.len() {
+        let m = messages[i]
+        let c = fx.core.util.get_str(m.clone(), "content", "")
+        if c.starts_with(MARKER) { return Option.Some(c) }
+        let s = fx.core.util.get_str(m.clone(), "summary", "")
+        if s.starts_with(MARKER) { return Option.Some(s) }
+        let kind = fx.core.util.get_str(m, "kind", "")
+        if (kind == "context_checkpoint" || kind == "compacted_summary") && !c.is_empty() {
+            return Option.Some(c)
+        }
+    }
+    Option.None
+}
+
+/// Whether the conversation ends in a turn still in progress, which upstream
+/// saves as a P part record (`window.Window.splitsLastTurn`).
+fn open_turn_of(messages: Vec<std.json.Value>) -> bool {
+    if messages.len() == 0u64 { return false }
+    let last = messages[messages.len() - 1u64]
+    if fx.core.util.get_bool(last.clone(), "open_turn", false) { return true }
+    msg_role(last) == "user"
+}
+
+/// Keep only handles whose saved record file exists on disk, in order and
+/// without duplicates, so `compact_with_summary` returns clean handles.
+pub fn persisted_handles(id: str, handles: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    for h in handles {
+        if !fx.core.util.exists(fx.core.sessions.tool_result_path(id.clone(), "compacted-${h}.txt")) { continue }
+        let seen = false
+        for i in 0..out.len() { if out[i] == h { seen = true } }
+        if !seen { out.push(h.clone()) }
+    }
+    out
+}
+
+fn max_seq_of(messages: Vec<std.json.Value>, start: u64, end: u64) -> u64 {
+    let found = false
+    let max_seq: u64 = 0
+    for i in start..end {
+        if messages[i].get_view("seq") is .Some {
+            let s = fx.core.util.get_u64(messages[i], "seq", 0u64)
+            if !found || s > max_seq { max_seq = s; found = true }
+        }
+    }
+    if found { max_seq } else { end - start }
+}
+
+fn build_checkpoint_inner(messages: Vec<std.json.Value>, id: str, model_summary: Option<str>) -> Checkpoint needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    let n = messages.len()
+    if n == 0u64 {
+        return Checkpoint { summary: "", kept: [], record_handles: [] }
+    }
+    let roles: Vec<str> = []
+    let texts: Vec<str> = []
+    let msg_tokens: Vec<u64> = []
+    let mut_total: u64 = 0
+    for i in 0..n {
+        let v = messages[i]
+        roles.push(msg_role(v))
+        texts.push(msg_content(v))
+        let t = estimate_message_tokens(v)
+        msg_tokens.push(t)
+        mut_total += t
+    }
+    // Turn starts: each user message starts a new turn, and message 0 always
+    // starts the first turn.
+    let starts: Vec<u64> = []
+    starts.push(0u64)
+    for i in 1..n {
+        if roles[i] == "user" { starts.push(i) }
+    }
+    let turn_count = starts.len()
+    let turn_tokens: Vec<u64> = []
+    for t in 0..turn_count {
+        let from = starts[t]
+        let to = if t + 1u64 < turn_count { starts[t + 1u64] } else { n }
+        let mut_tt: u64 = 0
+        for i in from..to { mut_tt += msg_tokens[i] }
+        turn_tokens.push(mut_tt)
+    }
+    // window.zig split/selectRecentContext: newest turns stay unchanged at
+    // most 4 and within kept_tokens (40% of the room after compaction), from
+    // a compaction point at the current total.
+    let kept_turn_start = window_kept_turn_start(turn_tokens.clone(), mut_total)
+    let cut_idx = if kept_turn_start >= turn_count { n } else { starts[kept_turn_start] }
+    if cut_idx == 0u64 {
+        return Checkpoint { summary: "", kept: clone_messages(messages), record_handles: [] }
+    }
+
+    // Fold an earlier compaction whole into an L ledger record when this
+    // compaction replaces it (upstream `summarize.foldPrevious`).
+    let earlier_opt = earlier_checkpoint_of(messages)
+    let handles: Vec<str> = []
+    let ledger = fx.core.util.jarr()
+    let earlier_text: str = ""
+    match earlier_opt {
+        .Some(prev) => {
+            let l_num = next_record_number(id.clone(), "L")
+            let l_handle = "L${l_num}"
+            // summarize.zig ledgerTitle: `L<d> earlier compaction[, through
+            // turn M<n>][ and tool call T<n>]`.
+            let mut_ltitle = "L${l_num} earlier compaction"
+            match parse_checkpoint(prev.clone()) {
+                .Some(pj) => {
+                    let pt = fx.core.util.get_u64(pj.clone(), "turn_count", 0u64)
+                    let ptools = fx.core.util.get_u64(pj, "tool_count", 0u64)
+                    if pt > 0u64 { mut_ltitle.push(", through turn M${pt}") }
+                    if ptools > 0u64 {
+                        if pt > 0u64 { mut_ltitle.push(" and tool call T${ptools}") }
+                        else { mut_ltitle.push(", through tool call T${ptools}") }
+                    }
+                },
+                .None => (),
+            }
+            fx.core.sessions.write_compacted_record(id.clone(), "compacted-${l_handle}.txt", mut_ltitle, prev.clone())?
+            handles.push(l_handle.clone())
+            let l_obj = std.json.object()
+            l_obj.push("id", fx.core.util.jstr(l_handle.clone()))
+            l_obj.push("text", fx.core.util.jstr(one_line_preview(prev.clone(), 160u64)))
+            ledger.push(l_obj.finish())
+            earlier_text = prev.clone()
+        },
+        .None => (),
+    }
+
+    // Save compacted turns (M records) and their tool calls (T records).
+    let mut_m = next_record_number(id, "M")
+    let mut_t = next_record_number(id, "T")
+    let turn_objs = fx.core.util.jarr()
+    let turn_m_numbers: Vec<u64> = []
+    let mut_compacted_msgs: u64 = 0
+    for t in 0..kept_turn_start {
+        let from = starts[t]
+        let to = if t + 1u64 < turn_count { starts[t + 1u64] } else { n }
+        mut_compacted_msgs += to - from
+        let m_num = mut_m
+        mut_m += 1u64
+        turn_m_numbers.push(m_num)
+        let m_handle = "M${m_num}"
+        let m_file = "compacted-${m_handle}.txt"
+        // summarize.zig turnFile: `M<d> turn[: <first user up to 240 bytes>]`
+        // then `User <d>:\n<first user>\n\n<turn text>`.
+        let first_raw: str = if roles[from] == "user" { texts[from].clone() } else { "".clone() }
+        let mut_header = "M${m_num} turn"
+        let first_idx = record_index_line(first_raw.clone(), 240u64)
+        if !first_idx.is_empty() { mut_header.push(": ${first_idx}") }
+        let body = "User ${m_num}:\n${first_raw}\n\n${message_record_body(messages, from, to)}"
+        fx.core.sessions.write_compacted_record(id, m_file.clone(), mut_header, body)?
+        handles.push(m_handle.clone())
+
+        // Tool calls inside this turn.
+        let tool_handles: Vec<str> = []
+        let turn_tools = fx.core.util.jarr()
+        let mut_first_tool: u64 = 0u64
+        let mut_last_tool: u64 = 0u64
+        for i in from..to {
+            let v = messages[i]
+            if is_tool_message(v) {
+                let t_num = mut_t
+                mut_t += 1u64
+                if mut_first_tool == 0u64 { mut_first_tool = t_num }
+                mut_last_tool = t_num
+                let t_handle = "T${t_num}"
+                let t_file = "compacted-${t_handle}.txt"
+                let tname = fx.core.util.get_str(v.clone(), "tool_name", fx.core.util.get_str(v.clone(), "name", "tool"))
+                let call_id = fx.core.util.get_str(v.clone(), "tool_call_id", fx.core.util.get_str(v.clone(), "id", ""))
+                let call_args = find_call_arguments(messages, i, call_id.clone())
+                let idx_line = record_index_line(call_args.clone(), 240u64)
+                // summarize.zig toolFile: `T<d> <tool>[: <index line>]`.
+                let mut_theader = "T${t_num} ${tname}"
+                if !idx_line.is_empty() { mut_theader.push(": ${idx_line}") }
+                let tbody = tool_record_body(v, call_args.clone())
+                fx.core.sessions.write_compacted_record(id, t_file.clone(), mut_theader, tbody)?
+                handles.push(t_handle.clone())
+                tool_handles.push(t_handle)
+                // checkpoint.zig Tool {number, line, why}: `T<d> <name>: <shortLine>`.
+                let short_idx = record_index_line(call_args, 60u64)
+                let tline = if short_idx.is_empty() { "T${t_num} ${tname}".clone() } else { "T${t_num} ${tname}: ${short_idx}" }
+                let tt = std.json.object()
+                tt.push("number", fx.core.util.ju64(t_num))
+                tt.push("line", fx.core.util.jstr(tline))
+                tt.push("why", fx.core.util.jstr(""))
+                turn_tools.push(tt.finish())
+            }
+        }
+
+        // First user text and final assistant reply stay exact in the payload;
+        // intermediate work is summarized.
+        let user_text: str = if roles[from] == "user" { texts[from].clone() } else { "".clone() }
+        let mut_final: str = ""
+        for i in from..to {
+            if roles[i] == "assistant" {
+                let c = texts[i]
+                if !c.is_empty() { mut_final = c.clone() }
+            }
+        }
+        let mut_work: str = ""
+        for i in from..to {
+            let r = roles[i]
+            if r == "assistant" {
+                let c = texts[i]
+                if !c.is_empty() && c != mut_final {
+                    if !mut_work.is_empty() { mut_work.push("\n") }
+                    mut_work.push(one_line_preview(c, 300u64))
+                }
+            } else if r != "user" {
+                let c = texts[i]
+                if !c.is_empty() {
+                    if !mut_work.is_empty() { mut_work.push("\n") }
+                    mut_work.push("${r}: ${one_line_preview(c, 200u64)}")
+                }
+            }
+        }
+        // checkpoint.zig Turn {number, users, work, final, first_tool, last_tool, tools}.
+        let users_list: Vec<str> = []
+        for ui in from..to {
+            if roles[ui] == "user" && !texts[ui].is_empty() { users_list.push(texts[ui].clone()) }
+        }
+        let to_obj = std.json.object()
+        to_obj.push("number", fx.core.util.ju64(m_num))
+        to_obj.push("users", fx.core.util.jstr_list(users_list))
+        to_obj.push("work", fx.core.util.jstr(mut_work.clone()))
+        to_obj.push("final", fx.core.util.jstr(mut_final.clone()))
+        to_obj.push("first_tool", fx.core.util.ju64(mut_first_tool))
+        to_obj.push("last_tool", fx.core.util.ju64(mut_last_tool))
+        to_obj.push("tools", .List { items: turn_tools })
+        turn_objs.push(to_obj.finish())
+    }
+
+    let kept_raw = clone_messages(messages[cut_idx..n])
+    let covers = max_seq_of(messages, 0u64, cut_idx)
+
+    // Build the human summary: either the caller's model summary or an
+    // extractive heuristic over the compacted turns.
+    let mut_summary: str = ""
+    if model_summary is .Some(ms) && !ms.trim().is_empty() {
+        mut_summary = ms.trim().clone()
+    } else {
+        mut_summary = "Earlier conversation summary:\n"
+        for t in 0..kept_turn_start {
+            let from = starts[t]
+            let to = if t + 1u64 < turn_count { starts[t + 1u64] } else { n }
+            let user: str = one_line_preview(texts[from], 160u64)
+            let mut_final: str = ""
+            for i in from..to {
+                if roles[i] == "assistant" && !texts[i].is_empty() { mut_final = texts[i].clone() }
+            }
+            let m_num = turn_m_numbers[t]
+            mut_summary.push("- Turn M${m_num} user: ${user}\n")
+            if !mut_final.is_empty() {
+                mut_summary.push("  assistant: ${one_line_preview(mut_final, 160u64)}\n")
+            }
+        }
+        mut_summary = clip_text(mut_summary.trim(), 6000u64)
+    }
+
+    // Persist the text this compaction adds to a turn still in progress as a
+    // P part record (upstream `summarize.compact`'s `open_part`).
+    let part_objs = fx.core.util.jarr()
+    let mut_is_open = false
+    let mut_open_last_part: u64 = 0u64
+    if open_turn_of(messages) {
+        mut_is_open = true
+        let next_p = next_record_number(id.clone(), "P")
+        let prev_p = if next_p > 1u64 { next_p - 1u64 } else { 0u64 }
+        let p_handle = "P${next_p}"
+        let p_header = "P${next_p} part of the turn in progress; follows P${prev_p}"
+        fx.core.sessions.write_compacted_record(id.clone(), "compacted-${p_handle}.txt", p_header, mut_summary.clone())?
+        handles.push(p_handle.clone())
+        let p_obj = std.json.object()
+        p_obj.push("number", fx.core.util.ju64(next_p))
+        p_obj.push("record", fx.core.util.jstr(p_handle.clone()))
+        p_obj.push("text", fx.core.util.jstr(mut_summary.clone()))
+        part_objs.push(p_obj.finish())
+        mut_open_last_part = next_p
+    }
+
+    let kept_arr = fx.core.util.jarr()
+    for m in kept_raw { kept_arr.push(m.clone()) }
+    let final_handles = persisted_handles(id.clone(), handles.clone())
+
+    // checkpoint.zig OpenTurn {users, work, text, last_part, first_tool, last_tool, tools}.
+    let open_parts = fx.core.util.jarr()
+    let open_value: std.json.Value = if mut_is_open {
+        let oo = std.json.object()
+        oo.push("users", fx.core.util.jstr_list([]))
+        oo.push("work", fx.core.util.jstr(""))
+        oo.push("text", fx.core.util.jstr(OPEN_TURN_MARKER))
+        oo.push("last_part", fx.core.util.ju64(mut_open_last_part))
+        oo.push("first_tool", fx.core.util.ju64(0u64))
+        oo.push("last_tool", fx.core.util.ju64(0u64))
+        oo.push("tools", .List { items: open_parts })
+        oo.finish()
+    } else {
+        .Null
+    }
+
+    // checkpoint.zig Payload field order: entries, used, earlier, turns, open,
+    // turn_count, tool_count, ledger_count, highest, saved, provider,
+    // runtime_context, toolbox_menu. `entries`/`used`/`highest` are canonical
+    // `checkpoint.zig` shapes derived from framed events, compacted messages,
+    // the earlier ledger and the rendered summary.
+    let existing_l = next_record_number(id.clone(), "L")
+    let ledger_count = if existing_l > 1u64 { existing_l - 1u64 } else { 0u64 }
+    let (entries_v, used_v, highest_v) = fx.core.sessions.checkpoint_arrays_from_compaction(
+        fx.core.sessions.read_events(id.clone()),
+        messages.clone(),
+        earlier_text.clone(),
+        mut_summary.clone(),
+    )
+    let payload = std.json.object()
+    payload.push("entries", entries_v)
+    payload.push("used", used_v)
+    payload.push("earlier", fx.core.util.jstr(mut_summary.clone()))
+    payload.push("turns", .List { items: turn_objs })
+    payload.push("open", open_value)
+    payload.push("turn_count", fx.core.util.ju64(if mut_m > 1u64 { mut_m - 1u64 } else { 0u64 }))
+    payload.push("tool_count", fx.core.util.ju64(if mut_t > 1u64 { mut_t - 1u64 } else { 0u64 }))
+    payload.push("ledger_count", fx.core.util.ju64(ledger_count))
+    payload.push("highest", highest_v)
+    payload.push("saved", fx.core.util.jbool(true))
+    payload.push("provider", .Null)
+    payload.push("runtime_context", .List { items: fx.core.util.jarr() })
+    payload.push("toolbox_menu", .Null)
+    let summary_text = "${MARKER}${payload.finish().encode()}"
+
+    // Post-compaction message array: the checkpoint message followed by all
+    // kept raw messages. The message content is the compacted text rather
+    // than the full JSON payload, so the model context shrinks.
+    let rendered: str = "Earlier conversation compacted.\n"
+    rendered.push(mut_summary)
+    if final_handles.len() > 0u64 {
+        let joined_handles: str = ""
+        for hi in 0..final_handles.len() {
+            if hi > 0u64 { joined_handles.push(", ") }
+            joined_handles.push(final_handles[hi])
+        }
+        rendered.push("\nSaved records: ${joined_handles}")
+        rendered.push("\n<compacted_conversation>\n")
+        for hi in 0..final_handles.len() {
+            rendered.push("[${final_handles[hi]}] ${final_handles[hi]}\n")
+        }
+        rendered.push("</compacted_conversation>")
+    }
+    let out_msgs: Vec<std.json.Value> = []
+    let cp = std.json.object()
+    cp.push("role", fx.core.util.jstr("system"))
+    cp.push("kind", fx.core.util.jstr("context_checkpoint"))
+    cp.push("content", fx.core.util.jstr(rendered))
+    cp.push("handles", fx.core.util.jstr_list(final_handles.clone()))
+    cp.push("summary", fx.core.util.jstr(summary_text.clone()))
+    cp.push("covers_through_seq", fx.core.util.ju64(covers))
+    out_msgs.push(cp.finish())
+    for m in kept_raw { out_msgs.push(m.clone()) }
+    Checkpoint { summary: summary_text, kept: out_msgs, record_handles: final_handles }
+}
+
+/// Builds a compacted checkpoint with a deterministic extractive summary.
+pub fn build_checkpoint(messages: Vec<std.json.Value>, id: str) -> Checkpoint needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    build_checkpoint_inner(messages, id, Option.None)?
+}
+
+pub fn compact_local(messages: Vec<std.json.Value>, id: str) -> CompactionResult needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    let before = estimate_tokens(messages)
+    let cp = build_checkpoint_inner(messages, id, Option.None)?
+    let after = estimate_tokens(cp.kept)
+    CompactionResult {
+        messages: cp.kept,
+        summary: cp.summary,
+        record_handles: cp.record_handles,
+        tokens_before: before,
+        tokens_after: after,
+    }
+}
+
+/// Compacts using a model-provided summary for the older turns.
+pub fn compact_with_summary(messages: Vec<std.json.Value>, id: str, model_summary: str) -> CompactionResult needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    let before = estimate_tokens(messages)
+    let cp = build_checkpoint_inner(messages, id, Option.Some(model_summary.clone()))?
+    let after = estimate_tokens(cp.kept)
+    CompactionResult {
+        messages: cp.kept,
+        summary: cp.summary,
+        record_handles: cp.record_handles,
+        tokens_before: before,
+        tokens_after: after,
+    }
+}
+
+/// Auto-compaction check: when estimated tokens reach `percent` of
+/// `capacity_tokens`, runs local compaction; otherwise leaves messages intact.
+pub fn maybe_compact(messages: Vec<std.json.Value>, id: str, percent: u64, capacity_tokens: u64) -> CompactionResult needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    let before = estimate_tokens(messages)
+    let pct = if percent == 0u64 { 80u64 } else if percent > 100u64 { 100u64 } else { percent }
+    if capacity_tokens == 0u64 {
+        return CompactionResult { messages: clone_messages(messages), summary: "", record_handles: [], tokens_before: before, tokens_after: before }
+    }
+    let threshold = capacity_tokens * pct / 100u64
+    if before >= threshold {
+        return compact_local(messages, id)?
+    }
+    CompactionResult { messages: clone_messages(messages), summary: "", record_handles: [], tokens_before: before, tokens_after: before }
+}
+
+// ---------------------------------------------------------------------------
+// Full-text search over compacted records
+
+fn token_class_letter(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || c >= 128u32
+}
+
+fn token_class_digit(c: u32) -> bool {
+    c >= 48u32 && c <= 57u32
+}
+
+fn singular_word(w: str) -> str {
+    if w.len() <= 3u64 { return w.clone() }
+    let last = w.byte(w.len() - 1u64)
+    let prev = w.byte(w.len() - 2u64)
+    if last == 115u8 && prev != 115u8 {
+        return w[0..w.len() - 1u64].clone()
+    }
+    w.clone()
+}
+
+/// ASCII/lowercase singularized word tokens; letters (including non-ASCII)
+/// and digits form separate words.
+pub fn tokenize(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: str = ""
+    let kind: u32 = 0u32 // 0 none, 1 letter, 2 digit
+    for c in text.chars() {
+        let k: u32 = if token_class_letter(c) { 1u32 } else if token_class_digit(c) { 2u32 } else { 0u32 }
+        if k == 0u32 {
+            if cur.len() > 0u64 { out.push(singular_word(cur)); cur = "" ; kind = 0u32 }
+            continue
+        }
+        if k != kind && cur.len() > 0u64 {
+            out.push(singular_word(cur))
+            cur = ""
+        }
+        kind = k
+        let lc: u32 = if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+        cur.push_scalar(lc)
+    }
+    if cur.len() > 0u64 { out.push(singular_word(cur)) }
+    out
+}
+
+fn term_index(terms: Vec<str>, tok: str) -> Option<u64> {
+    for i in 0..terms.len() {
+        if terms[i] == tok { return Option.Some(i) }
+    }
+    Option.None
+}
+
+pub fn prepare_query(phrases: Vec<str>) -> Query {
+    let terms: Vec<str> = []
+    let out_phrases: Vec<Phrase> = []
+    let raw: Vec<str> = []
+    let omitted: Vec<str> = []
+    for pi in 0..phrases.len() {
+        let phrase_raw = phrases[pi].trim().clone()
+        if pi >= SEARCH_PHRASE_LIMIT {
+            if !phrase_raw.is_empty() { omitted.push(phrase_raw) }
+            continue
+        }
+        let toks = tokenize(phrase_raw)
+        if toks.len() == 0u64 { continue }
+        let p_tokens: Vec<str> = []
+        let valid = true
+        for t in toks {
+            let idx = term_index(terms, t)
+            if idx is .None {
+                if terms.len() >= SEARCH_TERM_LIMIT { valid = false; continue }
+                terms.push(t.clone())
+            }
+            p_tokens.push(t.clone())
+        }
+        if valid && p_tokens.len() > 0u64 {
+            raw.push(phrase_raw.clone())
+            out_phrases.push(Phrase { raw: phrase_raw, tokens: p_tokens })
+        }
+    }
+    Query { terms: terms, phrases: out_phrases, raw: raw, omitted: omitted }
+}
+
+fn record_handle_of(file: str) -> str {
+    if file.starts_with("compacted-") && file.ends_with(".txt") {
+        let inner = file[10u64..file.len() - 4u64]
+        return inner.clone()
+    }
+    file.clone()
+}
+
+fn phrase_occurrences(tokens: Vec<str>, phrase: Vec<str>) -> u64 {
+    if phrase.len() == 0u64 || tokens.len() < phrase.len() { return 0u64 }
+    let count: u64 = 0
+    if tokens.len() >= phrase.len() {
+        for start in 0..(tokens.len() - phrase.len() + 1u64) {
+            let eq = true
+            for j in 0..phrase.len() {
+                if tokens[start + j] != phrase[j] { eq = false; break }
+            }
+            if eq { count += 1u64 }
+        }
+    }
+    count
+}
+
+fn line_best_score(line: str, q: Query) -> u64 {
+    let toks = tokenize(line)
+    let score: u64 = 0
+    for t in toks {
+        if term_index(q.terms, t) is .Some { score += 1u64 }
+    }
+    for pi in 0..q.phrases.len() {
+        let n = phrase_occurrences(toks, q.phrases[pi].tokens)
+        score += n * 4u64
+    }
+    score
+}
+
+fn best_lines_json(text: str, q: Query, max_lines: u64) -> std.json.Value {
+    // Score each line and keep the top few, then restore line order.
+    let lines = text.split("\n")
+    let scores: Vec<u64> = []
+    for line in lines { scores.push(line_best_score(line, q)) }
+    let chosen: Vec<u64> = []
+    let used: Vec<bool> = []
+    for i in 0..lines.len() { used.push(false) }
+    for i in 0..lines.len() {
+        if chosen.len() >= max_lines { break }
+        let mut_best: u64 = 0u64
+        let mut_idx: Option<u64> = Option.None
+        for j in 0..lines.len() {
+            if used[j] || scores[j] == 0u64 { continue }
+            if mut_idx is .None || scores[j] > mut_best {
+                mut_best = scores[j]
+                mut_idx = Option.Some(j)
+            }
+        }
+        let .Some(bi) = mut_idx else { break }
+        used[bi] = true
+        chosen.push(bi)
+    }
+    chosen.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let arr = fx.core.util.jarr()
+    for idx in chosen {
+        let o = std.json.object()
+        o.push("line_number", fx.core.util.ju64(idx + 1u64))
+        o.push("text", fx.core.util.jstr(clip_text(lines[idx], 500u64)))
+        o.push("score", fx.core.util.ju64(scores[idx]))
+        arr.push(o.finish())
+    }
+    .List { items: arr }
+}
+
+fn make_snippet(text: str, best_lines: std.json.Value, max_bytes: u64) -> str {
+    if text.len() <= 1200u64 { return text.clone() }
+    match best_lines {
+        .List { items } => {
+            let out: str = ""
+            for i in 0..items.len() {
+                let item = std.buf.get(items, i)
+                let t = fx.core.util.get_str(item, "text", "")
+                if !t.is_empty() {
+                    if !out.is_empty() { out.push("\n") }
+                    out.push(t)
+                    if out.len() >= max_bytes { break }
+                }
+            }
+            if out.is_empty() { return clip_text(text, max_bytes) }
+            clip_text(out, max_bytes)
+        },
+        _ => clip_text(text, max_bytes),
+    }
+}
+
+/// BM25-like search over compacted-M/T/L records, singular/plural aware,
+/// rare terms weighted more, phrase order boosted.
+pub fn search_compacted(id: str, phrases: Vec<str>, limit: u64) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let q = prepare_query(phrases)
+    let out_obj = std.json.object()
+    let lim = if limit == 0u64 { SEARCH_RESULT_LIMIT } else { limit }
+    if q.terms.len() == 0u64 {
+        out_obj.push("phrases", fx.core.util.jstr_list(q.raw))
+        out_obj.push("omitted_phrases", fx.core.util.jstr_list(q.omitted))
+        out_obj.push("results", .List { items: fx.core.util.jarr() })
+        out_obj.push("count", fx.core.util.ju64(0u64))
+        return out_obj.finish()
+    }
+    let docs: Vec<Doc> = []
+    for file in list_compacted_files(id) {
+        let .Some(content) = fx.core.sessions.read_tool_result_record(id, file.clone()) else { continue }
+        let text = if content.len() > MAX_SEARCH_FILE_BYTES { content[0..MAX_SEARCH_FILE_BYTES].clone() } else { content }
+        let title_end: u64 = fx.core.util.find_opt(text, "\n") ?? text.len()
+        let header = text[0..title_end]
+        let body_start = if title_end < text.len() { title_end + 1u64 } else { text.len() }
+        let body = text[body_start..]
+        // Index line counts as often as three body lines.
+        let weighted = "${header}\n${header}\n${header}\n${body}"
+        let toks = tokenize(weighted)
+        let counts: Vec<u64> = []
+        for i in 0..q.terms.len() { counts.push(0u64) }
+        for tok in toks {
+            match term_index(q.terms, tok) {
+                .Some(ti) => counts[ti] += 1u64,
+                .None => (),
+            }
+        }
+        let hits: Vec<u64> = []
+        for pi in 0..q.phrases.len() { hits.push(phrase_occurrences(toks, q.phrases[pi].tokens)) }
+        docs.push(Doc {
+            handle: record_handle_of(file.clone()),
+            file: file.clone(),
+            text: text,
+            tokens: toks,
+            counts: counts,
+            phrase_hits: hits,
+            score: 0.0,
+        })
+    }
+    let n_docs = docs.len()
+    // Document frequencies and average document length.
+    let df: Vec<u64> = []
+    for i in 0..q.terms.len() { df.push(0u64) }
+    let total_len: u64 = 0
+    for d in docs {
+        total_len += d.tokens.len()
+        for ti in 0..q.terms.len() {
+            if ti < d.counts.len() && d.counts[ti] > 0u64 { df[ti] += 1u64 }
+        }
+    }
+    let n_f = n_docs.to_f64()
+    let avgdl = if n_docs == 0u64 { 1.0 } else { let a = total_len.to_f64() / n_f; if a < 1.0 { 1.0 } else { a } }
+    let idf: Vec<f64> = []
+    for ti in 0..q.terms.len() {
+        let d = df[ti].to_f64()
+        let val = std.f64.ln(1.0 + (n_f - d + 0.5) / (d + 0.5))
+        idf.push(val)
+    }
+    // Score documents.
+    let mut_docs = docs
+    for di in 0..mut_docs.len() {
+        let d_len = mut_docs[di].tokens.len().to_f64()
+        let mut_score: f64 = 0.0
+        let k1 = 1.2
+        let b = 0.75
+        for ti in 0..q.terms.len() {
+            let f = mut_docs[di].counts[ti].to_f64()
+            if f <= 0.0 { continue }
+            let denom = f + k1 * (1.0 - b + b * d_len / avgdl)
+            mut_score += idf[ti] * f * (k1 + 1.0) / denom
+        }
+        for pi in 0..q.phrases.len() {
+            let hits = mut_docs[di].phrase_hits[pi]
+            if hits > 0u64 {
+                let mut_boost: f64 = 0.0
+                for pt in q.phrases[pi].tokens {
+                    match term_index(q.terms, pt) {
+                        .Some(ti) => mut_boost += idf[ti],
+                        .None => (),
+                    }
+                }
+                mut_score += mut_boost * hits.to_f64()
+            }
+        }
+        mut_docs[di].score = mut_score
+    }
+    mut_docs.sort_by({ a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { std.text.cmp(a.handle, b.handle) } })
+    let arr = fx.core.util.jarr()
+    let mut_count: u64 = 0
+    for di in 0..mut_docs.len() {
+        if mut_count >= lim { break }
+        let d = mut_docs[di]
+        if d.score <= 0.0 { continue }
+        let lines_val = best_lines_json(d.text, q, 4u64)
+        let snippet = record_excerpt(d.text.clone(), q.terms.clone(), idf.clone(), RESULT_SHOWN_BYTES)
+        let o = std.json.object()
+        o.push("handle", fx.core.util.jstr(d.handle))
+        o.push("file", fx.core.util.jstr(d.file))
+        o.push("score", std.json.Value.from_f64(d.score))
+        o.push("snippet", fx.core.util.jstr(snippet))
+        o.push("best_lines", lines_val)
+        arr.push(o.finish())
+        mut_count += 1u64
+    }
+    out_obj.push("phrases", fx.core.util.jstr_list(q.raw))
+    out_obj.push("omitted_phrases", fx.core.util.jstr_list(q.omitted))
+    out_obj.push("results", .List { items: arr })
+    out_obj.push("count", fx.core.util.ju64(mut_count))
+    out_obj.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Bounded tool-result reads and storage
+
+fn valid_handle(h: str) -> bool {
+    if h.is_empty() || h.len() > 255u64 { return false }
+    if h == "." || h == ".." { return false }
+    if h.contains("/") || h.contains("\\") { return false }
+    if h.contains("..") { return false }
+    true
+}
+
+fn resolve_handle(h: str) -> str {
+    // Accept compacted record IDs such as T12 / M3 as well as direct file handles.
+    if h.len() >= 2u64 && h.len() <= 24u64 {
+        let first = h.byte(0)
+        if first == 84u8 || first == 77u8 || first == 76u8 || first == 80u8 || first == 116u8 || first == 109u8 || first == 108u8 || first == 112u8 {
+            let digits = h[1u64..]
+            if fx.core.util.parse_u64_opt(digits) is .Some {
+                let upper: str = ""
+                if first == 116u8 || first == 84u8 { upper.push("T") }
+                else if first == 109u8 || first == 77u8 { upper.push("M") }
+                else if first == 108u8 || first == 76u8 { upper.push("L") }
+                else { upper.push("P") }
+                return "compacted-${upper}${digits}.txt"
+            }
+        }
+    }
+    h.clone()
+}
+
+fn error_json(msg: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("ok", fx.core.util.jbool(false))
+    o.push("error", fx.core.util.jstr(msg))
+    o.finish()
+}
+
+fn floor_boundary(s: str, at: u64) -> u64 {
+    let i: u64 = if at > s.len() { s.len() } else { at }
+    while i > 0u64 && !s.is_char_boundary(i) { i -= 1u64 }
+    i
+}
+
+/// First byte offset of case-insensitive `needle` in `hay`, if present.
+fn query_match_pos(hay: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len() > hay.len() { return Option.None }
+    let limit = hay.len() - needle.len()
+    let mut_i: u64 = 0u64
+    while mut_i <= limit {
+        let mut_eq = true
+        let mut_j: u64 = 0u64
+        while mut_j < needle.len() {
+            if fx.core.util.ascii_lower(hay.byte(mut_i + mut_j)) != fx.core.util.ascii_lower(needle.byte(mut_j)) { mut_eq = false; break }
+            mut_j += 1u64
+        }
+        if mut_eq { return Option.Some(mut_i) }
+        mut_i += 1u64
+    }
+    Option.None
+}
+
+/// Upstream `result_store.zig:631-680` (`searchByQueryManaged`) plus the CLI's
+/// head/tail preview cap: a matching line longer than the query budget is
+/// clipped to a short window centered on the match, so huge stored lines still
+/// show the queried text inside the 4096-byte tool-result preview.
+/// Returns `(snippet, clipped)`.
+fn query_snippet(line: str, query: str, budget: u64) -> (str, bool) {
+    if line.len() <= budget { return (line.clone(), false) }
+    let room = if budget > 6u64 { budget - 6u64 } else { 0u64 }
+    // Reserve 4 bytes for UTF-8 boundary snapping at the window edges.
+    if room <= 4u64 { return ("".clone(), true) }
+    let mut_start: u64 = 0u64
+    let mut_end: u64 = line.len()
+    let win: u64 = if room - 4u64 < QUERY_SNIPPET_WINDOW { room - 4u64 } else { QUERY_SNIPPET_WINDOW }
+    match query_match_pos(line, query) {
+        .Some(pos) => {
+            let match_end: u64 = if pos + query.len() <= line.len() { pos + query.len() } else { line.len() }
+            let need = match_end - pos
+            if need > win { return ("".clone(), true) }
+            let center = pos + need / 2u64
+            let half = win / 2u64
+            mut_start = if center > half { center - half } else { 0u64 }
+            mut_end = mut_start + win
+            if mut_end > line.len() {
+                mut_end = line.len()
+                mut_start = if mut_end > win { mut_end - win } else { 0u64 }
+            }
+            // Keep the entire match inside the window after clamping.
+            if pos < mut_start {
+                mut_start = pos
+                mut_end = if mut_start + win <= line.len() { mut_start + win } else { line.len() }
+            }
+            if match_end > mut_end {
+                mut_end = match_end
+                mut_start = if mut_end > win { mut_end - win } else { 0u64 }
+            }
+            while mut_start > pos && (line.byte(mut_start) & 192u8) == 128u8 { mut_start -= 1u64 }
+            while mut_end < match_end && (line.byte(mut_end) & 192u8) == 128u8 { mut_end += 1u64 }
+        },
+        .None => {
+            mut_end = if line.len() < win { line.len() } else { win }
+            while mut_end < line.len() && (line.byte(mut_end) & 192u8) == 128u8 { mut_end += 1u64 }
+        },
+    }
+    let pre = if mut_start > 0u64 { "..." } else { "" }
+    let post = if mut_end < line.len() { "..." } else { "" }
+    ("${pre}${line[mut_start..mut_end]}${post}", true)
+}
+
+/// Implements read_tool_result: search compacted records, query lines of a
+/// stored result, or read a bounded byte range from a stored result.
+pub fn read_tool_result_json(
+    id: str,
+    handle_opt: Option<str>,
+    query_opt: Option<str>,
+    start_byte_opt: Option<u64>,
+    byte_count_opt: Option<u64>,
+    search_phrases: Vec<str>,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    if search_phrases.len() > 0u64 {
+        if handle_opt is .Some(h) && !h.is_empty() {
+            return error_json("read_tool_result: search finds saved turns and takes no handle; to find text in this handle's output, pass query instead")
+        }
+        let found = search_compacted(id, search_phrases, SEARCH_RESULT_LIMIT)
+        let o = std.json.object()
+        o.push("ok", fx.core.util.jbool(true))
+        o.push("mode", fx.core.util.jstr("search"))
+        o.push("search", found)
+        return o.finish()
+    }
+    let .Some(handle_raw) = handle_opt else { return error_json("read_tool_result field \"handle\" must not be empty") }
+    let handle = handle_raw.trim().clone()
+    if !valid_handle(handle) { return error_json("read_tool_result field \"handle\" must not be empty") }
+    let file = resolve_handle(handle.clone())
+    let .Some(text) = fx.core.sessions.read_tool_result_record(id, file.clone()) else {
+        return error_json("read_tool_result failed for handle ${handle}: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.")
+    }
+    let total = text.len()
+    if query_opt is .Some(qraw) && !qraw.trim().is_empty() {
+        let query = qraw.trim().clone()
+        let match_limit = if QUERY_OUTPUT_LIMIT < READ_MAX_BYTES - 200u64 { QUERY_OUTPUT_LIMIT } else { READ_MAX_BYTES - 200u64 }
+        let mut_out: str = ""
+        let mut_matches: u64 = 0u64
+        let mut_truncated: bool = false
+        let lines = text.split("\n")
+        for i in 0..lines.len() {
+            let line = lines[i]
+            if !fx.core.util.contains_ci(line, query) { continue }
+            if mut_matches >= QUERY_MAX_MATCHES { mut_truncated = true; break }
+            let mut_digits: u64 = 1u64
+            let mut_num = i + 1u64
+            while mut_num >= 10u64 { mut_num = mut_num / 10u64; mut_digits += 1u64 }
+            let framing = mut_digits + 2u64
+            if mut_out.len() + framing >= match_limit { mut_truncated = true; break }
+            let budget = match_limit - mut_out.len() - framing
+            let (snippet, clipped) = query_snippet(line, query, budget)
+            if snippet.is_empty() && line.len() > 0u64 { mut_truncated = true; break }
+            mut_out.push("${i + 1u64}|${snippet}\n")
+            mut_matches += 1u64
+            if clipped { mut_truncated = true; break }
+        }
+        if mut_matches == 0u64 {
+            mut_out.push("(no matches)\n")
+        }
+        let o = std.json.object()
+        o.push("ok", fx.core.util.jbool(true))
+        o.push("mode", fx.core.util.jstr("query"))
+        o.push("handle", fx.core.util.jstr(handle))
+        o.push("query", fx.core.util.jstr(query))
+        o.push("content", fx.core.util.jstr(mut_out))
+        o.push("matches", fx.core.util.ju64(mut_matches))
+        o.push("truncated", fx.core.util.jbool(mut_truncated))
+        o.push("total_bytes", fx.core.util.ju64(total))
+        return o.finish()
+    }
+    let mut_start: u64 = 0
+    if start_byte_opt is .Some(sb) {
+        if sb == 0u64 { return error_json("read_tool_result field \"start_byte\" must be a positive integer") }
+        mut_start = sb - 1u64
+    }
+    let requested = match byte_count_opt {
+        .Some(bc) => if bc == 0u64 { READ_DEFAULT_BYTES } else if bc > READ_MAX_BYTES { READ_MAX_BYTES } else { bc },
+        .None => READ_DEFAULT_BYTES,
+    }
+    if mut_start > total { mut_start = total }
+    let mut_end = mut_start + requested
+    if mut_end > total { mut_end = total }
+    let safe_start = floor_boundary(text, mut_start)
+    let safe_end = floor_boundary(text, mut_end)
+    let content = text[safe_start..safe_end].clone()
+    let truncated = safe_end < total
+    let o = std.json.object()
+    o.push("ok", fx.core.util.jbool(true))
+    o.push("mode", fx.core.util.jstr("range"))
+    o.push("handle", fx.core.util.jstr(handle))
+    o.push("content", fx.core.util.jstr(content))
+    o.push("start_byte", fx.core.util.ju64(safe_start + 1u64))
+    o.push("end_byte", fx.core.util.ju64(safe_end))
+    o.push("total_bytes", fx.core.util.ju64(total))
+    o.push("byte_count", fx.core.util.ju64(safe_end - safe_start))
+    o.push("truncated", fx.core.util.jbool(truncated))
+    let next_opt: Option<u64> = if truncated { Option.Some(safe_end + 1u64) } else { Option.None }
+    match next_opt {
+        .Some(next) => o.push("next_start_byte", fx.core.util.ju64(next)),
+        .None => o.push("next_start_byte", .Null),
+    }
+    o.finish()
+}
+
+fn next_result_number(id: str) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let highest: u64 = 0
+    let dir = fx.core.sessions.tool_results_dir(id)
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 1u64 }
+    for e in entries {
+        let name = e.name
+        if name.starts_with("result-") && name.ends_with(".txt") {
+            let digits = name[7u64..name.len() - 4u64]
+            match fx.core.util.parse_u64_opt(digits) {
+                .Some(n) => if n > highest { highest = n },
+                .None => (),
+            }
+        }
+    }
+    highest + 1u64
+}
+
+/// Stores a result externally as its content-addressed v2 blob handle
+/// `result-<64hex>.txt` (result_store.zig `blobHandle`, artifact_digest.zig)
+/// and returns `(handle, true)`. Every result is stored, inline ones too;
+/// the same bytes always get the same handle. The `stored` flag is kept for
+/// source compatibility and is always true on success.
+pub fn record_tool_result(id: str, content: str) -> (str, bool) needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    let handle = "result-${fx.core.util.sha256_hex(content.clone())}.txt"
+    fx.core.sessions.write_tool_result(id, handle.clone(), content)?
+    (handle, true)
+}
+
+// ---------------------------------------------------------------------------
+// window.zig: token window split, records.zig excerpt, ledger.zig candidates
+
+fn percent_of(tokens: u64, percent: u64) -> u64 {
+    tokens / 100u64 * percent + tokens % 100u64 * percent / 100u64
+}
+
+/// Index of the first turn kept raw (`window.selectRecentContext` over turn
+/// costs): newest turns at most `max_kept_turns`, total within `kept_tokens`
+/// (40% of the room after compaction at `compaction_point_tokens`); a newest
+/// turn larger than the target is not kept. Returns `turn_tokens.len()` when
+/// nothing is kept.
+pub fn window_kept_turn_start(turn_tokens: Vec<u64>, compaction_point_tokens: u64) -> u64 {
+    let turn_count = turn_tokens.len()
+    if turn_count == 0u64 { return 0u64 }
+    // Size.afterTokens: compaction point / 2; conversationTokens with an
+    // unknown fixed part: half the after room; kept = 40% of that.
+    let after = compaction_point_tokens / 2u64
+    let room = after - after / 2u64
+    let kept_tokens = percent_of(room, KEPT_PERCENT)
+    let selected_any = false
+    let turns_used: u64 = 0u64
+    let total: u64 = 0u64
+    let sel: u64 = turn_count
+    let idx: u64 = turn_count
+    while idx > 0u64 {
+        idx = idx - 1u64
+        if selected_any && turns_used >= KEEP_TURNS { break }
+        let cost = turn_tokens[idx]
+        if !selected_any && cost > kept_tokens { break }
+        if selected_any && total + cost > kept_tokens { break }
+        total = total + cost
+        sel = idx
+        selected_any = true
+        turns_used = turns_used + 1u64
+    }
+    sel
+}
+
+fn excerpt_break_after(body: str, from: u64, to: u64) -> Option<u64> {
+    let i = from
+    while i < to && i < body.len() {
+        let b = body.byte(i)
+        if b == 10u8 { return Option.Some(i - from + 1u64) }
+        if b == 92u8 && i + 1u64 < body.len() && body.byte(i + 1u64) == 110u8 { return Option.Some(i - from + 2u64) }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn excerpt_break_before(body: str, from: u64, to: u64) -> Option<u64> {
+    let idx = to
+    while idx > from {
+        idx = idx - 1u64
+        let b = body.byte(idx)
+        if b == 10u8 { return Option.Some(idx - from + 1u64) }
+        if idx > from && b == 110u8 && body.byte(idx - 1u64) == 92u8 { return Option.Some(idx - from + 1u64) }
+    }
+    Option.None
+}
+
+/// records.zig `excerpt`: all of `body` when short, else `shown_bytes` holding
+/// the most query words weighted by rarity, ends moved to nearby line breaks
+/// (or escaped `\n`), never splitting a UTF-8 character.
+pub fn record_excerpt(body: str, terms: Vec<str>, weights: Vec<f64>, shown_bytes: u64) -> str {
+    if body.len() <= shown_bytes { return body.clone() }
+    let hits_at: Vec<u64> = []
+    let hits_term: Vec<u64> = []
+    let cur = std.bytes.Bytes.new()
+    let cur_start: u64 = 0u64
+    let kind: u32 = 0u32
+    let i: u64 = 0u64
+    while i <= body.len() {
+        let k: u32 = if i == body.len() {
+            0u32
+        } else {
+            let b = body.byte(i)
+            let is_letter = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b >= 128u8
+            let is_digit = b >= 48u8 && b <= 57u8
+            if is_letter { 1u32 } else if is_digit { 2u32 } else { 0u32 }
+        }
+        if k == 0u32 {
+            if cur.len() > 0u64 {
+                let tok = singular_word(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+                kind = 0u32
+                match term_index(terms.clone(), tok) {
+                    .Some(ti) => {
+                        hits_at.push(cur_start)
+                        hits_term.push(ti)
+                    },
+                    .None => (),
+                }
+            }
+            i = i + 1u64
+            continue
+        }
+        if k != kind && cur.len() > 0u64 {
+            let tok = singular_word(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+            match term_index(terms.clone(), tok) {
+                .Some(ti) => {
+                    hits_at.push(cur_start)
+                    hits_term.push(ti)
+                },
+                .None => (),
+            }
+        }
+        if cur.len() == 0u64 { cur_start = i }
+        kind = k
+        let b = body.byte(i)
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        cur.push_byte(lb)
+        i = i + 1u64
+    }
+    if hits_at.len() == 0u64 { return body[0..floor_boundary(body.clone(), shown_bytes)].clone() }
+    let span = shown_bytes * 3u64 / 4u64
+    let counts: Vec<u64> = []
+    for _ in 0..terms.len() { counts.push(0u64) }
+    let covered: f64 = 0.0
+    let best: f64 = -1.0
+    let best_first: u64 = 0u64
+    let best_last: u64 = 0u64
+    let end: u64 = 0u64
+    for first in 0..hits_at.len() {
+        let hit_at = hits_at[first]
+        while end < hits_at.len() && hits_at[end] < hit_at + span {
+            let term = hits_term[end]
+            if term < counts.len() {
+                if counts[term] == 0u64 { covered = covered + weights[term] }
+                counts[term] = counts[term] + 1u64
+            }
+            end = end + 1u64
+        }
+        if covered > best {
+            best = covered
+            best_first = first
+            best_last = end - 1u64
+        }
+        let t0 = hits_term[first]
+        if t0 < counts.len() {
+            counts[t0] = counts[t0] - 1u64
+            if counts[t0] == 0u64 { covered = covered - weights[t0] }
+        }
+    }
+    let words_start = hits_at[best_first]
+    let words_end = hits_at[best_last]
+    let mid = (words_start + words_end) / 2u64
+    let half = shown_bytes / 2u64
+    let base = if mid > half { mid - half } else { 0u64 }
+    let mut_to = if base + shown_bytes > body.len() { body.len() } else { base + shown_bytes }
+    let mut_from = if mut_to > shown_bytes { mut_to - shown_bytes } else { 0u64 }
+    let slack = shown_bytes / 4u64
+    if mut_from > 0u64 {
+        let stop = if words_start < mut_from + slack { words_start } else { mut_from + slack }
+        match excerpt_break_after(body.clone(), mut_from, stop) {
+            .Some(off) => { mut_from = mut_from + off },
+            .None => (),
+        }
+    }
+    let tail_min = mut_to - slack
+    let tail = if words_end > tail_min { words_end } else { tail_min }
+    if mut_to < body.len() && tail < mut_to {
+        match excerpt_break_before(body.clone(), tail, mut_to) {
+            .Some(off) => { mut_to = tail + off },
+            .None => (),
+        }
+    }
+    while mut_from > 0u64 && mut_from < body.len() && (body.byte(mut_from) & 0xc0u8) == 0x80u8 { mut_from = mut_from + 1u64 }
+    while mut_to < body.len() && mut_to > mut_from && (body.byte(mut_to) & 0xc0u8) == 0x80u8 { mut_to = mut_to - 1u64 }
+    body[mut_from..mut_to].clone()
+}
+
+/// A sentence from a user's messages that may set a rule (ledger.zig Candidate).
+pub struct RuleCandidate {
+    pub turn: u64 = 0u64,
+    pub text: str = "",
+    pub in_progress: bool = false,
+}
+
+const RULE_MAX_CANDIDATE_BYTES: u64 = 12288u64
+const RULE_MAX_CANDIDATE_LINE_BYTES: u64 = 400u64
+
+fn rc_looks_written(line: str) -> bool {
+    if line.starts_with("|") || line.starts_with(">") { return false }
+    if line.len >= 3u64 && line.byte(0u64) == 0xe2u8 && line.byte(1u64) == 0x94u8 && (line.byte(2u64) == 0x83u8 || line.byte(2u64) == 0x82u8) { return false }
+    let written: u64 = 0u64
+    for i in 0..line.len {
+        let b = line.byte(i)
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 32u8 || b == 39u8 || b == 44u8 { written = written + 1u64 }
+    }
+    written * 10u64 >= line.len * 7u64
+}
+
+/// Sentences of one line, split after `.`, `!` or `?` before a space.
+fn rc_sentences(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    while at < line.len() {
+        let start = at
+        let end = start
+        while end < line.len() {
+            let b = line.byte(end)
+            let next_ok = end + 1u64 == line.len() || line.byte(end + 1u64) == 32u8
+            if (b == 46u8 || b == 33u8 || b == 63u8) && next_ok {
+                end = end + 1u64
+                break
+            }
+            end = end + 1u64
+        }
+        at = end
+        let s = line[start..end].trim().clone()
+        if s.len() > 0u64 { out.push(s) }
+    }
+    out
+}
+
+fn rc_is_delim(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 44u8 || b == 59u8 || b == 58u8 || b == 40u8 || b == 41u8 || b == 34u8 || b == 96u8 || b == 42u8 || b == 95u8 || b == 46u8 || b == 33u8
+}
+
+/// Lowercase words with curly apostrophes made straight and delimiters
+/// ` \t,;:()"`*_.!` splitting.
+fn rc_lower_words(sentence: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < sentence.len() {
+        let b = sentence.byte(i)
+        if b == 0xe2u8 && i + 2u64 < sentence.len() && sentence.byte(i + 1u64) == 0x80u8 && sentence.byte(i + 2u64) == 0x99u8 {
+            cur.push_byte(39u8)
+            i = i + 3u64
+            continue
+        }
+        if rc_is_delim(b) {
+            if cur.len() > 0u64 {
+                words.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+            }
+            i = i + 1u64
+            continue
+        }
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        cur.push_byte(lb)
+        i = i + 1u64
+    }
+    if cur.len() > 0u64 { words.push(std.text.from_utf8_lossy(cur.view_of())) }
+    words
+}
+
+fn rc_has_rule_words(words: Vec<str>) -> bool {
+    for idx in 0..words.len() {
+        let w = words[idx]
+        for cue in ["never", "don't", "dont", "avoid", "always", "only", "must", "mustn't", "every", "ignore", "skip", "stop"] {
+            if w == cue { return true }
+        }
+        let next = if idx + 1u64 < words.len() { words[idx + 1u64].clone() } else { "".clone() }
+        for pair in [("do", "not"), ("instead", "of"), ("rather", "than"), ("at", "most"), ("make", "sure"), ("no", "longer"), ("no", "more")] {
+            if w == pair.0 && next == pair.1 { return true }
+        }
+        if w == "not" {
+            for cue in ["a", "an", "the", "by", "from", "to", "in"] {
+                if next == cue { return true }
+            }
+        }
+        if w == "under" && !next.is_empty() && next.byte(0u64) >= 48u8 && next.byte(0u64) <= 57u8 { return true }
+    }
+    false
+}
+
+fn rc_needs_context(words: Vec<str>) -> bool {
+    if words.len() < 7u64 { return true }
+    for w in words {
+        let mut_skipped = false
+        for filler in ["don't", "dont", "do", "not", "never", "only", "always", "please", "just", "so", "and", "but", "then"] {
+            if w == filler { mut_skipped = true }
+        }
+        if mut_skipped { continue }
+        for pronoun in ["it", "that", "this", "them", "those", "these"] {
+            if w == pronoun { return true }
+        }
+        return false
+    }
+    false
+}
+
+fn rc_join_sentences(prev0: str, prev1: str, sentence: str) -> str {
+    let text = ""
+    if !prev0.is_empty() { text.push(prev0.clone()) }
+    if !prev1.is_empty() {
+        if !text.is_empty() { text.push(" ") }
+        text.push(prev1.clone())
+    }
+    if !text.is_empty() { text.push(" ") }
+    text.push(sentence.clone())
+    text
+}
+
+/// ledger.zig `candidates`: rule-like sentences from the user's messages,
+/// oldest first without repeats; questions, fenced code, pasted output lines
+/// and sentences an existing rule quote already holds are skipped. Recall
+/// only: the model decides which still apply.
+pub fn rule_candidates(user_texts: Vec<str>, turns: Vec<u64>, in_progress: Vec<bool>, filed_rule_texts: Vec<str>) -> Vec<RuleCandidate> {
+    let out: Vec<RuleCandidate> = []
+    let bytes: u64 = 0u64
+    for mi in 0..user_texts.len() {
+        let text = user_texts[mi]
+        let turn = if mi < turns.len() { turns[mi] } else { 0u64 }
+        let in_prog = if mi < in_progress.len() { in_progress[mi] } else { false }
+        let before0: str = ""
+        let before1: str = ""
+        let fenced = false
+        for raw_line in text.split("\n") {
+            let line = raw_line.trim()
+            if line.starts_with("```") {
+                fenced = !fenced
+                continue
+            }
+            if fenced || line.is_empty() || line.len() > RULE_MAX_CANDIDATE_LINE_BYTES || !rc_looks_written(line.clone()) { continue }
+            for sentence in rc_sentences(line.clone()) {
+                let prev0 = before0.clone()
+                let prev1 = before1.clone()
+                before0 = prev1.clone()
+                before1 = sentence.clone()
+                if sentence.byte(sentence.len() - 1u64) == 63u8 { continue }
+                let words = rc_lower_words(sentence.clone())
+                if !rc_has_rule_words(words.clone()) { continue }
+                let text_c = if rc_needs_context(words.clone()) { rc_join_sentences(prev0, prev1, sentence.clone()) } else { sentence.clone() }
+                let seen = false
+                for item in out.clone() {
+                    if item.text == text_c { seen = true }
+                }
+                let quoted = false
+                for rule in filed_rule_texts.clone() {
+                    if rule.contains(sentence.clone()) { quoted = true }
+                }
+                if seen || quoted { continue }
+                if bytes + text_c.len() > RULE_MAX_CANDIDATE_BYTES {
+                    return out
+                }
+                bytes = bytes + text_c.len()
+                out.push(RuleCandidate { turn: turn, text: text_c, in_progress: in_prog })
+            }
+        }
+    }
+    out
+}
+
+/// ledger.zig `writeCandidates`: the request section for the model to file
+/// the candidates that still apply.
+pub fn rule_candidates_section(found: Vec<RuleCandidate>, saved: bool) -> str {
+    if found.len() == 0u64 { return "".clone() }
+    let out: str = "\n\nSentences from the user's messages that may set rules, found by code. File each one that still applies under Rules, quoted exactly with its turn ID; leave out complaints, reports and requests meant only for that moment:\n".clone()
+    for c in found {
+        if c.in_progress {
+            out.push("- turn in progress: ")
+        } else if c.turn == 0u64 {
+            out.push("- earlier message: ")
+        } else if saved {
+            out.push("- M${c.turn}: ")
+        } else {
+            out.push("- turn ${c.turn}: ")
+        }
+        out.push("\"${c.text}\"\n")
+    }
+    out
+}

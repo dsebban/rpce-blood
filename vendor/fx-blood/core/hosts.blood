@@ -1,0 +1,812 @@
+/// Host abstraction, secret store, native clipboard rules, macOS Keychain
+/// pure rules, runtime host profiles and JS browser-workspace contract.
+/// Port of upstream `src/core/hosts/**`:
+///   host.zig, native_secret_store.zig, native.zig, native_keychain.zig (pure
+///   request/reply shapes and platform rules), host_attachments.zig,
+///   runtime_profile.zig, browser_capabilities.zig, js_host_workspace.zig.
+/// Pure decision helpers and file-store logic; OS process launching (pbcopy/
+/// xclip/afplay/security/osascript) is documented per item as OS-only and not
+/// executed here.
+namespace fx.core.hosts
+
+// ---------------------------------------------------------------------------
+// host.zig: terminal support, capabilities, host service contracts.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) pub enum TerminalSupport { Unsupported, Supported }
+
+pub fn terminal_support_is_supported(t: TerminalSupport) -> bool {
+    t is .Supported
+}
+
+pub fn terminal_support_for_os(os: str) -> TerminalSupport {
+    if os == "macos" || os == "linux" { TerminalSupport.Supported } else { TerminalSupport.Unsupported }
+}
+
+@derive(Copy, Eq) pub struct Capabilities {
+    process_control: bool,
+    url_open: bool,
+    native_url_open: bool,
+    terminal: TerminalSupport,
+}
+
+pub fn is_wasm_arch(arch: str) -> bool {
+    arch == "wasm32" || arch == "wasm64"
+}
+
+pub fn wasm_operating_system_text(os: str) -> str {
+    os.clone()
+}
+
+pub fn native_for_os(os: str) -> Capabilities {
+    Capabilities {
+        process_control: !(os == "windows" || os == "wasi"),
+        url_open: os == "macos" || os == "linux",
+        native_url_open: os == "macos",
+        terminal: terminal_support_for_os(os),
+    }
+}
+
+pub fn wasm_capabilities(os: str) -> Capabilities {
+    Capabilities {
+        process_control: false,
+        url_open: false,
+        native_url_open: false,
+        terminal: terminal_support_for_os(os),
+    }
+}
+
+pub fn capabilities_for_target(arch: str, os: str) -> Capabilities {
+    if is_wasm_arch(arch) { return wasm_capabilities(os) }
+    native_for_os(os)
+}
+
+/// UNAVAILABLE host services (host.zig): URL opener returns false, terminal
+/// title calls are no-ops, unavailable secret store reports Unavailable and
+/// loads as None, unavailable clipboard copy returns false and reads None.
+pub fn unavailable_url_open() -> bool {
+    false
+}
+
+pub fn unavailable_terminal_title_noop() {}
+
+@derive(Copy, Eq) pub enum SecretStorePresence { Present, Missing, Unavailable }
+
+@derive(Copy, Eq) pub enum SecretStoreWriteOutcome { Stored, StoredKeyWriteFailed, StoredKeyUnsupportedForKeychain }
+
+pub enum SecretStoreLoadOutcome {
+    Loaded { value: str },
+    Missing,
+    StoredKeyInsecure,
+    StoredKeyUnreadable,
+}
+
+pub const UNAVAILABLE_SECRET_STORE_BACKEND_LABEL: str = "configured credential store"
+
+pub fn unavailable_secret_store_presence() -> SecretStorePresence {
+    SecretStorePresence.Unavailable
+}
+
+pub fn missing_secret_store_presence() -> SecretStorePresence {
+    SecretStorePresence.Missing
+}
+
+pub fn unavailable_secret_store_load() -> SecretStoreLoadOutcome {
+    SecretStoreLoadOutcome.Missing
+}
+
+pub fn unavailable_secret_store_store() -> SecretStoreWriteOutcome {
+    SecretStoreWriteOutcome.StoredKeyWriteFailed
+}
+
+pub fn unavailable_secret_store_store_interactive() -> bool {
+    false
+}
+
+/// Clipboard errors (host.zig ClipboardError): a failed read is an error,
+/// never an empty clipboard; readText returns None only when the host has no
+/// reader or the read gave no text.
+@derive(Copy, Eq) pub enum ClipboardError { CopyFailed, ReadFailed, ReadTimedOut, ReadTooLarge, OutOfMemory }
+
+pub fn unavailable_clipboard_copy() -> bool {
+    false
+}
+
+pub fn unavailable_clipboard_copy_file() -> bool {
+    false
+}
+
+pub fn unavailable_clipboard_read_text() -> Option<str> {
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// native_keychain.zig: pure rules, service names, limits and error codes.
+// ---------------------------------------------------------------------------
+
+pub const KEYCHAIN_SERVICE_NAME: str = "FX_AI_GATEWAY_API_KEY"
+pub const KEYCHAIN_GEMINI_API_KEY_SERVICE_NAME: str = "FX_GEMINI_API_KEY"
+pub const KEYCHAIN_MCP_HOST_CREDENTIALS_SERVICE_NAME: str = "FX_MCP_OAUTH_CREDENTIALS_V3"
+pub const KEYCHAIN_OAUTH_SESSION_SERVICE_NAME: str = "FX_OAUTH_SESSION_V1"
+pub const KEYCHAIN_GOOGLE_SESSION_SERVICE_NAME: str = "FX_GOOGLE_SESSION_V1"
+pub const KEYCHAIN_OAUTH_PENDING_REVOCATIONS_SERVICE_NAME: str = "FX_OAUTH_PENDING_REVOCATIONS_V1"
+pub const KEYCHAIN_GOOGLE_PENDING_REVOCATIONS_SERVICE_NAME: str = "FX_GOOGLE_PENDING_REVOCATIONS_V1"
+pub const KEYCHAIN_MCP_PENDING_REVOCATIONS_SERVICE_NAME: str = "FX_MCP_PENDING_REVOCATIONS_V1"
+pub const KEYCHAIN_LOGIN_ENTRY_SERVICE_PREFIX: str = "FX_OAUTH_LOGIN_V2."
+pub const KEYCHAIN_TEST_LOGIN_ENTRY_SERVICE_PREFIX: str = "FX_TEST_OAUTH_LOGIN_V2."
+
+pub const KEYCHAIN_CALL_MS: i64 = 10000i64
+/// Largest value `security add-generic-password -w` accepts via its prompt
+/// (Apple getpass(3): `_PASSWORD_LEN + 1` bytes, keeping at most 128 bytes
+/// before NUL and stopping at CR or LF).
+pub const KEYCHAIN_MAX_PROMPT_VALUE_BYTES: u64 = 128u64
+/// Largest stored API key read back from a Keychain item, matching the 8 KiB
+/// profile-file cap.
+pub const KEYCHAIN_MAX_STORED_KEY_BYTES: u64 = 8192u64
+/// Largest stdout accepted from `security find-generic-password -w`: largest
+/// stored value plus its trailing newline.
+pub const KEYCHAIN_MAX_KEY_REPLY_BYTES: u64 = 8194u64
+pub const KEYCHAIN_MAX_KEY_STDERR_BYTES: u64 = 4096u64
+pub const KEYCHAIN_MAX_MCP_CREDENTIALS_BYTES: u64 = 1048576u64
+pub const KEYCHAIN_MAX_OAUTH_SESSION_BYTES: u64 = 65536u64
+pub const KEYCHAIN_MAX_GOOGLE_SESSION_BYTES: u64 = 262144u64
+/// `pending_revocation.max_record_bytes`.
+pub const KEYCHAIN_MAX_PENDING_REVOCATIONS_BYTES: u64 = 262144u64
+/// The prefix and the longest key (`login_store.max_key_bytes` = 2 * 128).
+pub const KEYCHAIN_MAX_LOGIN_ENTRY_SERVICE_BYTES: u64 = 289u64
+
+pub const KEYCHAIN_ERR_SEC_SUCCESS: i64 = 0i64
+pub const KEYCHAIN_ERR_SEC_ITEM_NOT_FOUND: i64 = -25300i64
+pub const KEYCHAIN_SECURITY_FRAMEWORK_PATH: str = "/System/Library/Frameworks/Security.framework/Security"
+
+@derive(Copy, Eq) pub enum PromptValueCheck { Ok, WriteFailed, ValueUnsupported }
+
+/// Pure check for the `security add-generic-password -w` prompt transport:
+/// empty values fail the write, while values longer than
+/// `KEYCHAIN_MAX_PROMPT_VALUE_BYTES` or containing CR, LF, or NUL are refused
+/// before any process starts.
+pub fn validate_prompt_value(value: str) -> PromptValueCheck {
+    if value.len == 0u64 { return PromptValueCheck.WriteFailed }
+    if value.len > KEYCHAIN_MAX_PROMPT_VALUE_BYTES { return PromptValueCheck.ValueUnsupported }
+    for i in 0..value.len {
+        let b = value.byte(i)
+        if b == 13u8 || b == 10u8 || b == 0u8 { return PromptValueCheck.ValueUnsupported }
+    }
+    PromptValueCheck.Ok
+}
+
+/// Pure decision: whether a raw `FX_DISABLE_KEYCHAIN` value turns off Keychain
+/// use (`"1"` or ASCII case-insensitive `"true"`).
+pub fn switch_disables_keychain(env_value: Option<str>) -> bool {
+    match env_value {
+        .Some(v) => v == "1" || fx.core.util.ascii_lower_str(v.clone()) == "true",
+        .None => false,
+    }
+}
+
+/// Pure decision: whether the macOS Keychain may be used for `os` and
+/// `FX_DISABLE_KEYCHAIN` value `disable_switch`.
+pub fn may_use_keychain_for(os: str, disable_switch: Option<str>) -> bool {
+    os == "macos" && !switch_disables_keychain(disable_switch)
+}
+
+/// Service name for one login entry: prefix then key. Returns None when the
+/// key is empty or `prefix + key` would exceed the longest service name
+/// (upstream `error.KeychainWriteFailed`).
+pub fn login_entry_service(key: str, test_mode: bool) -> Option<str> {
+    let prefix: str = if test_mode { KEYCHAIN_TEST_LOGIN_ENTRY_SERVICE_PREFIX.clone() } else { KEYCHAIN_LOGIN_ENTRY_SERVICE_PREFIX.clone() }
+    if key.len == 0u64 || prefix.len + key.len > KEYCHAIN_MAX_LOGIN_ENTRY_SERVICE_BYTES { return Option.None }
+    Option.Some("${prefix}${key}")
+}
+
+// ---------------------------------------------------------------------------
+// native_secret_store.zig: backend selection and profile-file store rules.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) pub enum Backend { MacosKeychain, ProfileFile }
+
+pub const KEYCHAIN_LABEL: str = "macOS Keychain"
+pub const PROFILE_LABEL: str = "profile file"
+pub const MAX_KEY_FILE_BYTES: u64 = 8192u64
+pub const API_KEY_LOCK_NAME: str = "api-key.lock"
+pub const API_KEY_LOCK_WAIT_MS: u64 = 2000u64
+pub const API_KEY_FILE_NAME: str = "api-key"
+
+pub fn select_backend(os: str, disable_switch: Option<str>) -> Backend {
+    if may_use_keychain_for(os, disable_switch.clone()) { Backend.MacosKeychain } else { Backend.ProfileFile }
+}
+
+pub fn backend_label_for(b: Backend) -> str {
+    match b {
+        .MacosKeychain => KEYCHAIN_LABEL.clone(),
+        .ProfileFile => PROFILE_LABEL.clone(),
+    }
+}
+
+/// Default backend label for this platform when Keychain is not switched off.
+pub fn default_backend_label(os: str) -> str {
+    if os == "macos" { KEYCHAIN_LABEL.clone() } else { PROFILE_LABEL.clone() }
+}
+
+/// Trims CR/LF around a stored key value; an all-newline value is absence.
+pub fn trim_key_value(bytes: str) -> Option<str> {
+    let trimmed = std.text.trim_matches(bytes.clone(), "\r\n".clone())
+    if trimmed.is_empty() { return Option.None }
+    Option.Some(trimmed.clone())
+}
+
+@derive(Copy, Eq) pub enum StoreRule { Secret, Record }
+
+@derive(Copy, Eq) pub enum StoreRefusal { NotPlainFile, OtherLinks, OpenToOthers, OtherOwner }
+
+fn owner_trusted(owner: Option<u32>, user: Option<u32>) -> bool {
+    let file_owner: u32 = match owner { .Some(v) => v, .None => return true }
+    let me: u32 = match user { .Some(v) => v, .None => return true }
+    file_owner == me || file_owner == 0u32 || me == 0u32
+}
+
+/// Why fx refuses a file with these facts under `rule`, or None when it reads
+/// it (upstream `auth/store.zig refusal`). `owner`/`user` are None where the
+/// platform gives none.
+pub fn store_refusal(kind_is_file: bool, links: u64, permission_bits: u32, owner: Option<u32>, user: Option<u32>, rule: StoreRule) -> Option<StoreRefusal> {
+    if !kind_is_file { return Option.Some(StoreRefusal.NotPlainFile) }
+    if links != 1u64 { return Option.Some(StoreRefusal.OtherLinks) }
+    let closed_bits: u32 = match rule { .Secret => 0o077u32, .Record => 0o022u32 }
+    if permission_bits & closed_bits != 0u32 { return Option.Some(StoreRefusal.OpenToOthers) }
+    if !owner_trusted(owner.clone(), user.clone()) { return Option.Some(StoreRefusal.OtherOwner) }
+    Option.None
+}
+
+@derive(Copy, Eq) pub enum Found { Missing, Read, Refused, Unreadable }
+
+pub fn may_change(in_place: Found) -> bool {
+    in_place is .Missing || in_place is .Read
+}
+
+/// Presence from a file the store either refused/unreadable (accepted false)
+/// or opened with `size`: over the cap or unreadable is Unavailable, empty is
+/// Missing, otherwise Present (upstream `store_file.presence`).
+pub fn presence_from_size(accepted: bool, size: u64, max_bytes: u64) -> SecretStorePresence {
+    if !accepted { return SecretStorePresence.Unavailable }
+    if size > max_bytes { return SecretStorePresence.Unavailable }
+    if size == 0u64 { return SecretStorePresence.Missing }
+    SecretStorePresence.Present
+}
+
+// ---------------------------------------------------------------------------
+// native.zig: clipboard command selection, exit rules, error mapping.
+// ---------------------------------------------------------------------------
+
+pub const MAX_CLIPBOARD_TEXT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+/// stderr is read only to recognize xclip's "no text" message, which is short.
+pub const MAX_CLIPBOARD_READ_STDERR_BYTES: u64 = 1024u64
+pub const CLIPBOARD_CHILD_TIMEOUT_SECONDS: u64 = 2u64
+/// Free buffer bytes the reader keeps for each read, in bytes.
+pub const CLIPBOARD_READ_SPARE_CAPACITY_BYTES: u64 = 64u64
+/// Exit status xclip uses when the selection has no text target.
+pub const CLIPBOARD_NO_TEXT_EXIT_CODE: u8 = 1u8
+pub const CLIPBOARD_FILE_COPY_TIMEOUT_SECONDS: u64 = 5u64
+
+pub fn clipboard_command(os: str) -> Option<Vec<str>> {
+    if os == "macos" { return Option.Some(["pbcopy".clone()]) }
+    if os == "linux" { return Option.Some(["xclip".clone(), "-selection".clone(), "clipboard".clone()]) }
+    Option.None
+}
+
+pub fn clipboard_read_command(os: str) -> Option<Vec<str>> {
+    if os == "macos" { return Option.Some(["pbpaste".clone()]) }
+    if os == "linux" { return Option.Some(["xclip".clone(), "-selection".clone(), "clipboard".clone(), "-o".clone()]) }
+    Option.None
+}
+
+/// Clipboard process termination: exited with code (0 is the only success),
+/// signaled, stopped, or unknown status.
+pub enum ClipTerm { Exited { code: i32 }, Signal, Stopped, Unknown }
+
+pub fn copy_succeeded(term: ClipTerm) -> bool {
+    match term {
+        .Exited { code } => code == 0,
+        .Signal => false,
+        .Stopped => false,
+        .Unknown => false,
+    }
+}
+
+/// True when the read failed only because the selection has no text target:
+/// xclip reports `Error: target STRING not available` with exit 1.
+pub fn no_text_target(term: ClipTerm, stderr: str) -> bool {
+    let code: i32 = match term { .Exited { code } => code, _ => return false }
+    if code != 1 { return false }
+    let message = std.text.trim(stderr.clone())
+    message.starts_with("Error: target ".clone()) && message.ends_with(" not available".clone())
+}
+
+/// Maps a clipboard read transport failure (upstream runClipboardTextRead) to
+/// the host ClipboardError.
+pub fn clipboard_read_error(timeout: bool, stream_too_long: bool, out_of_memory: bool) -> ClipboardError {
+    if timeout { return ClipboardError.ReadTimedOut }
+    if stream_too_long { return ClipboardError.ReadTooLarge }
+    if out_of_memory { return ClipboardError.OutOfMemory }
+    ClipboardError.ReadFailed
+}
+
+// ---------------------------------------------------------------------------
+// host_attachments.zig: binary payload attachment ids.
+// ---------------------------------------------------------------------------
+
+pub const ATTACHMENT_ID_MAX: u64 = 4294967295u64
+
+/// Parses a JSON attachment reference. Returns None for anything that is not
+/// an id in the store's range, including zero, which hosts never assign.
+pub fn attachment_id_from_json(value: std.json.Value) -> Option<u32> {
+    if !(value.clone() is .Number { .. }) { return Option.None }
+    match value.clone().as_i64() {
+        .Some(n) => {
+            if n <= 0i64 || n > 4294967295i64 { return Option.None }
+            Option.Some(n.to_u32())
+        },
+        .None => Option.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// runtime_profile.zig: native and wasm host capability profiles.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) pub struct HostProfile {
+    cooperative_agent: bool,
+    durable_sessions: bool,
+    profile_usage: bool,
+    native_auth: bool,
+    file_index: bool,
+    mcp: bool,
+    hooks: bool,
+    subagents: bool,
+    auto_upgrade: bool,
+    skills: bool,
+    clipboard: bool,
+    url_opening: bool,
+    web_search: bool,
+    tools: bool,
+    js_host_clipboard: bool,
+    js_host_config: bool,
+    js_host_prompt_history: bool,
+    js_host_sessions: bool,
+    js_host_auth: bool,
+    js_host_url_open: bool,
+    js_host_workspace: bool,
+}
+
+// `hooks` defaults to the experiment build inclusion (`false` in release
+// builds; see experiment_build.zig).
+pub fn native_profile() -> HostProfile {
+    HostProfile {
+        cooperative_agent: false,
+        durable_sessions: true,
+        profile_usage: true,
+        native_auth: true,
+        file_index: true,
+        mcp: true,
+        hooks: false,
+        subagents: true,
+        auto_upgrade: true,
+        skills: true,
+        clipboard: true,
+        url_opening: true,
+        web_search: true,
+        tools: true,
+        js_host_clipboard: false,
+        js_host_config: false,
+        js_host_prompt_history: false,
+        js_host_sessions: false,
+        js_host_auth: false,
+        js_host_url_open: false,
+        js_host_workspace: false,
+    }
+}
+
+pub fn wasm_profile() -> HostProfile {
+    HostProfile {
+        cooperative_agent: true,
+        durable_sessions: false,
+        // `/usage` reads through the JS host's fetch.
+        profile_usage: true,
+        native_auth: false,
+        file_index: false,
+        mcp: false,
+        hooks: false,
+        subagents: false,
+        auto_upgrade: false,
+        skills: false,
+        clipboard: false,
+        url_opening: false,
+        web_search: false,
+        tools: false,
+        js_host_clipboard: true,
+        js_host_config: true,
+        js_host_prompt_history: true,
+        js_host_sessions: true,
+        js_host_auth: true,
+        js_host_url_open: true,
+        js_host_workspace: true,
+    }
+}
+
+pub fn profile_allows(p: HostProfile, capability: str) -> bool {
+    if capability == "cooperative_agent" { return p.cooperative_agent }
+    if capability == "durable_sessions" { return p.durable_sessions }
+    if capability == "profile_usage" { return p.profile_usage }
+    if capability == "native_auth" { return p.native_auth }
+    if capability == "file_index" { return p.file_index }
+    if capability == "mcp" { return p.mcp }
+    if capability == "hooks" { return p.hooks }
+    if capability == "subagents" { return p.subagents }
+    if capability == "auto_upgrade" { return p.auto_upgrade }
+    if capability == "skills" { return p.skills }
+    if capability == "clipboard" { return p.clipboard }
+    if capability == "url_opening" { return p.url_opening }
+    if capability == "web_search" { return p.web_search }
+    if capability == "tools" { return p.tools }
+    if capability == "js_host_clipboard" { return p.js_host_clipboard }
+    if capability == "js_host_config" { return p.js_host_config }
+    if capability == "js_host_prompt_history" { return p.js_host_prompt_history }
+    if capability == "js_host_sessions" { return p.js_host_sessions }
+    if capability == "js_host_auth" { return p.js_host_auth }
+    if capability == "js_host_url_open" { return p.js_host_url_open }
+    if capability == "js_host_workspace" { return p.js_host_workspace }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// browser_capabilities.zig: embedded browser model context text.
+// ---------------------------------------------------------------------------
+
+pub const BROWSER_MODEL_CONTEXT: str = "Runtime capabilities: this is the embedded browser version of fx, not locally installed fx. Public web fetch, web search, and general outbound network access are unavailable. Do not attempt curl, wget, package managers, raw sockets, or equivalent network workarounds through terminal commands. If the user asks for external web content, explain this limitation immediately and say that locally installed fx provides the full tool suite. When a browser workspace terminal is advertised, use it only for the files and commands that workspace exposes."
+
+// ---------------------------------------------------------------------------
+// js_host_workspace.zig: bounded v1 browser workspace contract (pure parts).
+// ---------------------------------------------------------------------------
+
+pub const WORKSPACE_MAX_INFO_BYTES: u64 = 4096u64
+pub const WORKSPACE_MAX_COMMAND_BYTES: u64 = 65536u64
+pub const WORKSPACE_MAX_OUTPUT_BYTES: u64 = 65536u64
+pub const WORKSPACE_MIN_TIMEOUT_MS: u32 = 1u32
+pub const WORKSPACE_MAX_TIMEOUT_MS: u32 = 30000u32
+/// Largest instruction file prefix one host read copies into fx. Matches the
+/// SDK's `workspaceInstructionFileLimit`.
+pub const WORKSPACE_MAX_INSTRUCTION_FILE_BYTES: u64 = 1048576u64
+pub const WORKSPACE_MAX_INSTRUCTION_PATH_BYTES: u64 = 4096u64
+pub const INSTRUCTION_FILE_NAME: str = "AGENTS.md"
+
+/// Never negative; the widest gap between two i64 clocks is 2^64 - 1.
+pub fn elapsed_ms(started_ms: i64, ended_ms: i64) -> u64 {
+    if ended_ms <= started_ms { return 0u64 }
+    // For ended > started, wrapped unsigned subtraction of the two's
+    // complement bit patterns equals the exact mathematical difference
+    // (minInt -> maxInt yields maxInt(u64)).
+    std.u64.wrapping_sub(std.i64.cast_unsigned(ended_ms), std.i64.cast_unsigned(started_ms))
+}
+
+/// Upstream `validAbsolutePath`: absolute, UTF-8 (str is UTF-8), NUL-free,
+/// no empty, `.`, or `..` segment, and no trailing slash unless it is "/".
+pub fn valid_absolute_path(path: str) -> bool {
+    if path.len == 0u64 { return false }
+    if path.byte(0) != 47u8 { return false }
+    for i in 0..path.len {
+        if path.byte(i) == 0u8 { return false }
+    }
+    if path.len == 1u64 { return true }
+    if path.byte(path.len - 1u64) == 47u8 { return false }
+    let rest = path[1..path.len].clone()
+    let parts = rest.split("/".clone())
+    for part in parts {
+        if part.is_empty() { return false }
+        if part == "." || part == ".." { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq) pub enum WorkspacePermission { AllowSandboxed, Prompt }
+
+pub struct WorkspaceInfo {
+    root: str,
+    cwd: str,
+    home: str,
+    git_available: bool,
+    ephemeral: bool,
+    permission: WorkspacePermission,
+    instruction_files: bool,
+}
+
+@derive(Copy, Eq) pub enum WorkspaceInfoStatus {
+    Ok,
+    HostFailure,
+    Unavailable,
+    InfoTooSmall,
+    InvalidContract,
+}
+
+/// Maps the host import status code to the contract result (upstream
+/// `loadAvailableInfo` -1..-4 and the `*status*` code map).
+pub fn workspace_info_status(status: i32) -> WorkspaceInfoStatus {
+    if status == -1i32 { return WorkspaceInfoStatus.HostFailure }
+    if status == -2i32 { return WorkspaceInfoStatus.Unavailable }
+    if status == -3i32 { return WorkspaceInfoStatus.InfoTooSmall }
+    if status == -4i32 { return WorkspaceInfoStatus.InvalidContract }
+    WorkspaceInfoStatus.InvalidContract
+}
+
+fn json_i64_eq(v: std.json.Value, want: i64) -> bool {
+    if !(v.clone() is .Number { .. }) { return false }
+    match v.clone().as_i64() {
+        .Some(n) => n == want,
+        .None => false,
+    }
+}
+
+fn json_field(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => fx.core.util.jnull(),
+    }
+}
+
+fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => match x {
+            .Str { value } => Option.Some(value.clone()),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+/// Parses and validates the bounded v1 workspace info contract. None means
+/// upstream `error.InvalidContract` (including arrays of numbers where text
+/// is expected, wrong version, git true, ephemeral false, relative paths,
+/// root != cwd, NUL paths, unknown permission, or oversized payload).
+pub fn workspace_info_from_json(text: str) -> Option<WorkspaceInfo> {
+    if text.len > WORKSPACE_MAX_INFO_BYTES { return Option.None }
+    let parsed: Option<std.json.Value> = fx.core.util.parse_json_opt(text.clone())
+    let v = match parsed { .Some(v) => v, .None => return Option.None }
+    if !(v.clone() is .Object { .. }) { return Option.None }
+    let version = json_field(v.clone(), "version")
+    if !json_i64_eq(version.clone(), 1i64) { return Option.None }
+    let root_s = match json_str_field(v.clone(), "root") { .Some(s) => s, .None => return Option.None }
+    let cwd_s = match json_str_field(v.clone(), "cwd") { .Some(s) => s, .None => return Option.None }
+    let home_s = match json_str_field(v.clone(), "home") { .Some(s) => s, .None => return Option.None }
+    let perm_s = match json_str_field(v.clone(), "permission") { .Some(s) => s, .None => return Option.None }
+    let git_ok = match json_field(v.clone(), "git") { .Bool { value } => value == false, _ => false }
+    if !git_ok { return Option.None }
+    let ephemeral_ok = match json_field(v.clone(), "ephemeral") { .Bool { value } => value == true, _ => false }
+    if !ephemeral_ok { return Option.None }
+    if !valid_absolute_path(root_s.clone()) || !valid_absolute_path(cwd_s.clone()) || !valid_absolute_path(home_s.clone()) { return Option.None }
+    if root_s != cwd_s { return Option.None }
+    let permission: WorkspacePermission = if perm_s == "allow-sandboxed" { WorkspacePermission.AllowSandboxed } else if perm_s == "prompt" { WorkspacePermission.Prompt } else { return Option.None }
+    let instruction_files = match v.clone().get_view("instruction_files") {
+        .Some(iv) => match iv {
+            .Bool { value } => value.clone(),
+            _ => return Option.None,
+        },
+        .None => false,
+    }
+    Option.Some(WorkspaceInfo {
+        root: root_s.clone(),
+        cwd: cwd_s.clone(),
+        home: home_s.clone(),
+        git_available: false,
+        ephemeral: true,
+        permission: permission,
+        instruction_files: instruction_files,
+    })
+}
+
+/// Upstream input gate: command at most 64 KiB, UTF-8, NUL-free, timeout in
+/// 1..=30000 ms.
+pub fn exec_input_valid(command: str, timeout_ms: u32) -> bool {
+    if command.len > WORKSPACE_MAX_COMMAND_BYTES { return false }
+    for i in 0..command.len {
+        if command.byte(i) == 0u8 { return false }
+    }
+    if timeout_ms < WORKSPACE_MIN_TIMEOUT_MS || timeout_ms > WORKSPACE_MAX_TIMEOUT_MS { return false }
+    true
+}
+
+/// Byte-level variant that also enforces UTF-8 validity on arbitrary bytes.
+pub fn exec_input_valid_bytes(command: [u8], timeout_ms: u32) -> bool {
+    if command.len > WORKSPACE_MAX_COMMAND_BYTES { return false }
+    let text: Option<str> = try { Option.Some(std.text.from_utf8_slice(command)?) } catch { std.Malformed { .. } => Option.None }
+    let t = match text { .Some(v) => v, .None => return false }
+    exec_input_valid(t.clone(), timeout_ms)
+}
+
+pub fn checked_output_slice(output_len: u64, offset_raw: u32, len_raw: u32) -> bool {
+    let offset: u64 = offset_raw.to_u64()
+    let len: u64 = len_raw.to_u64()
+    if offset > output_len || len > output_len - offset { return false }
+    true
+}
+
+pub fn ranges_overlap(a_offset: u32, a_len: u32, b_offset: u32, b_len: u32) -> bool {
+    if a_len == 0u32 || b_len == 0u32 { return false }
+    let a_end: u64 = (a_offset.to_u64()) + (a_len.to_u64())
+    let b_end: u64 = (b_offset.to_u64()) + (b_len.to_u64())
+    (a_offset.to_u64()) < b_end && (b_offset.to_u64()) < a_end
+}
+
+pub struct WorkspaceExecRecord {
+    exit_code: i32,
+    stdout_offset: u32,
+    stdout_copied: u32,
+    stdout_total: u32,
+    stderr_offset: u32,
+    stderr_copied: u32,
+    stderr_total: u32,
+    flags: u32,
+}
+
+pub enum ExecValidation { Ok, InvalidInput, InvalidResult }
+
+/// Maps a host import status to the contract result: 0 ok, -1 host failure,
+/// -2 unavailable, -3 cancelled, -4 invalid input, -5 deadline, other
+/// invalid result. Cancelled returns a result with `cancelled = true`.
+@derive(Copy, Eq) pub enum ExecStatusKind { Ok, HostFailure, Unavailable, Cancelled, InvalidInput, Deadline, InvalidResult }
+
+pub fn workspace_exec_status(status: i32) -> ExecStatusKind {
+    if status == 0i32 { return ExecStatusKind.Ok }
+    if status == -1i32 { return ExecStatusKind.HostFailure }
+    if status == -2i32 { return ExecStatusKind.Unavailable }
+    if status == -3i32 { return ExecStatusKind.Cancelled }
+    if status == -4i32 { return ExecStatusKind.InvalidInput }
+    if status == -5i32 { return ExecStatusKind.Deadline }
+    ExecStatusKind.InvalidResult
+}
+
+/// Validates the output ranges, UTF-8, totals and truncation flags of a
+/// workspace exec result (upstream execute after status 0). `stdout`/`stderr`
+/// are the already-checked slices.
+pub fn exec_output_valid(record: WorkspaceExecRecord, output_len: u64, stdout_utf8: bool, stderr_utf8: bool) -> bool {
+    if !checked_output_slice(output_len, record.stdout_offset, record.stdout_copied) { return false }
+    if !checked_output_slice(output_len, record.stderr_offset, record.stderr_copied) { return false }
+    if ranges_overlap(record.stdout_offset, record.stdout_copied, record.stderr_offset, record.stderr_copied) { return false }
+    if !stdout_utf8 || !stderr_utf8 { return false }
+    if record.stdout_total < record.stdout_copied || record.stderr_total < record.stderr_copied { return false }
+    if record.flags & ~1u32 != 0u32 { return false }
+    let truncated = record.flags & 1u32 != 0u32
+    let copied_total: u64 = (record.stdout_copied.to_u64()) + (record.stderr_copied.to_u64())
+    let output_total: u64 = (record.stdout_total.to_u64()) + (record.stderr_total.to_u64())
+    if !truncated && output_total != copied_total { return false }
+    if truncated && output_total <= copied_total { return false }
+    true
+}
+
+/// Upstream `readInstructionFile` path gate: at most 4 KiB, an absolute
+/// safe path whose basename is exactly `AGENTS.md`.
+pub fn instruction_path_valid(path: str) -> bool {
+    if path.len > WORKSPACE_MAX_INSTRUCTION_PATH_BYTES { return false }
+    if !valid_absolute_path(path.clone()) { return false }
+    let slash: Option<u64> = try { Option.Some(path.rfind("/".clone())?) } catch { std.NotFound { .. } => Option.None }
+    let base: str = match slash {
+        .Some(at) => path[at + 1u64..path.len].clone(),
+        .None => path.clone(),
+    }
+    base == INSTRUCTION_FILE_NAME
+}
+
+@derive(Copy, Eq) pub enum InstructionStatus { Copied, Missing, HostUnreadable, UnsafePath, Unreadable }
+
+/// Host read status codes: 0 copied, -1 host failure, -2 no instruction file
+/// access, -3 aborted, -4 rejected path, -5 deadline, -6 missing, -7 invalid
+/// UTF-8. Everything other than 0/-2/-4/-6 reads as Unreadable.
+pub fn instruction_read_status(status: i32) -> InstructionStatus {
+    if status == 0i32 { return InstructionStatus.Copied }
+    if status == -6i32 { return InstructionStatus.Missing }
+    if status == -2i32 { return InstructionStatus.HostUnreadable }
+    if status == -4i32 { return InstructionStatus.UnsafePath }
+    InstructionStatus.Unreadable
+}
+
+pub fn instruction_read_buffer_cap(max_bytes: u64) -> u64 {
+    if max_bytes < WORKSPACE_MAX_INSTRUCTION_FILE_BYTES { max_bytes } else { WORKSPACE_MAX_INSTRUCTION_FILE_BYTES }
+}
+
+/// `record.copied_bytes` must equal `min(total_bytes, buffer_len)`.
+pub fn instruction_read_size_ok(total_bytes: u32, copied_bytes: u32, buffer_len: u64) -> bool {
+    let expected: u64 = if (total_bytes.to_u64()) < buffer_len { total_bytes.to_u64() } else { buffer_len }
+    (copied_bytes.to_u64()) == expected
+}
+
+// ---------------------------------------------------------------------------
+// native_secret_store.zig: profile-file key store (real files through
+// std.sys.Fs). Owner checks that need a uid and the advisory lock are OS-only;
+// owner is treated as unknown (trusted), matching platforms that report none.
+// ---------------------------------------------------------------------------
+
+pub enum KeyFileOutcome {
+    Loaded { value: str },
+    Missing,
+    Insecure,
+    Unreadable,
+}
+
+fn stat_secret_refused(st: std.sys.Stat) -> bool {
+    let is_file = st.kind is std.sys.FileKind.File
+    let bits: u32 = (st.mode.to_u32()) & 0o777u32
+    match store_refusal(is_file, st.nlink, bits, Option.None, Option.None, StoreRule.Secret) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Reads `fx_dir/api-key`, applying the secret-file refusal rules (plain file,
+/// one hard link, no group/other bits), the 8 KiB cap, and CR/LF trimming.
+pub fn load_key_file(fx_dir: str) -> KeyFileOutcome needs { std.sys.Fs } {
+    let path = "${fx_dir}/${API_KEY_FILE_NAME}"
+    let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(path.clone())?) } catch {
+        std.sys.IoError { .. } => {
+            let present = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+            if present { return KeyFileOutcome.Unreadable }
+            return KeyFileOutcome.Missing
+        },
+    }
+    let st = match st_opt { .Some(s) => s, .None => return KeyFileOutcome.Missing }
+    if stat_secret_refused(st) { return KeyFileOutcome.Insecure }
+    // `readFileToEnd` refuses a file of exactly its limit, so the limit is
+    // one past the longest key: over 8 KiB is unreadable.
+    if st.len > MAX_KEY_FILE_BYTES { return KeyFileOutcome.Unreadable }
+    let bytes_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path.clone())?) } catch {
+        std.sys.IoError { .. } => return KeyFileOutcome.Unreadable,
+    }
+    let bytes = match bytes_opt { .Some(b) => b, .None => return KeyFileOutcome.Unreadable }
+    let text_opt: Option<str> = try { Option.Some(std.text.from_utf8(bytes)?) } catch {
+        std.Malformed { .. } => return KeyFileOutcome.Unreadable,
+    }
+    let text = match text_opt { .Some(t) => t, .None => return KeyFileOutcome.Unreadable }
+    match trim_key_value(text.clone()) {
+        .Some(value) => KeyFileOutcome.Loaded { value: value },
+        .None => KeyFileOutcome.Missing,
+    }
+}
+
+/// Presence of `fx_dir/api-key` without returning bytes.
+pub fn key_file_presence(fx_dir: str) -> SecretStorePresence needs { std.sys.Fs } {
+    let path = "${fx_dir}/${API_KEY_FILE_NAME}"
+    let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(path.clone())?) } catch {
+        std.sys.IoError { .. } => {
+            let present = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+            if present { return SecretStorePresence.Unavailable }
+            return SecretStorePresence.Missing
+        },
+    }
+    let st = match st_opt { .Some(s) => s, .None => return SecretStorePresence.Missing }
+    if stat_secret_refused(st) { return SecretStorePresence.Unavailable }
+    presence_from_size(true, st.len, MAX_KEY_FILE_BYTES)
+}
+
+/// Stores `value` at `fx_dir/api-key` atomically at mode 0600. Rejects empty
+/// and over-8 KiB values, matching upstream store rules.
+pub fn store_key_file(fx_dir: str, value: str) -> bool needs { std.sys.Fs } {
+    if value.len == 0u64 || value.len > MAX_KEY_FILE_BYTES { return false }
+    let has_dir = try { std.sys.Fs.exists(fx_dir.clone())? } catch { std.sys.IoError { .. } => false }
+    if !has_dir {
+        let mut_ok = true
+        let _ = try { std.sys.Fs.create_dir_mode(fx_dir.clone(), 0o700u32)? } catch { std.sys.IoError { .. } => { mut_ok = false } }
+        if !mut_ok {
+            let mk = try { std.sys.Fs.make_dir_all(fx_dir.clone())? } catch { std.sys.IoError { .. } => return false }
+            let _ = mk
+        }
+    }
+    let path = "${fx_dir}/${API_KEY_FILE_NAME}"
+    let af: std.sys.AtomicFile = try { std.sys.AtomicFile.create(path.clone(), 0o600u32)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let wr = try { af.write_all(std.bytes.of_str(value.clone()))? } catch {
+        std.sys.IoError { .. } => { std.sys.AtomicFile.abort(move af); return false },
+    }
+    let _ = wr
+    let cm = try { af.commit()? } catch { std.sys.IoError { .. } => return false }
+    let _ = cm
+    true
+}
+
+

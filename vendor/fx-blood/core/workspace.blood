@@ -1,0 +1,2157 @@
+/// Workspace search helpers for FX, ported from upstream
+/// `src/core/workspace/**`: glob pattern compilation and matching,
+/// literal grep search over files and directories, pure path helpers,
+/// file-index fuzzy ranking (fzf v2 path scheme) with highlights, and the
+/// pure naming parts of the workspace capture store.
+namespace fx.core.workspace
+
+
+pub const GLOB_MAX_PATTERN_BYTES: u64 = 4096u64
+pub const GLOB_MAX_BRACE_EXPANSIONS: u64 = 32u64
+pub const GREP_OUTPUT_CAP: u64 = 200u64
+pub const GREP_COLLECTION_CAP: u64 = 2000u64
+pub const GREP_CHUNK_BYTES: u64 = 64u64 * 1024u64
+pub const GREP_DEFAULT_CANDIDATE_CAP: u64 = 100_000u64
+pub const MAX_INDEXED_FILES: u64 = 100_000u64
+pub const MAX_PATH_LEN: u64 = 2048u64
+pub const MAX_SEARCH_RESULTS: u64 = 64u64
+pub const MAX_RECENT_PATHS: u64 = 8u64
+pub const MAX_RECENT_CANDIDATES: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// Glob patterns (src/core/workspace/glob_pattern.zig)
+// ---------------------------------------------------------------------------
+
+pub struct GlobAlternative {
+    pub raw: str,
+    pub segments: Vec<str>,
+    pub has_path_separator: bool,
+}
+
+pub struct GlobPattern {
+    pub raw: str,
+    pub segments: Vec<str>,
+    pub has_path_separator: bool,
+    pub alternatives: Vec<GlobAlternative>,
+}
+
+pub enum GlobCompileResult {
+    Ok { pattern: GlobPattern },
+    PatternTooLong,
+    TooManyBraceExpansions,
+}
+
+struct GlobBraceGroup { open: u64, close: u64 }
+
+enum GlobBraceScan { None, Unmatched, Group { group: GlobBraceGroup } }
+
+struct OpenBrace { index: u64, has_comma: bool }
+
+fn glob_is_double_star(segment: str) -> bool {
+    segment == "**"
+}
+
+fn glob_match_segment(pattern: str, candidate: str) -> bool {
+    let pattern_index: u64 = 0u64
+    let candidate_index: u64 = 0u64
+    let mut_star: Option<u64> = Option.None
+    let star_candidate_index: u64 = 0u64
+    while candidate_index < candidate.len {
+        if pattern_index < pattern.len {
+            let token = pattern.byte(pattern_index)
+            if token == 42u8 {
+                while pattern_index < pattern.len && pattern.byte(pattern_index) == 42u8 {
+                    pattern_index += 1u64
+                }
+                if pattern_index == pattern.len { return true }
+                mut_star = Option.Some(pattern_index)
+                star_candidate_index = candidate_index
+                continue
+            }
+            if token == 63u8 || token == candidate.byte(candidate_index) {
+                if candidate.byte(candidate_index) == 47u8 { return false }
+                pattern_index += 1u64
+                candidate_index += 1u64
+                continue
+            }
+        }
+        let .Some(retry_pattern_index) = mut_star else { return false }
+        star_candidate_index += 1u64
+        candidate_index = star_candidate_index
+        pattern_index = retry_pattern_index
+    }
+    while pattern_index < pattern.len && pattern.byte(pattern_index) == 42u8 {
+        pattern_index += 1u64
+    }
+    pattern_index == pattern.len
+}
+
+fn glob_match_segmented(pattern_segments: Vec<str>, candidate_path: str) -> bool {
+    let n = pattern_segments.len()
+    let previous: Vec<bool> = []
+    let current: Vec<bool> = []
+    for _ in 0..(n + 1u64) {
+        previous.push(false)
+        current.push(false)
+    }
+    previous[0] = true
+    for i in 0..n {
+        previous[i + 1u64] = previous[i] && glob_is_double_star(pattern_segments[i])
+    }
+    // Walk segment boundaries by index over `candidate_path`: no per-segment
+    // string copies on every candidate of a large tree.
+    let pos: u64 = 0u64
+    while pos < candidate_path.len {
+        let slash_opt = find_first_slash_from(candidate_path, pos)
+        let end: u64 = match slash_opt {
+            .Some(slash) => slash,
+            .None => candidate_path.len,
+        }
+        let candidate_segment: str = candidate_path[pos..end]
+        pos = match slash_opt {
+            .Some(slash) => slash + 1u64,
+            .None => candidate_path.len,
+        }
+        for i in 0..(n + 1u64) { current[i] = false }
+        for i in 0..n {
+            let seg = pattern_segments[i]
+            current[i + 1u64] = if glob_is_double_star(seg) {
+                current[i] || previous[i + 1u64]
+            } else {
+                previous[i] && glob_match_segment(seg, candidate_segment)
+            }
+        }
+        for i in 0..(n + 1u64) { previous[i] = current[i] }
+    }
+    previous[n]
+}
+
+fn find_first_slash_from(s: str, start: u64) -> Option<u64> {
+    let hit: Option<u64> = try { Option.Some(s.find_from("/", start)?) } catch { std.NotFound { .. } => Option.None }
+    hit
+}
+
+fn rfind_slash_or_none(s: str) -> Option<u64> {
+    let found: Option<u64> = Option.None
+    let from: u64 = 0u64
+    while from <= s.len {
+        let hit: Option<u64> = try { Option.Some(s.find_from("/", from)?) } catch { std.NotFound { .. } => Option.None }
+        match hit {
+            .Some(at) => {
+                found = Option.Some(at)
+                from = at + 1u64
+            },
+            .None => break,
+        }
+    }
+    found
+}
+
+fn glob_append_segment(mut segments: Vec<str>, segment: str) {
+    if glob_is_double_star(segment.clone()) && segments.len() > 0u64 && glob_is_double_star(segments[segments.len() - 1u64].clone()) {
+        return
+    }
+    segments.push(segment.clone())
+}
+
+fn glob_split_segments(path: str) -> Vec<str> {
+    let segments: Vec<str> = []
+    let rest: str = path.clone()
+    // Keep "./" as ["."] (depth 1, rejects "") and leave raw/has_path_separator untouched.
+    while rest.len > 2u64 && rest.starts_with("./") && rest.len >= 2u64 {
+        rest = rest[2u64..].clone()
+    }
+    let mut_cur = rest
+    while !mut_cur.is_empty() {
+        let slash_opt = find_first_slash(mut_cur.clone())
+        match slash_opt {
+            .Some(slash) => {
+                glob_append_segment(mut segments, mut_cur[0u64..slash].clone())
+                mut_cur = mut_cur[(slash + 1u64)..].clone()
+            },
+            .None => {
+                glob_append_segment(mut segments, mut_cur.clone())
+                mut_cur = "".clone()
+            },
+        }
+    }
+    segments
+}
+
+fn find_first_slash(s: str) -> Option<u64> {
+    let hit: Option<u64> = try { Option.Some(s.find("/")?) } catch { std.NotFound { .. } => Option.None }
+    hit
+}
+
+fn glob_find_first_expandable_brace(pattern: str, mut stack: Vec<OpenBrace>) -> GlobBraceScan {
+    let top: u64 = 0u64
+    let best: Option<GlobBraceGroup> = Option.None
+    let mut_top = top.clone()
+    let mut_best = best.clone()
+    for i in 0..pattern.len {
+        let ch = pattern.byte(i)
+        if ch == 123u8 {
+            if mut_top >= stack.len() { stack.push(OpenBrace { index: i, has_comma: false }) } else { stack[mut_top] = OpenBrace { index: i, has_comma: false } }
+            mut_top += 1u64
+        } else if ch == 44u8 {
+            if mut_top > 0u64 {
+                let e = stack[mut_top - 1u64]
+                stack[mut_top - 1u64] = OpenBrace { index: e.index, has_comma: true }
+            }
+        } else if ch == 125u8 {
+            if mut_top == 0u64 { return GlobBraceScan.Unmatched }
+            mut_top -= 1u64
+            let entry = stack[mut_top]
+            if entry.has_comma {
+                let open = entry.index
+                match mut_best.clone() {
+                    .Some(b) => { if open < b.open { mut_best = Option.Some(GlobBraceGroup { open: open, close: i }) } },
+                    .None => mut_best = Option.Some(GlobBraceGroup { open: open, close: i }),
+                }
+            }
+        }
+    }
+    if mut_top != 0u64 { return GlobBraceScan.Unmatched }
+    match mut_best {
+        .Some(group) => GlobBraceScan.Group { group: group },
+        .None => GlobBraceScan.None,
+    }
+}
+
+fn glob_brace_alts(inner: str) -> Vec<str> {
+    let alts: Vec<str> = []
+    let pos: u64 = 0u64
+    let done = false
+    while !done {
+        let start = pos
+        let mut_pos = pos
+        let mut_done = false
+        let mut_depth: u64 = 0u64
+        let mut_found = false
+        while mut_pos < inner.len {
+            let ch = inner.byte(mut_pos)
+            if ch == 123u8 {
+                mut_depth += 1u64
+            } else if ch == 125u8 {
+                if mut_depth > 0u64 { mut_depth -= 1u64 }
+            } else if ch == 44u8 && mut_depth == 0u64 {
+                alts.push(inner[start..mut_pos].clone())
+                mut_pos += 1u64
+                mut_found = true
+                break
+            }
+            mut_pos += 1u64
+        }
+        if !mut_found {
+            alts.push(inner[start..inner.len].clone())
+            mut_done = true
+        }
+        pos = mut_pos
+        done = mut_done
+    }
+    alts
+}
+
+fn glob_join_brace_alt(source: str, group: GlobBraceGroup, alt: str) -> str {
+    let prefix = source[0u64..group.open]
+    let suffix = source[(group.close + 1u64)..]
+    "${prefix}${alt}${suffix}"
+}
+
+/// Expands balanced `{a,b}` brace groups iteratively. Returns None when `raw`
+/// has no expandable group or has unmatched braces. A brace cap failure sets
+/// `too_many` (returned as Some with too_many=true? No: returns None and
+/// signals through the enum below).
+enum GlobExpandResult { NoExpansion, TooMany, Expanded { items: Vec<str> } }
+
+fn glob_expand_braces(raw: str) -> GlobExpandResult {
+    let has_brace = find_first_slash_or_char(raw, 123u8)
+    let has_comma = find_first_slash_or_char(raw, 44u8)
+    let has_close = find_first_slash_or_char(raw, 125u8)
+    if !has_brace || !has_comma || !has_close { return GlobExpandResult.NoExpansion }
+    let stack: Vec<OpenBrace> = []
+    let first = glob_find_first_expandable_brace(raw.clone(), mut stack)
+    let first_group = match first.clone() {
+        .Group { group } => group,
+        .None => return GlobExpandResult.NoExpansion,
+        .Unmatched => return GlobExpandResult.NoExpansion,
+    }
+    let first_inner = raw[(first_group.open + 1u64)..first_group.close]
+    let first_alts = glob_brace_alts(first_inner.clone())
+    if first_alts.len() > GLOB_MAX_BRACE_EXPANSIONS { return GlobExpandResult.TooMany }
+    let items: Vec<str> = []
+    for alt in first_alts {
+        items.push(glob_join_brace_alt(raw.clone(), first_group.clone(), alt))
+    }
+    let idx: u64 = 0u64
+    while idx < items.len() {
+        let current = items[idx].clone()
+        if !find_first_slash_or_char(current.clone(), 123u8) || !find_first_slash_or_char(current.clone(), 44u8) {
+            idx += 1u64
+            continue
+        }
+        let group = match glob_find_first_expandable_brace(current.clone(), mut stack) {
+            .None => {
+                idx += 1u64
+                continue
+            },
+            .Unmatched => return GlobExpandResult.NoExpansion,
+            .Group { group } => group,
+        }
+        let inner = current[(group.open + 1u64)..group.close]
+        let alts = glob_brace_alts(inner.clone())
+        let alt_count = alts.len()
+        if alt_count > GLOB_MAX_BRACE_EXPANSIONS || items.len() - 1u64 + alt_count > GLOB_MAX_BRACE_EXPANSIONS {
+            return GlobExpandResult.TooMany
+        }
+        let base_len = items.len()
+        for alt in alts {
+            items.push(glob_join_brace_alt(current.clone(), group.clone(), alt))
+        }
+        // Replace items[idx] with the first new item and drop the last, keeping order irrelevant for match.
+        items[idx] = items[base_len].clone()
+        let last = items.len() - 1u64
+        items[base_len] = items[last].clone()
+        items.truncate(last)
+    }
+    // Deduplicate after expansion so the cap still bounds total expansion steps.
+    let deduped: Vec<str> = []
+    for item in items {
+        let mut_known = false
+        for existing in deduped {
+            if existing == item { mut_known = true }
+        }
+        if !mut_known { deduped.push(item.clone()) }
+    }
+    GlobExpandResult.Expanded { items: deduped }
+}
+
+fn find_first_slash_or_char(s: str, c: u8) -> bool {
+    for i in 0..s.len {
+        if s.byte(i) == c { return true }
+    }
+    false
+}
+
+pub fn glob_compile_anchored(raw: str, anchored: bool) -> GlobCompileResult {
+    if raw.len > GLOB_MAX_PATTERN_BYTES { return GlobCompileResult.PatternTooLong }
+    let has_path_separator = anchored || find_first_slash_or_char(raw.clone(), 47u8)
+    match glob_expand_braces(raw.clone()) {
+        .TooMany => return GlobCompileResult.TooManyBraceExpansions,
+        .Expanded { items } => {
+            let alternatives: Vec<GlobAlternative> = []
+            for item in items {
+                let alt_has_slash = anchored || find_first_slash_or_char(item.clone(), 47u8)
+                let alt_segments = if alt_has_slash { glob_split_segments(item.clone()) } else { [] }
+                alternatives.push(GlobAlternative { raw: item.clone(), segments: alt_segments, has_path_separator: alt_has_slash })
+            }
+            return GlobCompileResult.Ok { pattern: GlobPattern {
+                raw: raw.clone(),
+                segments: [],
+                has_path_separator: has_path_separator,
+                alternatives: alternatives,
+            } }
+        },
+        .NoExpansion => (),
+    }
+    if !has_path_separator {
+        return GlobCompileResult.Ok { pattern: GlobPattern {
+            raw: raw.clone(),
+            segments: [],
+            has_path_separator: false,
+            alternatives: [],
+        } }
+    }
+    let segments = glob_split_segments(raw.clone())
+    GlobCompileResult.Ok { pattern: GlobPattern {
+        raw: raw.clone(),
+        segments: segments,
+        has_path_separator: true,
+        alternatives: [],
+    } }
+}
+
+pub fn glob_compile(raw: str) -> GlobCompileResult {
+    glob_compile_anchored(raw, false)
+}
+
+fn glob_alt_matches_path(alt: GlobAlternative, candidate_path: str) -> bool {
+    if !alt.has_path_separator {
+        return glob_match_segment(alt.raw, fx.core.indexer.path_basename(candidate_path))
+    }
+    glob_match_segmented(alt.segments, candidate_path)
+}
+
+pub fn glob_matches_path(pattern: GlobPattern, candidate_path: str) -> bool {
+    if pattern.alternatives.len() > 0u64 {
+        for alt in pattern.alternatives {
+            if glob_alt_matches_path(alt, candidate_path) { return true }
+        }
+        return false
+    }
+    if !pattern.has_path_separator {
+        return glob_match_segment(pattern.raw, fx.core.indexer.path_basename(candidate_path))
+    }
+    glob_match_segmented(pattern.segments, candidate_path)
+}
+
+pub fn glob_matches_basename(pattern: GlobPattern, basename: str) -> bool {
+    if pattern.has_path_separator { return false }
+    if pattern.alternatives.len() > 0u64 {
+        for alt in pattern.alternatives {
+            if glob_match_segment(alt.raw, basename) { return true }
+        }
+        return false
+    }
+    glob_match_segment(pattern.raw, basename)
+}
+
+fn glob_segmented_max_depth(has_path_separator: bool, segments: Vec<str>) -> Option<u64> {
+    if !has_path_separator || segments.len() == 0u64 { return Option.None }
+    for segment in segments {
+        if glob_is_double_star(segment) { return Option.None }
+    }
+    Option.Some(segments.len())
+}
+
+pub fn glob_max_depth(pattern: GlobPattern) -> Option<u64> {
+    if pattern.alternatives.len() > 0u64 {
+        let max_depth: u64 = 0u64
+        let mut_max = max_depth.clone()
+        let mut_any = false
+        for alt in pattern.alternatives {
+            match glob_segmented_max_depth(alt.has_path_separator, alt.segments) {
+                .Some(depth) => {
+                    if depth > mut_max { mut_max = depth }
+                    mut_any = true
+                },
+                .None => return Option.None,
+            }
+        }
+        if !mut_any { return Option.None }
+        return Option.Some(mut_max)
+    }
+    glob_segmented_max_depth(pattern.has_path_separator, pattern.segments)
+}
+
+// ---------------------------------------------------------------------------
+// Pure path helpers (src/core/workspace/pathing.zig)
+// ---------------------------------------------------------------------------
+
+pub fn is_absolute_path(p: str) -> bool {
+    p.len > 0u64 && p.byte(0u64) == 47u8
+}
+
+/// Whether `candidate` is `root` or inside it.
+pub fn path_inside(root: str, candidate: str) -> bool {
+    if root == candidate { return true }
+    if !candidate.starts_with(root) { return false }
+    if root.is_empty() { return false }
+    if root.byte(root.len - 1u64) == 47u8 { return true }
+    candidate.len > root.len && candidate.byte(root.len) == 47u8
+}
+
+/// The model-visible form of `path`: relative to `workspace_root` when it
+/// lies inside it, unchanged otherwise; "." for the root itself.
+pub fn workspace_relative(workspace_root: str, path: str) -> str {
+    if workspace_root.len <= 1u64 || !is_absolute_path(workspace_root.clone()) { return path.clone() }
+    if !path_inside(workspace_root.clone(), path.clone()) { return path.clone() }
+    let start = if workspace_root.byte(workspace_root.len - 1u64) == 47u8 { workspace_root.len } else { workspace_root.len + 1u64 }
+    if start >= path.len { ".".clone() } else { path[start..].clone() }
+}
+
+/// The workspace-relative path used by search filters: the absolute path in
+/// its place when it lies outside the workspace, "." for the root itself.
+pub fn workspace_relative_path(workspace_root: str, absolute: str) -> str {
+    if !path_inside(workspace_root.clone(), absolute.clone()) { return absolute.clone() }
+    if workspace_root == absolute { return ".".clone() }
+    let start = if workspace_root.byte(workspace_root.len - 1u64) == 47u8 { workspace_root.len } else { workspace_root.len + 1u64 }
+    if start >= absolute.len { return ".".clone() }
+    absolute[start..].clone()
+}
+
+/// The nearest folder at or above `start` holding a `.git` entry, as a prefix
+/// of `start`, or null outside a repository.
+pub fn repository_root(start: str) -> Option<str> needs { std.sys.Fs } {
+    let current: Option<str> = Option.Some(start.clone())
+    while current is .Some(candidate) {
+        let dir = candidate.clone()
+        let marker = fx.core.indexer.path_join(dir.clone(), ".git")
+        let exists: bool = try { std.sys.Fs.lstat(marker.clone())?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists { return Option.Some(dir) }
+        match fx.core.indexer.path_dirname(dir.clone()) {
+            .Some(parent) => { current = Option.Some(parent) },
+            .None => { current = Option.None },
+        }
+    }
+    Option.None
+}
+
+/// Trims path-entry whitespace: spaces, tabs, CR and LF.
+pub fn trim_path_entry(s: str) -> str {
+    let mut_i: u64 = 0u64
+    while mut_i < s.len {
+        let c = s.byte(mut_i)
+        if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 { mut_i += 1u64 } else { break }
+    }
+    let mut_end = s.len
+    while mut_end > mut_i {
+        let c = s.byte(mut_end - 1u64)
+        if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 { mut_end -= 1u64 } else { break }
+    }
+    s[mut_i..mut_end].clone()
+}
+
+enum PathInput {
+    Absolute { path: str },
+    HomeRelative { relative: str },
+    WorkspaceRelative { relative: str },
+    Invalid,
+}
+
+fn classify_external_path_input(cleaned: str) -> PathInput {
+    if cleaned.is_empty() { return PathInput.Invalid }
+    if is_absolute_path(cleaned.clone()) { return PathInput.Absolute { path: cleaned.clone() } }
+    if cleaned == "~" { return PathInput.HomeRelative { relative: "".clone() } }
+    if cleaned.starts_with("~/") { return PathInput.HomeRelative { relative: cleaned[1u64..].clone() } }
+    if cleaned.len > 0u64 && cleaned.byte(0u64) == 126u8 { return PathInput.Invalid }
+    PathInput.WorkspaceRelative { relative: cleaned.clone() }
+}
+
+/// Resolves an input path for the workspace-only policy (lexical, no symlink
+/// resolution): absolute inputs and workspace-relative inputs anchored at
+/// `workspace_root`, with `.`/`..` folded away.
+pub fn resolve_workspace_path(workspace_root: str, input_path: str) -> Option<str> {
+    let cleaned = trim_path_entry(input_path.clone())
+    if cleaned.is_empty() { return Option.None }
+    if is_absolute_path(cleaned.clone()) { return Option.Some(fx.core.indexer.path_normalize(cleaned)) }
+    Option.Some(fx.core.indexer.path_normalize(fx.core.indexer.path_join(workspace_root.clone(), cleaned)))
+}
+
+pub struct ResolvedInput {
+    pub absolute: str,
+    pub external_intent: bool,
+}
+
+fn resolve_input_with_home(workspace_root: str, cleaned: str, home_dir: Option<str>, trim_input: bool, allow_external: bool) -> Option<ResolvedInput> {
+    let path = if trim_input { trim_path_entry(cleaned) } else { cleaned.clone() }
+    if path.is_empty() { return Option.None }
+    if !allow_external {
+        let abs = if is_absolute_path(path.clone()) {
+            fx.core.indexer.path_normalize(path)
+        } else {
+            fx.core.indexer.path_normalize(fx.core.indexer.path_join(workspace_root.clone(), path))
+        }
+        return Option.Some(ResolvedInput { absolute: abs, external_intent: false })
+    }
+    match classify_external_path_input(path) {
+        .Invalid => Option.None,
+        .Absolute { path: abs } => Option.Some(ResolvedInput { absolute: fx.core.indexer.path_normalize(abs), external_intent: true }),
+        .HomeRelative { relative } => {
+            let .Some(home) = home_dir.clone() else { return Option.None }
+            if home.is_empty() || !is_absolute_path(home.clone()) { return Option.None }
+            let expanded = if relative.is_empty() { home.clone() } else { "${home}${relative}" }
+            Option.Some(ResolvedInput { absolute: fx.core.indexer.path_normalize(expanded), external_intent: true })
+        },
+        .WorkspaceRelative { relative } => {
+            let abs = fx.core.indexer.path_normalize(fx.core.indexer.path_join(workspace_root.clone(), relative))
+            let external = !path_inside(workspace_root.clone(), abs.clone())
+            Option.Some(ResolvedInput { absolute: abs, external_intent: external })
+        },
+    }
+}
+
+/// Workspace-or-external policy: absolute inputs, `~`/`~/...` under `home`,
+/// and workspace-relative inputs. Trims the input like `resolveWorkspaceOrExternalPath`.
+pub fn resolve_workspace_or_external_path(workspace_root: str, input_path: str, home_dir: Option<str>) -> Option<str> {
+    match resolve_input_with_home(workspace_root, input_path, home_dir, true, true) {
+        .Some(r) => Option.Some(r.absolute),
+        .None => Option.None,
+    }
+}
+
+/// Literal variant: no trimming or unescaping of filename bytes.
+pub fn resolve_workspace_or_external_literal_path_with_home(workspace_root: str, path: str, home_dir: Option<str>) -> Option<str> {
+    match resolve_input_with_home(workspace_root, path, home_dir, false, true) {
+        .Some(r) => Option.Some(r.absolute),
+        .None => Option.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Literal grep search (src/core/workspace/grep_search.zig)
+// ---------------------------------------------------------------------------
+
+pub struct GrepMatch {
+    pub absolute_path: str,
+    pub line_number: u64,
+    pub line: str,
+}
+
+pub struct SkippedByName {
+    pub count: u64 = 0u64,
+    pub names: Vec<str> = [],
+}
+
+pub struct GrepResult {
+    pub matches: Vec<GrepMatch>,
+    pub truncated: bool,
+    pub candidate_count: u64,
+    pub candidate_cap: u64,
+    pub candidate_incomplete: bool,
+    pub candidate_cap_reached: bool,
+    pub candidate_visit_limit_reached: bool,
+    pub skipped_overlong: u64,
+    pub skipped_by_name: SkippedByName,
+}
+
+pub struct GrepCountResult {
+    pub matching_lines: u64,
+    pub matching_files: u64,
+    pub candidate_count: u64,
+    pub candidate_cap: u64,
+    pub candidate_incomplete: bool,
+    pub candidate_cap_reached: bool,
+    pub candidate_visit_limit_reached: bool,
+    pub skipped_overlong: u64,
+    pub skipped_by_name: SkippedByName,
+}
+
+pub struct GrepContextLine {
+    pub line_number: u64,
+    pub text: str,
+    pub is_match: bool,
+}
+
+fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn contains_ignore_case(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len > hay.len { return false }
+    let last = hay.len - needle.len
+    let mut_i: u64 = 0u64
+    while mut_i <= last {
+        let mut_ok = true
+        for j in 0..needle.len {
+            if ascii_lower_byte(hay.byte(mut_i + j)) != ascii_lower_byte(needle.byte(j)) {
+                mut_ok = false
+                break
+            }
+        }
+        if mut_ok { return true }
+        mut_i += 1u64
+    }
+    false
+}
+
+/// Literal line matching: case-insensitive is ASCII folding, like
+/// `text_utils.containsIgnoreCase` on UTF-8 bytes.
+pub fn grep_line_matches(line: str, pattern: str, case_insensitive: bool) -> bool {
+    if case_insensitive { contains_ignore_case(line, pattern) } else { line.contains(pattern) }
+}
+
+fn str_has_nul(s: str) -> bool {
+    for i in 0..s.len {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+fn grep_kept_line(line: str) -> str {
+    let cap = GREP_CHUNK_BYTES + 1u64
+    if line.len <= cap { return line.clone() }
+    let mut_k = cap
+    while mut_k > 0u64 && !line.is_char_boundary(mut_k) { mut_k -= 1u64 }
+    line[0u64..mut_k].clone()
+}
+
+pub fn grep_lines_len(content: str) -> u64 {
+    let all_lines = content.split("\n")
+    if content.ends_with("\n") && all_lines.len() > 0u64 { all_lines.len() - 1u64 } else { all_lines.len() }
+}
+
+/// Context lines around 1-based `line_number` within `content`, matching the
+/// tool layer's framing (`lines_len` excludes the empty tail after a final
+/// newline). Returns lines in order; the match line itself has `is_match`.
+pub fn grep_context_lines(content: str, line_number: u64, context_lines: u64) -> Vec<GrepContextLine> {
+    let out: Vec<GrepContextLine> = []
+    if line_number == 0u64 { return out }
+    let all_lines = content.split("\n")
+    let lines_len = grep_lines_len(content)
+    if line_number > lines_len { return out }
+    let li = line_number - 1u64
+    let from = if li > context_lines { li - context_lines } else { 0u64 }
+    let to_raw = li + context_lines + 1u64
+    let to = if to_raw < lines_len { to_raw } else { lines_len }
+    for ci in from..to {
+        out.push(GrepContextLine { line_number: ci + 1u64, text: all_lines[ci].clone(), is_match: ci == li })
+    }
+    out
+}
+
+/// Scans UTF-8 file content for literal line matches. A file with a NUL byte
+/// or invalid UTF-8 is not text and yields no matches (the caller passes the
+/// converted text; invalid UTF-8 fails conversion before this point).
+fn grep_scan_text(display_path: str, content: str, pattern: str, case_insensitive: bool, collect: bool) -> GrepResult {
+    let matches: Vec<GrepMatch> = []
+    let result = GrepResult {
+        matches: matches,
+        truncated: false,
+        candidate_count: 0u64,
+        candidate_cap: GREP_DEFAULT_CANDIDATE_CAP,
+        candidate_incomplete: false,
+        candidate_cap_reached: false,
+        candidate_visit_limit_reached: false,
+        skipped_overlong: 0u64,
+        skipped_by_name: SkippedByName { count: 0u64, names: [] },
+    }
+    if str_has_nul(content) {
+        if collect { result.matches.clear() }
+        return result
+    }
+    let all_lines = content.split("\n")
+    let mut_truncated = false
+    let mut_ln: u64 = 0u64
+    for line in all_lines {
+        mut_ln += 1u64
+        if !grep_line_matches(line, pattern, case_insensitive) { continue }
+        if collect {
+            if result.matches.len() >= GREP_COLLECTION_CAP {
+                mut_truncated = true
+                break
+            }
+            result.matches.push(GrepMatch {
+                absolute_path: display_path.clone(),
+                line_number: mut_ln,
+                line: grep_kept_line(line),
+            })
+            if result.matches.len() >= GREP_COLLECTION_CAP {
+                mut_truncated = true
+                break
+            }
+        } else {
+            result.matches.clear()
+        }
+    }
+    result.truncated = mut_truncated
+    result
+}
+
+fn grep_scan_text_count(display_path: str, content: str, pattern: str, case_insensitive: bool) -> u64 {
+    let _ = display_path
+    if str_has_nul(content) { return 0u64 }
+    let all_lines = content.split("\n")
+    let count: u64 = 0u64
+    for line in all_lines {
+        if grep_line_matches(line, pattern, case_insensitive) { count += 1u64 }
+    }
+    count
+}
+
+fn grep_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path.clone())?) } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let .Some(bytes) = bytes_opt else { return Option.None }
+    let text: Option<str> = try { Option.Some(std.text.from_utf8(bytes)?) } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    text
+}
+
+fn grep_file_root_included(workspace_root: str, absolute_path: str, include: Option<GlobPattern>) -> bool {
+    let .Some(pattern) = include else { return true }
+    if !pattern.has_path_separator {
+        return glob_matches_basename(pattern, fx.core.indexer.path_basename(absolute_path.clone()))
+    }
+    glob_matches_path(pattern, workspace_relative_path(workspace_root.clone(), absolute_path.clone()))
+}
+
+/// Collects literal line matches from a single regular-file root. Returns
+/// None when the file cannot be read; the caller maps that to its tool error.
+pub fn grep_collect_regular_file_root(workspace_root: str, absolute_path: str, pattern: str, case_insensitive: bool, include: Option<GlobPattern>) -> Option<GrepResult> needs { std.sys.Fs } {
+    if !grep_file_root_included(workspace_root, absolute_path.clone(), include) {
+        return Option.Some(GrepResult {
+            matches: [],
+            truncated: false,
+            candidate_count: 0u64,
+            candidate_cap: GREP_DEFAULT_CANDIDATE_CAP,
+            candidate_incomplete: false,
+            candidate_cap_reached: false,
+            candidate_visit_limit_reached: false,
+            skipped_overlong: 0u64,
+            skipped_by_name: SkippedByName { count: 0u64, names: [] },
+        })
+    }
+    let .Some(content) = grep_read_text(absolute_path.clone()) else { return Option.None }
+    let result = grep_scan_text(absolute_path, content, pattern, case_insensitive, true)
+    result.candidate_count = 1u64
+    result.candidate_cap = GREP_DEFAULT_CANDIDATE_CAP
+    Option.Some(result)
+}
+
+/// Counts literal line matches from a single regular-file root.
+pub fn grep_count_regular_file_root(workspace_root: str, absolute_path: str, pattern: str, case_insensitive: bool, include: Option<GlobPattern>) -> Option<GrepCountResult> needs { std.sys.Fs } {
+    let empty = GrepCountResult {
+        matching_lines: 0u64,
+        matching_files: 0u64,
+        candidate_count: 0u64,
+        candidate_cap: GREP_DEFAULT_CANDIDATE_CAP,
+        candidate_incomplete: false,
+        candidate_cap_reached: false,
+        candidate_visit_limit_reached: false,
+        skipped_overlong: 0u64,
+        skipped_by_name: SkippedByName { count: 0u64, names: [] },
+    }
+    if !grep_file_root_included(workspace_root, absolute_path.clone(), include) {
+        return Option.Some(empty)
+    }
+    let .Some(content) = grep_read_text(absolute_path.clone()) else { return Option.None }
+    let lines = grep_scan_text_count(absolute_path, content, pattern, case_insensitive)
+    Option.Some(GrepCountResult {
+        matching_lines: lines,
+        matching_files: if lines > 0u64 { 1u64 } else { 0u64 },
+        candidate_count: 1u64,
+        candidate_cap: GREP_DEFAULT_CANDIDATE_CAP,
+        candidate_incomplete: false,
+        candidate_cap_reached: false,
+        candidate_visit_limit_reached: false,
+        skipped_overlong: 0u64,
+        skipped_by_name: SkippedByName { count: 0u64, names: [] },
+    })
+}
+
+fn path_depth(path: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..path.len {
+        if path.byte(i) == 47u8 { n += 1u64 }
+    }
+    n + 1u64
+}
+
+fn path_within_depth(path: str, max_depth: Option<u64>) -> bool {
+    match max_depth.clone() {
+        .Some(limit) => path_depth(path.clone()) <= limit,
+        .None => true,
+    }
+}
+
+pub fn is_hidden_name(name: str) -> bool {
+    name.len > 1u64 && name.byte(0u64) == 46u8 && name != ".."
+}
+
+fn path_has_hidden_component(path: str) -> bool {
+    let parts = path.split("/")
+    for part in parts {
+        if is_hidden_name(part.clone()) { return true }
+    }
+    false
+}
+
+/// Whether a folder in `path` (not its last component) is hidden
+/// (`tool_files.pathContainsHiddenDirectoryComponent`). A hidden file name
+/// like `.env` is kept.
+fn path_has_hidden_directory_component(path: str) -> bool {
+    let mut_start: u64 = 0u64
+    for i in 0..path.len {
+        if path.byte(i) == 47u8 {
+            if is_hidden_name(path[mut_start..i].clone()) { return true }
+            mut_start = i + 1u64
+        }
+    }
+    false
+}
+
+fn is_skipped_name(names: Vec<str>, name: str) -> bool {
+    for candidate in names {
+        if candidate == name { return true }
+    }
+    false
+}
+
+fn grep_skipped_note_name(path: str, skipped_names: Vec<str>, keep_hidden: bool) -> Option<str> {
+    let name = fx.core.indexer.path_basename(path.clone())
+    if !is_skipped_name(skipped_names, name.clone()) { return Option.None }
+    if !keep_hidden && (path_has_hidden_component(path.clone()) || is_hidden_name(name.clone())) { return Option.None }
+    Option.Some(name)
+}
+
+fn grep_skipped_by_name(tree: fx.core.indexer.Tree, subtree: str, skipped_names: Vec<str>, keep_hidden: bool, max_depth: Option<u64>) -> SkippedByName {
+    let count: u64 = 0u64
+    let names: Vec<str> = []
+    for entry in tree.skipped {
+        let path: str = if subtree.is_empty() {
+            entry.clone()
+        } else {
+            if !(entry.len > subtree.len + 1u64 && entry.starts_with(subtree.clone()) && entry.byte(subtree.len) == 47u8) { continue }
+            entry[(subtree.len + 1u64)..].clone()
+        }
+        if !path_within_depth(path.clone(), max_depth.clone()) { continue }
+        match grep_skipped_note_name(path.clone(), skipped_names.clone(), keep_hidden) {
+            .Some(name) => {
+                count += 1u64
+                if !is_skipped_name(names.clone(), name.clone()) { names.push(name) }
+            },
+            .None => (),
+        }
+    }
+    names.sort_by({ a, b => std.text.cmp(a.clone(), b.clone()) })
+    SkippedByName { count: count, names: names }
+}
+
+struct GrepListing {
+    root_ok: bool,
+    files: Vec<str>,
+    candidate_cap: u64,
+    incomplete: bool,
+    cap_reached: bool,
+    visit_limit_reached: bool,
+    skipped_overlong: u64,
+    skipped_by_name: SkippedByName,
+}
+
+fn grep_list_candidates(absolute_root: str, include: Option<GlobPattern>, ignored_names: Vec<str>) -> GrepListing needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let mut_opts = fx.core.indexer.scan_options_default()
+    let mut_opts2 = mut_opts.clone()
+    mut_opts2.skipped_names = ignored_names.clone()
+    mut_opts2.candidate_cap = GREP_DEFAULT_CANDIDATE_CAP
+    mut_opts2.max_path_bytes = 2048u64
+    match include.clone() {
+        .Some(pattern) => {
+            match glob_max_depth(pattern.clone()) {
+                .Some(depth) => { mut_opts2.max_depth = Option.Some(depth) },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let tree_opt = fx.core.indexer.scan(absolute_root.clone(), mut_opts2)
+    let mut_listing = GrepListing {
+        root_ok: false,
+        files: [],
+        candidate_cap: GREP_DEFAULT_CANDIDATE_CAP,
+        incomplete: false,
+        cap_reached: false,
+        visit_limit_reached: false,
+        skipped_overlong: 0u64,
+        skipped_by_name: SkippedByName { count: 0u64, names: [] },
+    }
+    let .Some(tree) = tree_opt else { return mut_listing }
+    let keep_hidden = tree.repository
+    let max_depth: Option<u64> = match include.clone() {
+        .Some(pattern) => glob_max_depth(pattern.clone()),
+        .None => Option.None,
+    }
+    let files: Vec<str> = []
+    for entry in tree.entries {
+        if !(entry.kind is .File) { continue }
+        let rel = entry.path.clone()
+        if !path_within_depth(rel.clone(), max_depth.clone()) { continue }
+        if !keep_hidden && path_has_hidden_directory_component(rel.clone()) { continue }
+        match include {
+            .Some(pattern) => { if !glob_matches_path(pattern, rel) { continue } },
+            .None => (),
+        }
+        files.push(rel)
+    }
+    let skip_note = grep_skipped_by_name(tree.clone(), "".clone(), ignored_names, keep_hidden, max_depth)
+    GrepListing {
+        root_ok: true,
+        files: files,
+        candidate_cap: GREP_DEFAULT_CANDIDATE_CAP,
+        incomplete: tree.incomplete || tree.cap_reached,
+        cap_reached: tree.cap_reached,
+        visit_limit_reached: false,
+        skipped_overlong: tree.skipped_overlong,
+        skipped_by_name: skip_note,
+    }
+}
+
+/// Collects literal line matches below the absolute directory `absolute_root`.
+/// Returns None when the root cannot be listed (upstream `error.FileNotFound`).
+pub fn grep_collect_directory(workspace_root: str, absolute_root: str, pattern: str, case_insensitive: bool, include: Option<GlobPattern>, ignored_names: Vec<str>) -> Option<GrepResult> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let listing = grep_list_candidates(absolute_root.clone(), include.clone(), ignored_names)
+    if !listing.root_ok { return Option.None }
+    let matches: Vec<GrepMatch> = []
+    let mut_truncated = false
+    for rel in listing.files {
+        let absolute = fx.core.indexer.path_join(absolute_root.clone(), rel.clone())
+        let .Some(content) = grep_read_text(absolute.clone()) else { continue }
+        if str_has_nul(content) { continue }
+        let all_lines = content.split("\n")
+        let mut_ln: u64 = 0u64
+        let mut_stop = false
+        for line in all_lines {
+            mut_ln += 1u64
+            if !grep_line_matches(line, pattern, case_insensitive) { continue }
+            if matches.len() >= GREP_COLLECTION_CAP {
+                mut_truncated = true
+                mut_stop = true
+                break
+            }
+            matches.push(GrepMatch {
+                absolute_path: absolute.clone(),
+                line_number: mut_ln,
+                line: grep_kept_line(line),
+            })
+            if matches.len() >= GREP_COLLECTION_CAP {
+                mut_truncated = true
+                mut_stop = true
+                break
+            }
+        }
+        if mut_stop { break }
+    }
+    let _ = workspace_root
+    Option.Some(GrepResult {
+        matches: matches,
+        truncated: mut_truncated,
+        candidate_count: listing.files.len(),
+        candidate_cap: listing.candidate_cap,
+        candidate_incomplete: listing.incomplete,
+        candidate_cap_reached: listing.cap_reached,
+        candidate_visit_limit_reached: listing.visit_limit_reached,
+        skipped_overlong: listing.skipped_overlong,
+        skipped_by_name: listing.skipped_by_name,
+    })
+}
+
+/// Counts literal line matches below the absolute directory `absolute_root`.
+pub fn grep_count_directory(workspace_root: str, absolute_root: str, pattern: str, case_insensitive: bool, include: Option<GlobPattern>, ignored_names: Vec<str>) -> Option<GrepCountResult> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let listing = grep_list_candidates(absolute_root.clone(), include.clone(), ignored_names)
+    if !listing.root_ok { return Option.None }
+    let mut_matching_lines: u64 = 0u64
+    let mut_matching_files: u64 = 0u64
+    for rel in listing.files {
+        let absolute = fx.core.indexer.path_join(absolute_root.clone(), rel.clone())
+        let .Some(content) = grep_read_text(absolute.clone()) else { continue }
+        let lines = grep_scan_text_count(absolute, content, pattern.clone(), case_insensitive)
+        if lines > 0u64 {
+            mut_matching_files += 1u64
+            mut_matching_lines += lines
+        }
+    }
+    let _ = workspace_root
+    Option.Some(GrepCountResult {
+        matching_lines: mut_matching_lines,
+        matching_files: mut_matching_files,
+        candidate_count: listing.files.len(),
+        candidate_cap: listing.candidate_cap,
+        candidate_incomplete: listing.incomplete,
+        candidate_cap_reached: listing.cap_reached,
+        candidate_visit_limit_reached: listing.visit_limit_reached,
+        skipped_overlong: listing.skipped_overlong,
+        skipped_by_name: listing.skipped_by_name,
+    })
+}
+// ---------------------------------------------------------------------------
+// File-index fuzzy ranking (src/core/workspace/file_index.zig)
+// Best-alignment scoring with fzf's v2 path-scheme score. Pure parts:
+// pre-lowercased paths, ASCII bitmap pruning, alignBest scoring, highlights.
+// ---------------------------------------------------------------------------
+
+pub struct MatchSpan {
+    pub byte_start: u16,
+    pub byte_end: u16,
+}
+
+pub struct NameScore {
+    pub exact_fit: bool,
+    pub name_fit: bool,
+    pub quality: i32,
+    pub first_position: u64,
+}
+
+pub struct PathCandidate {
+    pub path: str,
+    pub is_dir: bool,
+}
+
+pub struct NameResult {
+    pub path: str,
+    pub is_dir: bool,
+    pub score: NameScore,
+    pub spans: Vec<MatchSpan>,
+}
+
+pub struct NameQuery {
+    pub folded: Vec<u32>,
+    pub ascii: Option<Vec<u8>>,
+    pub ascii_part: Vec<u8>,
+    pub ascii_part_mask: u32,
+    pub ascii_mask: u32,
+    pub len: u64,
+}
+
+const FZ_SCORE_MATCH: i32 = 16
+const FZ_SCORE_GAP_START: i32 = -3
+const FZ_SCORE_GAP_EXTENSION: i32 = -1
+const FZ_BONUS_BOUNDARY: i32 = 8
+const FZ_BONUS_NON_WORD: i32 = 8
+const FZ_BONUS_CAMEL_123: i32 = 7
+const FZ_BONUS_CONSECUTIVE: i32 = 4
+const FZ_BONUS_FIRST_CHAR_MULTIPLIER: i32 = 2
+const FZ_BONUS_BOUNDARY_WHITE: i32 = 8
+const FZ_BONUS_BOUNDARY_DELIMITER: i32 = 9
+const FZ_NAME_BONUS: i32 = 4
+const FZ_MAX_ALIGN_CELLS: u64 = 4096u64
+const FZ_RUN_SLOT_BONUS: [i32; 4] = [4i32, 7i32, 8i32, 9i32]
+const FZ_INVALID_SCORE: i32 = 0i32 - 2147483647i32 - 1i32
+const FZ_NON_ASCII_MASK: u32 = 1u32 << 31u32
+const FZ_ASCII_FOLDING_MASK: u32 = 1u32 << 30u32
+
+enum FzCharClass { White, NonWord, Delimiter, Lower, Upper, Letter, Number }
+
+struct FzAlignment {
+    quality: i32,
+    first_position: u64,
+}
+
+struct FzAlignResult {
+    positions: Vec<u64>,
+    alignment: FzAlignment,
+}
+
+struct FzPlacement {
+    name_fit: bool,
+    alignment: FzAlignment,
+    range_start: u64,
+    end_min: u64,
+}
+
+struct FzStep {
+    bonus: i32,
+    run: i32,
+}
+
+struct DecodedFoldedPath {
+    scalars: Vec<u32>,
+    byte_offsets: Vec<u16>,
+    basename_scalar_start: u64,
+}
+
+fn fz_char_class_of(byte: u8) -> FzCharClass {
+    if byte >= 97u8 && byte <= 122u8 { return FzCharClass.Lower }
+    if byte >= 65u8 && byte <= 90u8 { return FzCharClass.Upper }
+    if byte >= 48u8 && byte <= 57u8 { return FzCharClass.Number }
+    if byte == 32u8 || byte == 9u8 || byte == 10u8 || byte == 13u8 { return FzCharClass.White }
+    if byte == 47u8 { return FzCharClass.Delimiter }
+    if byte >= 128u8 { return FzCharClass.Letter }
+    FzCharClass.NonWord
+}
+
+fn fz_bonus_for(prev: FzCharClass, class: FzCharClass) -> i32 {
+    let is_word = class is FzCharClass.Lower || class is FzCharClass.Upper || class is FzCharClass.Letter || class is FzCharClass.Number
+    if is_word {
+        if prev is FzCharClass.White { return FZ_BONUS_BOUNDARY_WHITE }
+        if prev is FzCharClass.Delimiter { return FZ_BONUS_BOUNDARY_DELIMITER }
+        if prev is FzCharClass.NonWord { return FZ_BONUS_BOUNDARY }
+    }
+    if ((prev is FzCharClass.Lower) && (class is FzCharClass.Upper)) || (!(prev is FzCharClass.Number) && (class is FzCharClass.Number)) {
+        return FZ_BONUS_CAMEL_123
+    }
+    if class is FzCharClass.NonWord || class is FzCharClass.Delimiter { return FZ_BONUS_NON_WORD }
+    if class is FzCharClass.White { return FZ_BONUS_BOUNDARY_WHITE }
+    0
+}
+
+fn fz_bonus_at(path: str, byte_offsets: Option<Vec<u16>>, position: u64) -> i32 {
+    let byte_index: u64 = match byte_offsets.clone() {
+        .Some(offsets) => offsets[position].to_u64(),
+        .None => position,
+    }
+    let prev: FzCharClass = if byte_index == 0u64 { FzCharClass.Delimiter } else { fz_char_class_of(path.byte(byte_index - 1u64)) }
+    fz_bonus_for(prev, fz_char_class_of(path.byte(byte_index)))
+}
+
+fn fz_run_slot(run_bonus: i32) -> u64 {
+    let v = if run_bonus > FZ_BONUS_CONSECUTIVE { run_bonus } else { FZ_BONUS_CONSECUTIVE }
+    if v == 4i32 { return 0u64 }
+    if v == 7i32 { return 1u64 }
+    if v == 8i32 { return 2u64 }
+    if v == 9i32 { return 3u64 }
+    0u64
+}
+
+fn fz_consecutive_bonus(bonus: i32, run_bonus: i32) -> FzStep {
+    if bonus >= FZ_BONUS_BOUNDARY && bonus > run_bonus {
+        return FzStep { bonus: bonus, run: bonus }
+    }
+    let base = if bonus > run_bonus { bonus } else { run_bonus }
+    let b = if base > FZ_BONUS_CONSECUTIVE { base } else { FZ_BONUS_CONSECUTIVE }
+    FzStep { bonus: b, run: run_bonus }
+}
+
+fn fz_score_alignment(path: str, byte_offsets: Option<Vec<u16>>, range_start: u64, positions: Vec<u64>) -> FzAlignment {
+    let total: i32 = 0i32
+    let run: i32 = 0i32
+    for index in 0..positions.len() {
+        let position = positions[index]
+        let bonus = fz_bonus_at(path.clone(), byte_offsets.clone(), position)
+        if index == 0u64 {
+            total = FZ_SCORE_MATCH + bonus * FZ_BONUS_FIRST_CHAR_MULTIPLIER
+            run = bonus
+            continue
+        }
+        let previous = positions[index - 1u64]
+        if position == previous + 1u64 {
+            let step = fz_consecutive_bonus(bonus, run)
+            total += FZ_SCORE_MATCH + step.bonus
+            run = step.run
+        } else {
+            let gap: i32 = (position - previous - 1u64).to_i32()
+            total += FZ_SCORE_MATCH + bonus + FZ_SCORE_GAP_START + (gap - 1i32) * FZ_SCORE_GAP_EXTENSION
+            run = bonus
+        }
+    }
+    FzAlignment { quality: total, first_position: positions[0] - range_start }
+}
+
+fn fz_better_candidate(score: i32, start: u64, best_score: i32, best_start: u64) -> bool {
+    score > best_score || (score == best_score && start < best_start)
+}
+
+/// Finds the best placement of `query` in `text[range_start..]` whose last
+/// letter lands at or after `end_min`, returning the chosen text positions
+/// and the placement's alignment score.
+fn fz_align_full(text: Vec<u32>, path: str, byte_offsets: Option<Vec<u16>>, range_start: u64, end_min: u64, query: Vec<u32>) -> Option<FzAlignResult> {
+    let m = query.len()
+    if m == 0u64 || range_start > text.len() || m > text.len() - range_start { return Option.None }
+    if m == 1u64 && text.len() - end_min <= FZ_MAX_ALIGN_CELLS {
+        let best_position: Option<u64> = Option.None
+        let best_bonus: i32 = 0i32
+        let j: u64 = end_min
+        while j < text.len() {
+            if text[j] != query[0] {
+                j += 1u64
+                continue
+            }
+            let bonus = fz_bonus_at(path.clone(), byte_offsets.clone(), j)
+            if best_position is .None || bonus > best_bonus {
+                best_position = Option.Some(j)
+                best_bonus = bonus
+                if bonus == FZ_BONUS_BOUNDARY_DELIMITER { break }
+            }
+            j += 1u64
+        }
+        let .Some(only) = best_position else { return Option.None }
+        let positions: Vec<u64> = []
+        positions.push(only)
+        return Option.Some(FzAlignResult {
+            positions: positions,
+            alignment: FzAlignment {
+                quality: FZ_SCORE_MATCH + best_bonus * FZ_BONUS_FIRST_CHAR_MULTIPLIER,
+                first_position: only - range_start,
+            },
+        })
+    }
+    let forward: Vec<u64> = []
+    for _ in 0..m { forward.push(0u64) }
+    let query_index: u64 = 0u64
+    let position: u64 = range_start
+    while position < text.len() && query_index < m {
+        if text[position] == query[query_index] {
+            forward[query_index] = position
+            query_index += 1u64
+        }
+        position += 1u64
+    }
+    if query_index < m { return Option.None }
+    let backward: Vec<u64> = []
+    for _ in 0..m { backward.push(0u64) }
+    let back_index: u64 = m
+    let back_position: u64 = text.len()
+    while back_index > 0u64 {
+        back_position -= 1u64
+        if text[back_position] != query[back_index - 1u64] { continue }
+        back_index -= 1u64
+        backward[back_index] = back_position
+    }
+    if backward[m - 1u64] < end_min { return Option.None }
+    if forward[m - 1u64] < end_min {
+        let last = end_min
+        while text[last] != query[m - 1u64] { last += 1u64 }
+        forward[m - 1u64] = last
+    }
+    let mut_same = true
+    for i in 0..m {
+        if forward[i] != backward[i] { mut_same = false }
+    }
+    if mut_same {
+        let alignment = fz_score_alignment(path, byte_offsets, range_start, forward.clone())
+        return Option.Some(FzAlignResult { positions: forward, alignment: alignment })
+    }
+    let cells: u64 = 0u64
+    for i in 0..m {
+        cells += backward[i] - forward[i] + 1u64
+    }
+    if cells > FZ_MAX_ALIGN_CELLS {
+        let alignment = fz_score_alignment(path, byte_offsets, range_start, forward.clone())
+        return Option.Some(FzAlignResult { positions: forward, alignment: alignment })
+    }
+    let row_offsets: Vec<u64> = []
+    let columns: Vec<u64> = []
+    for row in 0..m {
+        row_offsets.push(columns.len())
+        let j: u64 = forward[row]
+        while j <= backward[row] {
+            if text[j] == query[row] { columns.push(j) }
+            j += 1u64
+        }
+    }
+    row_offsets.push(columns.len())
+    let entries = columns.len()
+    if entries == 0u64 { return Option.None }
+    let total_cells = entries * 4u64
+    let scores: Vec<i32> = []
+    let starts: Vec<u64> = []
+    let pred_entries: Vec<u64> = []
+    let pred_slots: Vec<u8> = []
+    for _ in 0..total_cells {
+        scores.push(FZ_INVALID_SCORE)
+        starts.push(0u64)
+        pred_entries.push(0u64)
+        pred_slots.push(0u8)
+    }
+    for row in 0..m {
+        let row_begin = row_offsets[row]
+        let row_end = row_offsets[row + 1u64]
+        let prev_begin = if row > 0u64 { row_offsets[row - 1u64] } else { 0u64 }
+        let prev_end = if row > 0u64 { row_offsets[row] } else { 0u64 }
+        let best_gap: i32 = FZ_INVALID_SCORE
+        let best_gap_start: u64 = 0u64
+        let best_gap_entry: u64 = 0u64
+        let best_gap_slot: u64 = 0u64
+        let next_gap: u64 = prev_begin
+        let diag: u64 = prev_begin
+        let entry: u64 = row_begin
+        while entry < row_end {
+            let j = columns[entry]
+            let cell = entry * 4u64
+            for slot in 0..4u64 { scores[cell + slot] = FZ_INVALID_SCORE }
+            let bonus = fz_bonus_at(path.clone(), byte_offsets.clone(), j)
+            if row == 0u64 {
+                let slot = fz_run_slot(bonus)
+                scores[cell + slot] = FZ_SCORE_MATCH + bonus * FZ_BONUS_FIRST_CHAR_MULTIPLIER
+                starts[cell + slot] = j
+                entry += 1u64
+                continue
+            }
+            while next_gap < prev_end && columns[next_gap] + 2u64 <= j {
+                let prev_cell = next_gap * 4u64
+                let shift: i32 = columns[next_gap].to_i32()
+                for slot in 0..4u64 {
+                    let value = scores[prev_cell + slot]
+                    if value == FZ_INVALID_SCORE { continue }
+                    let start = starts[prev_cell + slot]
+                    if fz_better_candidate(value + shift, start, best_gap, best_gap_start) {
+                        best_gap = value + shift
+                        best_gap_start = start
+                        best_gap_entry = next_gap
+                        best_gap_slot = slot
+                    }
+                }
+                next_gap += 1u64
+            }
+            while diag < prev_end && columns[diag] + 1u64 < j { diag += 1u64 }
+            if diag < prev_end && columns[diag] + 1u64 == j {
+                let prev_cell = diag * 4u64
+                for prev_slot in 0..4u64 {
+                    let value = scores[prev_cell + prev_slot]
+                    if value == FZ_INVALID_SCORE { continue }
+                    let step = fz_consecutive_bonus(bonus, FZ_RUN_SLOT_BONUS[prev_slot])
+                    let slot = fz_run_slot(step.run)
+                    let candidate = value + FZ_SCORE_MATCH + step.bonus
+                    let start = starts[prev_cell + prev_slot]
+                    if fz_better_candidate(candidate, start, scores[cell + slot], starts[cell + slot]) {
+                        scores[cell + slot] = candidate
+                        starts[cell + slot] = start
+                        pred_entries[cell + slot] = diag
+                        pred_slots[cell + slot] = prev_slot.to_u8()
+                    }
+                }
+            }
+            if best_gap != FZ_INVALID_SCORE {
+                let slot = fz_run_slot(bonus)
+                let candidate = best_gap - j.to_i32() - 1i32 + FZ_SCORE_MATCH + bonus
+                if fz_better_candidate(candidate, best_gap_start, scores[cell + slot], starts[cell + slot]) {
+                    scores[cell + slot] = candidate
+                    starts[cell + slot] = best_gap_start
+                    pred_entries[cell + slot] = best_gap_entry
+                    pred_slots[cell + slot] = best_gap_slot.to_u8()
+                }
+            }
+            entry += 1u64
+        }
+    }
+    let best_score: i32 = FZ_INVALID_SCORE
+    let best_start: u64 = 0u64
+    let best_entry: u64 = 0u64
+    let best_slot: u64 = 0u64
+    let last_begin = row_offsets[m - 1u64]
+    let last_end = row_offsets[m]
+    let e: u64 = last_begin
+    while e < last_end {
+        for slot in 0..4u64 {
+            let value = scores[e * 4u64 + slot]
+            if value == FZ_INVALID_SCORE { continue }
+            let st = starts[e * 4u64 + slot]
+            if fz_better_candidate(value, st, best_score, best_start) {
+                best_score = value
+                best_start = st
+                best_entry = e
+                best_slot = slot
+            }
+        }
+        e += 1u64
+    }
+    if best_score == FZ_INVALID_SCORE { return Option.None }
+    let positions: Vec<u64> = []
+    for _ in 0..m { positions.push(0u64) }
+    let row: u64 = m - 1u64
+    let entry: u64 = best_entry
+    let slot: u64 = best_slot
+    while true {
+        positions[row] = columns[entry]
+        if row == 0u64 { break }
+        let cell = entry * 4u64 + slot
+        entry = pred_entries[cell]
+        slot = pred_slots[cell].to_u64()
+        row -= 1u64
+    }
+    Option.Some(FzAlignResult {
+        positions: positions,
+        alignment: FzAlignment { quality: best_score, first_position: best_start - range_start },
+    })
+}
+
+fn fz_align_best(text: Vec<u32>, path: str, byte_offsets: Option<Vec<u16>>, range_start: u64, end_min: u64, query: Vec<u32>) -> Option<FzAlignment> {
+    match fz_align_full(text, path, byte_offsets, range_start, end_min, query) {
+        .Some(r) => Option.Some(r.alignment),
+        .None => Option.None,
+    }
+}
+
+fn fz_max_crossing_quality(query: Vec<u32>) -> i32 {
+    let m: i32 = query.len().to_i32()
+    let ceiling = FZ_SCORE_MATCH * m + FZ_BONUS_BOUNDARY_DELIMITER * (m + 1i32)
+    let mut_has_slash = false
+    for c in query {
+        if c == 47u32 { mut_has_slash = true }
+    }
+    if !mut_has_slash { ceiling + FZ_SCORE_GAP_START } else { ceiling }
+}
+
+fn fz_is_subsequence_u32(text: Vec<u32>, query: Vec<u32>) -> bool {
+    if query.is_empty() { return true }
+    let query_index: u64 = 0u64
+    for item in text {
+        if item != query[query_index] { continue }
+        query_index += 1u64
+        if query_index == query.len() { return true }
+    }
+    false
+}
+
+fn fz_is_subsequence_u8(text: str, query: str) -> bool {
+    if query.is_empty() { return true }
+    let query_index: u64 = 0u64
+    for i in 0..text.len {
+        if text.byte(i) != query.byte(query_index) { continue }
+        query_index += 1u64
+        if query_index == query.len() { return true }
+    }
+    false
+}
+
+fn fz_eq_u32(a: Vec<u32>, b: Vec<u32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn fz_exact_fit(whole: Vec<u32>, name: Vec<u32>, query: Vec<u32>) -> bool {
+    if fz_eq_u32(whole, query.clone()) { return true }
+    if fz_eq_u32(name.clone(), query.clone()) { return true }
+    if name.len() > query.len() {
+        for i in 0..query.len() {
+            if name[i] != query[i] { return false }
+        }
+        if name[query.len()] == 46u32 { return true }
+    }
+    false
+}
+
+fn fz_choose_placement(text: Vec<u32>, path: str, byte_offsets: Option<Vec<u16>>, base_start: u64, query: Vec<u32>) -> Option<FzPlacement> {
+    let best: Option<FzPlacement> = Option.None
+    match fz_align_best(text.clone(), path.clone(), byte_offsets.clone(), base_start, base_start, query.clone()) {
+        .Some(inside) => {
+            best = Option.Some(FzPlacement {
+                name_fit: true,
+                alignment: FzAlignment { quality: inside.quality + FZ_NAME_BONUS, first_position: inside.first_position },
+                range_start: base_start,
+                end_min: base_start,
+            })
+        },
+        .None => (),
+    }
+    if best is .None && query.len() > 1u64 && !fz_is_subsequence_u32(text.clone(), query.clone()) {
+        return Option.None
+    }
+    let crossing_can_win = match best.clone() {
+        .Some(inside) => inside.alignment.quality < fz_max_crossing_quality(query.clone()),
+        .None => true,
+    }
+    if base_start > 0u64 && query.len() > 1u64 && crossing_can_win {
+        let folder_start: u64 = 0u64
+        let k: u64 = base_start - 1u64
+        while k > 0u64 {
+            k -= 1u64
+            if text[k] == 47u32 {
+                folder_start = k + 1u64
+                break
+            }
+        }
+        match fz_align_best(text.clone(), path.clone(), byte_offsets.clone(), folder_start, base_start, query.clone()) {
+            .Some(crossing) => {
+                match best.clone() {
+                    .Some(b) => {
+                        if crossing.quality > b.alignment.quality {
+                            best = Option.Some(FzPlacement { name_fit: true, alignment: crossing, range_start: folder_start, end_min: base_start })
+                        }
+                    },
+                    .None => best = Option.Some(FzPlacement { name_fit: true, alignment: crossing, range_start: folder_start, end_min: base_start }),
+                }
+            },
+            .None => (),
+        }
+    }
+    if best is .Some(_) { return best }
+    match fz_align_best(text, path, byte_offsets, 0u64, 0u64, query) {
+        .Some(anywhere) => Option.Some(FzPlacement { name_fit: false, alignment: anywhere, range_start: 0u64, end_min: 0u64 }),
+        .None => Option.None,
+    }
+}
+
+fn fz_score_of(exact_fit: bool, placement: FzPlacement) -> NameScore {
+    NameScore {
+        exact_fit: exact_fit,
+        name_fit: placement.name_fit,
+        quality: placement.alignment.quality,
+        first_position: placement.alignment.first_position,
+    }
+}
+
+fn fz_score_better(left: NameScore, right: NameScore) -> bool {
+    if left.exact_fit != right.exact_fit { return left.exact_fit }
+    if left.name_fit != right.name_fit { return left.name_fit }
+    if left.quality != right.quality { return left.quality > right.quality }
+    if left.first_position != right.first_position { return left.first_position < right.first_position }
+    false
+}
+
+pub fn alpha_mask(bytes: Vec<u8>) -> u32 {
+    let m: u32 = 0u32
+    for i in 0..bytes.len() {
+        let b = ascii_lower_byte(bytes[i])
+        if b >= 97u8 && b <= 122u8 {
+            m = m | (1u32 << (b - 97u8).to_u32())
+        }
+    }
+    m
+}
+
+/// The only non-ASCII characters whose simple case fold is ASCII: U+017F
+/// (long s, to `s`) and U+212A (Kelvin sign, to `k`).
+pub fn holds_ascii_folding_scalar(path: str) -> bool {
+    for c in path.chars() {
+        if c == 0x17fu32 || c == 0x212au32 { return true }
+    }
+    false
+}
+
+/// Pure: whether a path with non-ASCII bytes can match a query whose ASCII
+/// characters are `ascii_part`. A false answer is exact.
+pub fn non_ascii_path_may_match(path_mask: u32, lower: str, ascii_part: str, ascii_part_mask: u32) -> bool {
+    if (path_mask & FZ_ASCII_FOLDING_MASK) != 0u32 || ascii_part.is_empty() { return true }
+    if (path_mask & ascii_part_mask) != ascii_part_mask { return false }
+    fz_is_subsequence_u8(lower, ascii_part)
+}
+
+fn fz_fold_scalar(c: std.text.Char) -> u32 {
+    let folded: u32 = std.text.fold_char(c)
+    folded
+}
+
+fn fz_decode_folded_path(path: str, basename_byte_start: u64) -> Option<DecodedFoldedPath> {
+    if path.len > 65535u64 { return Option.None }
+    let scalars: Vec<u32> = []
+    let byte_offsets: Vec<u16> = []
+    let basename_scalar_start: Option<u64> = Option.None
+    let byte_index: u64 = 0u64
+    while byte_index < path.len {
+        if byte_index == basename_byte_start { basename_scalar_start = Option.Some(scalars.len()) }
+        if !path.is_char_boundary(byte_index) { return Option.None }
+        let decoded = std.text.decode_char(path, byte_index)
+        byte_offsets.push(byte_index.to_u16())
+        scalars.push(fz_fold_scalar(decoded.c))
+        byte_index += decoded.len
+    }
+    if byte_index == basename_byte_start { basename_scalar_start = Option.Some(scalars.len()) }
+    byte_offsets.push(path.len.to_u16())
+    let .Some(bss) = basename_scalar_start else { return Option.None }
+    Option.Some(DecodedFoldedPath { scalars: scalars, byte_offsets: byte_offsets, basename_scalar_start: bss })
+}
+
+fn fz_prepare_query(query: str) -> Option<NameQuery> {
+    if query.len > MAX_PATH_LEN { return Option.None }
+    let folded: Vec<u32> = []
+    let ascii_part: Vec<u8> = []
+    let byte_index: u64 = 0u64
+    while byte_index < query.len {
+        if !query.is_char_boundary(byte_index) { return Option.None }
+        let decoded = std.text.decode_char(query, byte_index)
+        let scalar = fz_fold_scalar(decoded.c)
+        folded.push(scalar)
+        if scalar <= 0x7fu32 { ascii_part.push(scalar.to_u8()) }
+        byte_index += decoded.len
+    }
+    let ascii: Option<Vec<u8>> = if ascii_part.len() == folded.len() { Option.Some(ascii_part.clone()) } else { Option.None }
+    let ascii_part_mask = alpha_mask(ascii_part.clone())
+    let ascii_mask: u32 = match ascii.clone() {
+        .Some(bytes) => alpha_mask(bytes),
+        .None => 0u32,
+    }
+    let folded_len = folded.len()
+    Option.Some(NameQuery {
+        folded: folded,
+        ascii: ascii,
+        ascii_part: ascii_part,
+        ascii_part_mask: ascii_part_mask,
+        ascii_mask: ascii_mask,
+        len: folded_len,
+    })
+}
+
+fn fz_path_has_non_ascii(path: str) -> bool {
+    for i in 0..path.len {
+        if path.byte(i) >= 128u8 { return true }
+    }
+    false
+}
+
+fn fz_path_bytes(path: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..path.len { out.push_byte(path.byte(i)) }
+    out
+}
+
+fn fz_path_lower_bytes(path: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..path.len { out.push_byte(ascii_lower_byte(path.byte(i))) }
+    out
+}
+
+fn fz_bytes_to_str_ascii(bytes: Vec<u8>) -> str {
+    let out: str = ""
+    for i in 0..bytes.len() { out.push_scalar(bytes[i].to_u32()) }
+    out
+}
+
+fn fz_u32_scalars_from_bytes(bytes: Vec<u8>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..bytes.len() { out.push(bytes[i].to_u32()) }
+    out
+}
+
+fn fz_slice_u32(vec: Vec<u32>, from: u64, to: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = from
+    while i < to {
+        out.push(vec[i])
+        i += 1u64
+    }
+    out
+}
+
+fn fz_basename_start(path: str) -> u64 {
+    let i = path.len
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 { return i + 1u64 }
+    }
+    0u64
+}
+
+fn fz_score_text(prep: NameQuery, path: str, base_start: u64) -> Option<NameScore> {
+    if path.is_empty() || path.len > MAX_PATH_LEN { return Option.None }
+    if prep.len == 0u64 { return Option.Some(NameScore { exact_fit: false, name_fit: false, quality: 0i32, first_position: 0u64 }) }
+    if fz_path_has_non_ascii(path.clone()) {
+        let folding_bit: u32 = if holds_ascii_folding_scalar(path.clone()) { FZ_ASCII_FOLDING_MASK } else { 0u32 }
+        let path_mask = alpha_mask(fz_path_bytes(path.clone())) | FZ_NON_ASCII_MASK | folding_bit
+        let lower_bytes = fz_path_lower_bytes(path.clone())
+        let lower_str = fz_bytes_to_str_ascii(lower_bytes)
+        let ascii_part_str = fz_bytes_to_str_ascii(prep.ascii_part.clone())
+        if !non_ascii_path_may_match(path_mask, lower_str, ascii_part_str, prep.ascii_part_mask) { return Option.None }
+        let decoded_opt = fz_decode_folded_path(path.clone(), base_start)
+        let .Some(decoded) = decoded_opt else { return Option.None }
+        let name_scalars = fz_slice_u32(decoded.scalars.clone(), decoded.basename_scalar_start, decoded.scalars.len())
+        let exact = fz_exact_fit(decoded.scalars.clone(), name_scalars, prep.folded.clone())
+        let placement_opt = fz_choose_placement(decoded.scalars.clone(), path.clone(), Option.Some(decoded.byte_offsets.clone()), decoded.basename_scalar_start, prep.folded.clone())
+        let .Some(placement) = placement_opt else { return Option.None }
+        return Option.Some(fz_score_of(exact, placement))
+    }
+    let .Some(ascii_q) = prep.ascii.clone() else { return Option.None }
+    let path_mask = alpha_mask(fz_path_bytes(path.clone()))
+    let query_mask = alpha_mask(ascii_q.clone())
+    if (path_mask & query_mask) != query_mask { return Option.None }
+    let lower_bytes = fz_path_lower_bytes(path.clone())
+    let lower_scalars = fz_u32_scalars_from_bytes(lower_bytes)
+    let query_scalars = fz_u32_scalars_from_bytes(ascii_q)
+    let whole = lower_scalars.clone()
+    let name = fz_slice_u32(lower_scalars.clone(), base_start, lower_scalars.len())
+    let exact = fz_exact_fit(whole, name, query_scalars.clone())
+    let placement_opt = fz_choose_placement(lower_scalars, path, Option.None, base_start, query_scalars)
+    let .Some(placement) = placement_opt else { return Option.None }
+    Option.Some(fz_score_of(exact, placement))
+}
+
+fn fz_reconstruct_match_spans(path: str, basename_byte_start: u64, query: Vec<u32>) -> Option<Vec<MatchSpan>> {
+    let decoded_opt = fz_decode_folded_path(path.clone(), basename_byte_start)
+    let .Some(decoded) = decoded_opt else { return Option.None }
+    let placement_opt = fz_choose_placement(decoded.scalars.clone(), path.clone(), Option.Some(decoded.byte_offsets.clone()), decoded.basename_scalar_start, query.clone())
+    let .Some(placement) = placement_opt else { return Option.None }
+    let aligned_opt = fz_align_full(decoded.scalars.clone(), path.clone(), Option.Some(decoded.byte_offsets.clone()), placement.range_start, placement.end_min, query.clone())
+    let .Some(aligned) = aligned_opt else { return Option.None }
+    let offsets: Vec<u64> = []
+    for p in aligned.positions {
+        offsets.push(decoded.byte_offsets[p].to_u64())
+    }
+    fz_spans_from_matched_offsets(path, offsets)
+}
+
+fn fz_spans_from_matched_offsets(path: str, offsets: Vec<u64>) -> Option<Vec<MatchSpan>> {
+    let matched_index: u64 = 0u64
+    let spans: Vec<MatchSpan> = []
+    let cursor: u64 = 0u64
+    while cursor < path.len && matched_index < offsets.len() {
+        let cluster_start = cursor
+        let cluster = std.text.cluster_at(path, cursor)
+        if cluster.end <= cursor { return Option.None }
+        let cluster_end = cluster.end
+        cursor = cluster_end
+        let cluster_matched = false
+        while matched_index < offsets.len() && offsets[matched_index] < cluster_end {
+            if offsets[matched_index] < cluster_start { return Option.None }
+            cluster_matched = true
+            matched_index += 1u64
+        }
+        if !cluster_matched { continue }
+        if spans.len() > 0u64 && spans[spans.len() - 1u64].byte_end.to_u64() == cluster_start {
+            let last = spans.len() - 1u64
+            let prev = spans[last]
+            let _ = try { spans.set(last, MatchSpan { byte_start: prev.byte_start, byte_end: cluster_end.to_u16() })? } catch { _ => () }
+            continue
+        }
+        spans.push(MatchSpan { byte_start: cluster_start.to_u16(), byte_end: cluster_end.to_u16() })
+    }
+    if matched_index != offsets.len() { return Option.None }
+    Option.Some(spans)
+}
+
+pub fn name_query_init(query: str) -> Option<NameQuery> {
+    if query.len > MAX_PATH_LEN { return Option.None }
+    fz_prepare_query(query)
+}
+
+/// Scores a file or folder name against the query (basename position 0).
+pub fn name_query_score(query: NameQuery, name: str) -> Option<NameScore> {
+    if name.is_empty() || name.len > MAX_PATH_LEN { return Option.None }
+    if query.len == 0u64 { return Option.Some(NameScore { exact_fit: false, name_fit: false, quality: 0i32, first_position: 0u64 }) }
+    fz_score_text(query, name, 0u64)
+}
+
+pub fn name_query_better(query: NameQuery, left: NameScore, left_path: str, right: NameScore, right_path: str) -> bool {
+    if query.len > 0u64 {
+        if fz_score_better(left.clone(), right.clone()) { return true }
+        if fz_score_better(right, left) { return false }
+        if left_path.len != right_path.len { return left_path.len < right_path.len }
+    }
+    let c = std.text.cmp(left_path.clone(), right_path.clone())
+    c is .Less
+}
+
+pub fn name_query_match_spans(query: NameQuery, name: str) -> Option<Vec<MatchSpan>> {
+    if query.len == 0u64 { return Option.Some([]) }
+    fz_reconstruct_match_spans(name, 0u64, query.folded.clone())
+}
+
+fn fz_ranked_better(left_path: str, left_score: NameScore, right_path: str, right_score: NameScore) -> bool {
+    if fz_score_better(left_score.clone(), right_score.clone()) { return true }
+    if fz_score_better(right_score, left_score) { return false }
+    if left_path.len != right_path.len { return left_path.len < right_path.len }
+    let c = std.text.cmp(left_path.clone(), right_path.clone())
+    c is .Less
+}
+
+/// Ranks `candidates` against `query` with the file-index rules: exact fits
+/// first, then name fit, quality, earliest first position, shorter path,
+/// byte order, keeping at most `limit` (capped at 64) results. Highlights
+/// are the chosen placement's spans.
+pub fn rank_paths(query: str, candidates: Vec<PathCandidate>, limit: u64) -> Vec<NameResult> {
+    let out: Vec<NameResult> = []
+    if limit == 0u64 { return out }
+    let cap = if limit < MAX_SEARCH_RESULTS { limit } else { MAX_SEARCH_RESULTS }
+    let prep_opt = fz_prepare_query(query)
+    let .Some(prep) = prep_opt else { return out }
+    if prep.len == 0u64 {
+        for cand in candidates {
+            if out.len() >= cap { break }
+            out.push(NameResult {
+                path: cand.path.clone(),
+                is_dir: cand.is_dir,
+                score: NameScore { exact_fit: false, name_fit: false, quality: 0i32, first_position: 0u64 },
+                spans: [],
+            })
+        }
+        return out
+    }
+    let ranked: Vec<NameResult> = []
+    for cand in candidates {
+        let base_start = fz_basename_start(cand.path.clone())
+        match fz_score_text(prep.clone(), cand.path.clone(), base_start) {
+            .Some(score) => ranked.push(NameResult {
+                path: cand.path.clone(),
+                is_dir: cand.is_dir,
+                score: score,
+                spans: [],
+            }),
+            .None => (),
+        }
+    }
+    ranked.sort_by({ left, right => {
+        if fz_ranked_better(left.path.clone(), left.score.clone(), right.path.clone(), right.score.clone()) {
+            .Less
+        } else if fz_ranked_better(right.path.clone(), right.score.clone(), left.path.clone(), left.score.clone()) {
+            .Greater
+        } else {
+            .Equal
+        }
+    } })
+    let kept = if ranked.len() < cap { ranked.len() } else { cap }
+    for i in 0..kept {
+        let item = ranked[i]
+        let spans: Vec<MatchSpan> = []
+        let base_start = fz_basename_start(item.path.clone())
+        match fz_reconstruct_match_spans(item.path.clone(), base_start, prep.folded.clone()) {
+            .Some(s) => {
+                for sp in s { spans.push(sp.clone()) }
+            },
+            .None => (),
+        }
+        out.push(NameResult { path: item.path.clone(), is_dir: item.is_dir, score: item.score.clone(), spans: spans })
+    }
+    out
+}
+
+/// Scores one path (with its basename after the last `/`) against a prepared
+/// query, using the same rules as the index search.
+pub fn score_path(query: NameQuery, path: str) -> Option<NameScore> {
+    let base_start = fz_basename_start(path.clone())
+    fz_score_text(query, path, base_start)
+}
+
+/// Highlight spans for `path` under `query`, using the path's basename start.
+pub fn path_match_spans(query: NameQuery, path: str) -> Option<Vec<MatchSpan>> {
+    if query.len == 0u64 { return Option.Some([]) }
+    let base_start = fz_basename_start(path.clone())
+    fz_reconstruct_match_spans(path, base_start, query.folded.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Workspace capture naming / planning (pure parts of capture_store.zig,
+// turn_capture.zig and workspace_capture.zig). The git-running capture engine
+// and the turn capture task scheduler stay outside this pure module.
+// ---------------------------------------------------------------------------
+
+pub struct RefLine {
+    pub name: str,
+    pub key: str,
+    pub worktree: str,
+    pub oid: str,
+    pub seconds: i64,
+}
+
+/// The first 16 bytes of the SHA-256 of `path`, in lowercase hex: the ref
+/// segment / session key naming used by capture refs.
+pub fn path_key(path: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(path.clone()))
+    std.enc.hex_str(digest[0..16u64])
+}
+
+pub fn session_key(session_id: str) -> str {
+    path_key(session_id)
+}
+
+fn is_ref_key(text: str) -> bool {
+    if text.len != 32u64 { return false }
+    for i in 0..text.len {
+        let c = text.byte(i)
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false }
+    }
+    true
+}
+
+fn is_oid_hex(text: str) -> bool {
+    if text.len != 40u64 && text.len != 64u64 { return false }
+    for i in 0..text.len {
+        let c = text.byte(i)
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false }
+    }
+    true
+}
+
+/// The worktree's capture identity: its git directory when `.git` sits at
+/// the worktree root, otherwise NUL-joined git directory and work tree.
+pub fn worktree_identity(git_dir: str, work_tree: str) -> str {
+    let base = fx.core.indexer.path_basename(git_dir.clone())
+    let parent = match fx.core.indexer.path_dirname(git_dir.clone()) {
+        .Some(p) => p,
+        .None => "".clone(),
+    }
+    let own_dot_git = base == ".git" && parent == work_tree
+    if own_dot_git { return git_dir.clone() }
+    let out = git_dir.clone()
+    out.push_scalar(0u32)
+    out.push(work_tree.clone())
+    out
+}
+
+/// `refs/fx/sessions/<session key>/<worktree key>`.
+pub fn session_ref_name(session_id: str, worktree: str) -> str {
+    "refs/fx/sessions/${session_key(session_id)}/${path_key(worktree)}"
+}
+
+/// Parses one `list_refs` line: `refs/fx/sessions/<key>/<worktree> <object>
+/// <unix seconds>`, both keys 32 lowercase hex characters and the object a
+/// lowercase SHA-1 or SHA-256 id. Null for anything else.
+pub fn parse_ref_line(line: str) -> Option<RefLine> {
+    let parts = line.split(" ")
+    if parts.len() != 3u64 { return Option.None }
+    let name = parts[0].clone()
+    let oid = parts[1].clone()
+    let seconds_opt: Option<i64> = try { Option.Some(std.num.parse_i64(parts[2].clone())?) } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    let .Some(seconds) = seconds_opt else { return Option.None }
+    let prefix = "refs/fx/sessions/"
+    if !name.starts_with(prefix) { return Option.None }
+    let rest = name[prefix.len..].clone()
+    let segs = rest.split("/")
+    if segs.len() != 2u64 { return Option.None }
+    let key = segs[0].clone()
+    let worktree = segs[1].clone()
+    if !is_ref_key(key.clone()) || !is_ref_key(worktree.clone()) { return Option.None }
+    if !is_oid_hex(oid.clone()) { return Option.None }
+    Option.Some(RefLine { name: name, key: key, worktree: worktree, oid: oid, seconds: seconds })
+}
+
+/// Whether `path` is `root` or inside it; both are absolute and resolved.
+pub fn is_within(root: str, path: str) -> bool {
+    if root.is_empty() { return path.is_empty() }
+    if !path.starts_with(root.clone()) { return false }
+    path.len == root.len || root.byte(root.len - 1u64) == 47u8 || path.byte(root.len) == 47u8
+}
+
+/// Whether the repository-relative `path` is `folder` or inside it; an empty
+/// `folder` holds every path.
+pub fn is_under(folder: str, path: str) -> bool {
+    if folder.is_empty() { return true }
+    if !path.starts_with(folder.clone()) { return false }
+    path.len == folder.len || path.byte(folder.len) == 47u8
+}
+
+fn trim_all_slashes(s: str) -> str {
+    let mut_i: u64 = 0u64
+    while mut_i < s.len && s.byte(mut_i) == 47u8 { mut_i += 1u64 }
+    let mut_end = s.len
+    while mut_end > mut_i && s.byte(mut_end - 1u64) == 47u8 { mut_end -= 1u64 }
+    s[mut_i..mut_end].clone()
+}
+
+fn trim_leading_slashes(s: str) -> str {
+    let mut_i: u64 = 0u64
+    while mut_i < s.len && s.byte(mut_i) == 47u8 { mut_i += 1u64 }
+    s[mut_i..].clone()
+}
+
+/// Whether a repository at `root` is never captured: the filesystem root, or
+/// a root that is one of `homes` or holds one (a home kept as a dotfiles
+/// repository). Each home is compared by its resolved path.
+pub fn is_private_root(root: str, homes: Vec<str>) -> bool needs { std.sys.Fs } {
+    if trim_all_slashes(root.clone()).is_empty() { return true }
+    for home in homes {
+        if home.is_empty() { continue }
+        let resolved_opt: Option<str> = try { Option.Some(std.sys.Fs.resolve(home.clone())?) } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let .Some(resolved) = resolved_opt else { continue }
+        if is_within(root.clone(), resolved) { return true }
+    }
+    false
+}
+
+/// Where the profile folder `profile_root` lies in `work_tree`, relative to
+/// it (empty when it is the work tree itself), or null when it lies outside
+/// or cannot be resolved.
+pub fn profile_within(work_tree: str, profile_root: str) -> Option<str> needs { std.sys.Fs } {
+    let resolved_opt: Option<str> = try { Option.Some(std.sys.Fs.resolve(profile_root.clone())?) } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let .Some(resolved) = resolved_opt else { return Option.None }
+    if !is_within(work_tree.clone(), resolved.clone()) { return Option.None }
+    let start = if work_tree.len < resolved.len { work_tree.len } else { resolved.len }
+    Option.Some(trim_leading_slashes(resolved[start..]))
+}
+
+const GENERATED_FOLDER_NAMES: [str; 39] = [
+    "node_modules", "bower_components", ".yarn", ".pnpm-store", "vendor",
+    ".venv", "venv", "env", "__pycache__", ".tox",
+    ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".gradle",
+    ".next", ".nuxt", ".svelte-kit", ".angular", ".expo",
+    ".turbo", ".parcel-cache", ".cache", ".dart_tool", "Pods",
+    ".terraform", ".stack-work", "dist-newstyle", "elm-stuff", "_build",
+    "deps", ".zig-cache", "zig-out", "target", "dist",
+    "build", "out", "obj", "coverage",
+]
+
+/// Whether a folder above `path` has a name package managers, virtual
+/// environments and build tools use for generated files (case-insensitive).
+pub fn in_generated_folder(path: str) -> bool {
+    let slash_opt = indexer_rfind(path.clone(), "/")
+    let .Some(slash) = slash_opt else { return false }
+    let prefix = path[0u64..slash].clone()
+    let folders = prefix.split("/")
+    for folder in folders {
+        for name in GENERATED_FOLDER_NAMES {
+            if ascii_eq_ignore_case(folder.clone(), name.clone()) { return true }
+        }
+    }
+    false
+}
+
+fn indexer_rfind(s: str, needle: str) -> Option<u64> {
+    let found: Option<u64> = Option.None
+    let from: u64 = 0u64
+    while from <= s.len {
+        let hit: Option<u64> = try { Option.Some(s.find_from(needle.clone(), from)?) } catch { std.NotFound { .. } => Option.None }
+        match hit {
+            .Some(at) => {
+                found = Option.Some(at)
+                from = at + 1u64
+            },
+            .None => break,
+        }
+    }
+    found
+}
+
+fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+fn starts_with_ignore_case(s: str, prefix: str) -> bool {
+    if s.len < prefix.len { return false }
+    for i in 0..prefix.len {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+fn ends_with_ignore_case(s: str, suffix: str) -> bool {
+    if s.len < suffix.len { return false }
+    let off = s.len - suffix.len
+    for i in 0..suffix.len {
+        if ascii_lower_byte(s.byte(off + i)) != ascii_lower_byte(suffix.byte(i)) { return false }
+    }
+    true
+}
+
+const SENSITIVE_EXACT_NAMES: [str; 17] = [
+    ".env", ".envrc", ".netrc", ".npmrc", ".pgpass", ".pypirc", "auth.json",
+    "credentials", ".git-credentials", "hosts.yml", ".htpasswd", "credentials.json",
+    "secrets.yaml", "secrets.yml", "secrets.json", "secrets.toml", "secrets.env",
+]
+const SENSITIVE_PREFIXES: [str; 5] = [".env.", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+const SENSITIVE_SUFFIXES: [str; 7] = [".pem", ".key", ".p12", ".keystore", ".jks", ".tfvars", ".tfvars.json"]
+
+/// Names that usually hold credentials, compared without case (workspace
+/// capture policy): key folders, cloud and cluster credentials, Terraform
+/// variables and shell histories.
+pub fn is_sensitive(path: str) -> bool {
+    let slash_opt = indexer_rfind(path.clone(), "/")
+    let base: str = match slash_opt.clone() {
+        .Some(i) => path[(i + 1u64)..].clone(),
+        .None => path.clone(),
+    }
+    let parent_path: str = match slash_opt.clone() {
+        .Some(i) => path[0u64..i].clone(),
+        .None => "".clone(),
+    }
+    let mut_prev: Option<str> = Option.None
+    let folders = parent_path.split("/")
+    for folder in folders {
+        if ascii_eq_ignore_case(folder.clone(), ".ssh".clone()) || ascii_eq_ignore_case(folder.clone(), ".gnupg".clone()) || ascii_eq_ignore_case(folder.clone(), ".aws".clone()) {
+            return true
+        }
+        match mut_prev.clone() {
+            .Some(parent) => {
+                if ascii_eq_ignore_case(parent.clone(), ".config".clone()) && ascii_eq_ignore_case(folder.clone(), "gcloud".clone()) {
+                    return true
+                }
+            },
+            .None => (),
+        }
+        mut_prev = Option.Some(folder.clone())
+    }
+    for name in SENSITIVE_EXACT_NAMES {
+        if ascii_eq_ignore_case(base.clone(), name) { return true }
+    }
+    for prefix in SENSITIVE_PREFIXES {
+        if starts_with_ignore_case(base.clone(), prefix) { return true }
+    }
+    for suffix in SENSITIVE_SUFFIXES {
+        if ends_with_ignore_case(base.clone(), suffix) { return true }
+    }
+    if base.starts_with(".") && ends_with_ignore_case(base.clone(), "_history".clone()) { return true }
+    if starts_with_ignore_case(base.clone(), "service-account".clone()) && ends_with_ignore_case(base.clone(), ".json".clone()) { return true }
+    if ascii_eq_ignore_case(base.clone(), "config.json".clone()) {
+        let .Some(slash) = slash_opt else { return false }
+        let parent_last: str = match indexer_rfind(parent_path.clone(), "/") {
+            .Some(i) => parent_path[(i + 1u64)..].clone(),
+            .None => parent_path.clone(),
+        }
+        let _ = slash
+        return ascii_eq_ignore_case(parent_last, ".docker".clone())
+    }
+    if ascii_eq_ignore_case(base.clone(), "config".clone()) {
+        let .Some(_slash) = slash_opt else { return false }
+        let parent_last: str = match indexer_rfind(parent_path.clone(), "/") {
+            .Some(i) => parent_path[(i + 1u64)..].clone(),
+            .None => parent_path.clone(),
+        }
+        return ascii_eq_ignore_case(parent_last, ".kube".clone())
+    }
+    false
+}

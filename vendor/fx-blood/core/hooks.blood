@@ -1,0 +1,2632 @@
+/// User hook configuration, trust, execution, merging and CLI JSON helpers.
+namespace fx.core.hooks
+
+pub const MAX_HOOKS_PER_FILE: u64 = 256
+pub const MAX_HOOK_ID_BYTES: u64 = 128
+pub const MAX_MATCHER_BYTES: u64 = 1024
+pub const DEFAULT_TIMEOUT_SECS: u64 = 60
+pub const MAX_TIMEOUT_SECS: u64 = 600
+/// Upstream `hooks/limits.zig`: per-field text limit and JSON nesting limit.
+pub const HOOK_TEXT_CHARS: u64 = 10000
+pub const UPDATED_INPUT_MAX_DEPTH: u64 = 256
+
+pub const EVENTS: [str; 24] = [
+    "SessionStart", "SessionEnd", "UserPromptSubmit", "InstructionsLoaded",
+    "PreModelRequest", "PostModelRequest", "PreToolUse", "PermissionRequest",
+    "PermissionDenied", "PostToolUse", "PostToolUseFailure", "PostToolBatch",
+    "Stop", "StopFailure", "Interrupt", "SubagentStart", "SubagentStop",
+    "PreCompact", "PostCompact", "Notification", "ConfigChange",
+    "PreModelSwitch", "PostModelSwitch", "TurnEnd",
+]
+
+pub struct HookNotice {
+    pub kind: str,
+    pub hook_id: str,
+    pub text: str,
+}
+
+pub struct HookOutcome {
+    pub decision: str,
+    pub reason: str,
+    pub context: str,
+    pub system_message: str,
+    pub continue_turn: bool,
+    pub stop_turn: bool,
+    pub replace_output_opt: Option<str>,
+    pub retry: bool,
+    pub ran: u64,
+    pub updated_input: Option<std.json.Value> = Option.None,
+    pub updated_prompt: Option<str> = Option.None,
+    /// Upstream `hooks/answer.zig`: id of the hook whose decision won,
+    /// user-facing notices, hooks skipped because their file changed since
+    /// trust, and the stop/continue texts.
+    pub decided_by: str = "",
+    pub notices: Vec<HookNotice> = [],
+    pub changed: u64 = 0u64,
+    pub continue_reason: str = "",
+    pub stop_reason: str = "",
+    pub cancelled: bool = false,
+}
+
+pub struct HookDef {
+    pub id: str,
+    pub event: str,
+    pub matcher: str,
+    pub command: str,
+    pub argv: Vec<str>,
+    pub use_argv: bool,
+    pub timeout_secs: u64,
+    pub on_failure: str,
+    pub layer: str,
+    pub file: str,
+    /// Upstream `hooks/config.zig` `hashOf`: SHA-256 hex of what the hook does.
+    pub hash: str = "",
+    /// Upstream layer `workspace` source key (the workspace path) when the
+    /// hook comes from `workspaces[<ws>].hooks`.
+    pub workspace_key: str = "",
+}
+
+pub struct Caps {
+    pub allow: bool,
+    pub ask: bool,
+    pub deny: bool,
+    pub rewrite: bool,
+    pub context: bool,
+    pub continue_turn: bool,
+    pub stop_turn: bool,
+    pub replace_output: bool,
+    pub retry: bool,
+    pub match_field: str,
+}
+
+pub struct ExecResult {
+    pub code: i32,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+    pub spawn_failed: bool,
+    pub duration_ms: u64,
+    /// fx cancelled the hook run (upstream `hooks/answer.zig` FailureKind.cancelled):
+    /// no failure notice, the hook still blocks when `on_failure` is block.
+    pub cancelled: bool = false,
+}
+
+pub fn empty_outcome() -> HookOutcome {
+    HookOutcome {
+        decision: "proceed".clone(),
+        reason: "",
+        context: "",
+        system_message: "",
+        continue_turn: false,
+        stop_turn: false,
+        replace_output_opt: Option.None,
+        retry: false,
+        ran: 0u64,
+        updated_input: Option.None,
+        updated_prompt: Option.None,
+        decided_by: "",
+        notices: [],
+        changed: 0u64,
+        continue_reason: "",
+        stop_reason: "",
+        cancelled: false,
+    }
+}
+
+// ---------------- built-in lifecycle hooks: sound notifications ----------------
+//
+// Upstream FX registers two first-party lifecycle hook handlers
+// (`fx.sound.turn_end` and `fx.sound.attention_required`) gated by the
+// `sound.turn_end`, `sound.attention_required` and `sound.max` switches.
+// On macOS it plays embedded chimes via afplay; on Linux and every other
+// platform the sound fallback (and attention-required's always-on cue) is the
+// terminal BEL, so this port emits BEL on stdout. `notifications` is accepted
+// as the legacy name of `sound` and workspace overrides win over the profile,
+// matching fx's settings precedence.
+
+pub struct SoundPrefs {
+    pub turn_end: bool = false,
+    pub attention_required: bool = false,
+    pub max: bool = false,
+}
+
+fn switch_value(group: std.json.Value, name: str) -> Option<bool> {
+    match group {
+        .Object { .. } => (),
+        _ => return Option.None,
+    }
+    match group.get_view(name) {
+        .Some(v) => v.as_bool(),
+        .None => Option.None,
+    }
+}
+
+fn sound_switch_from_layer(layer: std.json.Value, name: str) -> Option<bool> {
+    if layer.get_view("sound") is .Some(sv) {
+        if switch_value(sv.to_owned(), name) is .Some(b) { return Option.Some(b) }
+    }
+    if layer.get_view("notifications") is .Some(nv) {
+        if switch_value(nv.to_owned(), name) is .Some(b) { return Option.Some(b) }
+    }
+    Option.None
+}
+
+/// `FX_SOUND` is upstream's preset for the whole sound group
+/// (`src/core/config/env_settings.zig` `soundPreset`): `max` turns on
+/// turn-end + attention and the max level; `0`, `false` or `off` (case
+/// insensitive for the words) silence everything; any other non-blank value
+/// turns sounds on without max. A blank value is unset.
+fn env_sound_switch(name: str) -> Option<bool> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("FX_SOUND") else { return Option.None }
+    let t = fx.core.util.ascii_lower_str(raw.trim())
+    if t.is_empty() { return Option.None }
+    if t == "max" { return Option.Some(name == "max" || name == "turn_end" || name == "attention_required") }
+    if t == "0" || t == "false" || t == "off" { return Option.Some(false) }
+    if name == "max" { return Option.Some(false) }
+    Option.Some(true)
+}
+
+/// Reads one sound switch using upstream precedence: FX_SOUND env override,
+/// current workspace override (`sound`, then legacy `notifications`), profile
+/// settings, then false (macOS defaults on there via the platform audio
+/// player; Linux's fallback is the terminal bell and stays opt-in).
+pub fn sound_switch(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if env_sound_switch(name.clone()) is .Some(b) { return b }
+    let ws = fx.core.config.workspace_root()
+    let workspace_layer = fx.core.config.load_workspace_override(ws)
+    if sound_switch_from_layer(workspace_layer, name.clone()) is .Some(b) { return b }
+    let profile = fx.core.config.load_settings_file()
+    if sound_switch_from_layer(profile, name.clone()) is .Some(b) { return b }
+    false
+}
+
+pub fn sound_preferences() -> SoundPrefs needs { std.sys.Env, std.sys.Fs } {
+    SoundPrefs {
+        turn_end: sound_switch("turn_end"),
+        attention_required: sound_switch("attention_required"),
+        max: sound_switch("max"),
+    }
+}
+
+/// Max-only cues are silent unless sound is on (`turn_end` is the master
+/// switch in fx) and `sound.max` is selected.
+pub fn sound_max_enabled() -> bool needs { std.sys.Env, std.sys.Fs } {
+    sound_switch("turn_end") && sound_switch("max")
+}
+
+pub fn sound_bell_sequence() -> str {
+    "\x07"
+}
+
+/// Whether a built-in lifecycle event matches the handler's condition.
+/// PostTurnEnd helps for completed/failed turns only (cancelled/interrupted
+/// turns already played the press cue and stay silent); AttentionRequired
+/// accepts every prompt requiring user attention.
+pub fn builtin_hook_matches(event: str, payload: std.json.Value) -> bool {
+    if event == "PostTurnEnd" || event == "TurnEnd" {
+        let outcome = fx.core.util.get_str(payload, "outcome", "completed")
+        return outcome == "completed" || outcome == "failed" || outcome == "ok" || outcome == "error"
+    }
+    if event == "AttentionRequired" || event == "Notification" {
+        let nt = fx.core.util.get_str(payload, "notification_type", "")
+        return nt.is_empty() || nt == "attention_required" || nt == "permission" || nt == "permission_prompt" || nt == "question" || nt == "route_recovery"
+    }
+    false
+}
+
+/// Runs the built-in notification hook for `event` and writes the Linux
+/// terminal-bell cue when it matches and the sound switch is enabled.
+/// Returns the number of cues emitted (0 or 1).
+pub fn run_builtin_hook(event: str, payload: std.json.Value, interactive: bool) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if !interactive { return 0u64 }
+    if !builtin_hook_matches(event.clone(), payload.clone()) { return 0u64 }
+    let ev = if event == "TurnEnd" { "PostTurnEnd".clone() } else { event.clone() }
+    if ev == "PostTurnEnd" {
+        let outcome = fx.core.util.get_str(payload, "outcome", "completed")
+        if !(outcome == "completed" || outcome == "failed" || outcome == "ok" || outcome == "error") { return 0u64 }
+        if !sound_switch("turn_end") { return 0u64 }
+    } else if ev == "AttentionRequired" || ev == "Notification" {
+        if !sound_switch("attention_required") { return 0u64 }
+    } else {
+        return 0u64
+    }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(sound_bell_sequence()))? } catch { std.sys.IoError { .. } => return 0u64 }
+    1u64
+}
+
+/// Convenience wrapper used by the agent loop at turn finalization. The
+/// outcome strings mirror upstream fx's PostTurnEnd outcomes.
+pub fn run_turn_end_sound(outcome: str, interactive: bool) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let o = std.json.object()
+    o.push("hook_event_name", fx.core.util.jstr("PostTurnEnd"))
+    o.push("outcome", fx.core.util.jstr(outcome))
+    run_builtin_hook("PostTurnEnd", o.finish(), interactive)
+}
+
+pub fn run_attention_sound(interactive: bool) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let o = std.json.object()
+    o.push("hook_event_name", fx.core.util.jstr("AttentionRequired"))
+    o.push("notification_type", fx.core.util.jstr("attention_required"))
+    run_builtin_hook("AttentionRequired", o.finish(), interactive)
+}
+
+/// Turn-end lifecycle: dispatches the user-facing `TurnEnd` hooks with the
+/// outcome, then runs the built-in `fx.sound.turn_end` cue (interactive
+/// scope only, matching upstream `enabledForScope`). Upstream outcome names
+/// are completed/interrupted/failed/paused; interrupted and paused stay
+/// silent for sound.
+pub fn run_turn_end_lifecycle(outcome: str, workspace: str, interactive: bool) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let o = std.json.object()
+    o.push("hook_event_name", fx.core.util.jstr("TurnEnd"))
+    o.push("outcome", fx.core.util.jstr(outcome))
+    let _ = run_hooks("TurnEnd", o.finish(), workspace)
+    run_turn_end_sound(outcome, interactive)
+}
+
+/// Attention-required lifecycle: dispatches the user-facing `Notification`
+/// hooks (`notification_type` matcher plus message) with the same kinds
+/// upstream raises (`permission_prompt`, `question`, `route_recovery`), then
+/// the built-in `fx.sound.attention_required` cue.
+pub fn run_attention_notification(notification_type: str, message: str, interactive: bool) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let o = std.json.object()
+    o.push("hook_event_name", fx.core.util.jstr("Notification"))
+    o.push("notification_type", fx.core.util.jstr(notification_type))
+    o.push("message", fx.core.util.jstr(message))
+    if fx.core.config.experimental_enabled("hooks") {
+        let _ = run_hooks("Notification", o.finish(), fx.core.config.workspace_root())
+    }
+    run_attention_sound(interactive)
+}
+
+/// Strips terminal control sequences (via pkg/ansi) and replaces any remaining
+/// control bytes before hook diagnostics reach the terminal or model context.
+pub fn hook_text_safe(s: str) -> str {
+    if s.is_empty() { return "" }
+    if ansi.find_control(s, 0u64, s.len) >= s.len { return fx.core.util.terminal_safe(s) }
+    let dst = std.bytes.Bytes.with_capacity(s.len)
+    let pending = ansi.Pending.None
+    ansi.strip_into(s, mut pending, ansi.Strip.All, mut dst)
+    let stripped: str = std.bytes.to_str(dst.view_of()) ?? ""
+    fx.core.util.terminal_safe(stripped)
+}
+
+fn norm_event_key(name: str) -> str {
+    let out: str = ""
+    for c in name.chars() {
+        if c == 45u32 || c == 95u32 || c == 32u32 { continue }
+        if c >= 65u32 && c <= 90u32 { out.push_scalar(c + 32u32) } else { out.push_scalar(c) }
+    }
+    out
+}
+
+/// Maps case, snake_case and kebab-case event input to the canonical name.
+pub fn canonical_event(name: str) -> Option<str> {
+    let want = norm_event_key(name.trim())
+    for ev in EVENTS {
+        if norm_event_key(ev) == want { return Option.Some(ev.clone()) }
+    }
+    Option.None
+}
+
+fn caps_of(event: str) -> Caps {
+    let c = Caps {
+        allow: false, ask: false, deny: false, rewrite: false, context: false,
+        continue_turn: false, stop_turn: false, replace_output: false, retry: false,
+        match_field: "",
+    }
+    if event == "SessionStart" { c.context = true; c.match_field = "source" }
+    else if event == "SessionEnd" { c.match_field = "reason" }
+    else if event == "UserPromptSubmit" { c.deny = true; c.rewrite = true; c.context = true; c.stop_turn = true }
+    else if event == "InstructionsLoaded" { c.deny = true; c.match_field = "load_reason" }
+    else if event == "PreToolUse" { c.allow = true; c.ask = true; c.deny = true; c.rewrite = true; c.context = true; c.stop_turn = true; c.match_field = "tool_name" }
+    else if event == "PermissionRequest" { c.allow = true; c.deny = true; c.match_field = "tool_name" }
+    else if event == "PermissionDenied" { c.retry = true; c.match_field = "tool_name" }
+    else if event == "PostToolUse" { c.context = true; c.stop_turn = true; c.replace_output = true; c.match_field = "tool_name" }
+    else if event == "PostToolUseFailure" { c.context = true; c.stop_turn = true; c.match_field = "tool_name" }
+    else if event == "PostToolBatch" { c.context = true; c.stop_turn = true }
+    else if event == "Stop" { c.continue_turn = true }
+    else if event == "SubagentStart" { c.context = true }
+    else if event == "SubagentStop" { c.continue_turn = true }
+    else if event == "PreCompact" { c.deny = true; c.context = true; c.match_field = "trigger" }
+    else if event == "PostCompact" { c.match_field = "trigger" }
+    else if event == "Notification" { c.match_field = "notification_type" }
+    else if event == "ConfigChange" { c.deny = true; c.match_field = "source" }
+    else if event == "PreModelSwitch" { c.deny = true }
+    else if event == "PostModelSwitch" { c.context = true }
+    c
+}
+
+pub fn hooks_dir() -> str needs { std.sys.Env } {
+    fx.core.util.fx_home()
+}
+
+pub fn profile_hooks_path() -> str needs { std.sys.Env } {
+    "${fx.core.util.fx_home()}/hooks.json"
+}
+
+pub fn project_hooks_path(workspace: str) -> str {
+    fx.core.util.join_path(workspace, ".fx/hooks.json")
+}
+
+pub fn trust_path() -> str needs { std.sys.Env } {
+    // Upstream `hooks_host/trust.zig`: `~/.fx/hooks-trust.json`.
+    "${fx.core.util.fx_home()}/hooks-trust.json"
+}
+
+pub fn disabled_path() -> str needs { std.sys.Env } {
+    "${fx.core.util.fx_home()}/hook-disabled.json"
+}
+
+pub fn log_path() -> str needs { std.sys.Env } {
+    "${fx.core.util.fx_home()}/hooks.log"
+}
+
+fn canonical_path(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return path.clone() }
+}
+
+/// Upstream `src/hooks/protocol.zig:22-60` and `hook_verbs.zig:531`: unset
+/// `session_id`/`transcript_path` are JSON null, `permission_mode` defaults to
+/// empty, and the default surface is `interactive` (`ask` for `fx hook test`).
+pub fn default_input_payload(event: str, cwd: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("session_id", .Null)
+    o.push("transcript_path", .Null)
+    o.push("cwd", fx.core.util.jstr(cwd))
+    o.push("permission_mode", fx.core.util.jstr(""))
+    o.push("hook_event_name", fx.core.util.jstr(event))
+    o.push("fx_surface", fx.core.util.jstr("interactive"))
+    o.finish()
+}
+
+pub fn render_result(outcome: HookOutcome) -> std.json.Value {
+    let o = std.json.object()
+    o.push("decision", fx.core.util.jstr(outcome.decision))
+    o.push("reason", fx.core.util.jstr(outcome.reason))
+    o.push("context", fx.core.util.jstr(outcome.context))
+    o.push("system_message", fx.core.util.jstr(outcome.system_message))
+    o.push("continue_turn", fx.core.util.jbool(outcome.continue_turn))
+    o.push("stop_turn", fx.core.util.jbool(outcome.stop_turn))
+    match outcome.replace_output_opt {
+        .Some(s) => o.push("replace_output", fx.core.util.jstr(s)),
+        .None => o.push("replace_output", .Null),
+    }
+    o.push("retry", fx.core.util.jbool(outcome.retry))
+    o.push("ran", fx.core.util.ju64(outcome.ran))
+    match outcome.updated_input {
+        .Some(v) => o.push("updated_input", v.clone()),
+        .None => o.push("updated_input", .Null),
+    }
+    match outcome.updated_prompt {
+        .Some(p) => o.push("updated_prompt", fx.core.util.jstr(p)),
+        .None => o.push("updated_prompt", .Null),
+    }
+    o.finish()
+}
+
+fn valid_hook_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_HOOK_ID_BYTES { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn string_list(items: std.json.Value) -> Option<Vec<str>> {
+    match items {
+        .List { items: arr } => {
+            let out: Vec<str> = []
+            for i in 0..arr.len() {
+                match std.buf.get(arr, i) {
+                    .Str { value } => out.push(value.clone()),
+                    _ => return Option.None,
+                }
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+fn join_args(items: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(sep) }
+        out.push(items[i])
+    }
+    out
+}
+
+/// Upstream `hooks/config.zig` `hashOf` input: event, matcher, command tag
+/// and items, timeout in milliseconds and on_failure, each NUL-terminated.
+fn hook_hash_input(event: str, matcher: str, use_argv: bool, command: str, argv: Vec<str>, timeout_secs: u64, on_failure: str) -> str {
+    let raw: str = ""
+    raw.push("${event}\0${matcher}\0")
+    if use_argv {
+        raw.push("argv\0")
+        for it in argv { raw.push("${it}\0") }
+    } else {
+        raw.push("shell\0${command}\0")
+    }
+    let ms = timeout_secs * 1000u64
+    raw.push("${ms}\0")
+    raw.push(if on_failure == "block" { "block" } else { "proceed" })
+    raw
+}
+
+fn hook_hash(event: str, matcher: str, use_argv: bool, command: str, argv: Vec<str>, timeout_secs: u64, on_failure: str) -> str {
+    fx.core.util.sha256_hex(hook_hash_input(event, matcher, use_argv, command, argv, timeout_secs, on_failure))
+}
+
+fn parse_hook_id(event: str, matcher: str, command: str, use_argv: bool, argv: Vec<str>, timeout_secs: u64, on_failure: str, explicit: str) -> str {
+    if valid_hook_id(explicit) { return explicit.clone() }
+    let hex = hook_hash(event, matcher, use_argv, command, argv, timeout_secs, on_failure)
+    hex[0..12u64].clone()
+}
+
+fn matcher_compiles(matcher: str) -> bool {
+    if matcher.len() > MAX_MATCHER_BYTES { return false }
+    if matcher.is_empty() || matcher == "*" { return true }
+    let mut_name = true
+    for i in 0..matcher.len() {
+        let b = matcher.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 124u8
+        if !ok { mut_name = false; break }
+    }
+    if mut_name { return true }
+    let compiled: Option<regex.Matcher> = try {
+        let m = regex.Matcher.compile(matcher.clone(), regex.CompileOptions { budget: regex.BudgetMode.Runtime })?;
+        Option.Some(m)
+    } catch {
+        regex.Refused { from: _, to: _, why: _ } => Option.None,
+    }
+    compiled is .Some
+}
+
+fn parse_timeout_secs(v: std.json.Value) -> Option<u64> {
+    let f: f64 = match v {
+        .Number { value } => try { std.num.parse_f64(value.text)? } catch { _ => return Option.None },
+        _ => return Option.None,
+    }
+    if f <= 0.0 { return Option.None }
+    if f > 600.0 { return Option.Some(MAX_TIMEOUT_SECS) }
+    let n: u64 = f.to_u64()
+    if n < 1u64 { return Option.Some(1u64) }
+    Option.Some(n)
+}
+
+fn handler_key_known(key: str) -> bool {
+    for k in ["type", "command", "args", "timeout", "on_failure", "onFailure", "async", "id", "asyncRewake", "statusMessage", "shell", "if", "once", "allowedEnvVars", "headers", "url", "model", "prompt", "continueOnBlock", "server", "tool", "input"] {
+        if key == k { return true }
+    }
+    false
+}
+
+fn parse_handlers(file: str, layer: str, workspace_key: str, event: str, matcher: str, hooks_val: std.json.Value, mut out: Vec<HookDef>) {
+    if matcher.len() > MAX_MATCHER_BYTES { return }
+    if !matcher_compiles(matcher.clone()) { return }
+    match hooks_val {
+        .List { items: arr } => {
+            for i in 0..arr.len() {
+                if out.len() >= MAX_HOOKS_PER_FILE { return }
+                let hv = std.buf.get(arr, i)
+                match hv {
+                    .Object { keys, .. } => {
+                        let mut_bad_key = false
+                        for ki in 0..keys.len() { if !handler_key_known(keys[ki].clone()) { mut_bad_key = true } }
+                        if mut_bad_key { continue }
+                        if fx.core.util.get_str(hv, "type", "") != "command" { continue }
+                        let cmd_val: std.json.Value = match hv.get_view("command") { .Some(v) => v.to_owned(), .None => continue }
+                        let use_argv = false
+                        let shell_cmd: str = ""
+                        let argv: Vec<str> = []
+                        match cmd_val {
+                            .Str { value } => {
+                                if value.is_empty() { continue }
+                                shell_cmd = value.clone()
+                                match hv.get_view("args") {
+                                    .Some(av) => match string_list(av.to_owned()) {
+                                        .Some(items) => {
+                                            if items.len() == 0u64 { continue }
+                                            use_argv = true
+                                            argv.push(value.clone())
+                                            for it in items { argv.push(it.clone()) }
+                                        },
+                                        .None => continue,
+                                    },
+                                    .None => (),
+                                }
+                            },
+                            .List { .. } => {
+                                match string_list(cmd_val.clone()) {
+                                    .Some(items) => {
+                                        if items.len() == 0u64 { continue }
+                                        use_argv = true
+                                        for it in items { argv.push(it.clone()) }
+                                    },
+                                    .None => continue,
+                                }
+                            },
+                            _ => continue,
+                        }
+                        let timeout: u64 = match hv.get_view("timeout") {
+                            .Some(tv) => match parse_timeout_secs(tv.to_owned()) {
+                                .Some(t) => t,
+                                .None => continue,
+                            },
+                            .None => DEFAULT_TIMEOUT_SECS,
+                        }
+                        // Upstream `config.zig:523-550`: `on_failure`/`onFailure`
+                        // take "block", "continue" or "proceed"; both spellings
+                        // must agree or the hook is skipped.
+                        let on_failure: str = "proceed".clone()
+                        let mut_had = false
+                        let mut_decided = "proceed".clone()
+                        let mut_bad_on_failure = false
+                        for key in ["on_failure", "onFailure"] {
+                            if hv.get_view(key) is .Some(ov) {
+                                let s = ov.as_str() ?? ""
+                                let decided = if s == "block" { "block".clone() } else if s == "continue" || s == "proceed" { "proceed".clone() } else { mut_bad_on_failure = true; "".clone() }
+                                if !mut_bad_on_failure {
+                                    if mut_had && decided != mut_decided { mut_bad_on_failure = true }
+                                    else { mut_decided = decided.clone(); mut_had = true }
+                                }
+                            }
+                        }
+                        if mut_bad_on_failure { continue }
+                        if mut_had { on_failure = mut_decided.clone() }
+                        let explicit = match hv.get_view("id") { .Some(iv) => iv.as_str() ?? "", .None => "" }
+                        if hv.get_view("id") is .Some(_) && !valid_hook_id(explicit) { continue }
+                        let hash = hook_hash(event.clone(), matcher.clone(), use_argv, shell_cmd.clone(), argv.clone(), timeout, on_failure.clone())
+                        let cmd_text = if use_argv {
+                            join_args(argv, " ")
+                        } else { shell_cmd.clone() }
+                        let id = parse_hook_id(event, matcher, cmd_text.clone(), use_argv, argv.clone(), timeout, on_failure.clone(), explicit)
+                        let mut_dup = false
+                        for existing in out { if existing.id == id { mut_dup = true } }
+                        if mut_dup { continue }
+                        out.push(HookDef {
+                            id: id,
+                            event: event.clone(),
+                            matcher: matcher.clone(),
+                            command: cmd_text,
+                            argv: argv,
+                            use_argv: use_argv,
+                            timeout_secs: timeout,
+                            on_failure: on_failure,
+                            layer: layer.clone(),
+                            file: file.clone(),
+                            hash: hash,
+                            workspace_key: workspace_key.clone(),
+                        })
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+fn parse_hooks_object(file: str, layer: str, workspace_key: str, hooks_val: std.json.Value, mut out: Vec<HookDef>) {
+    match hooks_val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let ev_opt = canonical_event(keys[i])
+                let .Some(ev) = ev_opt else { continue }
+                let groups = values[i]
+                match groups {
+                    .List { items: garr } => {
+                        for gi in 0..garr.len() {
+                            if out.len() >= MAX_HOOKS_PER_FILE { return }
+                            let g = std.buf.get(garr, gi)
+                            match g {
+                                .Object { .. } => {
+                                    let matcher = fx.core.util.get_str(g, "matcher", "")
+                                    if matcher.len() > MAX_MATCHER_BYTES { continue }
+                                    match g.get_view("hooks") {
+                                        .Some(hv) => parse_handlers(file, layer, workspace_key.clone(), ev.clone(), matcher.clone(), hv.to_owned(), mut out),
+                                        .None => (),
+                                    }
+                                },
+                                _ => (),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Parses one hook file into hook definitions. Profile files also contribute
+/// the `workspaces["<workspace>"].hooks` layer when workspace is non-empty.
+/// Upstream `hooks/limits.zig`: most stdout/stderr bytes read from one hook.
+pub const HOOK_STDOUT_CAP: u64 = 1048576u64
+pub const HOOK_STDERR_CAP: u64 = 65536u64
+
+/// Upstream `hooks_host/trust.zig group_or_other_write`: a file the group or
+/// others can write is refused (trust store, profile hook files).
+fn group_or_other_writable(path: str) -> bool needs { std.sys.Fs } {
+    let stat: std.sys.Stat = try { std.sys.Fs.stat(path.clone())? } catch { std.sys.IoError { .. } => return false }
+    (stat.mode & 18u16) != 0u16
+}
+
+/// Upstream `hooks_host/loader.zig` trust loading: a trust file the group or
+/// others can write, that is not a regular file, that cannot be read, or that
+/// does not parse as a version 1 trust file is refused, and no hook runs.
+fn trust_file_refused(path: str) -> bool needs { std.sys.Fs } {
+    let stat: std.sys.Stat = try { std.sys.Fs.stat(path.clone())? } catch { std.sys.IoError { .. } => return fx.core.util.exists(path.clone()) }
+    if stat.kind != .File { return true }
+    if (stat.mode & 18u16) != 0u16 { return true }
+    let .Some(text) = fx.core.util.read_text_opt(path) else { return true }
+    let .Some(root) = fx.core.util.parse_json_opt(text) else { return true }
+    match root {
+        .Object { .. } => fx.core.util.get_u64(root, "version", 0u64) != 1u64,
+        _ => true,
+    }
+}
+
+fn trust_refused_now() -> bool needs { std.sys.Env, std.sys.Fs } {
+    trust_file_refused(trust_path())
+}
+
+/// Upstream `agent/runtime/user_hooks.zig frameContext`: hook context is
+/// framed so the model can tell it came from a hook.
+pub fn frame_hook_context(event: str, tool: str, text: str) -> str {
+    if tool.is_empty() { return "<hook-context event=\"${event}\">\n${text}\n</hook-context>" }
+    "<hook-context event=\"${event}\" tool=\"${tool}\">\n${text}\n</hook-context>"
+}
+
+pub fn load_hooks_file(file: str, layer: str, workspace: str) -> Vec<HookDef> needs { std.sys.Fs } {
+    let out: Vec<HookDef> = []
+    if layer == "profile" && group_or_other_writable(file.clone()) { return out }
+    let .Some(text) = fx.core.util.read_text_opt(file) else { return out }
+    let .Some(root) = fx.core.util.parse_json_opt(text) else { return out }
+    match root {
+        .Object { .. } => {
+            if root.get_view("hooks") is .Some(hv) {
+                parse_hooks_object(file, layer, "".clone(), hv.to_owned(), mut out)
+            }
+            if layer == "profile" && !workspace.is_empty() {
+                if root.get_view("workspaces") is .Some(wsv) {
+                    match wsv {
+                        .Object { .. } => {
+                            if wsv.get_view(workspace) is .Some(entry) {
+                                if entry.get_view("hooks") is .Some(whv) {
+                                    parse_hooks_object(file, "workspace", workspace.clone(), whv.to_owned(), mut out)
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+pub fn all_hooks(workspace: str) -> Vec<HookDef> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<HookDef> = []
+    let profile = profile_hooks_path()
+    for h in load_hooks_file(profile, "profile", workspace) { out.push(h.clone()) }
+    let project = project_hooks_path(workspace)
+    if project != profile {
+        for h in load_hooks_file(project, "project", "") { out.push(h.clone()) }
+    }
+    out
+}
+
+fn trust_state() -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    if group_or_other_writable(trust_path()) { return fx.core.config.empty_obj() }
+    let .Some(text) = fx.core.util.read_text_opt(trust_path()) else { return fx.core.config.empty_obj() }
+    let .Some(root) = fx.core.util.parse_json_opt(text) else { return fx.core.config.empty_obj() }
+    match root {
+        .Object { .. } => {
+            if fx.core.util.get_u64(root.clone(), "version", 0u64) == 1u64 { return root }
+            fx.core.config.empty_obj()
+        },
+        _ => fx.core.config.empty_obj(),
+    }
+}
+
+fn is_folder_trusted(trust: std.json.Value, workspace: str) -> bool needs { std.sys.Fs } {
+    let canon = canonical_path(workspace)
+    for p in fx.core.util.str_list(trust, "folders") {
+        if p == workspace || p == canon { return true }
+    }
+    false
+}
+
+/// Upstream `trust.hooksSha256`: SHA-256 over each hook of one layer in file
+/// order: little-endian u64 id length, id bytes, and the 32 hash bytes.
+fn hook_file_sha(file: str, layer: str, workspace_key: str, ws: str) -> str needs { std.sys.Fs } {
+    let hs = std.crypto.Sha256.new()
+    // Upstream `loader.zig parseOptions`: profile and workspace layers are
+    // both parsed from the profile file with its `workspaces` map, while a
+    // project file is parsed as a project layer.
+    let parse_layer = if layer == "project" { "project".clone() } else { "profile".clone() }
+    for h in load_hooks_file(file.clone(), parse_layer, ws.clone()) {
+        if h.layer != layer { continue }
+        if layer == "workspace" && h.workspace_key != workspace_key { continue }
+        let id_len = h.id.len
+        let idb = std.bytes.Bytes.new()
+        for b in 0..8u64 { idb.push_byte(((id_len >> (b * 8u64)) & 255u64).to_u8()) }
+        hs.update(idb.view_of())
+        hs.update(std.bytes.of_str(h.id.clone()).view_of())
+        let digest = fx.core.util.sha256_bytes(hook_hash_input(h.event.clone(), h.matcher.clone(), h.use_argv, h.command.clone(), h.argv.clone(), h.timeout_secs, h.on_failure.clone()))
+        let db = std.bytes.Bytes.new()
+        for i in 0..32u64 { db.push_byte(digest[i]) }
+        hs.update(db.view_of())
+    }
+    std.enc.hex_str(hs.finish())
+}
+
+/// Upstream `trust.decide`: "runs", "waits_for_trust" or "changed" for one hook file.
+fn file_trust_state(workspace: str, file: str, layer: str, workspace_key: str, trust: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs } {
+    if layer == "project" && !is_folder_trusted(trust.clone(), workspace) { return "waits_for_trust" }
+    let ws_for_hash = if layer == "workspace" { workspace_key.clone() } else { workspace.clone() }
+    let current = hook_file_sha(file.clone(), layer.clone(), workspace_key.clone(), ws_for_hash)
+    let path_canon = canonical_path(file.clone())
+    let want_ws = if layer == "workspace" { canonical_path(workspace_key.clone()) } else { "".clone() }
+    match trust.get_view("approved") {
+        .Some(av) => match av {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let entry = std.buf.get(items, i)
+                    let ep = fx.core.util.get_str(entry.clone(), "path", "")
+                    if ep.is_empty() || canonical_path(ep) != path_canon { continue }
+                    let ew = fx.core.util.get_str(entry.clone(), "workspace", "")
+                    if want_ws.is_empty() {
+                        if !ew.is_empty() { continue }
+                    } else {
+                        if ew.is_empty() || canonical_path(ew) != want_ws { continue }
+                    }
+                    let approved = fx.core.util.get_str(entry, "hooks_sha256", "")
+                    return if approved == current { "runs".clone() } else { "changed".clone() }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    "waits_for_trust".clone()
+}
+
+fn is_hook_trusted(workspace: str, hook: HookDef, trust: std.json.Value) -> bool needs { std.sys.Env, std.sys.Fs } {
+    file_trust_state(workspace, hook.file.clone(), hook.layer.clone(), hook.workspace_key.clone(), trust) == "runs"
+}
+
+fn disabled_ids(workspace: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let trust = trust_state()
+    let canon = canonical_path(workspace)
+    match trust.get_view("disabled") {
+        .Some(dv) => match dv {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let entry = std.buf.get(items, i)
+                    let w = fx.core.util.get_str(entry.clone(), "workspace", "")
+                    if w == workspace || w == canon || canonical_path(w) == canon {
+                        let id = fx.core.util.get_str(entry, "id", "")
+                        if !id.is_empty() { out.push(id) }
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+fn contains_str(items: Vec<str>, needle: str) -> bool {
+    for it in items {
+        if it == needle { return true }
+    }
+    false
+}
+
+fn split_matcher_alts(matcher: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let depth_paren: u64 = 0u64
+    let depth_class: u64 = 0u64
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < matcher.len {
+        let b = matcher.byte(i)
+        if escaped {
+            escaped = false
+            i += 1u64
+            continue
+        }
+        if b == 92u8 {
+            escaped = true
+        } else if b == 40u8 {
+            depth_paren += 1u64
+        } else if b == 41u8 && depth_paren > 0u64 {
+            depth_paren -= 1u64
+        } else if b == 91u8 {
+            depth_class += 1u64
+        } else if b == 93u8 && depth_class > 0u64 {
+            depth_class -= 1u64
+        } else if b == 124u8 && depth_paren == 0u64 && depth_class == 0u64 {
+            out.push(matcher[start..i].trim().clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(matcher[start..].trim().clone())
+    out
+}
+
+fn regex_alt_matches(pat: str, value: str) -> bool {
+    let compiled: Option<regex.Matcher> = try {
+        let m = regex.Matcher.compile(pat, regex.CompileOptions { budget: regex.BudgetMode.Runtime })?;
+        Option.Some(m)
+    } catch {
+        regex.Refused { from: _, to: _, why: _ } => Option.None,
+    }
+    match compiled {
+        .Some(m) => regex.is_match(m, value),
+        .None => false,
+    }
+}
+
+fn glob_alt_matches(pat: str, value: str) -> bool {
+    let g = walk.Glob.parse(pat)
+    g.matches(value, walk.EntryKind.File)
+}
+
+fn matcher_matches(event: str, matcher: str, payload: std.json.Value) -> bool {
+    if matcher.is_empty() || matcher == "*" { return true }
+    let field = caps_of(event).match_field
+    if field.is_empty() { return true }
+    let value = fx.core.util.get_str(payload, field, "")
+    if value.is_empty() { return false }
+    for alt in split_matcher_alts(matcher) {
+        if alt.is_empty() { continue }
+        if alt == "*" || alt == value { return true }
+        if regex_alt_matches(alt, value) { return true }
+        if glob_alt_matches(alt, value) { return true }
+    }
+    false
+}
+
+/// Upstream `core/child_env`: a git config key entry is never removed as a
+/// secret (git fails when a counted key disappears).
+fn is_kept_by_fx_env(name: str) -> bool {
+    if !name.starts_with("GIT_CONFIG_KEY_") { return false }
+    let number = name["GIT_CONFIG_KEY_".len..].clone()
+    if number.is_empty() { return false }
+    for c in number.chars() {
+        if c < 48u32 || c > 57u32 { return false }
+    }
+    true
+}
+
+fn is_secret_env_name(name: str) -> bool {
+    fx.core.util.contains_ci(name.clone(), "KEY".clone()) || fx.core.util.contains_ci(name.clone(), "SECRET".clone()) || fx.core.util.contains_ci(name.clone(), "TOKEN".clone()) || fx.core.util.contains_ci(name.clone(), "PASSWORD".clone())
+}
+
+fn env_allow_names() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    match fx.core.config.get_dotted("env_allow") {
+        .Some(v) => match v {
+            .List { items } => {
+                for i in 0..items.len() {
+                    match std.buf.get(items, i).clone() {
+                        .Str { value } => out.push(value.clone()),
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+fn build_env(cwd: str, payload: std.json.Value) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let remove_secrets = fx.core.config.experimental_enabled("remove_env_secrets")
+    let allowed: Vec<str> = if remove_secrets { env_allow_names() } else { [] }
+    for pair in std.sys.Env.vars() {
+        let (k, v) = pair
+        // Inherited bridge access never reaches commands a hook starts.
+        if k == "FX_SOCKET" || k == "FX_TOKEN" || k == "FX_MCP_CALL_SOCKET" || k == "FX_MCP_CALL_TOKEN" { continue }
+        if k == "FX_PROJECT_DIR" || k == "FX_SESSION_ID" || k == "FX_TURN_ID" || k == "FX_AGENT" || k == "FX_HOOK_EVENT" || k == "CLAUDE_PROJECT_DIR" { continue }
+        if remove_secrets && is_secret_env_name(k.clone()) && !is_kept_by_fx_env(k.clone()) && !contains_str(allowed.clone(), k.clone()) { continue }
+        out.push("${k}=${v}")
+    }
+    // Upstream `src/hooks/engine.zig:267-273` adds these three vars to every
+    // hook process, including `fx hook test`.
+    let ev_name = fx.core.util.get_str(payload.clone(), "hook_event_name", "")
+    out.push("FX_PROJECT_DIR=${cwd}")
+    out.push("FX_HOOK_EVENT=${ev_name}")
+    out.push("CLAUDE_PROJECT_DIR=${cwd}")
+    let sid = fx.core.util.get_str(payload, "session_id", "")
+    if !sid.is_empty() { out.push("FX_SESSION_ID=${sid}") }
+    let agent = fx.core.util.get_str(payload, "agent_id", "")
+    if !agent.is_empty() { out.push("FX_AGENT=${agent}") }
+    let turn = fx.core.util.get_str(payload, "fx_turn_id", "")
+    if !turn.is_empty() { out.push("FX_TURN_ID=${turn}") }
+    out
+}
+
+fn exec_hook(hook: HookDef, input_json: str, cwd: str, payload: std.json.Value) -> ExecResult needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    std.sys.Process.ignore_sigpipe()
+    let cmd = if hook.use_argv && hook.argv.len() > 0u64 {
+        let c = std.sys.command(hook.argv[0].clone())
+        for i in 1..hook.argv.len() { std.sys.arg(mut c, hook.argv[i].clone()) }
+        c
+    } else {
+        let c = std.sys.command("/bin/sh")
+        std.sys.arg(mut c, "-c")
+        std.sys.arg(mut c, hook.command.clone())
+        c
+    }
+    std.sys.in_dir(mut cmd, cwd)
+    let env_entries = build_env(cwd, payload)
+    cmd.env = Option.Some(env_entries)
+    let secs = if hook.timeout_secs == 0u64 { DEFAULT_TIMEOUT_SECS } else if hook.timeout_secs > MAX_TIMEOUT_SECS { MAX_TIMEOUT_SECS } else { hook.timeout_secs }
+    std.sys.timeout(mut cmd, secs * 1_000_000_000u64)
+    let start = fx.core.util.now_ms()
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { std.sys.IoError { .. } => return ExecResult {
+        code: 127i32, stdout: "", stderr: "spawn failed", timed_out: false, spawn_failed: true,
+        duration_ms: 0u64,
+    } }
+    let _ = try { std.sys.PipeChild.write_all(mut child, std.bytes.of_str(input_json))? } catch { std.sys.IoError { .. } => {} }
+    child.close_stdin()
+    let closed = try { child.close()? } catch { std.sys.IoError { .. } => {
+        let elapsed = fx.core.util.now_ms() - start
+        let ms: u64 = if elapsed < 0i64 { 0u64 } else { elapsed.to_u64() }
+        return ExecResult { code: 124i32, stdout: "", stderr: "timed out", timed_out: true, spawn_failed: false, duration_ms: ms }
+    } }
+    let elapsed = fx.core.util.now_ms() - start
+    let ms: u64 = if elapsed < 0i64 { 0u64 } else { elapsed.to_u64() }
+    let code: i32 = match closed.status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128i32 + number.to_i32(),
+        .Unknown => -1i32,
+    }
+    let timed = closed.timed_out
+    let raw_out = closed.stdout.clone()
+    let raw_err = closed.stderr.clone()
+    let capped_out = if raw_out.len > HOOK_STDOUT_CAP { raw_out[0..HOOK_STDOUT_CAP].clone() } else { raw_out }
+    let capped_err = if raw_err.len > HOOK_STDERR_CAP { raw_err[0..HOOK_STDERR_CAP].clone() } else { raw_err }
+    ExecResult {
+        code: if timed { 124i32 } else { code },
+        stdout: capped_out,
+        stderr: capped_err,
+        timed_out: timed,
+        spawn_failed: false,
+        duration_ms: ms,
+    }
+}
+
+/// Upstream `hooks/limits.zig` `cutChars`: at most `max_chars` characters,
+/// cut on a UTF-8 boundary.
+fn cut_chars(text: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len {
+        if count == max_chars { return text[0..i].clone() }
+        let b = text.byte(i)
+        let seq: u64 = if b < 128u8 { 1u64 } else if (b & 224u8) == 192u8 { 2u64 } else if (b & 240u8) == 224u8 { 3u64 } else if (b & 248u8) == 240u8 { 4u64 } else { 1u64 }
+        let len = if i + seq > text.len { 1u64 } else { seq }
+        count += 1u64
+        i += len
+    }
+    text.clone()
+}
+
+fn cut_with_notice(mut out: HookOutcome, hook_id: str, what: str, text_in: str) -> str {
+    let text = hook_text_safe(text_in)
+    let cut = cut_chars(text.clone(), HOOK_TEXT_CHARS)
+    if cut.len < text.len {
+        add_notice(mut out, "cut", hook_id, "${hook_id}: the ${what} was cut to ${HOOK_TEXT_CHARS} characters")
+    }
+    cut
+}
+
+fn add_notice(mut out: HookOutcome, kind: str, hook_id: str, text: str) {
+    out.notices.push(HookNotice { kind: kind.clone(), hook_id: hook_id.clone(), text: text.clone() })
+    if out.system_message.is_empty() {
+        out.system_message = text.clone()
+    } else {
+        out.system_message = "${out.system_message}\n${text}"
+    }
+}
+
+fn decision_rank(d: str) -> u64 {
+    if d == "deny" { 3u64 } else if d == "ask" { 2u64 } else if d == "allow" { 1u64 } else { 0u64 }
+}
+
+fn accepts(caps: Caps, decision: str) -> bool {
+    if decision == "proceed" { return true }
+    if decision == "allow" { return caps.allow }
+    if decision == "ask" { return caps.ask }
+    if decision == "deny" { return caps.deny }
+    false
+}
+
+fn dropped_notice(mut out: HookOutcome, hook_id: str, what: str, event: str) {
+    add_notice(mut out, "dropped", hook_id, "${hook_id} returned ${what}, which ${event} does not accept")
+}
+
+/// Merges one effective decision (`hooks/merge.zig` pass 2): strictest wins,
+/// the first hook in config order with that decision, with its reason.
+fn merge_decision(mut out: HookOutcome, hook_id: str, decision: str, reason_in: str, event: str, caps: Caps) {
+    if decision.is_empty() || decision == "proceed" { return }
+    if !accepts(caps, decision) {
+        dropped_notice(mut out, hook_id, decision.clone(), event)
+        return
+    }
+    let r = decision_rank(decision)
+    let cur = decision_rank(out.decision)
+    if r > cur {
+        out.decision = decision.clone()
+        out.decided_by = hook_id.clone()
+        out.reason = if reason_in.is_empty() { "".clone() } else { cut_with_notice(mut out, hook_id, "reason", reason_in) }
+    }
+}
+
+/// Upstream `HookAnswer`: the normalized answer one hook gave.
+struct HookAnswer {
+    decision: str = "",
+    has_reason: bool = false,
+    reason: str = "",
+    system_message: Option<str> = Option.None,
+    updated_input: Option<std.json.Value> = Option.None,
+    updated_prompt: Option<str> = Option.None,
+    context: Option<str> = Option.None,
+    continue_reason: Option<str> = Option.None,
+    stop_reason: Option<str> = Option.None,
+    updated_output: Option<str> = Option.None,
+    retry: bool = false,
+    invalid_detail: str = "",
+}
+
+fn plain_answer() -> HookAnswer {
+    HookAnswer {}
+}
+
+/// Applies one hook's normalized answer under upstream `merge.zig` pass 1/2:
+/// fields the event does not accept are dropped with a notice, text is cut to
+/// the limit with a cut notice, and decisions merge by strictness.
+fn apply_hook_answer(event: str, hook_id: str, ans: HookAnswer, caps: Caps, mut out: HookOutcome) {
+    // Decision first (its reason is cut only when it wins).
+    let decision = ans.decision.clone()
+    if !decision.is_empty() && decision != "proceed" && !accepts(caps, decision) {
+        dropped_notice(mut out, hook_id, decision.clone(), event)
+        decision = "proceed".clone()
+    }
+    // Rewrite input.
+    if ans.updated_input is .Some || ans.updated_prompt is .Some {
+        if !caps.rewrite {
+            dropped_notice(mut out, hook_id, "updated input".clone(), event)
+        } else {
+            if event == "UserPromptSubmit" {
+                match ans.updated_prompt {
+                    .Some(p) => { if out.updated_prompt is .None { out.updated_prompt = Option.Some(p.clone()) } },
+                    .None => (),
+                }
+            } else {
+                match ans.updated_input {
+                    .Some(v) => { if out.updated_input is .None { out.updated_input = Option.Some(v.clone()) } },
+                    .None => (),
+                }
+            }
+        }
+    }
+    // Additional context.
+    match ans.context {
+        .Some(c) => {
+            if !caps.context {
+                dropped_notice(mut out, hook_id, "added context".clone(), event)
+            } else if !c.is_empty() {
+                let cut = cut_with_notice(mut out, hook_id, "added context", c.clone())
+                if out.context.is_empty() { out.context = cut.clone() } else { out.context = "${out.context}\n\n${cut}" }
+            }
+        },
+        .None => (),
+    }
+    // Continue request (Stop/SubagentStop).
+    match ans.continue_reason {
+        .Some(c) => {
+            if !caps.continue_turn {
+                dropped_notice(mut out, hook_id, "a continue request".clone(), event)
+            } else {
+                let cut = cut_with_notice(mut out, hook_id, "continue text", c.clone())
+                if out.continue_reason.is_empty() {
+                    out.continue_reason = cut.clone()
+                    out.continue_turn = true
+                    if out.reason.is_empty() { out.reason = cut.clone() }
+                }
+            }
+        },
+        .None => (),
+    }
+    // Stop request.
+    match ans.stop_reason {
+        .Some(s) => {
+            if !caps.stop_turn {
+                dropped_notice(mut out, hook_id, "a stop request".clone(), event)
+            } else {
+                let cut = cut_with_notice(mut out, hook_id, "stop reason", s.clone())
+                if out.stop_reason.is_empty() {
+                    out.stop_reason = cut.clone()
+                    out.stop_turn = true
+                    if out.reason.is_empty() { out.reason = cut.clone() }
+                }
+            }
+        },
+        .None => (),
+    }
+    // Replacement tool output.
+    match ans.updated_output {
+        .Some(o) => {
+            if !caps.replace_output {
+                dropped_notice(mut out, hook_id, "replacement output".clone(), event)
+            } else if out.replace_output_opt is .None {
+                out.replace_output_opt = Option.Some(o.clone())
+            }
+        },
+        .None => (),
+    }
+    if ans.retry {
+        if !caps.retry { dropped_notice(mut out, hook_id, "a retry request".clone(), event) } else { out.retry = true }
+    }
+    match ans.system_message {
+        .Some(m) => {
+            let text = hook_text_safe(m)
+            let cut = cut_with_notice(mut out, hook_id, "message", text.clone())
+            add_notice(mut out, "message", hook_id, cut)
+        },
+        .None => (),
+    }
+    // Decision (after notices for this hook so the winning reason cut lands
+    // after the hook's own dropped-field notices, as upstream pass 2 does).
+    if !decision.is_empty() && decision != "proceed" {
+        // merge_decision re-checks caps; accepted already verified above.
+        let r = decision_rank(decision)
+        let cur = decision_rank(out.decision)
+        if r > cur {
+            out.decision = decision.clone()
+            out.decided_by = hook_id.clone()
+            out.reason = if ans.reason.is_empty() { "".clone() } else { cut_with_notice(mut out, hook_id, "reason", ans.reason.clone()) }
+        }
+    }
+}
+
+/// Upstream `merge.zig` cancelled failure kind: fx cancelling a hook is not a
+/// hook failure, so no failure notice is added, `cancelled` is set, and a
+/// blocking hook on an event that can deny still blocks with "was cancelled".
+fn apply_cancelled(hook_id: str, on_failure: str, caps: Caps, mut out: HookOutcome) {
+    out.cancelled = true
+    if on_failure == "block" && caps.deny {
+        let reason = cut_with_notice(mut out, hook_id, "reason", "${hook_id} failed and is set to block on failure: was cancelled")
+        if decision_rank("deny") > decision_rank(out.decision) {
+            out.decision = "deny".clone()
+            out.decided_by = hook_id.clone()
+            out.reason = reason
+        }
+    }
+}
+
+/// Host integration point for a hook run fx cancelled: pass the event, hook
+/// id and its on_failure policy; updates the outcome in place.
+pub fn apply_cancelled_hook(event: str, hook_id: str, on_failure: str, mut out: HookOutcome) {
+    apply_cancelled(hook_id, on_failure, caps_of(event), mut out)
+}
+
+/// Upstream `merge.zig` failure handling: every failure adds a notice, and
+/// on_failure block on an event that can deny also blocks the action.
+fn apply_failure(event: str, hook_id: str, on_failure: str, what: str, caps: Caps, mut out: HookOutcome) {
+    add_notice(mut out, "failure", hook_id, "${hook_id} failed: ${what}")
+    if on_failure == "block" && caps.deny {
+        let reason = cut_with_notice(mut out, hook_id, "reason", "${hook_id} failed and is set to block on failure: ${what}")
+        if decision_rank("deny") > decision_rank(out.decision) {
+            out.decision = "deny".clone()
+            out.decided_by = hook_id.clone()
+            out.reason = reason
+        }
+    }
+    let _ = event
+}
+
+/// Upstream `merge.zig` changed-file handling: a hook whose file changed since
+/// it was trusted gives no answer, adds a notice, and on events that can
+/// deny it blocks the action.
+fn apply_changed(event: str, hook_id: str, caps: Caps, mut out: HookOutcome) {
+    let changed_text = "${hook_id}: its hook file changed since you trusted this folder. Run /trust or fx hook trust to review it."
+    add_notice(mut out, "changed", hook_id, changed_text)
+    if caps.deny {
+        let reason = cut_with_notice(mut out, hook_id, "reason", "hook ${hook_id} changed since you trusted this folder. Run /trust or fx hook trust to review it.")
+        if decision_rank("deny") > decision_rank(out.decision) {
+            out.decision = "deny".clone()
+            out.decided_by = hook_id.clone()
+            out.reason = reason
+        }
+    }
+    let _ = event
+}
+
+fn merge_system(mut out: HookOutcome, text_in: str) {
+    if text_in.is_empty() { return }
+    let text = hook_text_safe(text_in)
+    if out.system_message.is_empty() { out.system_message = text.clone() } else { out.system_message = "${out.system_message}\n${text}" }
+}
+
+fn log_run(event: str, hook: HookDef, decision: str, exit_code: i32, timed_out: bool, duration_ms: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let dir = fx.core.util.fx_home()
+    let _ = try { fx.core.util.make_dir_all(dir)? } catch { fx.core.types.Error { .. } => return }
+    let o = std.json.object()
+    o.push("ts_ms", fx.core.util.ji64(fx.core.util.now_ms()))
+    o.push("event", fx.core.util.jstr(event))
+    o.push("hook_id", fx.core.util.jstr(hook.id))
+    o.push("layer", fx.core.util.jstr(hook.layer))
+    o.push("decision", fx.core.util.jstr(decision))
+    o.push("exit_code", fx.core.util.ji64(exit_code.to_i64()))
+    o.push("timed_out", fx.core.util.jbool(timed_out))
+    o.push("duration_ms", fx.core.util.ju64(duration_ms))
+    let line = "${o.finish().encode()}\n"
+    let _ = try { fx.core.util.append_text(log_path(), line)? } catch { fx.core.types.Error { .. } => {} }
+}
+
+fn event_takes_plain_text(event: str) -> bool {
+    event == "UserPromptSubmit" || event == "SessionStart" || event == "PostModelSwitch" || event == "PreCompact"
+}
+
+fn exit2_answer(event: str, err: str) -> HookAnswer {
+    let a = HookAnswer {}
+    if event == "PreToolUse" || event == "PermissionRequest" || event == "UserPromptSubmit" || event == "InstructionsLoaded" || event == "PreCompact" || event == "ConfigChange" || event == "PreModelSwitch" {
+        a.decision = "deny".clone()
+        a.reason = if err.is_empty() { "blocked by a hook".clone() } else { err.clone() }
+    } else if event == "Stop" || event == "SubagentStop" {
+        a.continue_reason = Option.Some(if err.is_empty() { "A Stop hook asked fx to keep going.".clone() } else { err.clone() })
+    } else if event == "PostToolUse" || event == "PostToolUseFailure" {
+        if !err.is_empty() { a.context = Option.Some(err.clone()) }
+    } else if event == "PostToolBatch" {
+        a.stop_reason = Option.Some(if err.is_empty() { "A hook stopped the turn.".clone() } else { err.clone() })
+    } else {
+        if !err.is_empty() { a.system_message = Option.Some(err.clone()) }
+    }
+    a
+}
+
+/// Whether `v` nests objects/arrays deeper than `max` levels below `level`.
+fn json_nests_beyond(v: std.json.Value, level: u64, max: u64) -> bool {
+    if level > max { return true }
+    match v {
+        .Object { keys: _, values } => {
+            for i in 0..values.len() {
+                if json_nests_beyond(values[i].clone(), level + 1u64, max) { return true }
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                if json_nests_beyond(std.buf.get(items, i).clone(), level + 1u64, max) { return true }
+            }
+        },
+        _ => (),
+    }
+    false
+}
+
+/// Upstream `hooks/protocol.zig` `jsonResult`: strict per-field validation.
+/// Type or shape errors set `invalid_detail` and make the whole answer invalid.
+fn json_result(event: str, value: std.json.Value, updated_input_depth: u64) -> HookAnswer {
+    let a = HookAnswer {}
+    match value { .Object { .. } => (), _ => { a.invalid_detail = "stdout must be one JSON object".clone(); return a } }
+    if value.get_view("systemMessage") is .Some(f) {
+        match f.as_str() {
+            .Some(s) => a.system_message = Option.Some(s.clone()),
+            .None => { a.invalid_detail = "systemMessage must be a string".clone(); return a }
+        }
+    }
+    if value.get_view("continue") is .Some(f) {
+        match f.as_bool() {
+            .None => { a.invalid_detail = "continue must be a boolean".clone(); return a },
+            .Some(cont) => {
+                if !cont && event != "Stop" && event != "SubagentStop" {
+                    if value.get_view("stopReason") is .Some(rf) {
+                        match rf.as_str() {
+                            .Some(s) => a.stop_reason = Option.Some(s.clone()),
+                            .None => { a.invalid_detail = "stopReason must be a string".clone(); return a }
+                        }
+                    } else {
+                        a.stop_reason = Option.Some("A hook stopped the turn.".clone())
+                    }
+                }
+            }
+        }
+    }
+    if value.get_view("decision") is .Some(f) {
+        let dstr = match f.as_str() {
+            .Some(s) => s.clone(),
+            .None => { a.invalid_detail = "decision must be a string".clone(); return a }
+        }
+        let mut_reason: Option<str> = Option.None
+        if value.get_view("reason") is .Some(rf) {
+            match rf.as_str() {
+                .Some(s) => mut_reason = Option.Some(s.clone()),
+                .None => { a.invalid_detail = "reason must be a string".clone(); return a }
+            }
+        }
+        if dstr == "block" {
+            if event == "UserPromptSubmit" || event == "InstructionsLoaded" || event == "ConfigChange" || event == "PreCompact" || event == "PreModelSwitch" || event == "PreToolUse" {
+                a.decision = "deny".clone()
+                match mut_reason { .Some(r) => a.reason = r, .None => () }
+            } else if event == "PostToolUse" || event == "PostToolUseFailure" {
+                match mut_reason { .Some(r) => a.context = Option.Some(r), .None => () }
+            } else if event == "PostToolBatch" {
+                a.stop_reason = Option.Some(match mut_reason { .Some(r) => r, .None => "A hook stopped the turn.".clone() })
+            } else if event == "Stop" || event == "SubagentStop" {
+                a.continue_reason = Option.Some(match mut_reason { .Some(r) => r, .None => "A Stop hook asked fx to keep going.".clone() })
+            } else if event == "PermissionRequest" {
+                // A permission request takes its decision only from hookSpecificOutput.decision.
+            } else {
+                a.decision = "deny".clone()
+                match mut_reason { .Some(r) => a.reason = r, .None => () }
+            }
+        } else if dstr == "approve" {
+            if event != "PermissionRequest" {
+                a.decision = "allow".clone()
+                match mut_reason { .Some(r) => a.reason = r, .None => () }
+            }
+        }
+    }
+    if value.get_view("hookSpecificOutput") is .Some(spec) {
+        match spec { .Object { .. } => (), _ => { a.invalid_detail = "hookSpecificOutput must be an object".clone(); return a } }
+        if spec.get_view("hookEventName") is .Some(ef) {
+            match ef.as_str() {
+                .Some(hen) => {
+                    if hen != event {
+                        a.invalid_detail = "hookEventName is \"${hen}\", not \"${event}\"".clone()
+                        return a
+                    }
+                },
+                .None => { a.invalid_detail = "hookEventName must be a string".clone(); return a }
+            }
+        }
+        if event == "PreToolUse" || event == "PreModelSwitch" {
+            if spec.get_view("permissionDecision") is .Some(pf) {
+                let pd = match pf.as_str() {
+                    .Some(s) => s.clone(),
+                    .None => { a.invalid_detail = "permissionDecision must be a string".clone(); return a }
+                }
+                if pd == "allow" { a.decision = "allow".clone() }
+                else if pd == "deny" { a.decision = "deny".clone() }
+                else if pd == "ask" { a.decision = "ask".clone() }
+                else if pd == "defer" { a.decision = "".clone() }
+                else { a.invalid_detail = "permissionDecision must be allow, deny, ask, or defer".clone(); return a }
+            }
+            if spec.get_view("permissionDecisionReason") is .Some(rf) {
+                match rf.as_str() {
+                    .Some(s) => a.reason = s.clone(),
+                    .None => { a.invalid_detail = "permissionDecisionReason must be a string".clone(); return a }
+                }
+            }
+        }
+        if event == "PreToolUse" {
+            if spec.get_view("updatedInput") is .Some(uf) {
+                match uf { .Object { .. } => (), _ => { a.invalid_detail = "updatedInput must be an object".clone(); return a } }
+                if json_nests_beyond(uf.clone(), 1u64, updated_input_depth) { a.invalid_detail = "updatedInput nests too deeply".clone(); return a }
+                a.updated_input = Option.Some(uf.to_owned())
+            }
+            if spec.get_view("additionalContext") is .Some(cf) {
+                match cf.as_str() {
+                    .Some(s) => a.context = Option.Some(s.clone()),
+                    .None => { a.invalid_detail = "additionalContext must be a string".clone(); return a }
+                }
+            }
+        }
+        if event == "PermissionRequest" {
+            if spec.get_view("decision") is .Some(df) {
+                match df { .Object { .. } => (), _ => { a.invalid_detail = "decision must be an object".clone(); return a } }
+                let bf: Option<std.json.Value> = match df.get_view("behavior") { .Some(v) => Option.Some(v.to_owned()), .None => Option.None }
+                let .Some(bv) = bf else { a.invalid_detail = "decision.behavior must be allow or deny".clone(); return a }
+                let bt = match bv.as_str() {
+                    .Some(s) => s.clone(),
+                    .None => { a.invalid_detail = "decision.behavior must be allow or deny".clone(); return a }
+                }
+                if bt == "allow" { a.decision = "allow".clone() }
+                else if bt == "deny" { a.decision = "deny".clone() }
+                else { a.invalid_detail = "decision.behavior must be allow or deny".clone(); return a }
+                if df.get_view("message") is .Some(mf) {
+                    match mf.as_str() {
+                        .Some(s) => a.reason = s.clone(),
+                        .None => { a.invalid_detail = "decision.message must be a string".clone(); return a }
+                    }
+                }
+            }
+        }
+        if event == "PermissionDenied" {
+            if spec.get_view("retry") is .Some(rf) {
+                match rf.as_bool() {
+                    .Some(b) => a.retry = b,
+                    .None => { a.invalid_detail = "retry must be a boolean".clone(); return a }
+                }
+            }
+        }
+        if event == "PostToolUse" {
+            if spec.get_view("additionalContext") is .Some(cf) {
+                match cf.as_str() {
+                    .Some(s) => a.context = Option.Some(s.clone()),
+                    .None => { a.invalid_detail = "additionalContext must be a string".clone(); return a }
+                }
+            }
+            let out_opt: Option<std.json.Value> = if spec.get_view("updatedToolOutput") is .Some(u) {
+                Option.Some(u.to_owned())
+            } else if spec.get_view("updatedMCPToolOutput") is .Some(u) {
+                Option.Some(u.to_owned())
+            } else { Option.None }
+            match out_opt {
+                .Some(o) => {
+                    match o.as_str() {
+                        .Some(s) => a.updated_output = Option.Some(s.clone()),
+                        .None => {
+                            if json_nests_beyond(o.clone(), 1u64, 256u64) { a.invalid_detail = "updatedToolOutput nests too deeply".clone(); return a }
+                            a.updated_output = Option.Some(o.encode())
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        if event == "UserPromptSubmit" {
+            if spec.get_view("additionalContext") is .Some(cf) {
+                match cf.as_str() {
+                    .Some(s) => a.context = Option.Some(s.clone()),
+                    .None => { a.invalid_detail = "additionalContext must be a string".clone(); return a }
+                }
+            }
+            if spec.get_view("updatedPrompt") is .Some(pf) {
+                match pf.as_str() {
+                    .Some(s) => a.updated_prompt = Option.Some(s.clone()),
+                    .None => { a.invalid_detail = "updatedPrompt must be a string".clone(); return a }
+                }
+            }
+        }
+        if (event == "Stop" || event == "SubagentStop") && a.continue_reason is .None {
+            if spec.get_view("additionalContext") is .Some(cf) {
+                match cf.as_str() {
+                    .Some(s) => a.continue_reason = Option.Some(s.clone()),
+                    .None => { a.invalid_detail = "additionalContext must be a string".clone(); return a }
+                }
+            }
+        }
+        if event == "PostToolUseFailure" || event == "PostToolBatch" || event == "SubagentStart" || event == "PostModelSwitch" || event == "SessionStart" || event == "PreCompact" {
+            if spec.get_view("additionalContext") is .Some(cf) {
+                match cf.as_str() {
+                    .Some(s) => a.context = Option.Some(s.clone()),
+                    .None => { a.invalid_detail = "additionalContext must be a string".clone(); return a }
+                }
+            }
+        }
+    }
+    a
+}
+
+fn first_line(text: str) -> str {
+    let t = text.trim()
+    let line: str = match fx.core.util.find_opt(t, "\n") {
+        .Some(i) => t[0..i].trim().clone(),
+        .None => t.clone(),
+    }
+    hook_text_safe(line)
+}
+
+fn missing_script(err: str) -> bool {
+    err.contains("No such file") || err.contains("Can't open")
+}
+
+fn apply_result(event: str, hook: HookDef, res: ExecResult, updated_input_depth: u64, mut out: HookOutcome) {
+    let caps = caps_of(event)
+    if res.cancelled {
+        apply_cancelled(hook.id.clone(), hook.on_failure.clone(), caps, mut out)
+        return
+    }
+    if res.spawn_failed {
+        let detail = first_line(res.stderr.clone())
+        apply_failure(event, hook.id.clone(), hook.on_failure.clone(), if detail.is_empty() { "could not start".clone() } else { "could not start: ${detail}" }, caps, mut out)
+        return
+    }
+    if res.timed_out {
+        apply_failure(event, hook.id.clone(), hook.on_failure.clone(), "timed out".clone(), caps, mut out)
+        return
+    }
+    let stdout = res.stdout.trim()
+    let stderr = res.stderr.trim()
+    let first = first_line(stderr.clone())
+    let looks_json = stdout.len >= 2u64 && stdout.starts_with("{") && stdout.ends_with("}")
+    if res.code == 2 {
+        if (event == "Stop" || event == "SubagentStop") && stdout.is_empty() && missing_script(stderr.clone()) {
+            let code_what = if first.is_empty() { "exited with code 2".clone() } else { "exited with code 2: ${first}" }
+            apply_failure(event, hook.id.clone(), hook.on_failure.clone(), code_what, caps, mut out)
+            return
+        }
+        let a = exit2_answer(event, stderr.clone())
+        apply_hook_answer(event, hook.id.clone(), a, caps, mut out)
+        return
+    }
+    if res.code == 0 {
+        if looks_json {
+            match fx.core.util.parse_json_opt(stdout.clone()) {
+                .Some(v) => {
+                    let a = json_result(event, v, updated_input_depth)
+                    if !a.invalid_detail.is_empty() {
+                        apply_failure(event, hook.id.clone(), hook.on_failure.clone(), "returned output fx could not read: ${a.invalid_detail}", caps, mut out)
+                        return
+                    }
+                    apply_hook_answer(event, hook.id.clone(), a, caps, mut out)
+                },
+                .None => apply_failure(event, hook.id.clone(), hook.on_failure.clone(), "returned output fx could not read: stdout is not valid JSON", caps, mut out),
+            }
+        } else if stdout.starts_with("{") && !event_takes_plain_text(event) {
+            // Upstream `hooks/protocol.zig:112,161` (`invalidOutput("stdout is not valid JSON")`)
+            // and `hooks/merge.zig:141-154`: a JSON-only event whose hook prints a
+            // truncated/malformed JSON object fails the hook; with `on_failure: "block"`
+            // it denies with "<id> failed and is set to block on failure: stdout is not valid JSON".
+            apply_failure(event, hook.id.clone(), hook.on_failure.clone(), "stdout is not valid JSON", caps, mut out)
+        } else if !stdout.is_empty() && event_takes_plain_text(event) {
+            let a = plain_answer()
+            a.context = Option.Some(stdout.clone())
+            apply_hook_answer(event, hook.id.clone(), a, caps, mut out)
+        }
+        return
+    }
+    let exit_what = if first.is_empty() { "exited with code ${res.code}".clone() } else { "exited with code ${res.code}: ${first}" }
+    if hook.on_failure == "block" {
+        apply_failure(event, hook.id.clone(), hook.on_failure.clone(), exit_what, caps, mut out)
+        return
+    }
+    if looks_json {
+        match fx.core.util.parse_json_opt(stdout.clone()) {
+            .Some(v) => {
+                let a = json_result(event, v, updated_input_depth)
+                if a.invalid_detail.is_empty() {
+                    apply_hook_answer(event, hook.id.clone(), a, caps, mut out)
+                    return
+                }
+            },
+            .None => (),
+        }
+    }
+    apply_failure(event, hook.id.clone(), hook.on_failure.clone(), exit_what, caps, mut out)
+}
+
+/// Same as `run_hooks_impl`, with an explicit hook-discovery root so
+/// `fx hook test` can honor an injected `$PWD` for hook files while still
+/// reporting the real OS cwd in the hook stdin payload and env.
+fn run_hooks_scoped(event_in: str, payload: std.json.Value, cwd: str, discovery_root: str, require_trust: bool, ignore_disabled: bool, cancel_before: bool) -> HookOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out = empty_outcome()
+    let .Some(event) = canonical_event(event_in) else { return out }
+    // Upstream `hooks/engine.zig`: a cancelled run starts no hook and marks
+    // the outcome cancelled.
+    if cancel_before {
+        out.cancelled = true
+        return out
+    }
+    let workspace = if discovery_root.is_empty() { cwd.clone() } else { discovery_root.clone() }
+    if trust_refused_now() { return out }
+    let trust = trust_state()
+    let disabled = disabled_ids(workspace)
+    // Build hook stdin payload with required envelope fields.
+    let input = fx.core.config.empty_obj()
+    match payload {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                input = fx.core.config.json_obj_set(input, keys[i], values[i].clone())
+            }
+        },
+        _ => (),
+    }
+    if input.get_view("hook_event_name") is .None { input = fx.core.config.json_obj_set(input, "hook_event_name", fx.core.util.jstr(event)) }
+    if input.get_view("cwd") is .None { input = fx.core.config.json_obj_set(input, "cwd", fx.core.util.jstr(cwd)) }
+    if input.get_view("session_id") is .None { input = fx.core.config.json_obj_set(input, "session_id", fx.core.util.jstr("")) }
+    if input.get_view("permission_mode") is .None { input = fx.core.config.json_obj_set(input, "permission_mode", fx.core.util.jstr("auto")) }
+    if input.get_view("fx_surface") is .None { input = fx.core.config.json_obj_set(input, "fx_surface", fx.core.util.jstr("interactive")) }
+    let input_json = input.encode()
+
+    let hooks = all_hooks(workspace)
+    // Upstream `hooks/event.zig`: a PreToolUse for a call another tool carries
+    // (`toolbox`) wraps the input one level deeper, so one less depth is allowed.
+    let updated_input_depth = if event == "PreToolUse" && fx.core.util.get_str(input.clone(), "tool_name", "") == "toolbox" { UPDATED_INPUT_MAX_DEPTH - 1u64 } else { UPDATED_INPUT_MAX_DEPTH }
+    let mut_first_matcher = ""
+    for hook in hooks {
+        if hook.event != event { continue }
+        if !ignore_disabled && contains_str(disabled.clone(), hook.id.clone()) { continue }
+        if !matcher_matches(event, hook.matcher, input) { continue }
+        if require_trust {
+            let state = file_trust_state(workspace, hook.file.clone(), hook.layer.clone(), hook.workspace_key.clone(), trust.clone())
+            if state == "waits_for_trust" { continue }
+            if state == "changed" {
+                out.changed += 1u64
+                apply_changed(event, hook.id.clone(), caps_of(event), mut out)
+                continue
+            }
+        }
+        if mut_first_matcher.is_empty() { mut_first_matcher = hook.matcher.clone() }
+        let res = exec_hook(hook.clone(), input_json.clone(), cwd, input.clone())
+        out.ran += 1u64
+        apply_result(event, hook.clone(), res.clone(), updated_input_depth, mut out)
+        log_run(event, hook, out.decision.clone(), res.code, res.timed_out, res.duration_ms)
+    }
+    // Upstream `hooks_host/runtime.zig`: one canonical run-log line per event
+    // where at least one user hook ran, in `<profile>/logs/hooks.jsonl`.
+    if out.ran > 0u64 {
+        append_canonical_run_log(event.clone(), input.clone(), out.clone(), mut_first_matcher)
+    }
+    // Upstream `merge.zig`: no updated input survives a denied outcome.
+    if out.decision == "deny" {
+        out.updated_input = Option.None
+        out.updated_prompt = Option.None
+    }
+    out
+}
+
+fn run_hooks_impl(event_in: str, payload: std.json.Value, cwd: str, require_trust: bool, ignore_disabled: bool, cancel_before: bool) -> HookOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    run_hooks_scoped(event_in, payload, cwd, "".clone(), require_trust, ignore_disabled, cancel_before)
+}
+
+/// Runs all trusted, enabled matching hooks for an event and merges their
+/// answers into one outcome.
+pub fn run_hooks(event: str, payload: std.json.Value, cwd: str) -> HookOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    run_hooks_impl(event, payload, cwd, true, false, false)
+}
+
+/// `run_hooks` for a host that knows the run is already cancelled: no hook
+/// starts, `outcome.cancelled` is true, and the outcome is otherwise the
+/// empty proceed one.
+pub fn run_hooks_cancelled(event: str, payload: std.json.Value, cwd: str, cancelled: bool) -> HookOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    run_hooks_impl(event, payload, cwd, true, false, cancelled)
+}
+
+/// fx's agent runtime entry: hook files run only while the profile's
+/// `experimental.hooks` switch is on (`hooks_host/runtime.zig` options.enabled);
+/// otherwise no hook file is read and the outcome is the empty proceed one.
+pub fn run_agent_hooks(event: str, payload: std.json.Value, cwd: str) -> HookOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !fx.core.config.experimental_enabled("hooks") { return empty_outcome() }
+    run_hooks_impl(event, payload, cwd, true, false, false)
+}
+
+fn hook_to_json(h: HookDef, trusted: bool, disabled: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", fx.core.util.jstr(h.id))
+    o.push("event", fx.core.util.jstr(h.event))
+    o.push("matcher", fx.core.util.jstr(h.matcher))
+    o.push("command", fx.core.util.jstr(h.command))
+    o.push("args", fx.core.util.jstr_list(h.argv))
+    o.push("use_argv", fx.core.util.jbool(h.use_argv))
+    o.push("timeout", fx.core.util.ju64(h.timeout_secs))
+    o.push("on_failure", fx.core.util.jstr(h.on_failure))
+    o.push("layer", fx.core.util.jstr(h.layer))
+    o.push("file", fx.core.util.jstr(h.file))
+    o.push("trusted", fx.core.util.jbool(trusted))
+    o.push("disabled", fx.core.util.jbool(disabled))
+    o.finish()
+}
+
+fn list_hooks_internal(workspace: str) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    let trust = trust_state()
+    let disabled = disabled_ids(workspace)
+    for h in all_hooks(workspace) {
+        out.push(hook_to_json(h, is_hook_trusted(workspace, h, trust), contains_str(disabled, h.id)))
+    }
+    out
+}
+
+pub fn collect_hook_diagnostics(workspace: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let diags: Vec<str> = []
+    let profile = "${fx.core.util.fx_home()}/hooks.json"
+    match fx.core.util.read_text_opt(profile.clone()) {
+        .Some(text) => {
+            if !text.trim().is_empty() && fx.core.util.parse_json_opt(text).is_none() {
+                diags.push("malformed JSON in ${profile}")
+            }
+        },
+        .None => (),
+    }
+    if !workspace.is_empty() {
+        let proj = fx.core.util.join_path(workspace, ".fx/hooks.json")
+        match fx.core.util.read_text_opt(proj.clone()) {
+            .Some(text) => {
+                if !text.trim().is_empty() && fx.core.util.parse_json_opt(text).is_none() {
+                    diags.push("malformed JSON in ${proj}")
+                }
+            },
+            .None => (),
+        }
+    }
+    diags
+}
+
+/// Upstream `output_contracts.HooksSummary` embedded in `fx status --json`
+/// (`src/core/output/output_contracts.zig:2517`).
+pub fn hooks_status_json() -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let ws = fx.core.config.workspace_root()
+    let list = list_hooks_internal(ws)
+    let diags = collect_hook_diagnostics(ws)
+    let mut_count = 0u64
+    let trusted = 0u64
+    let mut_waiting = 0u64
+    let mut_disabled = 0u64
+    for h in list {
+        mut_count += 1u64
+        let dis = fx.core.util.get_bool(h.clone(), "disabled", false)
+        let tr = fx.core.util.get_bool(h.clone(), "trusted", false)
+        if dis { mut_disabled += 1u64 }
+        if tr { trusted += 1u64 } else { mut_waiting += 1u64 }
+    }
+    let o = std.json.object()
+    o.push("enabled", fx.core.util.jbool(fx.core.config.experimental_enabled("hooks")))
+    o.push("count", fx.core.util.ju64(mut_count))
+    o.push("trusted", fx.core.util.ju64(trusted))
+    o.push("waiting", fx.core.util.ju64(mut_waiting))
+    o.push("changed", fx.core.util.ju64(0u64))
+    o.push("disabled", fx.core.util.ju64(mut_disabled))
+    o.push("problems", fx.core.util.ju64(diags.len()))
+    o.push("trust_refused", fx.core.util.jbool(trust_refused_now()))
+    o.finish()
+}
+
+pub fn hooks_list_json() -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let ws = fx.core.config.workspace_root()
+    let list = list_hooks_internal(ws)
+    let diags = collect_hook_diagnostics(ws)
+    let arr = fx.core.util.jarr()
+    for item in list { arr.push(item.clone()) }
+    let o = std.json.object()
+    o.push("ok", fx.core.util.jbool(true))
+    o.push("workspace", fx.core.util.jstr(ws))
+    o.push("count", fx.core.util.ju64(list.len()))
+    o.push("hooks", .List { items: arr })
+    if diags.len() > 0u64 {
+        o.push("diagnostics", fx.core.util.jstr_list(diags))
+    }
+    o.finish()
+}
+
+pub fn hooks_show_json(id: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let ws = fx.core.config.workspace_root()
+    let o = std.json.object()
+    o.push("found", fx.core.util.jbool(false))
+    o.push("id", fx.core.util.jstr(id))
+    for h in all_hooks(ws) {
+        if h.id == id {
+            let trust = trust_state()
+            let disabled = disabled_ids(ws)
+            o.push("found", fx.core.util.jbool(true))
+            o.push("hook", hook_to_json(h, is_hook_trusted(ws, h, trust), contains_str(disabled, h.id)))
+            return o.finish()
+        }
+    }
+    o.finish()
+}
+
+fn str_contains(items: Vec<str>, needle: str) -> bool {
+    for it in items { if it == needle { return true } }
+    false
+}
+
+/// Approves the workspace folder (where applicable) and the current contents
+/// of its hook files. scope may be "folder", "profile", "project" or "all".
+fn trust_list(trust: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match trust.get_view(key) {
+        .Some(v) => match v {
+            .List { items } => for i in 0..items.len() { out.push(std.buf.get(items, i).clone()) },
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+fn json_items(items: Vec<std.json.Value>) -> std.json.Value {
+    let arr = fx.core.util.jarr()
+    for v in items { arr.push(v.clone()) }
+    .List { items: arr }
+}
+
+fn file_has_layer_hooks(file: str, layer: str, workspace_key: str, ws: str) -> bool needs { std.sys.Fs } {
+    let parse_layer = if layer == "project" { "project".clone() } else { "profile".clone() }
+    for h in load_hooks_file(file.clone(), parse_layer, ws.clone()) {
+        if h.layer != layer { continue }
+        if layer == "workspace" && h.workspace_key != workspace_key { continue }
+        return true
+    }
+    false
+}
+
+/// Records `file`'s current hooks hash as the approved hash for its layer
+/// (`hooks_host/trust.zig` `Store.approve`). Returns the new list and whether
+/// an entry was added or changed.
+fn approve_in_list(approved: Vec<std.json.Value>, file: str, layer: str, ws: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    let path_canon = canonical_path(file.clone())
+    let want_ws = if layer == "workspace" { canonical_path(ws.clone()) } else { "".clone() }
+    let hash = hook_file_sha(file.clone(), layer.clone(), ws.clone(), ws.clone())
+    let mut_replaced = false
+    for e in approved {
+        let ep = fx.core.util.get_str(e.clone(), "path", "")
+        let ew = fx.core.util.get_str(e.clone(), "workspace", "")
+        let same = canonical_path(ep) == path_canon && ((want_ws.is_empty() && ew.is_empty()) || (!want_ws.is_empty() && !ew.is_empty() && canonical_path(ew) == want_ws))
+        if same {
+            let o = std.json.object()
+            o.push("path", fx.core.util.jstr(path_canon.clone()))
+            if !want_ws.is_empty() { o.push("workspace", fx.core.util.jstr(want_ws.clone())) }
+            o.push("hooks_sha256", fx.core.util.jstr(hash.clone()))
+            out.push(o.finish())
+            mut_replaced = true
+        } else { out.push(e.clone()) }
+    }
+    if !mut_replaced {
+        let o = std.json.object()
+        o.push("path", fx.core.util.jstr(path_canon))
+        if !want_ws.is_empty() { o.push("workspace", fx.core.util.jstr(want_ws)) }
+        o.push("hooks_sha256", fx.core.util.jstr(hash))
+        out.push(o.finish())
+    }
+    out
+}
+
+fn write_trust(folders: Vec<str>, approved: Vec<std.json.Value>, disabled: Vec<std.json.Value>, legacy: Vec<std.json.Value>) needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    let o = std.json.object()
+    o.push("version", fx.core.util.ju64(1u64))
+    o.push("trusted", json_items(legacy))
+    o.push("folders", fx.core.util.jstr_list(folders))
+    o.push("approved", json_items(approved))
+    o.push("disabled", json_items(disabled))
+    fx.core.util.write_text(trust_path(), o.finish().encode())?
+}
+
+pub fn trust_hooks(scope: str) -> str needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    fx.core.util.make_dir_all(fx.core.util.fx_home())?
+    let ws = fx.core.config.workspace_root()
+    let canon = canonical_path(ws)
+    let trust = trust_state()
+    let folders = fx.core.util.str_list(trust, "folders")
+    let new_folders: Vec<str> = []
+    for f in folders { if f != ws && f != canon { new_folders.push(f.clone()) } }
+    if scope != "profile" { new_folders.push(canon) }
+    let mut_approved = trust_list(trust.clone(), "approved")
+    let mut_count: u64 = 0
+    let profile = profile_hooks_path()
+    if scope == "all" || scope == "profile" {
+        if file_has_layer_hooks(profile.clone(), "profile".clone(), "".clone(), ws.clone()) {
+            mut_approved = approve_in_list(mut_approved, profile.clone(), "profile".clone(), ws.clone())
+            mut_count += 1u64
+        }
+        if file_has_layer_hooks(profile.clone(), "workspace".clone(), ws.clone(), ws.clone()) {
+            mut_approved = approve_in_list(mut_approved, profile.clone(), "workspace".clone(), ws.clone())
+            mut_count += 1u64
+        }
+    }
+    let project = project_hooks_path(ws)
+    if (scope == "all" || scope == "project" || scope == "folder") && file_has_layer_hooks(project.clone(), "project".clone(), "".clone(), "".clone()) {
+        mut_approved = approve_in_list(mut_approved, project, "project".clone(), ws.clone())
+        mut_count += 1u64
+    }
+    let disabled = trust_list(trust.clone(), "disabled")
+    let legacy = trust_list(trust, "trusted")
+    write_trust(new_folders, mut_approved, disabled, legacy)?
+    "Trusted ${ws}: ${mut_count} hook file(s) approved."
+}
+
+pub fn untrust_hooks() -> str needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    let ws = fx.core.config.workspace_root()
+    let canon = canonical_path(ws)
+    let trust = trust_state()
+    let old_folders = fx.core.util.str_list(trust, "folders")
+    let new_folders: Vec<str> = []
+    for f in old_folders { if f != ws && f != canon { new_folders.push(f.clone()) } }
+    let project_canon = canonical_path(project_hooks_path(ws))
+    let new_approved: Vec<std.json.Value> = []
+    for e in trust_list(trust.clone(), "approved") {
+        let ep = fx.core.util.get_str(e.clone(), "path", "")
+        let ew = fx.core.util.get_str(e.clone(), "workspace", "")
+        let is_project = canonical_path(ep) == project_canon
+        let is_ws_layer = !ew.is_empty() && canonical_path(ew) == canon
+        if !is_project && !is_ws_layer { new_approved.push(e.clone()) }
+    }
+    let disabled = trust_list(trust.clone(), "disabled")
+    let legacy = trust_list(trust, "trusted")
+    write_trust(new_folders, new_approved, disabled, legacy)?
+    "Removed hook trust for ${ws}."
+}
+
+/// Disables or re-enables one hook id for the current workspace.
+pub fn set_enabled(id: str, enabled: bool) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let ws = fx.core.config.workspace_root()
+    let canon = canonical_path(ws)
+    let trust = trust_state()
+    let new_disabled: Vec<std.json.Value> = []
+    for e in trust_list(trust.clone(), "disabled") {
+        let ew = fx.core.util.get_str(e.clone(), "workspace", "")
+        let eid = fx.core.util.get_str(e.clone(), "id", "")
+        let same = (ew == ws || ew == canon || canonical_path(ew) == canon) && eid == id
+        if !same { new_disabled.push(e.clone()) }
+    }
+    if !enabled {
+        let o = std.json.object()
+        o.push("workspace", fx.core.util.jstr(canon.clone()))
+        o.push("id", fx.core.util.jstr(id))
+        new_disabled.push(o.finish())
+    }
+    let folders = fx.core.util.str_list(trust.clone(), "folders")
+    let approved = trust_list(trust.clone(), "approved")
+    let legacy = trust_list(trust, "trusted")
+    let _ = try { fx.core.util.make_dir_all(fx.core.util.fx_home())? } catch { fx.core.types.Error { .. } => {
+        let o = std.json.object()
+        o.push("ok", fx.core.util.jbool(false))
+        o.push("id", fx.core.util.jstr(id))
+        return o.finish()
+    } }
+    let _ = try { write_trust(folders, approved, new_disabled, legacy)? } catch { fx.core.types.Error { .. } => {
+        let o = std.json.object()
+        o.push("ok", fx.core.util.jbool(false))
+        o.push("id", fx.core.util.jstr(id))
+        return o.finish()
+    } }
+    let o = std.json.object()
+    o.push("ok", fx.core.util.jbool(true))
+    o.push("id", fx.core.util.jstr(id))
+    o.push("enabled", fx.core.util.jbool(enabled))
+    o.push("workspace", fx.core.util.jstr(canon))
+    o.finish()
+}
+
+/// Runs matching hooks on sample input for `fx hook test`, ignoring trust.
+pub fn hooks_test(event: str, input_opt: Option<str>, match_opt: Option<str>) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let o = std.json.object()
+    let .Some(ev) = canonical_event(event) else {
+        o.push("ok", fx.core.util.jbool(false))
+        o.push("error", fx.core.util.jstr("unknown hook event '${event}'"))
+        return o.finish()
+    }
+    if ev == "TurnEnd" {
+        o.push("ok", fx.core.util.jbool(false))
+        o.push("error", fx.core.util.jstr("TurnEnd is an internal engine event and cannot be tested directly"))
+        return o.finish()
+    }
+    // Upstream `hook_verbs.zig:526-534`: `fx hook test` reports the OS cwd
+    // and uses the `ask` surface, never an inherited `$PWD` or the interactive
+    // surface. Hook discovery still honors the PWD-aware workspace root so
+    // injected-profile test environments find their workspace hooks.
+    let cwd = fx.core.util.cwd()
+    let workspace = fx.core.config.workspace_root()
+    let payload = match input_opt {
+        .Some(text) => fx.core.util.parse_json_opt(text) ?? default_input_payload(ev.clone(), cwd.clone()),
+        .None => default_input_payload(ev.clone(), cwd.clone()),
+    }
+    let payload = fx.core.config.json_obj_set(payload, "fx_surface", fx.core.util.jstr("ask"))
+    if match_opt is .Some(mv) {
+        let field = caps_of(ev.clone()).match_field
+        if !field.is_empty() {
+            payload = fx.core.config.json_obj_set(payload, field, fx.core.util.jstr(mv))
+        } else {
+            payload = fx.core.config.json_obj_set(payload, "tool_name", fx.core.util.jstr(mv))
+        }
+    }
+    let refused = trust_refused_now()
+    let agent_is_fx = (std.sys.Env.var("AI_AGENT") ?? "") == "fx"
+    let skipped_waiting: u64 = if agent_is_fx && !refused { count_waiting_hooks(ev.clone(), payload.clone(), workspace.clone()) } else { 0u64 }
+    let outcome = run_hooks_scoped(ev.clone(), payload, cwd, workspace, false, false, false)
+    o.push("ok", fx.core.util.jbool(true))
+    o.push("event", fx.core.util.jstr(ev))
+    o.push("result", render_result(outcome.clone()))
+    o.push("ran", fx.core.util.ju64(outcome.ran))
+    o.push("decision", fx.core.util.jstr(outcome.decision))
+    o.push("reason", fx.core.util.jstr(outcome.reason))
+    o.push("decided_by", fx.core.util.jstr(outcome.decided_by))
+    o.push("context", fx.core.util.jstr(outcome.context))
+    o.push("additional_context", fx.core.util.jstr(outcome.context))
+    o.push("system_message", fx.core.util.jstr(outcome.system_message))
+    o.push("continue_turn", fx.core.util.jbool(outcome.continue_turn))
+    o.push("stop_turn", fx.core.util.jbool(outcome.stop_turn))
+    o.push("retry", fx.core.util.jbool(outcome.retry))
+    o.push("continue_reason", fx.core.util.jstr(outcome.continue_reason))
+    o.push("stop_reason", fx.core.util.jstr(outcome.stop_reason))
+    match outcome.replace_output_opt {
+        .Some(uo) => o.push("updated_output", fx.core.util.jstr(uo)),
+        .None => (),
+    }
+    o.push("cancelled", fx.core.util.jbool(outcome.cancelled))
+    o.push("trust_refused", fx.core.util.jbool(refused))
+    o.push("skipped_waiting", fx.core.util.ju64(skipped_waiting))
+    let notices = fx.core.util.jarr()
+    for n in outcome.notices {
+        let no = std.json.object()
+        no.push("kind", fx.core.util.jstr(n.kind))
+        no.push("hook_id", fx.core.util.jstr(n.hook_id))
+        no.push("text", fx.core.util.jstr(n.text))
+        notices.push(no.finish())
+    }
+    o.push("notices", .List { items: notices })
+    match outcome.updated_input {
+        .Some(v) => o.push("updated_input", v.clone()),
+        .None => (),
+    }
+    match outcome.updated_prompt {
+        .Some(p) => o.push("updated_prompt", fx.core.util.jstr(p)),
+        .None => (),
+    }
+    o.finish()
+}
+
+/// Upstream `Runtime.countWaiting`: enabled matching hooks that wait for
+/// trust, counted for `fx hook test` when fx's own agent runs it.
+fn count_waiting_hooks(event: str, payload: std.json.Value, cwd: str) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let trust = trust_state()
+    let disabled = disabled_ids(cwd.clone())
+    let mut_count: u64 = 0u64
+    for hook in all_hooks(cwd) {
+        if hook.event != event { continue }
+        if contains_str(disabled.clone(), hook.id.clone()) { continue }
+        if !matcher_matches(event.clone(), hook.matcher.clone(), payload.clone()) { continue }
+        if file_trust_state(cwd.clone(), hook.file.clone(), hook.layer.clone(), hook.workspace_key.clone(), trust.clone()) == "waits_for_trust" {
+            mut_count += 1u64
+        }
+    }
+    mut_count
+}
+
+pub fn hook_log(limit: u64) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let max = if limit == 0u64 { 20u64 } else { limit }
+    let entries: Vec<std.json.Value> = []
+    match fx.core.util.read_text_opt(log_path()) {
+        .Some(text) => {
+            for line in text.split("\n") {
+                let t = line.trim()
+                if t.is_empty() { continue }
+                match fx.core.util.parse_json_opt(t) {
+                    .Some(v) => entries.push(v),
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    let start = if entries.len() > max { entries.len() - max } else { 0u64 }
+    let arr = fx.core.util.jarr()
+    for i in start..entries.len() { arr.push(entries[i].clone()) }
+    let o = std.json.object()
+    o.push("count", fx.core.util.ju64(arr.len()))
+    o.push("entries", .List { items: arr })
+    o.finish()
+}
+
+/// Upstream `hooks_host/runtime.zig:logPath` / `oldLogPath`:
+/// `<profile>/logs/hooks.jsonl` and its rotated companion.
+pub fn hook_log_path() -> str needs { std.sys.Env } {
+    "${fx.core.util.fx_home()}/logs/hooks.jsonl"
+}
+
+pub fn hook_old_log_path() -> str needs { std.sys.Env } {
+    "${fx.core.util.fx_home()}/logs/hooks.jsonl.1"
+}
+
+fn hook_opt_text(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key.clone()) {
+        .Some(.Str { value }) => if value.is_empty() { fx.core.util.jnull() } else { fx.core.util.jstr(value.clone()) },
+        _ => fx.core.util.jnull(),
+    }
+}
+
+/// Upstream `output_contracts.HookLogEntry` (`hook_verbs.zig:660-673`):
+/// canonical `fx hook log --json` entry — `match` is `null` when absent, and
+/// there is no `changed` key (`changed` lives only in the raw run-log line).
+pub fn hook_log_entry_from(v: std.json.Value) -> std.json.Value {
+    let e = std.json.object()
+    e.push("time_ms", fx.core.util.ji64(fx.core.util.get_i64(v.clone(), "ts_ms", fx.core.util.get_i64(v.clone(), "time_ms", 0i64))))
+    e.push("event", fx.core.util.jstr(fx.core.util.get_str(v.clone(), "event", "")))
+    let match_v = match v.clone().get_view("match") {
+        .Some(mv) => hook_opt_text(v.clone(), "match".clone()),
+        .None => hook_opt_text(v.clone(), "matcher".clone()),
+    }
+    e.push("match", match_v)
+    e.push("surface", fx.core.util.jstr(fx.core.util.get_str(v.clone(), "surface", "ask")))
+    e.push("session_id", hook_opt_text(v.clone(), "session_id".clone()))
+    e.push("ran", fx.core.util.ju64(fx.core.util.get_u64(v.clone(), "ran", 1u64)))
+    e.push("decision", fx.core.util.jstr(fx.core.util.get_str(v.clone(), "decision", "proceed")))
+    e.push("decided_by", hook_opt_text(v.clone(), "decided_by".clone()))
+    e.push("reason", hook_opt_text(v.clone(), "reason".clone()))
+    e.push("notices", fx.core.util.ju64(fx.core.util.get_u64(v.clone(), "notices", 0u64)))
+    e.finish()
+}
+
+fn hook_log_lines_from(path: str, mut lines: buf<str>) needs { std.sys.Fs, std.sys.Env } {
+    match fx.core.util.read_text_opt(path.clone()) {
+        .Some(text) => {
+            for line in text.split("\n") {
+                if !line.is_empty() { lines.push(line.clone()) }
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Upstream `output_contracts.HookLogSnapshot` for `fx hook log --json`
+/// (`hook_verbs.zig:607-645`): older rotated log first, last `limit` valid
+/// lines, unreadable lines counted in `skipped_lines`, `match: null` when no
+/// matcher, no `changed` key.
+pub fn hook_log_canonical(limit: u64) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let max = if limit == 0u64 { 20u64 } else { limit }
+    let lines: buf<str> = std.buf.new<str>()
+    hook_log_lines_from(hook_old_log_path(), mut lines)
+    hook_log_lines_from(hook_log_path(), mut lines)
+    let start = if lines.len() > max { lines.len() - max } else { 0u64 }
+    let entries = fx.core.util.jarr()
+    let mut_skipped: u64 = 0u64
+    for i in start..lines.len() {
+        match fx.core.util.parse_json_opt(std.buf.get(lines, i).clone()) {
+            .Some(v) => match v.get_view("time_ms") {
+                .Some(.Number { .. }) => match v.get_view("event") {
+                    .Some(.Str { .. }) => entries.push(hook_log_entry_from(v.clone())),
+                    _ => mut_skipped += 1u64,
+                },
+                _ => mut_skipped += 1u64,
+            },
+            .None => mut_skipped += 1u64,
+        }
+    }
+    let o = std.json.object()
+    o.push("kind", fx.core.util.jstr("hook_log"))
+    o.push("file", fx.core.util.jstr(hook_log_path()))
+    o.push("entries", .List { items: entries })
+    o.push("skipped_lines", fx.core.util.ju64(mut_skipped))
+    o.finish()
+}
+
+/// Upstream `hooks_host/runtime.zig:runLogLine`: one canonical JSON line per
+/// event where at least one user hook ran (written to `logs/hooks.jsonl`).
+pub fn hook_run_log_line(time_ms: i64, event: str, match_value: str, surface: str, session_id: str, outcome: HookOutcome) -> str {
+    let o = std.json.object()
+    o.push("time_ms", fx.core.util.ji64(time_ms))
+    o.push("event", fx.core.util.jstr(event))
+    o.push("match", if match_value.is_empty() || match_value == "*" { fx.core.util.jnull() } else { fx.core.util.jstr(match_value) })
+    o.push("surface", fx.core.util.jstr(surface))
+    o.push("session_id", if session_id.is_empty() { fx.core.util.jnull() } else { fx.core.util.jstr(session_id) })
+    let decision = if outcome.cancelled { "cancelled".clone() } else { outcome.decision.clone() }
+    o.push("ran", fx.core.util.ju64(outcome.ran))
+    o.push("decision", fx.core.util.jstr(decision))
+    o.push("decided_by", if outcome.cancelled || outcome.decided_by.is_empty() { fx.core.util.jnull() } else { fx.core.util.jstr(outcome.decided_by.clone()) })
+    let reason = if outcome.cancelled || outcome.reason.is_empty() { fx.core.util.jnull() } else { fx.core.util.jstr(outcome.reason.clone()) }
+    o.push("reason", reason)
+    let changed = fx.core.util.jarr()
+    let notices_count = outcome.notices.len()
+    for n in outcome.notices.clone() {
+        if n.kind == "changed" {
+            changed.push(fx.core.util.jstr(n.hook_id.clone()))
+        }
+    }
+    o.push("changed", .List { items: changed })
+    o.push("notices", fx.core.util.ju64(notices_count))
+    "${o.finish().encode()}\n"
+}
+
+fn append_canonical_run_log(event: str, input: std.json.Value, outcome: HookOutcome, first_matcher: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let dir = "${fx.core.util.fx_home()}/logs"
+    let _ = try { fx.core.util.make_dir_all(dir.clone())? } catch { fx.core.types.Error { .. } => return }
+    let surface = fx.core.util.get_str(input.clone(), "fx_surface", "")
+    let surf = if surface.is_empty() || surface == "interactive" { "ask".clone() } else { surface }
+    let sid = fx.core.util.get_str(input, "session_id", "")
+    let line = hook_run_log_line(fx.core.util.now_ms(), event.clone(), first_matcher.clone(), surf, sid, outcome)
+    let _ = try { fx.core.util.append_text(hook_log_path(), line)? } catch { fx.core.types.Error { .. } => {} }
+}
+
+// ---------------- Herdr foreground-state reporter (src/builtins/hooks/herdr.zig) ----------------
+
+pub const HERDR_CUSTOM_STATUS_MAX: u64 = 32u64
+pub const HERDR_SOURCE: str = "custom:fx"
+pub const HERDR_AGENT_NAME: str = "fx"
+
+pub fn herdr_should_enable(fx_herdr: str, socket_path: str, pane_id: str) -> bool {
+    let low = fx.core.util.ascii_lower_str(fx_herdr.trim())
+    if low == "0" || low == "false" { return false }
+    !socket_path.is_empty() && !pane_id.is_empty()
+}
+
+pub fn herdr_enabled() -> bool needs { std.sys.Env } {
+    let flag = std.sys.Env.var("FX_HERDR") ?? ""
+    let sock = std.sys.Env.var("HERDR_SOCKET_PATH") ?? ""
+    let pane = std.sys.Env.var("HERDR_PANE_ID") ?? ""
+    herdr_should_enable(flag, sock, pane)
+}
+
+pub fn herdr_clamp_status(status: str) -> str {
+    let s = status.trim()
+    if s.len() <= HERDR_CUSTOM_STATUS_MAX { return s }
+    s[0..HERDR_CUSTOM_STATUS_MAX].clone()
+}
+
+/// Upstream `builtins/hooks/herdr.zig`: herdr's line protocol uses a string
+/// `id` and no `jsonrpc` field; `pane.report_agent` carries pane_id, source,
+/// agent, state and optional custom_status (clamped to 32 bytes, empty
+/// omitted). Null custom_status omits it; "" is not sent either.
+pub fn herdr_report_json(id: u64, pane_id: str, state: str, custom_status: str) -> str {
+    let o = std.json.object()
+    o.push("id", fx.core.util.jstr("${id}"))
+    o.push("method", fx.core.util.jstr("pane.report_agent"))
+    let p = std.json.object()
+    p.push("pane_id", fx.core.util.jstr(pane_id))
+    p.push("source", fx.core.util.jstr(HERDR_SOURCE))
+    p.push("agent", fx.core.util.jstr(HERDR_AGENT_NAME))
+    p.push("state", fx.core.util.jstr(state))
+    let clamped = herdr_clamp_status(custom_status)
+    if !clamped.is_empty() {
+        p.push("custom_status", fx.core.util.jstr(clamped))
+    }
+    o.push("params", p.finish())
+    "${o.finish().encode()}\n"
+}
+
+/// Upstream `writeReportAgentSession`: `pane.report_agent_session` with
+/// `agent_session_id`, same string id and no jsonrpc field.
+pub fn herdr_session_json(id: u64, pane_id: str, session_id: str) -> str {
+    let o = std.json.object()
+    o.push("id", fx.core.util.jstr("${id}"))
+    o.push("method", fx.core.util.jstr("pane.report_agent_session"))
+    let p = std.json.object()
+    p.push("pane_id", fx.core.util.jstr(pane_id))
+    p.push("source", fx.core.util.jstr(HERDR_SOURCE))
+    p.push("agent", fx.core.util.jstr(HERDR_AGENT_NAME))
+    p.push("agent_session_id", fx.core.util.jstr(session_id))
+    o.push("params", p.finish())
+    "${o.finish().encode()}\n"
+}
+
+/// Upstream `writeRename`: `pane.rename` carries pane_id/label,
+/// `agent.rename` carries target/name; an empty value writes JSON null
+/// (clearing the label or name).
+pub fn herdr_rename_json(id: u64, method: str, target_key: str, target: str, value_key: str, value: str) -> str {
+    let o = std.json.object()
+    o.push("id", fx.core.util.jstr("${id}"))
+    o.push("method", fx.core.util.jstr(method))
+    let p = std.json.object()
+    p.push(target_key, fx.core.util.jstr(target))
+    if value.is_empty() {
+        p.push(value_key, .Null)
+    } else {
+        p.push(value_key, fx.core.util.jstr(value))
+    }
+    o.push("params", p.finish())
+    "${o.finish().encode()}\n"
+}
+
+/// Upstream `writeClearAuthority`: `pane.clear_agent_authority` with
+/// pane_id and source; sent on shutdown.
+pub fn herdr_clear_authority_json(id: u64, pane_id: str) -> str {
+    let o = std.json.object()
+    o.push("id", fx.core.util.jstr("${id}"))
+    o.push("method", fx.core.util.jstr("pane.clear_agent_authority"))
+    let p = std.json.object()
+    p.push("pane_id", fx.core.util.jstr(pane_id))
+    p.push("source", fx.core.util.jstr(HERDR_SOURCE))
+    o.push("params", p.finish())
+    "${o.finish().encode()}\n"
+}
+
+/// Native transport, upstream `builtins/hooks/herdr.zig` Sender + `net_connect.tryConnectUnix`:
+/// nonblocking Unix-domain connect (a full accept queue fails at once instead
+/// of blocking), one whole-line send (never retries a partial line), then a
+/// reply wait capped at the deadline. Blood 0.0.23's `std.os` has Unix socket
+/// calls (`unix_connect_nonblocking`, `poll_batch`) that need only
+/// `std.os.Libc`, which `core/package.blood` already covers with `Ffi {}`.
+fn herdr_connect_unix(socket_path: str) -> Option<std.os.Fd> needs { std.os.Libc } {
+    if socket_path.is_empty() { return Option.None }
+    let opt: Option<std.os.Fd> = try { Option.Some(std.os.unix_connect_nonblocking(socket_path.clone())?) } catch { std.os.Errno { .. } => Option.None }
+    opt
+}
+
+/// Upstream `responseFinished`: one 512-byte nonblocking recv per pass; a
+/// newline in the chunk, EOF, or a read error ends the reply wait.
+fn herdr_reply_finished(conn: std.os.Fd) -> bool needs { std.sys.Net } {
+    let chunk = std.bytes.Bytes.with_capacity(512u64)
+    let got: u64 = try { std.sys.Net.recv_upto(conn, mut chunk, 512u64)? } catch { std.sys.IoError { .. } => return true }
+    if got == 0u64 { return true }
+    for b in chunk.view_of() {
+        if b == 10u8 { return true }
+    }
+    false
+}
+
+/// Upstream `drainResponse`: waits until the reply line arrives, the peer
+/// hangs up, or `deadline_ms` passes. A signal that interrupts poll
+/// recomputes the remaining time instead of extending the deadline.
+fn herdr_wait_reply(conn: std.os.Fd, deadline_ms: i64) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    loop {
+        let remaining = deadline_ms - fx.core.util.now_ms()
+        if remaining <= 0i64 { return false }
+        let wait_ms: i32 = if remaining > 2_147_483_647i64 { 2_147_483_647i32 } else { remaining.to_i32() }
+        let batch = std.os.poll_batch(conn.borrow().raw_fd(), std.os.POLLIN)
+        let polled: Result<i32, std.os.Errno> = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), wait_ms)
+        match polled {
+            .Ok(ready) => {
+                if ready == 0i32 { return false }
+                if batch.items[0].revents != 0i16 {
+                    if herdr_reply_finished(conn) { return true }
+                }
+            },
+            .Err(err) => {
+                if err.code == std.os.EINTR { continue }
+                return true
+            },
+        }
+    }
+}
+
+/// Upstream `Sender.transmit` + reply wait: connects, sends the line once,
+/// waits for the reply under `deadline_ms`, then closes the socket. Returns
+/// false when connect or send fails (the line is dropped, never retried).
+fn herdr_transmit_wait(socket_path: str, line: str, deadline_ms: i64) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    if socket_path.is_empty() || line.is_empty() { return false }
+    let conn_opt = herdr_connect_unix(socket_path.clone())
+    let .Some(conn) = conn_opt else { return false }
+    let payload = std.bytes.of_str(line.clone())
+    let sent_ok: bool = try { std.sys.Net.send(conn, payload)?; true } catch { std.sys.IoError { .. } => false }
+    if !sent_ok {
+        std.os.close_quiet(move conn)
+        return false
+    }
+    let _ = herdr_wait_reply(conn, deadline_ms)
+    std.os.close_quiet(move conn)
+    true
+}
+
+pub fn herdr_send_line(socket_path: str, line: str) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    if socket_path.is_empty() || line.is_empty() { return false }
+    herdr_transmit_wait(socket_path.clone(), line.clone(), fx.core.util.now_ms() + HERDR_RESPONSE_WAIT_MS)
+}
+
+/// Documented fallback transport (round 5/6 python3 spawn), kept for hosts
+/// whose std lacks Unix socket calls. The native `herdr_send_line` above is
+/// the active path; nothing calls this on the report path.
+pub fn herdr_send_line_python(socket_path: str, line: str) -> bool needs { std.sys.Process } {
+    if socket_path.is_empty() || line.is_empty() { return false }
+    let py = "import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(0.25); s.connect(sys.argv[1]); s.sendall(sys.argv[2].encode()); s.close()"
+    let c = std.sys.command("python3")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, py)
+    std.sys.arg(mut c, socket_path)
+    std.sys.arg(mut c, line)
+    std.sys.timeout(mut c, 500_000_000u64)
+    let child = try { std.sys.spawn_stdin(c)? } catch { std.sys.IoError { .. } => return false }
+    child.close_stdin()
+    let closed = try { child.close()? } catch { std.sys.IoError { .. } => return false }
+    match closed.status {
+        .Code { code } => code == 0u8,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+pub fn herdr_report(state: str, custom_status: str) -> bool needs { std.sys.Env, std.os.Libc, std.sys.Net, std.sys.Clock } {
+    if !herdr_enabled() { return false }
+    let sock = std.sys.Env.var("HERDR_SOCKET_PATH") ?? ""
+    let pane = std.sys.Env.var("HERDR_PANE_ID") ?? ""
+    let line = herdr_report_json(1u64, pane, state, custom_status)
+    herdr_send_line(sock, line)
+}
+
+// ---------------- Herdr sender queue state machine -----------------------------
+// Upstream `builtins/hooks/herdr.zig` Sender/Client: one request in flight,
+// queue of 8 lines, 250 ms reply wait, change-only state reports, and a
+// shutdown release of three cleanup requests under a 10 ms deadline. Queue and
+// deadline state stay pure; `herdr_transmit_wait` (native Unix socket via
+// `std.os` + `std.os.Libc`) carries every line for `herdr_send_line`,
+// `herdr_report`, `herdr_sender_pump` and `herdr_sender_release`.
+// `herdr_send_line_python` stays as the documented fallback transport for
+// hosts whose std has no Unix socket calls.
+
+pub const HERDR_RESPONSE_WAIT_MS: i64 = 250i64
+pub const HERDR_CLOSE_BUDGET_MS: i64 = 10i64
+pub const HERDR_QUEUE_CAPACITY: u64 = 8u64
+pub const HERDR_MAX_LINE_BYTES: u64 = 1024u64
+
+pub struct HerdrSender {
+    pub enabled: bool = false,
+    pub socket_path: str = "",
+    pub pane_id: str = "",
+    pub next_id: u64 = 1u64,
+    /// Queued request lines in FIFO order (upstream `Sender.queue`).
+    pub queue: Vec<str> = [],
+    /// True while a transmitted line awaits its reply or 250 ms deadline.
+    pub in_flight: bool = false,
+    pub reply_deadline_ms: i64 = 0i64,
+    /// Upstream `LastReport`: last state and clamped custom status accepted.
+    pub has_last_report: bool = false,
+    pub last_state: str = "",
+    pub last_status: str = "",
+    pub last_status_set: bool = false,
+}
+
+pub fn herdr_sender_new(socket_path: str, pane_id: str) -> HerdrSender {
+    HerdrSender {
+        enabled: !socket_path.is_empty() && !pane_id.is_empty(),
+        socket_path: socket_path.clone(),
+        pane_id: pane_id.clone(),
+    }
+}
+
+pub fn herdr_sender_from_env() -> HerdrSender needs { std.sys.Env } {
+    if !herdr_enabled() { return HerdrSender {} }
+    herdr_sender_new(std.sys.Env.var("HERDR_SOCKET_PATH") ?? "", std.sys.Env.var("HERDR_PANE_ID") ?? "")
+}
+
+/// Upstream `Sender.enqueue`: a full queue refuses the line (the caller logs
+/// and drops it); the id is consumed when the line is encoded.
+fn herdr_sender_enqueue(mut s: HerdrSender, line: str) -> bool {
+    if line.len > HERDR_MAX_LINE_BYTES { return false }
+    if s.queue.len() >= HERDR_QUEUE_CAPACITY { return false }
+    s.queue.push(line.clone())
+    true
+}
+
+/// Upstream `Client.reportState`/`reportStateIfChanged`. When `only_changes`
+/// is true and the state/status match the last accepted report, nothing is
+/// queued. The last report changes only when the line is queued.
+pub fn herdr_sender_report(mut s: HerdrSender, state: str, custom_status: str, only_changes: bool) -> bool {
+    if !s.enabled { return false }
+    let status = herdr_clamp_status(custom_status.clone())
+    let has_status = !status.is_empty()
+    let same_status = if has_status { s.last_status_set && s.last_status == status } else { !s.last_status_set }
+    let changed = !(s.has_last_report && s.last_state == state && same_status)
+    if only_changes && !changed { return false }
+    let line = herdr_report_json(s.next_id, s.pane_id.clone(), state.clone(), status)
+    s.next_id += 1u64
+    if !herdr_sender_enqueue(mut s, line) { return false }
+    s.has_last_report = true
+    s.last_state = state.clone()
+    if has_status {
+        s.last_status = status.clone()
+        s.last_status_set = true
+    } else {
+        s.last_status = ""
+        s.last_status_set = false
+    }
+    true
+}
+
+/// Upstream `Client.reportSession`: an empty session id is skipped.
+pub fn herdr_sender_session(mut s: HerdrSender, session_id: str) -> bool {
+    if !s.enabled || session_id.is_empty() { return false }
+    let line = herdr_session_json(s.next_id, s.pane_id.clone(), session_id.clone())
+    s.next_id += 1u64
+    herdr_sender_enqueue(mut s, line)
+}
+
+/// Upstream `Client.announce`: `pane.rename` then `agent.rename`, both named fx.
+pub fn herdr_sender_announce(mut s: HerdrSender) -> bool {
+    if !s.enabled { return false }
+    let pane_line = herdr_rename_json(s.next_id, "pane.rename".clone(), "pane_id".clone(), s.pane_id.clone(), "label".clone(), HERDR_AGENT_NAME.clone())
+    s.next_id += 1u64
+    let agent_line = herdr_rename_json(s.next_id, "agent.rename".clone(), "target".clone(), s.pane_id.clone(), "name".clone(), HERDR_AGENT_NAME.clone())
+    s.next_id += 1u64
+    let a = herdr_sender_enqueue(mut s, pane_line)
+    let b = herdr_sender_enqueue(mut s, agent_line)
+    a && b
+}
+
+pub fn herdr_sender_has_queued(s: HerdrSender) -> bool {
+    s.queue.len() > 0u64
+}
+
+/// Upstream `Sender.advance`: while a reply is pending and its deadline has
+/// not passed (and the peer has not finished), nothing moves. Otherwise the
+/// finished reply is closed and the next queued line is returned for
+/// transmission, with a fresh 250 ms deadline. Returns None when idle/empty.
+pub fn herdr_sender_advance(mut s: HerdrSender, now_ms: i64, reply_ready: bool) -> Option<str> {
+    if !s.enabled { return Option.None }
+    if s.in_flight {
+        if now_ms < s.reply_deadline_ms && !reply_ready { return Option.None }
+        s.in_flight = false
+        s.reply_deadline_ms = 0i64
+    }
+    if s.queue.len() == 0u64 { return Option.None }
+    let line: str = try { s.queue.remove(0u64)? } catch { std.NotFound { .. } => return Option.None }
+    s.in_flight = true
+    s.reply_deadline_ms = now_ms + HERDR_RESPONSE_WAIT_MS
+    Option.Some(line)
+}
+
+/// The transport failed to connect or wrote a partial line: the socket is
+/// closed, the line dropped, and no reply deadline is kept (upstream
+/// `transmit` returning null).
+pub fn herdr_sender_send_failed(mut s: HerdrSender) {
+    s.in_flight = false
+    s.reply_deadline_ms = 0i64
+}
+
+/// Upstream `Client.release`: three cleanup requests in order after the
+/// queued reports are dropped. Each gets the next string id.
+pub fn herdr_release_lines(mut s: HerdrSender) -> Vec<str> {
+    let out: Vec<str> = []
+    if !s.enabled { return out }
+    let agent_line = herdr_rename_json(s.next_id, "agent.rename".clone(), "target".clone(), s.pane_id.clone(), "name".clone(), "".clone())
+    s.next_id += 1u64
+    let clear_line = herdr_clear_authority_json(s.next_id, s.pane_id.clone())
+    s.next_id += 1u64
+    let pane_line = herdr_rename_json(s.next_id, "pane.rename".clone(), "pane_id".clone(), s.pane_id.clone(), "label".clone(), "".clone())
+    s.next_id += 1u64
+    out.push(agent_line)
+    out.push(clear_line)
+    out.push(pane_line)
+    out
+}
+
+/// Upstream `Sender.stop`: drops every queued report (returns how many) and
+/// forgets the in-flight reply. The caller drains that reply by
+/// `min(close_deadline, reply_deadline_ms)` before closing its socket.
+pub fn herdr_sender_stop(mut s: HerdrSender) -> u64 {
+    let dropped = s.queue.len()
+    s.queue.clear()
+    s.in_flight = false
+    s.reply_deadline_ms = 0i64
+    dropped
+}
+
+pub fn herdr_close_deadline(now_ms: i64) -> i64 {
+    now_ms + HERDR_CLOSE_BUDGET_MS
+}
+
+/// Sends every queued request line through the native Unix-socket transport,
+/// one at a time. Each line gets a `HERDR_RESPONSE_WAIT_MS` reply deadline
+/// from `now_ms` (upstream `Sender.advance`); once the reply line, peer
+/// close, or deadline ends that wait the next line goes out. A failed connect
+/// or write drops that line (`herdr_sender_send_failed`). Returns how many
+/// lines were sent.
+pub fn herdr_sender_pump(mut s: HerdrSender, now_ms: i64) -> u64 needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    if !s.enabled { return 0u64 }
+    let sent: u64 = 0u64
+    while s.queue.len() > 0u64 {
+        match herdr_sender_advance(mut s, now_ms, true) {
+            .Some(line) => {
+                if herdr_transmit_wait(s.socket_path.clone(), line.clone(), now_ms + HERDR_RESPONSE_WAIT_MS) {
+                    sent = sent + 1u64
+                } else {
+                    herdr_sender_send_failed(mut s)
+                }
+            },
+            .None => break,
+        }
+    }
+    sent
+}
+
+/// `Client.release` over the native transport: drops queued reports
+/// (`herdr_sender_stop`), then sends the three cleanup requests in order;
+/// each transmit is still attempted, and every reply wait shares the single
+/// 10 ms close deadline (`drainResponse` returns at once once it has passed).
+/// Returns how many cleanup lines were sent.
+pub fn herdr_sender_release(mut s: HerdrSender, now_ms: i64) -> u64 needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    if !s.enabled { return 0u64 }
+    let _ = herdr_sender_stop(mut s)
+    let deadline = herdr_close_deadline(now_ms)
+    let sent: u64 = 0u64
+    for line in herdr_release_lines(mut s) {
+        if herdr_transmit_wait(s.socket_path.clone(), line.clone(), deadline) { sent = sent + 1u64 }
+    }
+    sent
+}
+
+/// Reports a foreground state change (when changed, or always) and pumps the
+/// queue. Returns how many lines were sent.
+pub fn herdr_report_state(mut s: HerdrSender, state: str, custom_status: str, only_changes: bool, now_ms: i64) -> u64 needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let queued = herdr_sender_report(mut s, state, custom_status, only_changes)
+    let _ = queued
+    herdr_sender_pump(mut s, now_ms)
+}

@@ -1,0 +1,2688 @@
+/// `fx usage`: the usage dashboard (port of src/usage/**). Pure parsers and
+/// renderers for AI Gateway reports + budget + Token Pass, Codex plans, Grok
+/// allowances and Google AI Ultra plan shares, plus the snapshot builder that
+/// reads the providers' usage endpoints.
+namespace fx.core.usage
+
+pub const MAX_BODY_BYTES: u64 = 1048576u64
+pub const MAX_MODELS: u64 = 256u64
+pub const MAX_PROVIDER_BODY: u64 = 262144u64
+pub const MAX_GOOGLE_MODELS: u64 = 64u64
+pub const MAX_SHARES: u64 = 32u64
+
+pub const CREDITS_PATH: str = "/coding-agent/v1/credits"
+pub const CODEX_PATH: str = "/backend-api/wham/usage"
+pub const CODEX_PROFILE_PATH: str = "/backend-api/wham/profiles/me"
+pub const CODEX_BREAKDOWN_PATH: str = "/backend-api/wham/usage/daily-token-usage-breakdown"
+pub const GROK_BILLING_PATH: str = "/billing?format=credits"
+pub const GROK_SETTINGS_PATH: str = "/settings"
+pub const GOOGLE_QUOTA_PATH: str = "/v1alpha:getUsagePerUserQuota"
+
+pub fn period_parse(raw: str) -> Option<str> {
+    let p = raw.trim()
+    if p == "today" || p == "7d" || p == "month" { return Option.Some(p.clone()) }
+    Option.None
+}
+
+pub fn period_label(period: str) -> str {
+    if period == "today" || period == "7d" || period == "month" { period.clone() } else { "month".clone() }
+}
+
+pub fn period_next(period: str) -> str {
+    if period == "today" { "7d".clone() } else if period == "7d" { "month".clone() } else { "today".clone() }
+}
+
+pub fn period_previous(period: str) -> str {
+    if period == "today" { "month".clone() } else if period == "7d" { "today".clone() } else { "7d".clone() }
+}
+
+fn days_from_civil(y_in: i64, m_in: i64, d: i64) -> i64 {
+    let y = y_in
+    if m_in <= 2i64 { y -= 1i64 }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if m_in > 2i64 { m_in - 3i64 } else { m_in + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+pub fn civil_day(y: i64, m: i64, d: i64) -> i64 {
+    days_from_civil(y, m, d)
+}
+
+pub fn utc_day(ms: i64) -> i64 {
+    if ms >= 0i64 { ms / 86400000i64 } else { (ms - 86399999i64) / 86400000i64 }
+}
+
+pub fn format_day(day: i64) -> str {
+    fx.core.providers.format_day_number(day)
+}
+
+pub fn day_from_date(date: str) -> Option<i64> {
+    fx.core.providers.day_number_from_date(date)
+}
+
+fn year_of_day(day: i64) -> i64 {
+    let z = day + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    if m <= 2i64 { y + 1i64 } else { y }
+}
+
+fn month_of_day(day: i64) -> i64 {
+    let z = day + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+}
+
+fn dom_of_day(day: i64) -> i64 {
+    let z = day + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+}
+
+pub fn month_start_day(today: i64) -> i64 {
+    days_from_civil(year_of_day(today), month_of_day(today), 1i64)
+}
+
+/// The UTC day a budget next resets, from the current period and today's day.
+pub fn budget_reset_day(period: str, today: i64) -> Option<i64> {
+    if period == "daily" { return Option.Some(today + 1i64) }
+    if period == "weekly" {
+        // Upstream resets at the start of the next ISO week (Monday).
+        let dow = (today + 3i64) % 7i64
+        let to_monday = 7i64 - dow
+        return Option.Some(today + (if to_monday == 0i64 { 7i64 } else { to_monday }))
+    }
+    if period == "monthly" {
+        let y = year_of_day(today)
+        let m = month_of_day(today)
+        if m == 12i64 { return Option.Some(days_from_civil(y + 1i64, 1i64, 1i64)) }
+        return Option.Some(days_from_civil(y, m + 1i64, 1i64))
+    }
+    Option.None
+}
+
+fn fnum(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_f64(),
+        .None => Option.None,
+    }
+}
+
+fn fstr(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() { .Some(s) => s.clone(), .None => "".clone() },
+        .None => "".clone(),
+    }
+}
+
+fn flen_ok(text: str, max_len: u64) -> bool {
+    text.len() > 0u64 && text.len() <= max_len
+}
+
+pub fn report_path(scope: str, first_day: i64, last_day: i64) -> Option<str> {
+    let filter = if scope == "member" { "metered_scope=user".clone() } else if scope == "api_key" { "api_key_id=self".clone() } else { return Option.None }
+    Option.Some("/v1/report?start_date=${format_day(first_day)}&end_date=${format_day(last_day)}&group_by=model&${filter}")
+}
+
+pub fn budget_path(team_id: str, day: i64) -> str {
+    let d = format_day(day)
+    "/ai-gateway/usage-report?teamId=${team_id}&scope=user&start=${d}&end=${d}"
+}
+
+pub fn credits_path(team_id: str) -> str {
+    if team_id.is_empty() { return CREDITS_PATH.clone() }
+    "${CREDITS_PATH}?teamId=${team_id}"
+}
+
+pub fn codex_path() -> str { CODEX_PATH.clone() }
+pub fn codex_profile_path() -> str { CODEX_PROFILE_PATH.clone() }
+
+pub fn codex_breakdown_path(start_day: i64) -> str {
+    "${CODEX_BREAKDOWN_PATH}?start_date=${format_day(start_day)}"
+}
+
+pub fn grok_billing_path() -> str { GROK_BILLING_PATH.clone() }
+pub fn grok_settings_path() -> str { GROK_SETTINGS_PATH.clone() }
+pub fn google_quota_path() -> str { GOOGLE_QUOTA_PATH.clone() }
+
+/// Formats a float with `digits` decimals, rounding half away from zero.
+pub fn fmt_fixed(value: f64, digits: u64) -> str {
+    let v = if value != value { return "-".clone() } else { value }
+    let neg = v < 0.0
+    let mut_scale: f64 = 1.0
+    for _ in 0..digits { mut_scale *= 10.0 }
+    // Truncate toward zero after rounding.
+    let scaled = (if neg { -v } else { v }) * mut_scale
+    let floor_i = scaled.to_i64()
+    let frac = scaled - floor_i.to_f64()
+    let rounded_i = if frac > 0.5 { floor_i + 1i64 }
+        else if frac < 0.5 { floor_i }
+        else if floor_i % 2i64 != 0i64 { floor_i + 1i64 }
+        else { floor_i }
+    let whole = rounded_i / mut_scale.to_i64()
+    let frac = rounded_i % mut_scale.to_i64()
+    let out = if neg && rounded_i != 0i64 { "-".clone() } else { "".clone() }
+    out.push_u64(whole.to_u64())
+    if digits > 0u64 {
+        out.push(".")
+        let frac_str = "${frac}"
+        let mut_pad = digits - frac_str.len()
+        for _ in 0..mut_pad { out.push("0") }
+        out.push(frac_str)
+    }
+    out
+}
+
+/// Upstream `google.formatPercent`: whole numbers, tenths, and edge slivers
+/// without rounding a tiny share into 0% or 100%.
+pub fn format_percent(value: f64) -> str {
+    if value != value { return "-".clone() }
+    if value <= 0.0 { return if value < 0.0 { "<0.1%".clone() } else { "0%".clone() } }
+    if value >= 100.0 { return "100%".clone() }
+    let rounded = ((value * 10.0) + 0.5).to_i64()
+    if rounded <= 0i64 { return "<0.1%".clone() }
+    if rounded >= 1000i64 { return "99.9%".clone() }
+    if rounded % 10i64 == 0i64 { return "${rounded / 10i64}%".clone() }
+    "${rounded / 10i64}.${rounded % 10i64}%".clone()
+}
+
+fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+fn digits_i64(s: str) -> Option<i64> {
+    if s.is_empty() || s.len() > 9u64 { return Option.None }
+    let v: i64 = 0i64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_digit(b) { return Option.None }
+        v = v * 10i64 + (b - 48u8).to_i64()
+    }
+    Option.Some(v)
+}
+
+/// Parses RFC 3339 `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)` to epoch ms, or None.
+pub fn parse_rfc3339_ms(text: str) -> Option<i64> {
+    let t = text.trim().clone()
+    if t.len() < 20u64 { return Option.None }
+    if t.byte(4u64) != 45u8 || t.byte(7u64) != 45u8 || t.byte(10u64) != 84u8 || t.byte(13u64) != 58u8 || t.byte(16u64) != 58u8 { return Option.None }
+    let .Some(y) = digits_i64(t[0..4u64].clone()) else { return Option.None }
+    let .Some(m) = digits_i64(t[5..7u64].clone()) else { return Option.None }
+    let .Some(d) = digits_i64(t[8..10u64].clone()) else { return Option.None }
+    let .Some(hh) = digits_i64(t[11..13u64].clone()) else { return Option.None }
+    let .Some(mm) = digits_i64(t[14..16u64].clone()) else { return Option.None }
+    let .Some(ss) = digits_i64(t[17..19u64].clone()) else { return Option.None }
+    if m < 1i64 || m > 12i64 || d < 1i64 || d > 31i64 || hh > 23i64 || mm > 59i64 || ss > 60i64 { return Option.None }
+    let days_in_month = if m == 2i64 {
+        if ((y % 4i64 == 0i64) && (y % 100i64 != 0i64)) || (y % 400i64 == 0i64) { 29i64 } else { 28i64 }
+    } else if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 { 30i64 } else { 31i64 }
+    if d > days_in_month { return Option.None }
+    let day = days_from_civil(y, m, d)
+    let mut_pos = 19u64
+    let mut_ms: i64 = 0i64
+    if mut_pos < t.len() && t.byte(mut_pos) == 46u8 {
+        mut_pos += 1u64
+        let frac_start = mut_pos
+        let mut_digits: u64 = 0u64
+        while mut_pos < t.len() && is_digit(t.byte(mut_pos)) {
+            if mut_digits < 3u64 {
+                mut_ms = mut_ms * 10i64 + (t.byte(mut_pos) - 48u8).to_i64()
+                mut_digits += 1u64
+            }
+            mut_pos += 1u64
+        }
+        if mut_pos == frac_start { return Option.None }
+        while mut_digits < 3u64 { mut_ms *= 10i64; mut_digits += 1u64 }
+    }
+    let mut_offset_ms: i64 = 0i64
+    if mut_pos >= t.len() { return Option.None }
+    let z = t.byte(mut_pos)
+    if z == 90u8 || z == 122u8 {
+        if mut_pos + 1u64 != t.len() { return Option.None }
+    } else if z == 43u8 || z == 45u8 {
+        if mut_pos + 6u64 != t.len() { return Option.None }
+        if t.byte(mut_pos + 3u64) != 58u8 { return Option.None }
+        let .Some(oh) = digits_i64(t[mut_pos + 1u64..mut_pos + 3u64].clone()) else { return Option.None }
+        let .Some(om) = digits_i64(t[mut_pos + 4u64..mut_pos + 6u64].clone()) else { return Option.None }
+        if oh > 23i64 || om > 59i64 { return Option.None }
+        mut_offset_ms = (oh * 3600i64 + om * 60i64) * 1000i64
+        if z == 43u8 { mut_offset_ms = -mut_offset_ms }
+    } else {
+        return Option.None
+    }
+    Option.Some(day * 86400000i64 + (hh * 3600i64 + mm * 60i64 + ss) * 1000i64 + mut_ms + mut_offset_ms)
+}
+
+fn utc_clock(ms: i64) -> str {
+    let day = utc_day(ms)
+    let within = ms - day * 86400000i64
+    let total_s = within / 1000i64
+    let hh = total_s / 3600i64
+    let mm = (total_s % 3600i64) / 60i64
+    let h_s = if hh < 10i64 { "0${hh}".clone() } else { "${hh}".clone() }
+    let m_s = if mm < 10i64 { "0${mm}".clone() } else { "${mm}".clone() }
+    "${h_s}:${m_s} UTC"
+}
+
+fn utc_date_time(ms: i64) -> str {
+    let day = utc_day(ms)
+    let y = year_of_day(day)
+    let m = month_of_day(day)
+    let d = dom_of_day(day)
+    let months = ["Jan".clone(), "Feb".clone(), "Mar".clone(), "Apr".clone(), "May".clone(), "Jun".clone(), "Jul".clone(), "Aug".clone(), "Sep".clone(), "Oct".clone(), "Nov".clone(), "Dec".clone()]
+    let month_name = if m >= 1i64 && m <= 12i64 { months[(m - 1i64).to_u64()].clone() } else { "Unknown".clone() }
+    "${month_name} ${d}, ${y} ${utc_clock(ms.clone())}"
+}
+
+fn row_totals_obj(req: u64, inp: u64, outp: u64, cr: u64, cw: u64, reasoning: u64, cost: f64) -> std.json.Value {
+    let t = std.json.object()
+    let total = inp + outp + cr + cw
+    t.push("total_tokens", fx.core.util.ju64(total))
+    t.push("input_tokens", fx.core.util.ju64(inp))
+    t.push("output_tokens", fx.core.util.ju64(outp))
+    t.push("cache_read_tokens", fx.core.util.ju64(cr))
+    t.push("cache_write_tokens", fx.core.util.ju64(cw))
+    t.push("reasoning_tokens", fx.core.util.ju64(reasoning))
+    t.push("request_count", fx.core.util.ju64(req))
+    t.push("spend", std.json.Value.from_f64(cost))
+    t.finish()
+}
+
+fn totals_from_row(t: std.json.Value) -> (u64, u64, u64, u64, u64, u64, f64) {
+    let req = fx.core.util.get_u64(t.clone(), "request_count", 0u64)
+    let inp = fx.core.util.get_u64(t.clone(), "input_tokens", 0u64)
+    let outp = fx.core.util.get_u64(t.clone(), "output_tokens", 0u64)
+    let cr = fx.core.util.get_u64(t.clone(), "cache_read_tokens", 0u64)
+    let cw = fx.core.util.get_u64(t.clone(), "cache_write_tokens", 0u64)
+    let rs = fx.core.util.get_u64(t.clone(), "reasoning_tokens", 0u64)
+    let spend = fnum(t, "spend") ?? 0.0
+    (req, inp, outp, cr, cw, rs, spend)
+}
+
+fn strict_count(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(x) => {
+            if x.clone() is .Null { return Option.Some(0u64) }
+            match x.as_u64() {
+                .Some(n) => {
+                    if x.as_i64() is .Some(neg) && neg < 0i64 { return Option.None }
+                    Option.Some(n)
+                },
+                .None => Option.None,
+            }
+        },
+        .None => Option.Some(0u64),
+    }
+}
+
+fn valid_money(v: f64) -> bool {
+    if v != v || v < 0.0 || v > 1.0e15 { return false }
+    true
+}
+
+/// Parses `/v1/report?group_by=model` into `{"rows":[{"model","totals"}],"totals"}`,
+/// summing rows for the same model and sorting by spend descending (upstream
+/// report.parseModelRows). None when the body is invalid.
+pub fn parse_report_rows(body: str) -> Option<std.json.Value> {
+    if body.len() > MAX_BODY_BYTES { return Option.None }
+    let .Some(root) = fx.core.util.parse_json_opt(body.clone()) else { return Option.None }
+    if !(root.clone() is .Object) { return Option.None }
+    let .Some(results_v) = root.clone().get_view("results") else { return Option.None }
+    let results = results_v.to_owned()
+    if !(results.clone() is .List) { return Option.None }
+    let keys: Vec<str> = Vec.new<str>()
+    let reqs: Vec<u64> = Vec.new<u64>()
+    let ins: Vec<u64> = Vec.new<u64>()
+    let outs: Vec<u64> = Vec.new<u64>()
+    let crs: Vec<u64> = Vec.new<u64>()
+    let cws: Vec<u64> = Vec.new<u64>()
+    let rss: Vec<u64> = Vec.new<u64>()
+    let costs: Vec<f64> = Vec.new<f64>()
+    match results.clone() {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = std.buf.get(items, i).clone()
+                if !(item.clone() is .Object) { return Option.None }
+                let .Some(mv) = item.clone().get_view("model") else { return Option.None }
+                let model = match mv.to_owned() { .Str { value } => value.clone(), _ => return Option.None }
+                if model.is_empty() || model.len() > 256u64 { return Option.None }
+                let req = strict_count(item.clone(), "request_count".clone()) ?? return Option.None
+                let inp = strict_count(item.clone(), "input_tokens".clone()) ?? return Option.None
+                let outp = strict_count(item.clone(), "output_tokens".clone()) ?? return Option.None
+                let cr = strict_count(item.clone(), "cached_input_tokens".clone()) ?? return Option.None
+                let cw = strict_count(item.clone(), "cache_creation_input_tokens".clone()) ?? return Option.None
+                let rs = strict_count(item.clone(), "reasoning_tokens".clone()) ?? return Option.None
+                let .Some(cost_v) = item.clone().get_view("total_cost") else { return Option.None }
+                let .Some(cost) = cost_v.as_f64() else { return Option.None }
+                if !valid_money(cost) { return Option.None }
+                let mut_found = false
+                for j in 0..keys.len() {
+                    if keys[j] == model {
+                        reqs[j] += req
+                        ins[j] += inp
+                        outs[j] += outp
+                        crs[j] += cr
+                        cws[j] += cw
+                        rss[j] += rs
+                        costs[j] += cost
+                        mut_found = true
+                        break
+                    }
+                }
+                if !mut_found {
+                    if keys.len() >= MAX_MODELS { return Option.None }
+                    keys.push(model.clone())
+                    reqs.push(req)
+                    ins.push(inp)
+                    outs.push(outp)
+                    crs.push(cr)
+                    cws.push(cw)
+                    rss.push(rs)
+                    costs.push(cost)
+                }
+            }
+        },
+        _ => return Option.None,
+    }
+    return Option.Some(build_rows_json(keys, reqs, ins, outs, crs, cws, rss, costs))
+}
+
+fn build_rows_json(keys_in: Vec<str>, reqs_in: Vec<u64>, ins_in: Vec<u64>, outs_in: Vec<u64>, crs_in: Vec<u64>, cws_in: Vec<u64>, rss_in: Vec<u64>, costs_in: Vec<f64>) -> std.json.Value {
+    // Selection sort by spend descending, then model ascending.
+    let keys = keys_in.clone()
+    let reqs = reqs_in.clone()
+    let ins = ins_in.clone()
+    let outs = outs_in.clone()
+    let crs = crs_in.clone()
+    let cws = cws_in.clone()
+    let rss = rss_in.clone()
+    let costs = costs_in.clone()
+    let n = keys.len()
+    let rows = fx.core.util.jarr()
+    let done: Vec<bool> = Vec.new<bool>()
+    for _ in 0..n { done.push(false) }
+    for _ in 0..n {
+        let mut_best: i64 = -1i64
+        for i in 0..n {
+            if done[i] { continue }
+            if mut_best < 0i64 {
+                mut_best = i.to_i64()
+                continue
+            }
+            let bi = mut_best.to_u64()
+            let better = if costs[i] != costs[bi] {
+                costs[i] > costs[bi]
+            } else {
+                keys[i] < keys[bi]
+            }
+            if better { mut_best = i.to_i64() }
+        }
+        if mut_best < 0i64 { break }
+        let bi = mut_best.to_u64()
+        done[bi] = true
+        let row = std.json.object()
+        row.push("model", fx.core.util.jstr(keys[bi].clone()))
+        row.push("totals", row_totals_obj(reqs[bi], ins[bi], outs[bi], crs[bi], cws[bi], rss[bi], costs[bi]))
+        rows.push(row.finish())
+    }
+    let mut_req: u64 = 0u64
+    let mut_in: u64 = 0u64
+    let mut_out: u64 = 0u64
+    let mut_cr: u64 = 0u64
+    let mut_cw: u64 = 0u64
+    let mut_rs: u64 = 0u64
+    let mut_cost: f64 = 0.0
+    for i in 0..n {
+        mut_req += reqs[i]
+        mut_in += ins[i]
+        mut_out += outs[i]
+        mut_cr += crs[i]
+        mut_cw += cws[i]
+        mut_rs += rss[i]
+        mut_cost += costs[i]
+    }
+    let o = std.json.object()
+    o.push("rows", .List { items: rows })
+    o.push("totals", row_totals_obj(mut_req, mut_in, mut_out, mut_cr, mut_cw, mut_rs, mut_cost))
+    o.finish()
+}
+
+/// Sums two `parse_report_rows` results (e.g. finished days + today), merging
+/// equal models and sorting again.
+pub fn merge_report_rows(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let keys: Vec<str> = Vec.new<str>()
+    let reqs: Vec<u64> = Vec.new<u64>()
+    let ins: Vec<u64> = Vec.new<u64>()
+    let outs: Vec<u64> = Vec.new<u64>()
+    let crs: Vec<u64> = Vec.new<u64>()
+    let cws: Vec<u64> = Vec.new<u64>()
+    let rss: Vec<u64> = Vec.new<u64>()
+    let costs: Vec<f64> = Vec.new<f64>()
+    for part in [a.clone(), b.clone()] {
+        let .Some(rv) = part.get_view("rows") else { continue }
+        match rv.to_owned() {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let row = std.buf.get(items, i).clone()
+                    let model = fx.core.util.get_str(row.clone(), "model", "")
+                    if model.is_empty() { continue }
+                    let .Some(tv) = row.get_view("totals") else { continue }
+                    let t = tv.to_owned()
+                    let (req, inp, outp, cr, cw, rs, cost) = totals_from_row(t.clone())
+                    let mut_found = false
+                    for j in 0..keys.len() {
+                        if keys[j] == model {
+                            reqs[j] += req
+                            ins[j] += inp
+                            outs[j] += outp
+                            crs[j] += cr
+                            cws[j] += cw
+                            rss[j] += rs
+                            costs[j] += cost
+                            mut_found = true
+                            break
+                        }
+                    }
+                    if !mut_found {
+                        keys.push(model.clone())
+                        reqs.push(req)
+                        ins.push(inp)
+                        outs.push(outp)
+                        crs.push(cr)
+                        cws.push(cw)
+                        rss.push(rs)
+                        costs.push(cost)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    build_rows_json(keys, reqs, ins, outs, crs, cws, rss, costs)
+}
+
+pub struct BudgetParse {
+    pub ok: bool = false,
+    pub has: bool = false,
+    pub limit: f64 = 0.0,
+    pub spent: f64 = 0.0,
+    pub period: str = "",
+}
+
+/// Parses `users[0].budget` from an AI Gateway `usage-report` body.
+pub fn parse_budget(body: str) -> BudgetParse {
+    if body.len() > MAX_BODY_BYTES { return BudgetParse {} }
+    let .Some(root) = fx.core.util.parse_json_opt(body.clone()) else { return BudgetParse {} }
+    if !(root.clone() is .Object) { return BudgetParse {} }
+    let .Some(users_v) = root.clone().get_view("users") else { return BudgetParse { ok: true, has: false } }
+    let users = users_v.to_owned()
+    if users.clone() is .Null { return BudgetParse { ok: true, has: false } }
+    if !(users.clone() is .List) { return BudgetParse {} }
+    let mut_first: std.json.Value = .Null
+    match users.clone() {
+        .List { items } => {
+            if items.len() == 0u64 { return BudgetParse { ok: true, has: false } }
+            mut_first = std.buf.get(items, 0u64).clone()
+        },
+        _ => (),
+    }
+    if !(mut_first.clone() is .Object) { return BudgetParse {} }
+    let .Some(bv) = mut_first.clone().get_view("budget") else { return BudgetParse { ok: true, has: false } }
+    let budget = bv.to_owned()
+    if budget.clone() is .Null { return BudgetParse { ok: true, has: false } }
+    if !(budget.clone() is .Object) { return BudgetParse {} }
+    let period = fstr(budget.clone(), "refreshPeriod")
+    if period != "daily" && period != "weekly" && period != "monthly" && period != "none" { return BudgetParse {} }
+    let .Some(limit) = fnum(budget.clone(), "limitAmount") else { return BudgetParse {} }
+    let .Some(spent) = fnum(budget.clone(), "currentSpend") else { return BudgetParse {} }
+    if !valid_money(limit) || !valid_money(spent) { return BudgetParse {} }
+    BudgetParse { ok: true, has: true, limit: limit, spent: spent, period: period }
+}
+
+fn credit_amount_text(text: str) -> bool {
+    if text.len() == 0u64 || text.len() > 32u64 { return false }
+    let digits = if text.byte(0u64) == 45u8 { text[1u64..].clone() } else { text.clone() }
+    if digits.is_empty() { return false }
+    let seen_digit = false
+    let seen_point = false
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if is_digit(b) { seen_digit = true }
+        else if b == 46u8 {
+            if seen_point { return false }
+            seen_point = true
+        } else { return false }
+    }
+    seen_digit
+}
+
+fn credit_text_field(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => match x.to_owned() {
+            .Str { value } => if credit_amount_text(value.clone()) { Option.Some(value.clone()) } else { Option.None },
+            .Number { value } => {
+                let t = value.text.clone()
+                if credit_amount_text(t.clone()) { Option.Some(t) } else { Option.None }
+            },
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+fn credit_amount(text_in: str) -> Option<f64> {
+    if !credit_amount_text(text_in.clone()) { return Option.None }
+    parse_f64_opt(text_in.clone())
+}
+
+fn parse_f64_opt(s: str) -> Option<f64> {
+    // Simple decimal parser for credit strings such as "79.92906", "-1".
+    let t = s.trim().clone()
+    if t.is_empty() { return Option.None }
+    let i: u64 = 0u64
+    let neg = false
+    if t.byte(0u64) == 45u8 { neg = true; i = 1u64 } else if t.byte(0u64) == 43u8 { i = 1u64 }
+    if i >= t.len() { return Option.None }
+    let mut_val: f64 = 0.0
+    let frac = false
+    let scale: f64 = 0.1
+    let seen = false
+    while i < t.len() {
+        let b = t.byte(i)
+        if is_digit(b) {
+            seen = true
+            let d = (b - 48u8).to_f64()
+            if frac {
+                mut_val += d * scale
+                scale *= 0.1
+            } else {
+                mut_val = mut_val * 10.0 + d
+            }
+        } else if b == 46u8 && !frac {
+            frac = true
+        } else {
+            return Option.None
+        }
+        i += 1u64
+    }
+    if !seen { return Option.None }
+    Option.Some(if neg { -mut_val } else { mut_val })
+}
+
+fn token_pass_window_used_percent(limit_text: str, used_text: str) -> Option<u64> {
+    let .Some(limit) = credit_amount(limit_text.clone()) else { return Option.None }
+    let .Some(used) = credit_amount(used_text.clone()) else { return Option.None }
+    if !(limit > 0.0) { return Option.None }
+    let raw = if used < 0.0 { 0.0 } else { used * 100.0 / limit + 0.000000001 }
+    let floored = raw.to_i64()
+    let capped = if floored < 0i64 { 0i64 } else if floored > 100i64 { 100i64 } else { floored }
+    Option.Some(capped.to_u64())
+}
+
+/// Parses AI Gateway `/coding-agent/v1/credits` into the `token_pass` JSON
+/// field: null when there is no pass or the answer is invalid.
+pub fn parse_token_pass(body: str) -> Option<std.json.Value> {
+    if body.len() > MAX_BODY_BYTES { return Option.None }
+    let .Some(root) = fx.core.util.parse_json_opt(body.clone()) else { return Option.None }
+    if !(root.clone() is .Object) { return Option.None }
+    let .Some(tv) = root.clone().get_view("token_pass") else { return Option.Some(fx.core.util.jnull()) }
+    let pass = tv.to_owned()
+    if pass.clone() is .Null { return Option.Some(fx.core.util.jnull()) }
+    if !(pass.clone() is .Object) { return Option.None }
+    let o = std.json.object()
+    match credit_text_field(pass.clone(), "granted".clone()) {
+        .Some(t) => o.push("granted", fx.core.util.jstr(t)),
+        .None => o.push("granted", fx.core.util.jnull()),
+    }
+    match credit_text_field(pass.clone(), "remaining".clone()) {
+        .Some(t) => o.push("remaining", fx.core.util.jstr(t)),
+        .None => o.push("remaining", fx.core.util.jnull()),
+    }
+    match credit_text_field(pass.clone(), "resets_at".clone()) {
+        .Some(t) => o.push("resets_at", fx.core.util.jstr(t)),
+        .None => o.push("resets_at", fx.core.util.jnull()),
+    }
+    let window_v: std.json.Value = match pass.clone().get_view("window") {
+        .Some(wv) => match wv.to_owned() {
+            .Object { .. } => {
+                let w = wv.to_owned()
+                let wo = std.json.object()
+                let limit_s = credit_text_field(w.clone(), "limit".clone()) ?? "".clone()
+                let used_s = credit_text_field(w.clone(), "used".clone()) ?? "".clone()
+                if limit_s.is_empty() { wo.push("limit", fx.core.util.jnull()) } else { wo.push("limit", fx.core.util.jstr(limit_s.clone())) }
+                if used_s.is_empty() { wo.push("used", fx.core.util.jnull()) } else { wo.push("used", fx.core.util.jstr(used_s.clone())) }
+                let pct = token_pass_window_used_percent(limit_s, used_s)
+                match pct {
+                    .Some(n) => wo.push("used_percent", fx.core.util.ju64(n)),
+                    .None => wo.push("used_percent", fx.core.util.jnull()),
+                }
+                match credit_text_field(w.clone(), "started_at".clone()) {
+                    .Some(t) => wo.push("started_at", fx.core.util.jstr(t)),
+                    .None => wo.push("started_at", fx.core.util.jnull()),
+                }
+                match credit_text_field(w.clone(), "resets_at".clone()) {
+                    .Some(t) => wo.push("resets_at", fx.core.util.jstr(t)),
+                    .None => wo.push("resets_at", fx.core.util.jstr("".clone())),
+                }
+                wo.finish()
+            },
+            _ => fx.core.util.jnull(),
+        },
+        .None => fx.core.util.jnull(),
+    }
+    o.push("window", window_v)
+    Option.Some(o.finish())
+}
+
+fn json_obj_without(v: std.json.Value, skip: Vec<str>) -> std.json.Value {
+    let o = std.json.object()
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if skip.contains(k.clone()) { continue }
+                o.push(k.clone(), values[i].clone())
+            }
+        },
+        _ => (),
+    }
+    o.finish()
+}
+
+fn report_totals_from_rows(rows: std.json.Value) -> std.json.Value {
+    let mut_req: u64 = 0u64
+    let mut_in: u64 = 0u64
+    let mut_out: u64 = 0u64
+    let mut_cr: u64 = 0u64
+    let mut_cw: u64 = 0u64
+    let mut_rs: u64 = 0u64
+    let mut_cost: f64 = 0.0
+    match rows.clone() {
+        .List { items } => {
+            for i in 0..items.len() {
+                let row = std.buf.get(items, i).clone()
+                let .Some(tv) = row.get_view("totals") else { continue }
+                let (req, inp, outp, cr, cw, rs, cost) = totals_from_row(tv.to_owned())
+                mut_req += req
+                mut_in += inp
+                mut_out += outp
+                mut_cr += cr
+                mut_cw += cw
+                mut_rs += rs
+                mut_cost += cost
+            }
+        },
+        _ => (),
+    }
+    row_totals_obj(mut_req, mut_in, mut_out, mut_cr, mut_cw, mut_rs, mut_cost)
+}
+
+fn zero_totals() -> std.json.Value {
+    row_totals_obj(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0.0)
+}
+
+fn normalize_gateway_rows(report: std.json.Value) -> std.json.Value {
+    let keys: Vec<str> = Vec.new<str>()
+    let reqs: Vec<u64> = Vec.new<u64>()
+    let ins: Vec<u64> = Vec.new<u64>()
+    let outs: Vec<u64> = Vec.new<u64>()
+    let crs: Vec<u64> = Vec.new<u64>()
+    let cws: Vec<u64> = Vec.new<u64>()
+    let rss: Vec<u64> = Vec.new<u64>()
+    let costs: Vec<f64> = Vec.new<f64>()
+    match report.clone().get_view("rows") {
+        .Some(rv) => match rv.to_owned() {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let row = std.buf.get(items, i).clone()
+                    let model = fx.core.util.get_str(row.clone(), "model", "")
+                    if model.is_empty() { continue }
+                    let req = fx.core.util.get_u64(row.clone(), "request_count", 0u64)
+                    let inp = fx.core.util.get_u64(row.clone(), "input_tokens", 0u64)
+                    let outp = fx.core.util.get_u64(row.clone(), "output_tokens", 0u64)
+                    let cr = fx.core.util.get_u64(row.clone(), "cached_input_tokens", 0u64)
+                    let cw = fx.core.util.get_u64(row.clone(), "cache_creation_input_tokens", 0u64)
+                    let rs = fx.core.util.get_u64(row.clone(), "reasoning_tokens", 0u64)
+                    let cost = fnum(row, "total_cost") ?? 0.0
+                    let mut_found = false
+                    for j in 0..keys.len() {
+                        if keys[j] == model {
+                            reqs[j] += req
+                            ins[j] += inp
+                            outs[j] += outp
+                            crs[j] += cr
+                            cws[j] += cw
+                            rss[j] += rs
+                            costs[j] += cost
+                            mut_found = true
+                            break
+                        }
+                    }
+                    if !mut_found {
+                        keys.push(model.clone())
+                        reqs.push(req)
+                        ins.push(inp)
+                        outs.push(outp)
+                        crs.push(cr)
+                        cws.push(cw)
+                        rss.push(rs)
+                        costs.push(cost)
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    let built = build_rows_json(keys, reqs, ins, outs, crs, cws, rss, costs)
+    match built.get_view("rows") {
+        .Some(r) => r.to_owned(),
+        .None => .List { items: fx.core.util.jarr() },
+    }
+}
+
+fn normalize_token_pass(credits: std.json.Value) -> std.json.Value {
+    let .Some(tv) = credits.clone().get_view("token_pass") else { return fx.core.util.jnull() }
+    normalize_token_pass_value(tv.to_owned())
+}
+
+fn normalize_token_pass_value(pass: std.json.Value) -> std.json.Value {
+    if pass.clone() is .Null || !(pass.clone() is .Object) { return fx.core.util.jnull() }
+    let o = std.json.object()
+    for key in ["granted".clone(), "remaining".clone(), "resets_at".clone()] {
+        match pass.clone().get_view(key.clone()) {
+            .Some(x) => match x.to_owned() {
+                .Str { value } => if credit_amount_text(value.clone()) { o.push(key.clone(), fx.core.util.jstr(value)) } else { o.push(key.clone(), fx.core.util.jnull()) },
+                _ => o.push(key.clone(), fx.core.util.jnull()),
+            },
+            .None => o.push(key.clone(), fx.core.util.jnull()),
+        }
+    }
+    let window_v: std.json.Value = match pass.clone().get_view("window") {
+        .Some(wv) => match wv.to_owned() {
+            .Object { .. } => {
+                let w = wv.to_owned()
+                let wo = std.json.object()
+                let limit_s = fstr(w.clone(), "limit")
+                let used_s = fstr(w.clone(), "used")
+                let limit_ok = credit_amount_text(limit_s.clone())
+                let used_ok = credit_amount_text(used_s.clone())
+                if limit_ok { wo.push("limit", fx.core.util.jstr(limit_s.clone())) } else { wo.push("limit", fx.core.util.jnull()) }
+                if used_ok { wo.push("used", fx.core.util.jstr(used_s.clone())) } else { wo.push("used", fx.core.util.jnull()) }
+                match token_pass_window_used_percent(if limit_ok { limit_s } else { "".clone() }, if used_ok { used_s } else { "".clone() }) {
+                    .Some(n) => wo.push("used_percent", fx.core.util.ju64(n)),
+                    .None => wo.push("used_percent", fx.core.util.jnull()),
+                }
+                let started = fstr(w.clone(), "started_at")
+                if !started.is_empty() { wo.push("started_at", fx.core.util.jstr(started)) } else { wo.push("started_at", fx.core.util.jnull()) }
+                let resets = fstr(w.clone(), "resets_at")
+                wo.push("resets_at", fx.core.util.jstr(resets))
+                wo.finish()
+            },
+            _ => fx.core.util.jnull(),
+        },
+        .None => fx.core.util.jnull(),
+    }
+    o.push("window", window_v)
+    o.finish()
+}
+
+fn failure_reason(error_text: str) -> str {
+    let low = fx.core.util.ascii_lower_str(error_text.clone())
+    if low.contains("connect") || low.contains("network") || low.contains("request failed") || low.contains("timeout") { return "network".clone() }
+    if low.contains("401") || low.contains("refused") || low.contains("denied") || low.contains("unauthorized") || low.contains("credentials") { return "refused".clone() }
+    if low.contains("not available") || low.contains("no usage endpoint") || low.contains("403") || low.contains("402") || low.contains("404") { return "not_available".clone() }
+    if low.contains("429") || low.contains("rate limit") { return "rate_limited".clone() }
+    if low.contains("500") || low.contains("server") || low.contains("502") || low.contains("503") { return "server".clone() }
+    "bad_response".clone()
+}
+
+/// Builds the `fx usage` snapshot (upstream `usage.Dashboard.snapshot` front
+/// door) as the JSON contract of output_contracts.UsageSnapshot.
+fn json_day_value(v: std.json.Value) -> Option<i64> {
+    match v.clone().as_str() {
+        .Some(text) => return match day_from_date(text.clone()) { .Some(d) => Option.Some(d), .None => Option.None },
+        .None => (),
+    }
+    match v.as_i64() {
+        .Some(n) => Option.Some(n),
+        .None => Option.None,
+    }
+}
+
+fn sort_day_tokens(mut mut_days: Vec<i64>, mut mut_tokens: Vec<u64>) {
+    let n = mut_days.len()
+    if n < 2u64 { return }
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            if mut_days[j - 1u64] <= mut_days[j] { break }
+            let d = mut_days[j - 1u64]
+            mut_days[j - 1u64] = mut_days[j]
+            mut_days[j] = d
+            let t = mut_tokens[j - 1u64]
+            mut_tokens[j - 1u64] = mut_tokens[j]
+            mut_tokens[j] = t
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn sorted_day_objects(days_in: std.json.Value, build_tokens: bool) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if !(days_in.clone() is .List { .. }) { return fx.core.util.jarr_val(out) }
+    match days_in.clone() {
+        .List { items } => {
+            let vals: Vec<i64> = Vec.new<i64>()
+            let toks: Vec<u64> = Vec.new<u64>()
+            let objs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for i in 0..items.len() {
+                let it = std.buf.get(items, i).clone()
+                let .Some(dv) = it.clone().get_view("day") else { continue }
+                let .Some(day) = json_day_value(dv.to_owned()) else { continue }
+                let tokens = fx.core.util.get_u64(it.clone(), "tokens", 0u64)
+                vals.push(day)
+                toks.push(tokens)
+                objs.push(it.clone())
+            }
+            let sort_vals = vals.clone()
+            let sort_toks = toks.clone()
+            sort_day_tokens(mut sort_vals, mut sort_toks)
+            let n = vals.len()
+            let start = if n > 62u64 { n - 62u64 } else { 0u64 }
+            for i in start..n {
+                let src_idx = 0u64
+                for k in 0..n {
+                    let o = objs[k].clone()
+                    let .Some(dv) = o.clone().get_view("day") else { continue }
+                    match json_day_value(dv.to_owned()) {
+                        .Some(dd) => if dd == vals[i] { src_idx = k }
+                        .None => (),
+                    }
+                }
+                let src = objs[src_idx].clone()
+                let o = std.json.object()
+                o.push("day", fx.core.util.ji64(vals[i]))
+                if build_tokens {
+                    o.push("tokens", fx.core.util.ju64(toks[i]))
+                } else {
+                    o.push("models", match src.clone().get_view("models") { .Some(v) => v.to_owned(), .None => .List { items: fx.core.util.jarr() } })
+                    o.push("surfaces", match src.clone().get_view("surfaces") { .Some(v) => v.to_owned(), .None => .List { items: fx.core.util.jarr() } })
+                }
+                out.push(o.finish())
+            }
+        },
+        _ => (),
+    }
+    fx.core.util.jarr_val(out)
+}
+
+/// Codex usage from providers: profile days sorted and day numbers, breakdown
+/// days day numbers, matching src/usage/codex.zig JSON shape.
+pub fn normalize_codex_usage(v: std.json.Value) -> std.json.Value {
+    let mut_out = v.clone()
+    match v.clone().get_view("profile") {
+        .Some(pv) => if pv.to_owned() is .Object {
+            let p = pv.to_owned()
+            let p_out = json_obj_without(p.clone(), ["days".clone()])
+            let mut_p = p_out
+            match p.clone().get_view("as_of_day") {
+                .Some(av) => match av.to_owned() {
+                    .Str { value } => match day_from_date(value) {
+                        .Some(d) => mut_p = fx.core.config.json_obj_set(mut_p, "as_of_day", fx.core.util.ji64(d)),
+                        .None => mut_p = fx.core.config.json_obj_set(mut_p, "as_of_day", fx.core.util.jnull()),
+                    },
+                    other => mut_p = fx.core.config.json_obj_set(mut_p, "as_of_day", other),
+                },
+                .None => (),
+            }
+            let days_v: std.json.Value = match p.clone().get_view("days") {
+                .Some(dv) => sorted_day_objects(dv.to_owned(), true),
+                .None => .List { items: fx.core.util.jarr() },
+            }
+            mut_p = fx.core.config.json_obj_set(mut_p, "days", days_v)
+            mut_out = fx.core.config.json_obj_set(mut_out, "profile", mut_p)
+        },
+        .None => (),
+    }
+    match v.clone().get_view("breakdown") {
+        .Some(bv) => if bv.to_owned() is .Object {
+            let b = bv.to_owned()
+            let mut_b = json_obj_without(b.clone(), ["days".clone()])
+            let days_v: std.json.Value = match b.clone().get_view("days") {
+                .Some(dv) => sorted_day_objects(dv.to_owned(), false),
+                .None => .List { items: fx.core.util.jarr() },
+            }
+            mut_b = fx.core.config.json_obj_set(mut_b, "days", days_v)
+            mut_out = fx.core.config.json_obj_set(mut_out, "breakdown", mut_b)
+        },
+        .None => (),
+    }
+    mut_out
+}
+
+/// Providers return Grok `/settings` fields at the top level of usage; upstream
+/// nests them under `settings`.
+pub fn normalize_grok_usage(v: std.json.Value) -> std.json.Value {
+    if !(v.clone() is .Object) { return v.clone() }
+    let base = json_obj_without(v.clone(), ["ok".clone(), "error".clone(), "reset_at".clone(), "plan".clone(), "on_demand_enabled".clone(), "usage_url".clone()])
+    let mut_out = base
+    let plan = fstr(v.clone(), "plan")
+    let usage_url = fstr(v.clone(), "usage_url")
+    let mut_has_od = false
+    let mut_od_on = false
+    match v.clone().get_view("on_demand_enabled") {
+        .Some(ov) => match ov.to_owned().as_bool() {
+            .Some(b) => { mut_has_od = true; mut_od_on = b },
+            .None => (),
+        },
+        .None => (),
+    }
+    if !plan.is_empty() || !usage_url.is_empty() || mut_has_od {
+        let s = std.json.object()
+        s.push("plan", fx.core.util.jstr(plan))
+        s.push("on_demand_enabled", if mut_has_od { fx.core.util.jbool(mut_od_on) } else { fx.core.util.jnull() })
+        s.push("usage_url", fx.core.util.jstr(usage_url))
+        mut_out = fx.core.config.json_obj_set(mut_out, "settings", s.finish())
+    } else {
+        mut_out = fx.core.config.json_obj_set(mut_out, "settings", fx.core.util.jnull())
+    }
+    // resets_at_ms from reset_at when present
+    let reset_s = fstr(v.clone(), "reset_at")
+    if !reset_s.is_empty() {
+        match parse_rfc3339_ms(reset_s.clone()) {
+            .Some(ms) => mut_out = fx.core.config.json_obj_set(mut_out, "resets_at_ms", fx.core.util.ji64(ms)),
+            .None => (),
+        }
+    }
+    mut_out
+}
+
+/// `fx usage` snapshot. Reads the shared usage cache first (upstream
+/// `src/usage/usage.zig` `Dashboard.snapshot` reads `usage-cache/<id>.json`
+/// via `reloadEntryLocked`): a cached entry with the requested period answers
+/// without a fetch; a missing one is fetched, stored for other fx processes,
+/// and rendered from the merged cache entry.
+pub fn usage_snapshot(provider_in: str, period_in: str) -> std.json.Value needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let prov_raw = if provider_in.trim().is_empty() { fx.core.config.effective_provider() } else { provider_in.trim().clone() }
+    let prov = if prov_raw == "vercel" || prov_raw == "ai-gateway" { "gateway".clone() } else { prov_raw }
+    let period = period_label(period_in.clone())
+    if prov == "codex" || prov == "grok" || prov == "google" {
+        match usage_provider_cache_identity(prov.clone()) {
+            .Some(ident) => {
+                match usage_cache_read(ident.clone()) {
+                    .Some(entry) => match usage_cache_provider_snapshot(entry, prov.clone(), period.clone()) {
+                        .Some(s) => return s,
+                        .None => (),
+                    },
+                    .None => (),
+                }
+                let snap = usage_snapshot_fetch(provider_in.clone(), period_in.clone())
+                let now = fx.core.util.now_ms()
+                match usage_cache_part_from_snapshot(snap.clone(), prov.clone(), now.clone()) {
+                    .Some(part) => {
+                        let e = fx.core.config.json_obj_set(fx.core.config.empty_obj(), prov.clone(), part)
+                        let _ = usage_cache_store(ident, e, now, Option.None)
+                    },
+                    .None => (),
+                }
+                return snap
+            },
+            .None => (),
+        }
+    } else {
+        match usage_gateway_cache_identity() {
+            .Some(ident) => {
+                match usage_cache_read(ident.clone()) {
+                    .Some(entry) => if usage_cache_has_period(entry.clone(), period.clone()) { return usage_snapshot_from_cache_entry(entry, period) },
+                    .None => (),
+                }
+                let snap = usage_snapshot_fetch(provider_in.clone(), period_in.clone())
+                if usage_is_ready(snap.clone()) {
+                    let now = fx.core.util.now_ms()
+                    match usage_gateway_entry_from_snapshot(snap.clone(), period.clone(), now.clone()) {
+                        .Some(entry) => {
+                            match usage_cache_store(ident, entry.clone(), now, Option.None) {
+                                .Some(merged) => return usage_snapshot_from_cache_entry(merged, period),
+                                .None => return snap,
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                return snap
+            },
+            .None => (),
+        }
+    }
+    usage_snapshot_fetch(provider_in, period_in)
+}
+
+fn usage_snapshot_fetch(provider_in: str, period_in: str) -> std.json.Value needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let prov_raw = if provider_in.trim().is_empty() { fx.core.config.effective_provider() } else { provider_in.trim().clone() }
+    let prov = if prov_raw == "vercel" || prov_raw == "ai-gateway" { "gateway".clone() } else { prov_raw }
+    let period = period_label(period_in.clone())
+    let now = fx.core.util.now_ms()
+    let today = utc_day(now.clone())
+    let source = if prov == "codex" { "chatgpt".clone() } else if prov == "grok" { "grok".clone() } else if prov == "google" { "google".clone() } else { "ai_gateway".clone() }
+    let mut_status = "ready".clone()
+    let mut_reason: std.json.Value = fx.core.util.jnull()
+    let mut_fetched: std.json.Value = fx.core.util.jnull()
+    let mut_models: std.json.Value = .List { items: fx.core.util.jarr() }
+    let mut_totals: std.json.Value = zero_totals()
+    let mut_budget: std.json.Value = fx.core.util.jnull()
+    let mut_token_pass: std.json.Value = fx.core.util.jnull()
+    let mut_codex: std.json.Value = fx.core.util.jnull()
+    let mut_grok: std.json.Value = fx.core.util.jnull()
+    let mut_google: std.json.Value = fx.core.util.jnull()
+
+    if prov == "codex" || prov == "grok" || prov == "google" {
+        let result = fx.core.providers.provider_usage_json(prov.clone(), period.clone())
+        let fetch_error = fx.core.util.get_str(result.clone(), "error", "")
+        let usage_v: std.json.Value = match result.clone().get_view("usage") { .Some(u) => u.to_owned(), .None => .Null }
+        let usage_ok = usage_v.clone() is .Object
+        if !usage_ok {
+            if fetch_error.contains("credentials missing") {
+                mut_status = "unavailable".clone()
+                mut_reason = fx.core.util.jstr("no_gateway_sign_in".clone())
+            } else if fetch_error.contains("api key") {
+                mut_status = "unavailable".clone()
+                mut_reason = fx.core.util.jstr("google_api_key".clone())
+            } else {
+                mut_status = "failed".clone()
+                mut_reason = fx.core.util.jstr(failure_reason(fetch_error.clone()))
+            }
+        } else {
+            let parsed_ok = fx.core.util.get_bool(usage_v.clone(), "ok", true)
+            if !parsed_ok {
+                mut_status = "failed".clone()
+                mut_reason = fx.core.util.jstr(failure_reason(fx.core.util.get_str(usage_v.clone(), "error", "")))
+            } else {
+                let fetched = fx.core.util.get_i64(result.clone(), "fetched_at_ms", now.clone())
+                mut_fetched = fx.core.util.ji64(fetched)
+                if prov == "codex" {
+                    mut_codex = normalize_codex_usage(json_obj_without(usage_v.clone(), ["ok".clone(), "error".clone()]))
+                } else if prov == "grok" {
+                    mut_grok = normalize_grok_usage(usage_v.clone())
+                } else {
+                    let g = json_obj_without(usage_v.clone(), ["ok".clone(), "error".clone()])
+                    let reset_s = fstr(usage_v.clone(), "reset_time")
+                    let resets_v: std.json.Value = match parse_rfc3339_ms(reset_s.clone()) { .Some(ms) => fx.core.util.ji64(ms), .None => fx.core.util.jnull() }
+                    let g2 = fx.core.config.json_obj_set(g, "resets_at_ms", resets_v)
+                    mut_google = g2
+                }
+            }
+        }
+    } else {
+        let auth = fx.core.providers.resolve_auth("gateway")
+        if !auth.ok || auth.token.is_empty() {
+            mut_status = "unavailable".clone()
+            mut_reason = fx.core.util.jstr("no_gateway_sign_in".clone())
+        } else {
+            let scope = if auth.source == "fx_login" { "member".clone() } else { "api_key".clone() }
+            let result = fx.core.providers.provider_usage_json("gateway".clone(), period.clone())
+            let usage_v: std.json.Value = match result.clone().get_view("usage") { .Some(u) => u.to_owned(), .None => .Null }
+            let report: std.json.Value = match usage_v.clone().get_view("report") { .Some(r) => r.to_owned(), .None => fx.core.util.jnull() }
+            let credits: std.json.Value = match usage_v.clone().get_view("credits") { .Some(c) => c.to_owned(), .None => fx.core.util.jnull() }
+            let report_ok = fx.core.util.get_bool(report.clone(), "ok", false)
+            let credits_ok = fx.core.util.get_bool(credits.clone(), "ok", false)
+            if report_ok || credits_ok {
+                let fetched = fx.core.util.get_i64(result.clone(), "fetched_at_ms", now.clone())
+                mut_fetched = fx.core.util.ji64(fetched)
+                if report_ok {
+                    mut_models = normalize_gateway_rows(report.clone())
+                    mut_totals = report_totals_from_rows(mut_models.clone())
+                }
+                if credits_ok {
+                    mut_token_pass = normalize_token_pass(credits.clone())
+                }
+                // Budget for a member sign-in with a team: extra, failures keep usage numbers.
+                if scope == "member" && !auth.extra.is_empty() {
+                    let base = fx.core.providers.gateway_base()
+                    let headers: Vec<fx.core.providers.Pair> = [
+                        fx.core.providers.Pair { name: "accept".clone(), value: "application/json".clone() },
+                        fx.core.providers.Pair { name: "authorization".clone(), value: "Bearer ${auth.token}".clone() },
+                        fx.core.providers.Pair { name: "user-agent".clone(), value: "fx/${fx.core.types.VERSION}".clone() },
+                    ]
+                    match fx.core.providers.http_get_text("${base}${budget_path(auth.extra.clone(), today.clone())}", headers) {
+                        .Ok(body) => {
+                            let parsed = parse_budget(body)
+                            if parsed.ok && parsed.has {
+                                let b = std.json.object()
+                                b.push("limit", std.json.Value.from_f64(parsed.limit))
+                                b.push("spent", std.json.Value.from_f64(parsed.spent))
+                                b.push("period", fx.core.util.jstr(parsed.period.clone()))
+                                mut_budget = b.finish()
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            } else {
+                let err_text = if report.clone() is .Object { fx.core.util.get_str(report.clone(), "error", "") } else { fx.core.util.get_str(result.clone(), "error", "") }
+                mut_status = "failed".clone()
+                mut_reason = fx.core.util.jstr(failure_reason(err_text))
+            }
+        }
+    }
+
+    let o = std.json.object()
+    o.push("kind", fx.core.util.jstr("usage".clone()))
+    o.push("schema_version", fx.core.util.ju64(2u64))
+    o.push("source", fx.core.util.jstr(source.clone()))
+    o.push("period", fx.core.util.jstr(period.clone()))
+    o.push("status", fx.core.util.jstr(mut_status.clone()))
+    o.push("reason", mut_reason)
+    o.push("fetched_at_ms", mut_fetched)
+    o.push("budget", mut_budget)
+    o.push("totals", mut_totals)
+    o.push("models", mut_models)
+    o.push("codex", mut_codex)
+    o.push("grok", mut_grok)
+    o.push("google", mut_google)
+    o.push("token_pass", mut_token_pass)
+    o.finish()
+}
+
+fn updated_suffix(snapshot: std.json.Value) -> str {
+    match snapshot.clone().get_view("fetched_at_ms") {
+        .Some(v) => match v.as_i64() {
+            .Some(ms) => if ms > 0i64 { return ", updated ${utc_clock(ms)}" } else { return "" },
+            .None => return "",
+        },
+        .None => return "",
+    }
+}
+
+fn render_failure(reason: str, service: str) -> str {
+    if reason == "network" { return "Refresh failed: couldn't reach ${service}.\n" }
+    if reason == "refused" { return "Refresh failed: ${service} refused this sign-in.\n" }
+    if reason == "not_available" {
+        if service == "AI Gateway" { return "Refresh failed: usage reports aren't available for this team.\n" }
+        return "Refresh failed: usage isn't available for this plan.\n"
+    }
+    if reason == "rate_limited" { return "Refresh failed: rate limited, try again shortly.\n" }
+    if reason == "server" { return "Refresh failed: ${service} error.\n" }
+    if reason == "bad_response" { return "Refresh failed: unexpected ${service} response.\n" }
+    if reason == "cache" { return "Refresh failed: couldn't save the usage cache.\n" }
+    "".clone()
+}
+
+fn render_unavailable(reason: str, for_google: bool) -> str {
+    if for_google {
+        if reason == "google_api_key" { return "A Gemini API key has no Google AI Ultra plan allowance. Sign in with Google: fx login google.\n" }
+        if reason == "google_refresh_needed" || reason == "refresh_needed" { return "The sign-in needs a refresh: send a message in fx, then run fx usage again.\n" }
+        return "Google plan usage is unavailable.\n"
+    }
+    if reason == "no_gateway_sign_in" { return "Usage needs an AI Gateway sign-in: run fx login or set an API key.\n" }
+    if reason == "no_team" { return "Usage needs a team: run fx login and pick one.\n" }
+    if reason == "unsupported_provider" { return "Usage isn't shown for this provider yet; it reads AI Gateway.\n" }
+    if reason == "refresh_needed" || reason == "google_refresh_needed" { return "The sign-in needs a refresh: send a message in fx, then run fx usage again.\n" }
+    if reason == "google_api_key" { return "A Gemini API key has no Google AI Ultra plan allowance. Sign in with Google: fx login google.\n" }
+    "".clone()
+}
+
+fn optional_cents(v: std.json.Value) -> str {
+    let cents = v.as_i64() ?? -1i64
+    if cents < 0i64 { return "-".clone() }
+    "$$${cents / 100i64}.${if cents % 100i64 < 10i64 { "0" } else { "" }}${cents % 100i64}"
+}
+
+fn token_pass_text(pass: std.json.Value) -> str {
+    if !(pass.clone() is .Object) { return "".clone() }
+    let out = "".clone()
+    let remaining_s = fstr(pass.clone(), "remaining")
+    let mut_used_up = false
+    let mut_remaining_value: f64 = -1.0
+    match credit_amount(remaining_s.clone()) {
+        .Some(r) => { mut_remaining_value = r; if r <= 0.0 { mut_used_up = true } },
+        .None => (),
+    }
+    let window_v: std.json.Value = match pass.clone().get_view("window") { .Some(w) => w.to_owned(), .None => fx.core.util.jnull() }
+    let window_obj = window_v.clone() is .Object
+    if window_obj && !mut_used_up {
+        let pct_v: std.json.Value = match window_v.clone().get_view("used_percent") { .Some(p) => p.to_owned(), .None => fx.core.util.jnull() }
+        let used_text = match pct_v.as_u64() {
+            .Some(n) => "${n}% used".clone(),
+            .None => "- used".clone(),
+        }
+        out.push("Token Pass 5-hour limit: ${used_text}, ")
+        let resets_s = fstr(window_v.clone(), "resets_at")
+        match parse_rfc3339_ms(resets_s.clone()) {
+            .Some(ms) => out.push("resets ${utc_clock(ms)}\n"),
+            .None => {
+                let used_num = match credit_amount(fstr(window_v.clone(), "used")) { .Some(x) => x, .None => 1.0 }
+                if resets_s.is_empty() && used_num <= 0.0 { out.push("starts with your next request\n") } else { out.push("reset time unknown\n") }
+            },
+        }
+    }
+    out.push("Token Pass credit:       ")
+    if mut_used_up {
+        out.push("used up")
+    } else {
+        let left = mut_remaining_value
+        if left < 0.0 {
+            out.push("- left")
+        } else {
+            let granted_opt = credit_amount(fstr(pass.clone(), "granted"))
+            match granted_opt {
+                .Some(g) => {
+                    let is_whole = g == (g + 0.5).to_i64().to_f64()
+                    if is_whole && g < 1.0e15 {
+                        out.push("$$${fmt_fixed(left, 2u64)} left of $$${fmt_fixed(g, 0u64)}")
+                    } else {
+                        out.push("$$${fmt_fixed(left, 2u64)} left of $$${fmt_fixed(g, 2u64)}")
+                    }
+                },
+                .None => out.push("$$${fmt_fixed(left, 2u64)} left"),
+            }
+        }
+    }
+    out.push(", ")
+    let resets_pass = fstr(pass.clone(), "resets_at")
+    match parse_rfc3339_ms(resets_pass.clone()) {
+        .Some(ms) => out.push("resets ${utc_date_time(ms)}\n"),
+        .None => out.push("reset time unknown\n"),
+    }
+    out
+}
+
+fn render_model_list(models: std.json.Value, mut out: str) {
+    match models.clone() {
+        .List { items } => {
+            if items.len() == 0u64 { return }
+            out.push("\nBy model\n")
+            for i in 0..items.len() {
+                let row = std.buf.get(items, i).clone()
+                let model = fx.core.util.get_str(row.clone(), "model", "")
+                let .Some(tv) = row.get_view("totals") else { continue }
+                let t = tv.to_owned()
+                let cost = fnum(t.clone(), "spend") ?? 0.0
+                let req = fx.core.util.get_u64(t.clone(), "request_count", 0u64)
+                let total = fx.core.util.get_u64(t, "total_tokens", 0u64)
+                out.push("- ${fx.core.util.terminal_safe(model)}  $$${fmt_fixed(cost, 4u64)}  ${req} requests  ${total} tokens\n")
+            }
+        },
+        _ => (),
+    }
+}
+
+fn render_gateway_text(snapshot: std.json.Value, period: str) -> str {
+    let out = "Usage (${period_label(period.clone())}, UTC) from AI Gateway".clone()
+    out.push(updated_suffix(snapshot.clone()))
+    out.push("\n")
+    if snapshot.clone().get_view("token_pass") is .Some(_) {
+        let tp = match snapshot.clone().get_view("token_pass") { .Some(v) => v.to_owned(), .None => fx.core.util.jnull() }
+        if tp.clone() is .Object { out.push(token_pass_text(tp)) }
+    }
+    let status = fx.core.util.get_str(snapshot.clone(), "status", "ready")
+    let reason = fx.core.util.get_str(snapshot.clone(), "reason", "")
+    if status == "failed" {
+        out.push(render_failure(reason.clone(), "AI Gateway".clone()))
+    } else if status == "unavailable" {
+        out.push(render_unavailable(reason.clone(), false))
+    }
+    match snapshot.clone().get_view("budget") {
+        .Some(bv) => if bv.to_owned() is .Object {
+            let b = bv.to_owned()
+            let limit = fnum(b.clone(), "limit") ?? 0.0
+            let spent = fnum(b.clone(), "spent") ?? 0.0
+            let bper = fstr(b, "period")
+            let suffix = if bper == "daily" { " today".clone() } else if bper == "weekly" { " this week".clone() } else if bper == "monthly" { " this month".clone() } else { "".clone() }
+            out.push("Budget        $$${fmt_fixed(spent, 2u64)} of $$${fmt_fixed(limit, 2u64)}${suffix}\n")
+        },
+        .None => (),
+    }
+    let totals: std.json.Value = match snapshot.clone().get_view("totals") { .Some(t) => t.to_owned(), .None => zero_totals() }
+    let total_tokens = fx.core.util.get_u64(totals.clone(), "total_tokens", 0u64)
+    let input_tokens = fx.core.util.get_u64(totals.clone(), "input_tokens", 0u64)
+    let output_tokens = fx.core.util.get_u64(totals.clone(), "output_tokens", 0u64)
+    let cache_read = fx.core.util.get_u64(totals.clone(), "cache_read_tokens", 0u64)
+    let cache_write = fx.core.util.get_u64(totals.clone(), "cache_write_tokens", 0u64)
+    let reasoning = fx.core.util.get_u64(totals.clone(), "reasoning_tokens", 0u64)
+    let request_count = fx.core.util.get_u64(totals.clone(), "request_count", 0u64)
+    let spend = fnum(totals, "spend") ?? 0.0
+    out.push("Spend         $$${fmt_fixed(spend, 4u64)}\nRequests      ${request_count}\n")
+    out.push("Tokens        ${total_tokens} (input ${input_tokens} · output ${output_tokens} · cache read ${cache_read} · cache write ${cache_write} · reasoning ${reasoning})\n")
+    match snapshot.clone().get_view("models") {
+        .Some(m) => render_model_list(m.to_owned(), mut out),
+        .None => (),
+    }
+    out
+}
+
+fn codex_period_range(period: str, today: i64) -> (i64, i64) {
+    if period == "today" { return (today, today) }
+    if period == "7d" { return (today - 6i64, today) }
+    (month_start_day(today), today)
+}
+
+fn opt_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.clone().get_view(key) {
+        .Some(vv) => match vv.to_owned().as_u64() {
+            .Some(n) => Option.Some(n),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+fn opt_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match v.clone().get_view(key) {
+        .Some(vv) => match vv.to_owned().as_f64() {
+            .Some(n) => Option.Some(n),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+fn count_text(v: Option<u64>) -> str {
+    match v {
+        .Some(n) => "${n}",
+        .None => "-".clone(),
+    }
+}
+
+fn codex_profile_tokens(p: std.json.Value, first: i64, last: i64) -> Option<u64> {
+    let mut_has_days = false
+    match p.clone().get_view("days") {
+        .Some(dv) => match dv.to_owned() {
+            .List { items } => if items.len() > 0u64 { mut_has_days = true },
+            _ => (),
+        },
+        .None => (),
+    }
+    if !mut_has_days { return Option.None }
+    match p.clone().get_view("as_of_day") {
+        .Some(av) => match av.to_owned().as_i64() {
+            .Some(as_of) => if as_of < first { return Option.None },
+            .None => (),
+        },
+        .None => (),
+    }
+    let mut_sum: u64 = 0u64
+    match p.clone().get_view("days") {
+        .Some(dv) => match dv.to_owned() {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let it = std.buf.get(items, i).clone()
+                    let .Some(dv2) = it.clone().get_view("day") else { continue }
+                    let .Some(day) = json_day_value(dv2.to_owned()) else { continue }
+                    if day >= first && day <= last {
+                        mut_sum += fx.core.util.get_u64(it.clone(), "tokens", 0u64)
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    Option.Some(mut_sum)
+}
+
+fn codex_surface_label(raw_in: str) -> str {
+    let pairs: Vec<(str, str)> = [
+        ("desktop_app".clone(), "desktop app".clone()),
+        ("work_desktop".clone(), "desktop app".clone()),
+        ("work_web".clone(), "web".clone()),
+        ("work_mobile".clone(), "mobile".clone()),
+        ("vscode".clone(), "vs code".clone()),
+        ("github_code_review".clone(), "code review".clone()),
+        ("agent_identity".clone(), "agents".clone()),
+        ("unknown".clone(), "other".clone()),
+    ]
+    for pair in pairs {
+        if pair.0 == raw_in { return pair.1.clone() }
+    }
+    raw_in.clone()
+}
+
+fn codex_share_text(percent: f64) -> str {
+    if percent > 0.0 && percent < 0.05 { return "<0.1%".clone() }
+    "${fmt_fixed(percent, 1u64)}%"
+}
+
+fn codex_shares_line(codex: std.json.Value, period: str, is_model: bool, today: i64) -> str {
+    let kind = if is_model { "model".clone() } else { "surface".clone() }
+    let mut_out = "Share by ${kind} (${period}): ".clone()
+    let .Some(bv) = codex.clone().get_view("breakdown") else { return "".clone() }
+    if !(bv.to_owned() is .Object) { return "".clone() }
+    let (first, last) = codex_period_range(period.clone(), today)
+    let names: Vec<str> = Vec.new<str>()
+    let speeds: Vec<str> = Vec.new<str>()
+    let vals: Vec<f64> = Vec.new<f64>()
+    match bv.to_owned().get_view("days") {
+        .Some(dv) => match dv.to_owned() {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let dayo = std.buf.get(items, i).clone()
+                    let .Some(dayv) = dayo.clone().get_view("day") else { continue }
+                    let .Some(day) = json_day_value(dayv.to_owned()) else { continue }
+                    if day < first || day > last { continue }
+                    if is_model {
+                        match dayo.clone().get_view("models") {
+                            .Some(mv) => match mv.to_owned() {
+                                .List { items: mitems } => {
+                                    for j in 0..mitems.len() {
+                                        let m = std.buf.get(mitems, j).clone()
+                                        let name = fstr(m.clone(), "model")
+                                        if name.is_empty() || name.len() > 64u64 { continue }
+                                        let speed0 = fstr(m.clone(), "speed")
+                                        let speed = if speed0.is_empty() { "standard".clone() } else { speed0 }
+                                        let val = fnum(m, "value") ?? 0.0
+                                        if val < 0.0 { continue }
+                                        let mut_found = false
+                                        for k in 0..names.len() {
+                                            if names[k] == name && speeds[k] == speed {
+                                                vals[k] += val
+                                                mut_found = true
+                                                break
+                                            }
+                                        }
+                                        if !mut_found && names.len() < 32u64 {
+                                            names.push(name)
+                                            speeds.push(speed)
+                                            vals.push(val)
+                                        }
+                                    }
+                                },
+                                _ => (),
+                            },
+                            .None => (),
+                        }
+                    } else {
+                        match dayo.clone().get_view("surfaces") {
+                            .Some(sv) => match sv.to_owned() {
+                                .List { items: sitems } => {
+                                    for j in 0..sitems.len() {
+                                        let s = std.buf.get(sitems, j).clone()
+                                        let raw = fstr(s.clone(), "surface")
+                                        if raw.is_empty() || raw.len() > 64u64 { continue }
+                                        let label = codex_surface_label(raw)
+                                        let val = fnum(s, "value") ?? 0.0
+                                        if val < 0.0 { continue }
+                                        let mut_found = false
+                                        for k in 0..names.len() {
+                                            if names[k] == label {
+                                                vals[k] += val
+                                                mut_found = true
+                                                break
+                                            }
+                                        }
+                                        if !mut_found && names.len() < 32u64 {
+                                            names.push(label)
+                                            speeds.push("".clone())
+                                            vals.push(val)
+                                        }
+                                    }
+                                },
+                                _ => (),
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    let mut_total: f64 = 0.0
+    for k in 0..vals.len() { mut_total += vals[k] }
+    if mut_total <= 0.0 {
+        mut_out.push("none\n")
+        return mut_out
+    }
+    let done: Vec<bool> = Vec.new<bool>()
+    for _ in 0..names.len() { done.push(false) }
+    let mut_first = true
+    for _ in 0..names.len() {
+        let mut_best: i64 = -1i64
+        for i in 0..names.len() {
+            if done[i] { continue }
+            let pct = if vals[i] > 0.0 { vals[i] / mut_total * 100.0 } else { 0.0 }
+            if pct <= 0.0 { continue }
+            if mut_best < 0i64 { mut_best = i.to_i64(); continue }
+            let bi = mut_best.to_u64()
+            let best_pct = vals[bi] / mut_total * 100.0
+            let better = if pct != best_pct { pct > best_pct } else if names[i] != names[bi] { names[i] < names[bi] } else { speeds[i] < speeds[bi] }
+            if better { mut_best = i.to_i64() }
+        }
+        if mut_best < 0i64 { break }
+        let bi = mut_best.to_u64()
+        done[bi] = true
+        if !mut_first { mut_out.push(", ") }
+        mut_first = false
+        mut_out.push(fx.core.util.terminal_safe(names[bi].clone()))
+        if !speeds[bi].is_empty() { mut_out.push(" ${fx.core.util.terminal_safe(speeds[bi].clone())}") }
+        mut_out.push(" ${codex_share_text(vals[bi] / mut_total * 100.0)}")
+    }
+    if mut_first { mut_out.push("none") }
+    mut_out.push("\n")
+    mut_out
+}
+
+fn codex_profile_lines(p: std.json.Value, today: i64) -> str {
+    let today_t = codex_profile_tokens(p.clone(), today.clone(), today.clone())
+    let week_t = codex_profile_tokens(p.clone(), today - 6i64, today.clone())
+    let month_t = codex_profile_tokens(p.clone(), month_start_day(today.clone()), today.clone())
+    let life = opt_u64(p.clone(), "lifetime_tokens".clone())
+    let mut_out = "Tokens        ${count_text(today_t)} today, ${count_text(week_t)} 7d, ${count_text(month_t)} month, ${count_text(life)} lifetime\n".clone()
+    let peak = opt_u64(p.clone(), "peak_day_tokens".clone())
+    let longest = opt_u64(p.clone(), "longest_turn_seconds".clone())
+    let streak = opt_u64(p.clone(), "streak_days".clone())
+    let best = opt_u64(p.clone(), "best_streak_days".clone())
+    let chats = opt_u64(p.clone(), "chats".clone())
+    mut_out.push("Record        peak day ${count_text(peak)} tokens, longest chat ")
+    match longest {
+        .Some(sec) => mut_out.push("${sec / 3600u64}h ${(sec % 3600u64) / 60u64}m"),
+        .None => mut_out.push("-"),
+    }
+    mut_out.push(", streak ${count_text(streak)} days (best ${count_text(best)}), ${count_text(chats)} chats\n")
+    mut_out.push("Habits        fast mode ")
+    match opt_f64(p.clone(), "fast_mode_percent".clone()) {
+        .Some(pct) => mut_out.push("${fmt_fixed(pct, 0u64)}%"),
+        .None => mut_out.push("-"),
+    }
+    mut_out.push(", reasoning ")
+    let reason = fx.core.util.terminal_safe(fstr(p.clone(), "reasoning"))
+    mut_out.push(if reason.is_empty() { "-".clone() } else { reason })
+    match opt_f64(p, "reasoning_percent".clone()) {
+        .Some(pct) => mut_out.push(" (${fmt_fixed(pct, 0u64)}%)"),
+        .None => (),
+    }
+    mut_out.push("\n")
+    mut_out
+}
+
+fn render_codex_text(snapshot: std.json.Value, period: str) -> str {
+    let out = "Codex usage from ChatGPT".clone()
+    let codex: std.json.Value = match snapshot.clone().get_view("codex") { .Some(v) => v.to_owned(), .None => fx.core.util.jnull() }
+    if codex.clone() is .Object {
+        match codex.clone().get_view("profile") {
+            .Some(pv) => if pv.to_owned() is .Object {
+                let p = pv.to_owned()
+                let nm = if !fstr(p.clone(), "name").is_empty() { fstr(p.clone(), "name") } else { fstr(p, "username") }
+                if !nm.is_empty() { out.push(" for ${fx.core.util.terminal_safe(nm)}") }
+            },
+            .None => (),
+        }
+    }
+    out.push(updated_suffix(snapshot.clone()))
+    out.push("\n")
+    let status = fx.core.util.get_str(snapshot.clone(), "status", "ready")
+    let today = utc_day(fx.core.util.get_i64(snapshot.clone(), "fetched_at_ms", 0i64))
+    if status == "fetching" && !(codex.clone() is .Object) { out.push("Fetching usage from ChatGPT.\n") }
+    if status == "failed" { out.push(render_failure(fx.core.util.get_str(snapshot.clone(), "reason", ""), "ChatGPT".clone())) }
+    if !(codex.clone() is .Object) { return out }
+    if codex.clone().get_view("profile") is .Some(_) {
+        let p = match codex.clone().get_view("profile") { .Some(v) => v.to_owned(), .None => fx.core.util.jnull() }
+        if p.clone() is .Object {
+            out.push(codex_profile_lines(p.clone(), today.clone()))
+        }
+    }
+    if codex.clone().get_view("breakdown") is .Some(_) {
+        let sm = codex_shares_line(codex.clone(), period.clone(), true, today.clone())
+        if !sm.is_empty() { out.push(sm) }
+        let ss = codex_shares_line(codex.clone(), period.clone(), false, today)
+        if !ss.is_empty() { out.push(ss) }
+    }
+    out.push("Plan          ${fx.core.util.terminal_safe(fstr(codex.clone(), "plan"))}\n")
+    out.push("Credits       ")
+    match codex.clone().get_view("credits") {
+        .Some(cv) => if cv.to_owned() is .Object {
+            let c = cv.to_owned()
+            let unlimited = fx.core.util.get_bool(c.clone(), "unlimited", false)
+            let balance = fstr(c.clone(), "balance")
+            let has_credits = fx.core.util.get_bool(c, "has_credits", false)
+            if unlimited { out.push("unlimited") }
+            else if !balance.is_empty() { out.push(fx.core.util.terminal_safe(balance)) }
+            else { out.push(if has_credits { "yes".clone() } else { "none".clone() }) }
+        } else { out.push("-") },
+        .None => out.push("-"),
+    }
+    out.push("\nSpend limit   ${if fx.core.util.get_bool(codex.clone(), "spend_limit_reached", false) { "reached" } else { "not reached" }}\n")
+    let limits: std.json.Value = match codex.clone().get_view("limits") { .Some(l) => l.to_owned(), .None => .List { items: fx.core.util.jarr() } }
+    let mut_has_windows = false
+    match limits.clone() {
+        .List { items } => {
+            for i in 0..items.len() {
+                let lim = std.buf.get(items, i).clone()
+                for slot in ["primary".clone(), "secondary".clone()] {
+                    match lim.clone().get_view(slot.clone()) {
+                        .Some(wv) => if wv.to_owned() is .Object { mut_has_windows = true },
+                        .None => (),
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    if !mut_has_windows {
+        out.push("Limits        none on this plan\n")
+        return out
+    }
+    out.push("\nLimits\n")
+    match limits.clone() {
+        .List { items } => {
+            for i in 0..items.len() {
+                let lim = std.buf.get(items, i).clone()
+                let lim_name = fx.core.util.terminal_safe(fstr(lim.clone(), "name"))
+                for slot in ["primary".clone(), "secondary".clone()] {
+                    match lim.clone().get_view(slot.clone()) {
+                        .Some(wv) => if wv.to_owned() is .Object {
+                            let w = wv.to_owned()
+                            let used = fnum(w.clone(), "used_percent") ?? 0.0
+                            let secs = fx.core.util.get_u64(w.clone(), "window_seconds", 0u64)
+                            let hours = secs / 3600u64
+                            out.push("- ${lim_name} (${hours}h window): ${fmt_fixed(used, 0u64)}% used")
+                            match w.clone().get_view("resets_at_ms") {
+                                .Some(rv) => match rv.as_i64() {
+                                    .Some(ms) => out.push(", resets ${utc_date_time(ms)}"),
+                                    .None => (),
+                                },
+                                .None => (),
+                            }
+                            out.push("\n")
+                        },
+                        .None => (),
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn render_grok_text(snapshot: std.json.Value) -> str {
+    let out = "Grok usage from xAI".clone()
+    out.push(updated_suffix(snapshot.clone()))
+    out.push("\n")
+    let status = fx.core.util.get_str(snapshot.clone(), "status", "ready")
+    let grok: std.json.Value = match snapshot.clone().get_view("grok") { .Some(v) => v.to_owned(), .None => fx.core.util.jnull() }
+    if status == "fetching" && !(grok.clone() is .Object) { out.push("Fetching usage from Grok.\n") }
+    if status == "failed" { out.push(render_failure(fx.core.util.get_str(snapshot.clone(), "reason", ""), "Grok".clone())) }
+    if !(grok.clone() is .Object) { return out }
+    let settings: std.json.Value = match grok.clone().get_view("settings") { .Some(s) => s.to_owned(), .None => fx.core.util.jnull() }
+    let settings_obj = settings.clone() is .Object
+    let plan = if settings_obj { fstr(settings.clone(), "plan") } else { "".clone() }
+    out.push("Plan          ${if plan.is_empty() { "-".clone() } else { fx.core.util.terminal_safe(plan) }}\n")
+    if settings_obj {
+        let url = fstr(settings.clone(), "usage_url")
+        if !url.is_empty() { out.push("Usage page    ${fx.core.util.terminal_safe(url)} (managed by your team)\n") }
+    }
+    let has_billing = fx.core.util.get_bool(grok.clone(), "has_billing", true)
+    if !has_billing {
+        out.push("Billing       none reported for this plan\n")
+        return out
+    }
+    match grok.clone().get_view("used_percent") {
+        .Some(uv) => match uv.as_f64() {
+            .Some(used) => {
+                let per_label = fstr(grok.clone(), "period")
+                let period_word = if per_label.is_empty() { "plan's".clone() } else { per_label.clone() }
+                out.push("Used          ${(used.to_i64())}% of the ${period_word} allowance")
+                match grok.clone().get_view("resets_at_ms") {
+                    .Some(rv) => match rv.as_i64() {
+                        .Some(ms) => out.push(", resets ${utc_date_time(ms)}"),
+                        .None => (),
+                    },
+                    .None => (),
+                }
+                out.push("\n")
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    match grok.clone().get_view("products") {
+        .Some(pv) => match pv.to_owned() {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let p = std.buf.get(items, i).clone()
+                    let name = fx.core.util.terminal_safe(fstr(p.clone(), "name"))
+                    let used = fnum(p, "used_percent") ?? 0.0
+                    out.push(if i == 0u64 { "By product    " } else { ", " })
+                    out.push("${name} ${fmt_fixed(used, 1u64)}%")
+                }
+                if items.len() > 0u64 { out.push("\n") }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    out.push("Credits       ")
+    let prepaid_v: std.json.Value = match grok.clone().get_view("prepaid_cents") { .Some(v) => v.to_owned(), .None => fx.core.util.jnull() }
+    let prepaid = match prepaid_v.as_i64() { .Some(n) => n, .None => 1i64 }
+    if prepaid == 0i64 { out.push("none") } else { out.push(optional_cents(prepaid_v)) }
+    out.push("\nPay as you go ")
+    let mut_turned_off = false
+    if settings_obj {
+        match settings.clone().get_view("on_demand_enabled") {
+            .Some(ov) => match ov.as_bool() { .Some(on) => if !on { mut_turned_off = true }, .None => () },
+            .None => (),
+        }
+    }
+    let cap_v: std.json.Value = match grok.clone().get_view("on_demand_cap_cents") { .Some(v) => v.to_owned(), .None => fx.core.util.jnull() }
+    let cap = cap_v.as_i64() ?? 0i64
+    if mut_turned_off || cap == 0i64 {
+        out.push("off")
+    } else {
+        let used_v: std.json.Value = match grok.clone().get_view("on_demand_used_cents") { .Some(v) => v.to_owned(), .None => fx.core.util.ji64(0i64) }
+        out.push("${optional_cents(used_v)} of ${optional_cents(cap_v)} this month")
+    }
+    out.push("\n")
+    out
+}
+
+fn render_google_text(snapshot: std.json.Value) -> str {
+    let out = "Usage: Google AI Ultra plan".clone()
+    out.push(updated_suffix(snapshot.clone()))
+    out.push("\n")
+    let status = fx.core.util.get_str(snapshot.clone(), "status", "ready")
+    let reason = fx.core.util.get_str(snapshot.clone(), "reason", "")
+    let google: std.json.Value = match snapshot.clone().get_view("google") { .Some(v) => v.to_owned(), .None => fx.core.util.jnull() }
+    if status == "fetching" && !(google.clone() is .Object) { out.push("Fetching usage from Google.\n") }
+    if status == "failed" { out.push(render_failure(reason.clone(), "Google".clone())) }
+    if status == "unavailable" { out.push(render_unavailable(reason.clone(), true)) }
+    if !(google.clone() is .Object) { return out }
+    let used = fnum(google.clone(), "used_percent") ?? 0.0
+    let remaining = fnum(google.clone(), "remaining_percent") ?? (100.0 - used)
+    out.push("${format_percent(used)} used, ${format_percent(remaining)} left this month")
+    match google.clone().get_view("resets_at_ms") {
+        .Some(rv) => match rv.as_i64() {
+            .Some(ms) => out.push(", resets ${utc_date_time(ms)}"),
+            .None => (),
+        },
+        .None => (),
+    }
+    out.push("\n")
+    match google.clone().get_view("models") {
+        .Some(mv) => match mv.to_owned() {
+            .List { items } => {
+                if items.len() > 0u64 {
+                    out.push("Share of usage by model\n")
+                    for i in 0..items.len() {
+                        let m = std.buf.get(items, i).clone()
+                        let mid = fx.core.util.terminal_safe(fstr(m.clone(), "model_id"))
+                        let pct = fnum(m, "used_percent") ?? 0.0
+                        out.push("- ${mid}  ${format_percent(pct)}\n")
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Shared usage cache (src/usage/cache.zig), refresh policy (policy.zig) and
+// connected-accounts overview (accounts.zig).
+
+pub const USAGE_CACHE_DIR: str = "usage-cache"
+pub const USAGE_CACHE_SCHEMA_VERSION: u64 = 2u64
+pub const USAGE_CACHE_MAX_FILE_BYTES: u64 = 4194304u64
+pub const USAGE_FLOOR_MS: i64 = 60000i64
+pub const USAGE_TIMER_MS: i64 = 900000i64
+
+pub fn usage_cache_identity(scope: str, subject: str, team: str) -> str {
+    let msg = "fx-usage-cache-v1".clone()
+    msg.push_byte(0u8)
+    msg.push(scope.clone())
+    msg.push_byte(0u8)
+    msg.push(subject.clone())
+    msg.push_byte(0u8)
+    msg.push(team.clone())
+    fx.core.util.sha256_hex(msg)
+}
+
+fn uc_part(v: std.json.Value, key: str) -> std.json.Value {
+    match v.clone().get_view(key.clone()) {
+        .Some(x) => if x.to_owned() is .Object { x.to_owned() } else { fx.core.util.jnull() },
+        .None => fx.core.util.jnull(),
+    }
+}
+
+fn uc_key(v: std.json.Value, key: str) -> i64 {
+    fx.core.util.get_i64(v.clone(), key.clone(), 0i64)
+}
+
+fn uc_pick(s: std.json.Value, f: std.json.Value, key: str) -> std.json.Value {
+    if !(s.clone() is .Object) { return f.clone() }
+    if !(f.clone() is .Object) { return s.clone() }
+    if uc_key(f.clone(), key.clone()) >= uc_key(s.clone(), key.clone()) { f.clone() } else { s.clone() }
+}
+
+/// Combines a stored cache entry with a fetch result at wall time `now_ms`.
+/// Each part keeps the newer one; a stored part stamped after now yields, a
+/// stored finished-days part for a later day yields, and a fetch that lacked
+/// codex profile/breakdown or grok settings keeps the stored ones.
+pub fn usage_cache_merge(stored: std.json.Value, fetched: std.json.Value, now_ms: i64) -> std.json.Value {
+    let out = std.json.object()
+    let s_t0 = uc_part(stored.clone(), "today".clone())
+    let s_t = if s_t0.clone() is .Object && uc_key(s_t0.clone(), "at_ms".clone()) <= now_ms { s_t0 } else { fx.core.util.jnull() }
+    let f_t = uc_part(fetched.clone(), "today".clone())
+    out.push("today", uc_pick(s_t, f_t, "at_ms".clone()))
+    let today_day = utc_day(now_ms.clone())
+    let s_f0 = uc_part(stored.clone(), "finished".clone())
+    let s_f = if s_f0.clone() is .Object && uc_key(s_f0.clone(), "day".clone()) <= today_day { s_f0 } else { fx.core.util.jnull() }
+    let f_f0 = uc_part(fetched.clone(), "finished".clone())
+    let f_f = if f_f0.clone() is .Object && uc_key(f_f0.clone(), "day".clone()) <= today_day { f_f0 } else { fx.core.util.jnull() }
+    out.push("finished", uc_pick(s_f, f_f, "day".clone()))
+    let s_b0 = uc_part(stored.clone(), "budget".clone())
+    let s_b = if s_b0.clone() is .Object && uc_key(s_b0.clone(), "at_ms".clone()) <= now_ms { s_b0 } else { fx.core.util.jnull() }
+    let f_b = uc_part(fetched.clone(), "budget".clone())
+    out.push("budget", uc_pick(s_b, f_b, "at_ms".clone()))
+    let s_tp0 = uc_part(stored.clone(), "token_pass".clone())
+    let s_tp = if s_tp0.clone() is .Object && uc_key(s_tp0.clone(), "at_ms".clone()) <= now_ms { s_tp0 } else { fx.core.util.jnull() }
+    let f_tp = uc_part(fetched.clone(), "token_pass".clone())
+    out.push("token_pass", uc_pick(s_tp, f_tp, "at_ms".clone()))
+    let s_c0 = uc_part(stored.clone(), "codex".clone())
+    let s_c = if s_c0.clone() is .Object && uc_key(s_c0.clone(), "at_ms".clone()) <= now_ms { s_c0 } else { fx.core.util.jnull() }
+    let f_c = uc_part(fetched.clone(), "codex".clone())
+    let mut_c = uc_pick(s_c.clone(), f_c, "at_ms".clone())
+    if mut_c.clone() is .Object && s_c.clone() is .Object {
+        let mut_val = uc_part(mut_c.clone(), "value".clone())
+        let s_val = uc_part(s_c.clone(), "value".clone())
+        if mut_val.clone() is .Object && s_val.clone() is .Object {
+            if !(mut_val.clone().get_view("profile") is .Some(_)) {
+                match s_val.clone().get_view("profile") {
+                    .Some(pv) => { mut_val = fx.core.config.json_obj_set(mut_val.clone(), "profile", pv.to_owned()) },
+                    .None => (),
+                }
+            }
+            if !(mut_val.clone().get_view("breakdown") is .Some(_)) {
+                match s_val.clone().get_view("breakdown") {
+                    .Some(bv) => { mut_val = fx.core.config.json_obj_set(mut_val.clone(), "breakdown", bv.to_owned()) },
+                    .None => (),
+                }
+            }
+        }
+        let mut_c2 = fx.core.config.json_obj_set(mut_c.clone(), "value", mut_val)
+        if mut_c2.clone() is .Object {
+            out.push("codex", mut_c2)
+        } else {
+            out.push("codex", fx.core.util.jnull())
+        }
+    } else {
+        out.push("codex", mut_c)
+    }
+    let s_g0 = uc_part(stored.clone(), "grok".clone())
+    let s_g = if s_g0.clone() is .Object && uc_key(s_g0.clone(), "at_ms".clone()) <= now_ms { s_g0 } else { fx.core.util.jnull() }
+    let f_g = uc_part(fetched.clone(), "grok".clone())
+    let mut_g = uc_pick(s_g.clone(), f_g, "at_ms".clone())
+    if mut_g.clone() is .Object && s_g.clone() is .Object {
+        let mut_gv = uc_part(mut_g.clone(), "value".clone())
+        let s_gv = uc_part(s_g.clone(), "value".clone())
+        if mut_gv.clone() is .Object && s_gv.clone() is .Object {
+            let fetch_settings = match mut_gv.clone().get_view("settings") { .Some(sv) => sv.to_owned() is .Object, .None => false }
+            if !fetch_settings {
+                match s_gv.clone().get_view("settings") {
+                    .Some(sv) => if sv.to_owned() is .Object { mut_gv = fx.core.config.json_obj_set(mut_gv.clone(), "settings", sv.to_owned()) },
+                    .None => (),
+                }
+            }
+            let mut_g2 = fx.core.config.json_obj_set(mut_g.clone(), "value", mut_gv)
+            out.push("grok", mut_g2)
+        } else {
+            out.push("grok", mut_g)
+        }
+    } else {
+        out.push("grok", mut_g)
+    }
+    let s_go0 = uc_part(stored.clone(), "google".clone())
+    let s_go = if s_go0.clone() is .Object && uc_key(s_go0.clone(), "at_ms".clone()) <= now_ms { s_go0 } else { fx.core.util.jnull() }
+    let f_go = uc_part(fetched.clone(), "google".clone())
+    out.push("google", uc_pick(s_go, f_go, "at_ms".clone()))
+    out.finish()
+}
+
+fn uc_rows_valid(rows: std.json.Value) -> bool {
+    match rows.clone() {
+        .List { items } => {
+            if items.len() > MAX_MODELS { return false }
+            for i in 0..items.len() {
+                let row = std.buf.get(items, i).clone()
+                if !(row.clone() is .Object) { return false }
+                let mid = fstr(row.clone(), "model")
+                if mid.is_empty() || mid.len > 256u64 { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn usage_cache_valid(entry: std.json.Value) -> bool {
+    let t = uc_part(entry.clone(), "today".clone())
+    if t.clone() is .Object {
+        match t.clone().get_view("models") {
+            .Some(m) => if !uc_rows_valid(m.to_owned()) { return false },
+            .None => return false,
+        }
+    }
+    let f = uc_part(entry.clone(), "finished".clone())
+    if f.clone() is .Object {
+        let d7 = match f.clone().get_view("days_7") { .Some(x) => x.to_owned(), .None => return false }
+        let mo = match f.clone().get_view("month") { .Some(x) => x.to_owned(), .None => return false }
+        if !uc_rows_valid(d7) || !uc_rows_valid(mo) { return false }
+    }
+    let b = uc_part(entry.clone(), "budget".clone())
+    if b.clone() is .Object {
+        let val = uc_part(b.clone(), "value".clone())
+        if val.clone() is .Object {
+            let limit = fnum(val.clone(), "limit") ?? -1.0
+            let spent = fnum(val.clone(), "spent") ?? -1.0
+            if limit < 0.0 || spent < 0.0 { return false }
+        }
+    }
+    for name in ["codex".clone(), "grok".clone(), "google".clone()] {
+        let part = uc_part(entry.clone(), name.clone())
+        if part.clone() is .Object {
+            let val = uc_part(part.clone(), "value".clone())
+            if !(val.clone() is .Object) { return false }
+        }
+    }
+    true
+}
+
+pub fn usage_cache_encode(identity: str, entry: std.json.Value) -> str {
+    let o = std.json.object()
+    o.push("schema_version", fx.core.util.ju64(USAGE_CACHE_SCHEMA_VERSION))
+    o.push("identity", fx.core.util.jstr(identity.clone()))
+    for key in ["today".clone(), "finished".clone(), "budget".clone(), "token_pass".clone(), "codex".clone(), "grok".clone(), "google".clone()] {
+        o.push(key.clone(), uc_part(entry.clone(), key.clone()))
+    }
+    o.finish().encode()
+}
+
+pub fn usage_cache_decode(identity: str, bytes: str) -> Option<std.json.Value> {
+    if bytes.len > USAGE_CACHE_MAX_FILE_BYTES { return Option.None }
+    let .Some(v) = fx.core.util.parse_json_opt(bytes.clone()) else { return Option.None }
+    if !(v.clone() is .Object) { return Option.None }
+    if fx.core.util.get_u64(v.clone(), "schema_version", 0u64) != USAGE_CACHE_SCHEMA_VERSION { return Option.None }
+    if fx.core.util.get_str(v.clone(), "identity", "") != identity { return Option.None }
+    let entry = std.json.object()
+    for key in ["today".clone(), "finished".clone(), "budget".clone(), "token_pass".clone(), "codex".clone(), "grok".clone(), "google".clone()] {
+        entry.push(key.clone(), uc_part(v.clone(), key.clone()))
+    }
+    let e = entry.finish()
+    if !usage_cache_valid(e.clone()) { return Option.None }
+    Option.Some(e)
+}
+
+pub fn usage_cache_path(identity: str) -> str needs { std.sys.Env } {
+    "${fx.core.util.fx_home()}/${USAGE_CACHE_DIR}/${identity}.json"
+}
+
+pub fn usage_cache_read(identity: str) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Fs } {
+    match fx.core.util.read_text_opt(usage_cache_path(identity.clone())) {
+        .Some(t) => usage_cache_decode(identity, t),
+        .None => Option.None,
+    }
+}
+
+/// Lock, re-read, merge with `held`/stored/newer fetched, and write the cache
+/// file by rename. Returns the merged entry, or None when invalid or I/O fails.
+pub fn usage_cache_store(identity: str, fetched: std.json.Value, now_ms: i64, held: Option<std.json.Value>) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Fs } {
+    let dir = "${fx.core.util.fx_home()}/${USAGE_CACHE_DIR}"
+    let made: bool = try { fx.core.util.make_dir_all(dir.clone())?; true } catch { _ => false }
+    if !made { return Option.None }
+    let lockp = "${dir}/${identity}.lock"
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(lockp.clone(), std.sys.OpenHow.ReadWriteCreate)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(fd) = fd_opt else { return Option.None }
+    let locked: bool = try { std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?; true } catch { std.sys.IoError { .. } => false }
+    if !locked {
+        let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+        return Option.None
+    }
+    let stored0 = match usage_cache_read(identity.clone()) { .Some(e) => e, .None => fx.core.util.jnull() }
+    let base = match held {
+        .Some(h) => if stored0.clone() is .Object { usage_cache_merge(h, stored0, now_ms.clone()) } else { h },
+        .None => stored0,
+    }
+    let merged = usage_cache_merge(base, fetched, now_ms.clone())
+    let mut_ok = usage_cache_valid(merged.clone())
+    let mut_out: Option<std.json.Value> = Option.None
+    if mut_ok {
+        let text = usage_cache_encode(identity.clone(), merged.clone())
+        let wrote: bool = try { std.sys.Fs.write_atomic(usage_cache_path(identity.clone()), std.bytes.of_str(text.clone()))?; true } catch { std.sys.IoError { .. } => false }
+        if wrote { mut_out = Option.Some(merged) }
+    }
+    let _ = try { std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)? } catch { _ => () }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    mut_ok = false
+    let _ = mut_ok
+    mut_out
+}
+
+fn uc_since(t_opt: Option<i64>, window_ms: i64, now_ms: i64) -> bool {
+    match t_opt {
+        .Some(t) => now_ms < t || now_ms - t >= window_ms,
+        .None => true,
+    }
+}
+
+/// Whether a fetch starts now for `trigger` ("open", "manual"/Ctrl+R, "timer"):
+/// open and timer respect the 60-second floor; timer fires every 15 minutes
+/// while the panel stays open; manual never waits on the floor.
+pub fn usage_policy_due(trigger: str, open: bool, in_flight: bool, last_start_ms: Option<i64>, failed_at_ms: Option<i64>, now_ms: i64) -> bool {
+    let floor = !in_flight && uc_since(last_start_ms.clone(), USAGE_FLOOR_MS, now_ms.clone()) && uc_since(failed_at_ms, USAGE_FLOOR_MS, now_ms.clone())
+    if trigger == "open" { return floor }
+    if trigger == "manual" { return open && !in_flight }
+    if trigger == "timer" {
+        if !open || !floor { return false }
+        match last_start_ms {
+            .Some(t) => uc_since(Option.Some(t), USAGE_TIMER_MS, now_ms),
+            .None => false,
+        }
+    } else { false }
+}
+
+/// Host-side refresh state of one usage account (upstream
+/// `src/usage/policy.zig` `State` plus `src/usage/usage.zig` `Dashboard` /
+/// `accounts.zig` `Accounts.tick`): the host calls `usage_refresh_host_tick`
+/// on each event-loop pass while the usage view is open (and `"manual"` on
+/// Ctrl+R), then `usage_refresh_host_finish` when the fetch ends.
+pub struct UsageRefreshHost {
+    pub open: bool = false,
+    pub in_flight: bool = false,
+    pub last_start_ms: Option<i64> = Option.None,
+    pub failed_at_ms: Option<i64> = Option.None,
+}
+
+pub fn usage_refresh_host_open(mut h: UsageRefreshHost) { h.open = true }
+
+pub fn usage_refresh_host_close(mut h: UsageRefreshHost) { h.open = false }
+
+/// Whether a fetch starts now for `trigger` under the policy. Records the
+/// start time and marks the fetch in flight when it returns true.
+pub fn usage_refresh_host_tick(mut h: UsageRefreshHost, trigger: str, now_ms: i64) -> bool {
+    if !h.open { return false }
+    if !usage_policy_due(trigger.clone(), h.open, h.in_flight, h.last_start_ms.clone(), h.failed_at_ms.clone(), now_ms.clone()) { return false }
+    h.last_start_ms = Option.Some(now_ms)
+    h.in_flight = true
+    true
+}
+
+/// Ends the in-flight fetch; a failed fetch starts the 60-second floor.
+pub fn usage_refresh_host_finish(mut h: UsageRefreshHost, ok: bool, now_ms: i64) {
+    h.in_flight = false
+    if !ok { h.failed_at_ms = Option.Some(now_ms) }
+}
+
+/// The shared-cache identity of the current AI Gateway sign-in (upstream
+/// `src/core/app/usage_host.zig` `fromParts` + `src/usage/cache.zig`):
+/// `member` with the account or team for an fx login, `api_key` with the
+/// bearer for an API key; null when fx is not signed in to AI Gateway.
+pub fn usage_gateway_cache_identity() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let auth = fx.core.providers.resolve_auth("gateway".clone())
+    if !auth.ok || auth.token.is_empty() { return Option.None }
+    if auth.source == "fx_login" {
+        let subject = if !auth.account_id.is_empty() { auth.account_id.clone() } else { auth.extra.clone() }
+        return Option.Some(usage_cache_identity("member".clone(), subject, auth.extra.clone()))
+    }
+    Option.Some(usage_cache_identity("api_key".clone(), auth.token.clone(), "".clone()))
+}
+
+fn snapshot_models(snapshot: std.json.Value) -> std.json.Value {
+    match snapshot.clone().get_view("models") {
+        .Some(m) => if m.to_owned() is .List { m.to_owned() } else { .List { items: fx.core.util.jarr() } },
+        .None => .List { items: fx.core.util.jarr() },
+    }
+}
+
+fn snapshot_budget_part(snapshot: std.json.Value, now_ms: i64) -> Option<std.json.Value> {
+    if !usage_is_ready(snapshot.clone()) { return Option.None }
+    match snapshot.clone().get_view("budget") {
+        .Some(b) => {
+            let bv = b.to_owned()
+            if bv.clone() is .Object {
+                let fetched = fx.core.util.get_i64(snapshot, "fetched_at_ms", now_ms)
+                let bo = std.json.object()
+                bo.push("at_ms", fx.core.util.ji64(fetched))
+                bo.push("value", bv)
+                return Option.Some(bo.finish())
+            }
+            Option.None
+        },
+        .None => Option.None,
+    }
+}
+
+/// The gateway Token Pass part (`{at_ms, value}`) from a ready snapshot that
+/// carries a non-null `token_pass` (output_contracts.zig:1570).
+fn snapshot_token_pass_part(snapshot: std.json.Value, now_ms: i64) -> Option<std.json.Value> {
+    if !usage_is_ready(snapshot.clone()) { return Option.None }
+    match snapshot.clone().get_view("token_pass") {
+        .Some(tp) => {
+            let tv = tp.to_owned()
+            if tv.clone() is .Object {
+                let fetched = fx.core.util.get_i64(snapshot, "fetched_at_ms", now_ms)
+                let o = std.json.object()
+                o.push("at_ms", fx.core.util.ji64(fetched))
+                o.push("value", tv)
+                return Option.Some(o.finish())
+            }
+            Option.None
+        },
+        .None => Option.None,
+    }
+}
+
+/// Whether a shared-cache entry holds data for `period`: a `today` part for
+/// `today`, or a `finished` part (its `days_7` and `month` rows).
+pub fn usage_cache_has_period(entry: std.json.Value, period: str) -> bool {
+    if period == "today" {
+        match entry.clone().get_view("today") {
+            .Some(t) => return t.to_owned() is .Object,
+            .None => return false,
+        }
+    }
+    match entry.clone().get_view("finished") {
+        .Some(f) => f.to_owned() is .Object,
+        .None => false,
+    }
+}
+
+/// Shared-cache identity of a provider plan sign-in (Codex, Grok, Google):
+/// scope `codex`/`grok`/`google`, subject the account (or bearer), no team
+/// (upstream `usage_host.zig fromParts`).
+pub fn usage_provider_cache_identity(provider: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let p = provider.trim().clone()
+    if p != "codex" && p != "grok" && p != "google" { return Option.None }
+    let auth = fx.core.providers.resolve_auth(p.clone())
+    if !auth.ok || auth.token.is_empty() { return Option.None }
+    let subject = if !auth.account_id.is_empty() { auth.account_id.clone() } else { auth.token.clone() }
+    Option.Some(usage_cache_identity(p, subject, "".clone()))
+}
+
+/// A cache part (`{at_ms, value}`) from a ready provider snapshot's
+/// `codex`/`grok`/`google` section. None when the snapshot is not ready or
+/// carries no section for `provider`.
+pub fn usage_cache_part_from_snapshot(snapshot: std.json.Value, provider: str, now_ms: i64) -> Option<std.json.Value> {
+    if !usage_is_ready(snapshot.clone()) { return Option.None }
+    let p = provider.trim().clone()
+    if p != "codex" && p != "grok" && p != "google" { return Option.None }
+    match snapshot.clone().get_view(p.clone()) {
+        .Some(v) => if v.to_owned() is .Object {
+            let at = fx.core.util.get_i64(snapshot.clone(), "fetched_at_ms", now_ms)
+            let o = std.json.object()
+            o.push("at_ms", fx.core.util.ji64(at))
+            o.push("value", v.to_owned())
+            return Option.Some(o.finish())
+        },
+        .None => (),
+    }
+    Option.None
+}
+
+/// The `fx.core.usage` snapshot of a cached provider part (`codex`, `grok` or
+/// `google`): source/provider section from the entry part, everything else
+/// empty, status `ready`.
+pub fn usage_cache_provider_snapshot(entry: std.json.Value, provider: str, period_in: str) -> Option<std.json.Value> {
+    let p = provider.trim().clone()
+    if p != "codex" && p != "grok" && p != "google" { return Option.None }
+    let part = match entry.clone().get_view(p.clone()) {
+        .Some(x) => if x.to_owned() is .Object { x.to_owned() } else { return Option.None },
+        .None => return Option.None,
+    }
+    let value = match part.clone().get_view("value") {
+        .Some(v) => if v.to_owned() is .Object { v.to_owned() } else { return Option.None },
+        .None => return Option.None,
+    }
+    let at = fx.core.util.get_i64(part, "at_ms", 0i64)
+    let period = period_label(period_in)
+    let source = if p == "codex" { "chatgpt".clone() } else if p == "grok" { "grok".clone() } else { "google".clone() }
+    let mut_codex: std.json.Value = fx.core.util.jnull()
+    let mut_grok: std.json.Value = fx.core.util.jnull()
+    let mut_google: std.json.Value = fx.core.util.jnull()
+    if p == "codex" { mut_codex = value } else if p == "grok" { mut_grok = value } else { mut_google = value }
+    let o = std.json.object()
+    o.push("kind", fx.core.util.jstr("usage".clone()))
+    o.push("schema_version", fx.core.util.ju64(2u64))
+    o.push("source", fx.core.util.jstr(source))
+    o.push("period", fx.core.util.jstr(period))
+    o.push("status", fx.core.util.jstr("ready".clone()))
+    o.push("reason", fx.core.util.jnull())
+    o.push("fetched_at_ms", if at > 0i64 { fx.core.util.ji64(at) } else { fx.core.util.jnull() })
+    o.push("budget", fx.core.util.jnull())
+    o.push("totals", zero_totals())
+    o.push("models", .List { items: fx.core.util.jarr() })
+    o.push("codex", mut_codex)
+    o.push("grok", mut_grok)
+    o.push("google", mut_google)
+    o.push("token_pass", fx.core.util.jnull())
+    Option.Some(o.finish())
+}
+
+/// One shared-cache entry from up to three gateway snapshots: `today`,
+/// `finished.days_7` from the week snapshot and `finished.month` from the
+/// month snapshot (upstream fetches today, the six finished days and the
+/// month's finished days in one job, `src/usage/usage.zig collect`), plus the
+/// budget and any codex/grok/google sections the snapshots carry.
+pub fn usage_cache_entry_with_ranges(today_snap: Option<std.json.Value>, week_snap: Option<std.json.Value>, month_snap: Option<std.json.Value>, now_ms: i64) -> std.json.Value {
+    let o = std.json.object()
+    let mut_today: Vec<std.json.Value> = []
+    match today_snap.clone() { .Some(s) => if usage_is_ready(s.clone()) { mut_today.push(s) }, .None => () }
+    if !mut_today.is_empty() {
+        let s = mut_today[0u64].clone()
+        let fetched = fx.core.util.get_i64(s.clone(), "fetched_at_ms", now_ms)
+        let t = std.json.object()
+        t.push("day", fx.core.util.ji64(utc_day(fetched.clone())))
+        t.push("at_ms", fx.core.util.ji64(fetched))
+        t.push("models", snapshot_models(s))
+        o.push("today", t.finish())
+    }
+    let mut_week: Vec<std.json.Value> = []
+    match week_snap.clone() { .Some(s) => if usage_is_ready(s.clone()) { mut_week.push(s) }, .None => () }
+    let mut_month: Vec<std.json.Value> = []
+    match month_snap.clone() { .Some(s) => if usage_is_ready(s.clone()) { mut_month.push(s) }, .None => () }
+    if !mut_week.is_empty() || !mut_month.is_empty() {
+        let base_snap: std.json.Value = if !mut_week.is_empty() { mut_week[0u64].clone() } else { mut_month[0u64].clone() }
+        let fetched = fx.core.util.get_i64(base_snap.clone(), "fetched_at_ms", now_ms)
+        let f = std.json.object()
+        f.push("day", fx.core.util.ji64(utc_day(fetched.clone())))
+        f.push("at_ms", fx.core.util.ji64(fetched))
+        if !mut_week.is_empty() {
+            f.push("days_7", snapshot_models(mut_week[0u64].clone()))
+        } else {
+            f.push("days_7", .List { items: fx.core.util.jarr() })
+        }
+        if !mut_month.is_empty() {
+            f.push("month", snapshot_models(mut_month[0u64].clone()))
+        } else {
+            f.push("month", .List { items: fx.core.util.jarr() })
+        }
+        o.push("finished", f.finish())
+    }
+    let mut_budget: Vec<std.json.Value> = []
+    match today_snap.clone() { .Some(s) => match snapshot_budget_part(s.clone(), now_ms.clone()) { .Some(b) => mut_budget.push(b), .None => () }, .None => () }
+    match week_snap.clone() { .Some(s) => match snapshot_budget_part(s.clone(), now_ms.clone()) { .Some(b) => mut_budget.push(b), .None => () }, .None => () }
+    match month_snap.clone() { .Some(s) => match snapshot_budget_part(s.clone(), now_ms.clone()) { .Some(b) => mut_budget.push(b), .None => () }, .None => () }
+    if !mut_budget.is_empty() { o.push("budget", mut_budget[0u64].clone()) }
+    let mut_token_pass: Vec<std.json.Value> = []
+    for snap_opt in [today_snap.clone(), week_snap.clone(), month_snap.clone()] {
+        match snap_opt {
+            .Some(s) => if mut_token_pass.is_empty() {
+                match snapshot_token_pass_part(s.clone(), now_ms.clone()) { .Some(part) => mut_token_pass.push(part), .None => () }
+            },
+            .None => (),
+        }
+    }
+    if !mut_token_pass.is_empty() { o.push("token_pass", mut_token_pass[0u64].clone()) }
+    for name in ["codex".clone(), "grok".clone(), "google".clone()] {
+        let mut_part: Vec<std.json.Value> = []
+        for snap_opt in [today_snap.clone(), week_snap.clone(), month_snap.clone()] {
+            match snap_opt {
+                .Some(s) => if mut_part.is_empty() {
+                    match usage_cache_part_from_snapshot(s.clone(), name.clone(), now_ms.clone()) { .Some(part) => mut_part.push(part), .None => () }
+                },
+                .None => (),
+            }
+        }
+        if !mut_part.is_empty() { o.push(name.clone(), mut_part[0u64].clone()) }
+    }
+    o.finish()
+}
+
+/// Full gateway entry for a period snapshot: the other two ranges are fetched
+/// so the cache holds `days_7` and `month` together. None unless `snap` is
+/// ready.
+pub fn usage_gateway_entry_from_snapshot(snap: std.json.Value, period: str, now_ms: i64) -> Option<std.json.Value> needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !usage_is_ready(snap.clone()) { return Option.None }
+    let today_snap = if period == "today" { snap.clone() } else { usage_snapshot_fetch("gateway".clone(), "today".clone()) }
+    let week_snap = if period == "7d" { snap.clone() } else { usage_snapshot_fetch("gateway".clone(), "7d".clone()) }
+    let month_snap = if period == "month" { snap.clone() } else { usage_snapshot_fetch("gateway".clone(), "month".clone()) }
+    Option.Some(usage_cache_entry_with_ranges(Option.Some(today_snap), Option.Some(week_snap), Option.Some(month_snap), now_ms))
+}
+
+fn usage_fetch_gateway_cache_entry(now_ms: i64) -> Option<std.json.Value> needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let today_snap = usage_snapshot_fetch("gateway".clone(), "today".clone())
+    let week_snap = usage_snapshot_fetch("gateway".clone(), "7d".clone())
+    let month_snap = usage_snapshot_fetch("gateway".clone(), "month".clone())
+    if !usage_is_ready(today_snap.clone()) && !usage_is_ready(week_snap.clone()) && !usage_is_ready(month_snap.clone()) { return Option.None }
+    Option.Some(usage_cache_entry_with_ranges(Option.Some(today_snap), Option.Some(week_snap), Option.Some(month_snap), now_ms))
+}
+
+/// The shared use cache entry reshaped as the `fx.core.usage` snapshot the
+/// renderers take: `today.models` for `today`, `finished.days_7` for `7d`,
+/// `finished.month` for `month`, the entry's budget, totals summed across the
+/// model rows, and the `codex`/`grok`/`google` sections when the entry has
+/// them (upstream `src/usage/view.zig buildParts` + `Dashboard.snapshot`).
+pub fn usage_snapshot_from_cache_entry(entry: std.json.Value, period_in: str) -> std.json.Value {
+    let period = period_label(period_in)
+    let mut_models: std.json.Value = .List { items: fx.core.util.jarr() }
+    let mut_at: i64 = 0i64
+    if period == "today" {
+        match entry.clone().get_view("today") {
+            .Some(tv) => if tv.to_owned() is .Object {
+                let t = tv.to_owned()
+                match t.clone().get_view("models") { .Some(m) => if m.to_owned() is .List { mut_models = m.to_owned() }, .None => () }
+                mut_at = fx.core.util.get_i64(t, "at_ms", 0i64)
+            },
+            .None => (),
+        }
+    } else {
+        match entry.clone().get_view("finished") {
+            .Some(fv) => if fv.to_owned() is .Object {
+                let f = fv.to_owned()
+                let key = if period == "7d" { "days_7".clone() } else { "month".clone() }
+                match f.clone().get_view(key.clone()) { .Some(m) => if m.to_owned() is .List { mut_models = m.to_owned() }, .None => () }
+                mut_at = fx.core.util.get_i64(f, "at_ms", 0i64)
+            },
+            .None => (),
+        }
+    }
+    let mut_req: u64 = 0u64
+    let mut_in: u64 = 0u64
+    let mut_out: u64 = 0u64
+    let mut_cr: u64 = 0u64
+    let mut_cw: u64 = 0u64
+    let mut_rs: u64 = 0u64
+    let mut_cost: f64 = 0.0
+    match mut_models.clone() {
+        .List { items } => {
+            for i in 0..items.len() {
+                let row = std.buf.get(items, i).clone()
+                let .Some(tv) = row.get_view("totals") else { continue }
+                let t = tv.to_owned()
+                mut_req += fx.core.util.get_u64(t.clone(), "request_count", 0u64)
+                mut_in += fx.core.util.get_u64(t.clone(), "input_tokens", 0u64)
+                mut_out += fx.core.util.get_u64(t.clone(), "output_tokens", 0u64)
+                mut_cr += fx.core.util.get_u64(t.clone(), "cache_read_tokens", 0u64)
+                mut_cw += fx.core.util.get_u64(t.clone(), "cache_write_tokens", 0u64)
+                mut_rs += fx.core.util.get_u64(t.clone(), "reasoning_tokens", 0u64)
+                match t.clone().get_view("spend") {
+                    .Some(sv) => { mut_cost += sv.as_f64() ?? 0.0 },
+                    .None => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    let totals = std.json.object()
+    totals.push("total_tokens", fx.core.util.ju64(mut_in + mut_out + mut_cr + mut_cw))
+    totals.push("input_tokens", fx.core.util.ju64(mut_in))
+    totals.push("output_tokens", fx.core.util.ju64(mut_out))
+    totals.push("cache_read_tokens", fx.core.util.ju64(mut_cr))
+    totals.push("cache_write_tokens", fx.core.util.ju64(mut_cw))
+    totals.push("reasoning_tokens", fx.core.util.ju64(mut_rs))
+    totals.push("request_count", fx.core.util.ju64(mut_req))
+    totals.push("spend", std.json.Value.from_f64(mut_cost))
+    let mut_budget: std.json.Value = fx.core.util.jnull()
+    match entry.clone().get_view("budget") {
+        .Some(bv) => if bv.to_owned() is .Object {
+            match bv.to_owned().get_view("value") {
+                .Some(v) => if v.to_owned() is .Object { mut_budget = v.to_owned() },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let mut_codex: std.json.Value = fx.core.util.jnull()
+    match entry.clone().get_view("codex") {
+        .Some(p) => if p.to_owned() is .Object {
+            match p.to_owned().get_view("value") { .Some(v) => if v.to_owned() is .Object { mut_codex = v.to_owned() }, .None => () }
+        },
+        .None => (),
+    }
+    let mut_grok: std.json.Value = fx.core.util.jnull()
+    match entry.clone().get_view("grok") {
+        .Some(p) => if p.to_owned() is .Object {
+            match p.to_owned().get_view("value") { .Some(v) => if v.to_owned() is .Object { mut_grok = v.to_owned() }, .None => () }
+        },
+        .None => (),
+    }
+    let mut_google: std.json.Value = fx.core.util.jnull()
+    match entry.clone().get_view("google") {
+        .Some(p) => if p.to_owned() is .Object {
+            match p.to_owned().get_view("value") { .Some(v) => if v.to_owned() is .Object { mut_google = v.to_owned() }, .None => () }
+        },
+        .None => (),
+    }
+    let mut_token_pass: std.json.Value = fx.core.util.jnull()
+    match entry.clone().get_view("token_pass") {
+        .Some(p) => {
+            let pv = p.to_owned()
+            let pass_v: std.json.Value = match pv.clone().get_view("value") {
+                .Some(v) => v.to_owned(),
+                .None => pv,
+            }
+            mut_token_pass = normalize_token_pass_value(pass_v)
+        },
+        .None => (),
+    }
+    let o = std.json.object()
+    o.push("kind", fx.core.util.jstr("usage".clone()))
+    o.push("schema_version", fx.core.util.ju64(2u64))
+    o.push("source", fx.core.util.jstr("ai_gateway".clone()))
+    o.push("period", fx.core.util.jstr(period))
+    o.push("status", fx.core.util.jstr("ready".clone()))
+    o.push("reason", fx.core.util.jnull())
+    o.push("fetched_at_ms", if mut_at > 0i64 { fx.core.util.ji64(mut_at) } else { fx.core.util.jnull() })
+    o.push("budget", mut_budget)
+    o.push("totals", totals.finish())
+    o.push("models", mut_models)
+    o.push("codex", mut_codex)
+    o.push("grok", mut_grok)
+    o.push("google", mut_google)
+    o.push("token_pass", mut_token_pass)
+    o.finish()
+}
+
+/// One shared-cache entry built from a ready `usage_snapshot` fetch: the
+/// `today` part for period `today`, the `finished` part for `7d`/`month`
+/// (the other range stays empty), and the `budget` part when the snapshot
+/// carries one.
+pub fn usage_cache_entry_from_snapshot(snapshot: std.json.Value, period: str, now_ms: i64) -> std.json.Value {
+    let fetched = fx.core.util.get_i64(snapshot.clone(), "fetched_at_ms", now_ms)
+    let day = utc_day(fetched.clone())
+    let models: std.json.Value = match snapshot.clone().get_view("models") {
+        .Some(m) => if m.to_owned() is .List { m.to_owned() } else { .List { items: fx.core.util.jarr() } },
+        .None => .List { items: fx.core.util.jarr() },
+    }
+    let o = std.json.object()
+    if period == "today" {
+        let t = std.json.object()
+        t.push("day", fx.core.util.ji64(day.clone()))
+        t.push("at_ms", fx.core.util.ji64(fetched.clone()))
+        t.push("models", models)
+        o.push("today", t.finish())
+    } else {
+        let f = std.json.object()
+        f.push("day", fx.core.util.ji64(day))
+        f.push("at_ms", fx.core.util.ji64(fetched.clone()))
+        if period == "month" {
+            f.push("days_7", .List { items: fx.core.util.jarr() })
+            f.push("month", models)
+        } else {
+            f.push("days_7", models)
+            f.push("month", .List { items: fx.core.util.jarr() })
+        }
+        o.push("finished", f.finish())
+    }
+    match snapshot.clone().get_view("budget") {
+        .Some(b) => {
+            let bv = b.to_owned()
+            if bv.clone() is .Object {
+                let bo = std.json.object()
+                bo.push("at_ms", fx.core.util.ji64(fetched.clone()))
+                bo.push("value", bv)
+                o.push("budget", bo.finish())
+            }
+        },
+        .None => (),
+    }
+    for name in ["codex".clone(), "grok".clone(), "google".clone()] {
+        match usage_cache_part_from_snapshot(snapshot.clone(), name.clone(), now_ms.clone()) {
+            .Some(part) => o.push(name.clone(), part),
+            .None => (),
+        }
+    }
+    o.finish()
+}
+
+/// Refreshes the shared usage cache the way the refresh host does (upstream
+/// `src/usage/usage.zig` `collect` + `policy.plan`): one job reads today, the
+/// six finished days (`days_7`) and the month's finished days (`month`) plus
+/// the budget, and each connected Codex/Grok/Google plan stores its own
+/// `codex`/`grok`/`google` part under its sign-in identity. Returns whether
+/// the gateway entry was updated and the merged entry.
+pub fn usage_cache_refresh_gateway(period: str, now_ms: i64, held: Option<std.json.Value>) -> (bool, Option<std.json.Value>) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    for p in ["codex".clone(), "grok".clone(), "google".clone()] {
+        match usage_provider_cache_identity(p.clone()) {
+            .Some(ident_p) => {
+                let snap_p = usage_snapshot_fetch(p.clone(), "month".clone())
+                match usage_cache_part_from_snapshot(snap_p, p.clone(), now_ms.clone()) {
+                    .Some(part) => {
+                        let e_p = fx.core.config.json_obj_set(fx.core.config.empty_obj(), p.clone(), part)
+                        let _ = usage_cache_store(ident_p, e_p, now_ms.clone(), Option.None)
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    let _ = period
+    let .Some(ident) = usage_gateway_cache_identity() else { return (false, Option.None) }
+    match usage_fetch_gateway_cache_entry(now_ms.clone()) {
+        .Some(entry) => match usage_cache_store(ident, entry, now_ms, held) {
+            .Some(merged) => (true, Option.Some(merged)),
+            .None => (false, Option.None),
+        },
+        .None => (false, Option.None),
+    }
+}
+
+pub fn usage_builtin_providers() -> Vec<str> {
+    ["gateway".clone(), "codex".clone(), "grok".clone(), "google".clone()]
+}
+
+pub fn usage_connected_providers() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in usage_builtin_providers() {
+        if fx.core.providers.resolve_auth(p.clone()).ok { out.push(p.clone()) }
+    }
+    out
+}
+
+pub fn usage_configured_connection_names() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let root = fx.core.config.load_settings_file()
+    match root.get_view("providers") {
+        .Some(pv) => match pv.to_owned() {
+            .Object { keys, values } => {
+                let _ = values
+                for i in 0..keys.len() {
+                    let nm = keys[i].clone()
+                    if nm == "gateway" || nm == "codex" || nm == "grok" || nm == "google" { continue }
+                    out.push(nm)
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+/// Every connected built-in account's report plus a row for each configured
+/// connection (listed, never fetched), in upstream row order.
+pub fn usage_accounts_overview(period: str) -> std.json.Value needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let label = period_label(period.clone())
+    let rows: Vec<std.json.Value> = []
+    for p in usage_connected_providers() {
+        let snap = usage_snapshot(p.clone(), label.clone())
+        let r = std.json.object()
+        let acc = std.json.object()
+        acc.push("built_in", fx.core.util.jstr(p.clone()))
+        r.push("account", acc.finish())
+        r.push("status", fx.core.util.jstr(fx.core.util.get_str(snap.clone(), "status", "ready")))
+        let fetched_v: std.json.Value = match snap.clone().get_view("fetched_at_ms") { .Some(fv) => fv.to_owned(), .None => fx.core.util.jnull() }
+        r.push("fetched_at_ms", fetched_v)
+        r.push("report", snap.clone())
+        rows.push(r.finish())
+    }
+    for nm in usage_configured_connection_names() {
+        let r = std.json.object()
+        let acc = std.json.object()
+        acc.push("configured", fx.core.util.jstr(nm.clone()))
+        r.push("account", acc.finish())
+        r.push("status", fx.core.util.jstr("unavailable".clone()))
+        r.push("reason", fx.core.util.jstr("unsupported_provider".clone()))
+        r.push("fetched_at_ms", fx.core.util.jnull())
+        r.push("report", fx.core.util.jnull())
+        rows.push(r.finish())
+    }
+    let o = std.json.object()
+    o.push("kind", fx.core.util.jstr("usage_accounts".clone()))
+    o.push("schema_version", fx.core.util.ju64(1u64))
+    o.push("period", fx.core.util.jstr(label.clone()))
+    o.push("now_ms", fx.core.util.ji64(fx.core.util.now_ms()))
+    o.push("rows", fx.core.util.jarr_val(rows))
+    o.finish()
+}
+
+pub fn usage_accounts_render_text(overview: std.json.Value, period: str) -> str {
+    let label = period_label(period)
+    let out = "Connected accounts (${label}, UTC)\n".clone()
+    match overview.clone().get_view("rows") {
+        .Some(rv) => match rv.to_owned() {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let row = std.buf.get(items, i).clone()
+                    let acc = uc_part(row.clone(), "account".clone())
+                    let built = fstr(acc.clone(), "built_in")
+                    let cfg = fstr(acc.clone(), "configured")
+                    let name = if !built.is_empty() { built } else { cfg }
+                    out.push("\n${fx.core.util.terminal_safe(name)}\n")
+                    if fx.core.util.get_str(acc.clone(), "built_in", "").is_empty() {
+                        out.push("Unavailable: usage isn't shown for this provider yet.\n")
+                    } else {
+                        let rep = uc_part(row.clone(), "report".clone())
+                        out.push(usage_render_text(rep, label.clone()))
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+/// Renders the `fx usage` snapshot as upstream output_contracts.UsageSnapshot
+/// text: AI Gateway reports, Codex plans, Grok allowances, Google AI Ultra.
+pub fn usage_render_text(snapshot: std.json.Value, period: str) -> str {
+    let source = fx.core.util.get_str(snapshot.clone(), "source", "ai_gateway")
+    if source == "chatgpt" { return render_codex_text(snapshot, period) }
+    if source == "grok" { return render_grok_text(snapshot) }
+    if source == "google" { return render_google_text(snapshot) }
+    render_gateway_text(snapshot, period)
+}
+
+pub fn usage_is_ready(snapshot: std.json.Value) -> bool {
+    fx.core.util.get_str(snapshot, "status", "") == "ready"
+}

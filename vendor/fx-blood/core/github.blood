@@ -1,0 +1,279 @@
+/// GitHub context, publish and workflow prompt helpers.
+/// Port of upstream `src/core/github/**`:
+///   git_context.zig (snapshot formatting, part trimming, query table),
+///   github_publish.zig (draft parsing, publish argv and result mapping),
+///   github_workflows.zig (draft prompt builder).
+/// Pure and testable: git execution and `gh` spawning are I/O injected by
+/// callers; no process is started here.
+namespace fx.core.github
+
+// ---------------------------------------------------------------------------
+// git_context.zig
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) pub enum Part { Inside, Branch, Log, Status, Staged, Unstaged }
+
+pub fn part_name(p: Part) -> str {
+    match p {
+        .Inside => "inside".clone(),
+        .Branch => "branch".clone(),
+        .Log => "log".clone(),
+        .Status => "status".clone(),
+        .Staged => "staged".clone(),
+        .Unstaged => "unstaged".clone(),
+    }
+}
+
+/// Why `query_parts` has no value for a part it asked git for.
+@derive(Copy, Eq) pub enum Unfinished {
+    /// The deadline passed before the query finished or started.
+    Timeout,
+    /// A signal ended the query's git.
+    Signal,
+}
+
+pub fn unfinished_name(u: Unfinished) -> str {
+    match u {
+        .Timeout => "timeout".clone(),
+        .Signal => "signal".clone(),
+    }
+}
+
+/// What each git query printed, or None when it failed or printed nothing.
+pub struct Parts {
+    refused: bool = false,
+    in_git_repo: bool = false,
+    branch: Option<str> = Option.None,
+    status: Option<str> = Option.None,
+    log: Option<str> = Option.None,
+    staged: Option<str> = Option.None,
+    unstaged: Option<str> = Option.None,
+    /// Parts git did not finish, and why (flags bitmask + signal).
+    timed_out: bool = false,
+    signal: Option<u32> = Option.None,
+}
+
+pub struct Snapshot {
+    in_git_repo: bool,
+    text: str,
+}
+
+/// The most output `queryParts` reads from one query; a query that prints
+/// more is left out.
+pub const TRACE_OUTPUT_LIMIT: u64 = 1048576u64
+
+pub struct GitQuery {
+    part: Part,
+    subcommand: str,
+    args: Vec<str>,
+}
+
+/// Every git command the snapshot runs. The ones that read the index come
+/// last, so a slow or blocked index still leaves the branch and the commits.
+pub fn snapshot_queries() -> Vec<GitQuery> {
+    let out: Vec<GitQuery> = []
+    out.push(GitQuery { part: Part.Inside, subcommand: "rev-parse".clone(), args: ["--is-inside-work-tree".clone()] })
+    out.push(GitQuery { part: Part.Branch, subcommand: "branch".clone(), args: ["--show-current".clone()] })
+    out.push(GitQuery { part: Part.Log, subcommand: "log".clone(), args: ["--oneline".clone(), "-5".clone()] })
+    out.push(GitQuery { part: Part.Status, subcommand: "status".clone(), args: ["--short".clone(), "--branch".clone()] })
+    out.push(GitQuery { part: Part.Staged, subcommand: "diff".clone(), args: ["--stat".clone(), "--cached".clone()] })
+    out.push(GitQuery { part: Part.Unstaged, subcommand: "diff".clone(), args: ["--stat".clone()] })
+    out
+}
+
+/// The direct read-only executor runs commands only on macOS and Linux.
+pub fn direct_supported(os: str) -> bool {
+    os == "macos" || os == "linux"
+}
+
+/// `stdout` without the line breaks at its end, or None when nothing is
+/// left, so its first line keeps the spaces git starts it with.
+pub fn without_trailing_newline(stdout: str) -> Option<str> {
+    let end = stdout.len
+    while end > 0u64 {
+        let b = stdout.byte(end - 1u64)
+        if b != 13u8 && b != 10u8 { break }
+        end -= 1u64
+    }
+    if end == 0u64 { return Option.None }
+    if end == stdout.len { return Option.Some(stdout.clone()) }
+    Option.Some(stdout[0..end].clone())
+}
+
+/// `stdout` without the whitespace around it, or None when nothing is left.
+pub fn trimmed_owned(stdout: str) -> Option<str> {
+    let trimmed = std.text.trim_matches(stdout.clone(), " \t\r\n".clone())
+    if trimmed.is_empty() { return Option.None }
+    Option.Some(trimmed.clone())
+}
+
+/// `inside` output is a repository only when it is exactly "true".
+pub fn inside_is_repo(text: Option<str>) -> bool {
+    match text {
+        .Some(value) => value == "true",
+        .None => false,
+    }
+}
+
+fn write_body(value: Option<str>, fallback: str) -> str {
+    let body: str = match value {
+        .Some(text) => text.clone(),
+        .None => fallback.clone(),
+    }
+    if body.len == 0u64 || body.byte(body.len - 1u64) != 10u8 {
+        return "${body}\n"
+    }
+    body
+}
+
+/// Null git values match the core fallback text exactly:
+/// Branch unavailable, status/commits unavailable, diff stats none.
+pub fn format_snapshot(branch: Option<str>, status: Option<str>, log: Option<str>, staged: Option<str>, unstaged: Option<str>) -> str {
+    let branch_text: str = match branch {
+        .Some(text) => text.clone(),
+        .None => "unavailable".clone(),
+    }
+    let status_text = write_body(status.clone(), "unavailable".clone())
+    let log_text = write_body(log.clone(), "unavailable".clone())
+    let staged_text = write_body(staged.clone(), "none".clone())
+    let unstaged_text = write_body(unstaged.clone(), "none".clone())
+    "Git snapshot\nBranch: ${branch_text}\n\nStatus:\n${status_text}\nRecent commits:\n${log_text}\nStaged diff stat:\n${staged_text}\nUnstaged diff stat:\n${unstaged_text}"
+}
+
+/// A refusal does not claim the directory is outside a repository.
+pub fn snapshot_from_parts(parts: Parts) -> Snapshot {
+    Snapshot {
+        in_git_repo: parts.refused || parts.in_git_repo,
+        text: format_snapshot(parts.branch, parts.status, parts.log, parts.staged, parts.unstaged),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// github_publish.zig
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) pub enum Workflow { PullRequest, Issue }
+
+pub struct Draft {
+    title: str,
+    body: str,
+}
+
+pub struct PublishResult {
+    ok: bool,
+    text: str,
+}
+
+/// Returns the title line without the Markdown that GitHub shows literally in
+/// a title: a leading heading marker and bold wrapping the whole line.
+pub fn plain_title(line: str) -> str {
+    let trimmed = std.text.trim_matches(line.clone(), " \t\r\n".clone()).clone()
+    // Number of leading '#' bytes.
+    let mut_hashes = 0u64
+    while mut_hashes < trimmed.len && trimmed.byte(mut_hashes) == 35u8 {
+        mut_hashes += 1u64
+    }
+    let hashes = mut_hashes
+    let heading_after: str = if hashes >= 1u64 && hashes <= 6u64 && (hashes == trimmed.len || trimmed.byte(hashes) == 32u8 || trimmed.byte(hashes) == 9u8) {
+        std.text.trim_matches(trimmed[hashes..trimmed.len].clone(), " \t".clone()).clone()
+    } else {
+        trimmed.clone()
+    }
+    let bold = "**".clone()
+    if heading_after.len > 4u64 && heading_after.starts_with(bold.clone()) && heading_after.ends_with(bold.clone()) {
+        let inner = heading_after[bold.len..heading_after.len - bold.len].clone()
+        let found: Option<u64> = try { Option.Some(inner.find(bold.clone())?) } catch { std.NotFound { .. } => Option.None }
+        match found {
+            .Some(_) => return heading_after.clone(),
+            .None => return std.text.trim_matches(inner.clone(), " \t".clone()).clone(),
+        }
+    }
+    heading_after.clone()
+}
+
+/// Splits a drafted PR or issue into its title line and Markdown body. The
+/// draft prompts always ask for both, so text without a body is not a draft
+/// (upstream `error.InvalidGithubDraft` -> None).
+pub fn parse_draft(text: str) -> Option<Draft> {
+    let trimmed = std.text.trim(text.clone()).clone()
+    let first_break: Option<u64> = try { Option.Some(trimmed.find("\n".clone())?) } catch { std.NotFound { .. } => Option.None }
+    let at = match first_break {
+        .Some(pos) => pos,
+        .None => return Option.None,
+    }
+    let title = plain_title(trimmed[0..at].clone())
+    if title.len == 0u64 { return Option.None }
+    let body = std.text.trim_start(trimmed[at + 1u64..trimmed.len].clone()).clone()
+    Option.Some(Draft { title: title, body: body })
+}
+
+pub fn build_publish_argv(workflow: Workflow, title: str, body: str) -> Vec<str> {
+    let argv: Vec<str> = []
+    argv.push("gh".clone())
+    match workflow {
+        .PullRequest => argv.push("pr".clone()),
+        .Issue => argv.push("issue".clone()),
+    }
+    argv.push("create".clone())
+    argv.push("--title".clone())
+    argv.push(title.clone())
+    argv.push("--body".clone())
+    argv.push(body.clone())
+    argv
+}
+
+/// Maps a spawn failure: missing `gh` executable becomes a handled failure.
+/// Other spawn errors propagate upstream.
+pub fn publish_result_missing_gh() -> PublishResult {
+    PublishResult { ok: false, text: "gh CLI not found in PATH".clone() }
+}
+
+pub fn publish_result_from_process(success: bool, stdout: str, stderr: str) -> PublishResult {
+    if !success {
+        let stderr_trimmed = std.text.trim_matches(stderr.clone(), " \t\r\n".clone())
+        if !stderr_trimmed.is_empty() {
+            return PublishResult { ok: false, text: stderr_trimmed.clone() }
+        }
+        return PublishResult { ok: false, text: "gh command failed".clone() }
+    }
+    let stdout_trimmed = std.text.trim_matches(stdout.clone(), " \t\r\n".clone())
+    if stdout_trimmed.is_empty() {
+        return PublishResult { ok: true, text: "created successfully".clone() }
+    }
+    PublishResult { ok: true, text: stdout_trimmed.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// github_workflows.zig: draft prompt builder.
+// ---------------------------------------------------------------------------
+
+fn build_draft_prompt(workflow: Workflow, context: str, snapshot_text: str) -> str {
+    let opener: str = match workflow {
+        .PullRequest => "pull request for the current branch".clone(),
+        .Issue => "issue from the current context".clone(),
+    }
+    let inspect: str = match workflow {
+        .PullRequest => "read relevant files".clone(),
+        .Issue => "inspect relevant files, errors, or logs".clone(),
+    }
+    let sections: str = match workflow {
+        .PullRequest => "'## Summary' and '## Testing'".clone(),
+        .Issue => "'## Summary', '## Steps to Reproduce', '## Expected', and '## Actual'".clone(),
+    }
+    let target: str = match workflow {
+        .PullRequest => "PR".clone(),
+        .Issue => "issue".clone(),
+    }
+    let ctx_prefix: str = if context.len > 0u64 { " Additional context: ".clone() } else { "".clone() }
+    let ctx_suffix: str = if context.len > 0u64 { ".".clone() } else { "".clone() }
+    "Draft a GitHub ${opener}. Reply in the same natural language as the current session.${ctx_prefix}${context}${ctx_suffix} Use this prepared git snapshot first and avoid shell commands unless they are truly necessary:\n\n${snapshot_text}\n\nIf you need more context, ${inspect}. Return only: a plain-text title line without Markdown, a blank line, then a GitHub-flavored Markdown body with sections ${sections}. Do not create the ${target} with gh or publish anything unless I explicitly ask you to."
+}
+
+/// Upstream `buildPromptFromSnapshot`: trims the context, requires a git
+/// repository for a pull request (None = error.NotGitRepository), and builds
+/// the draft prompt from the snapshot text.
+pub fn build_prompt_from_snapshot(workflow: Workflow, context: str, in_git_repo: bool, snapshot_text: str) -> Option<str> {
+    let trimmed = std.text.trim(context.clone()).clone()
+    if workflow is .PullRequest && !in_git_repo { return Option.None }
+    Option.Some(build_draft_prompt(workflow, trimmed, snapshot_text))
+}

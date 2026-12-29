@@ -1,0 +1,1028 @@
+/// Skill discovery, SKILL.md metadata parsing, resource access and managed
+/// installation for the FX Blood port.
+namespace fx.core.skills
+
+pub const MAX_FRONTMATTER_BYTES: u64 = 64 * 1024
+pub const MAX_NAME_BYTES: u64 = 256
+pub const OPEN_CHUNK_BYTES: u64 = 8000
+
+const DIAG_PREFIX: str = "skill discovery warning: "
+
+pub struct Skill {
+    pub name: str,
+    pub description: str,
+    pub body: str,
+    pub dir: str,
+    pub source: str,
+    pub resources: Vec<str>,
+}
+
+pub struct ParsedSkill {
+    pub name: str,
+    pub description: str,
+    pub body: str,
+}
+
+pub struct Root {
+    pub path: str,
+    pub source: str,
+    /// Authority governing symlinked candidates and SKILL.md inside this root.
+    /// Empty for the managed root, where candidate links are not followed.
+    pub authority: str = "",
+}
+
+pub fn validate_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES { return false }
+    if name == "." || name == ".." { return false }
+    if name.starts_with("/") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+        if b == 47u8 || b == 92u8 { return false }
+    }
+    true
+}
+
+pub fn valid_resource_path(p: str) -> bool {
+    if p.is_empty() || p.starts_with("/") || p.contains("\\") { return false }
+    for part in p.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+fn strip_cr(line: str) -> str {
+    if line.len() > 0u64 && line.byte(line.len() - 1u64) == 13u8 {
+        return line[0..line.len() - 1u64].clone()
+    }
+    line.clone()
+}
+
+fn clone_opt(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => Option.Some(s.clone()),
+        .None => Option.None,
+    }
+}
+
+fn lead_spaces(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 32u8 || b == 9u8 { i += 1u64 } else { break }
+    }
+    i
+}
+
+fn is_blank_line(line: str) -> bool {
+    line.trim().is_empty()
+}
+
+fn trim_comment(value: str) -> str {
+    let end: u64 = value.len()
+    let i: u64 = 0
+    while i < value.len() {
+        if value.byte(i) == 35u8 {
+            if i == 0u64 || value.byte(i - 1u64) == 32u8 || value.byte(i - 1u64) == 9u8 {
+                end = i
+                break
+            }
+        }
+        i += 1u64
+    }
+    return value[0..end].trim().clone()
+}
+
+fn unquote_value(value: str) -> str fails { fx.core.types.Error } {
+    let v = value.trim()
+    if v.is_empty() { return "" }
+    let q = v.byte(0)
+    if q == 34u8 || q == 39u8 {
+        if v.len() < 2u64 || v.byte(v.len() - 1u64) != q {
+            fail fx.core.types.err("malformed quote in skill metadata")
+        }
+        let inner = v[1u64..v.len() - 1u64]
+        let out = std.bytes.Bytes.with_capacity(inner.len)
+        let i: u64 = 0
+        while i < inner.len() {
+            let b = inner.byte(i)
+            if q == 34u8 && b == 92u8 && i + 1u64 < inner.len() {
+                let nb = inner.byte(i + 1u64)
+                if nb == 110u8 { out.push_str("\n") }
+                else if nb == 116u8 { out.push_str("\t") }
+                else if nb == 114u8 { out.push_str("\r") }
+                else if nb == 34u8 { out.push_str("\"") }
+                else if nb == 92u8 { out.push_str("\\") }
+                else { out.push_byte(92u8); out.push_byte(nb) }
+                i += 2u64
+                continue
+            }
+            if q == 39u8 && b == 39u8 && i + 1u64 < inner.len() && inner.byte(i + 1u64) == 39u8 {
+                out.push_str("'")
+                i += 2u64
+                continue
+            }
+            out.push_byte(b)
+            i += 1u64
+        }
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    trim_comment(v)
+}
+
+fn is_block_scalar(raw_value: str) -> bool {
+    let v = raw_value.trim()
+    v == ">" || v == ">-" || v == ">+" || v == "|" || v == "|-" || v == "|+"
+}
+
+fn decode_block(lines: Vec<str>, base: u64, style: str) -> str {
+    let stripped: Vec<str> = []
+    for raw in lines {
+        let line = strip_cr(raw)
+        if is_blank_line(line) {
+            stripped.push("".clone())
+        } else if line.len() >= base {
+            stripped.push(line[base..].clone())
+        } else {
+            stripped.push("".clone())
+        }
+    }
+    let end = stripped.len()
+    while end > 0u64 && stripped[end - 1u64].is_empty() {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        if style == ">" || style == "|" { return "\n".clone() }
+        return "".clone()
+    }
+    let literal = style.starts_with("|")
+    let strip = style.ends_with("-")
+    let out: str = ""
+    if literal {
+        for i in 0..end {
+            if i > 0u64 { out.push("\n") }
+            out.push(stripped[i])
+        }
+        if !strip { out.push("\n") }
+    } else {
+        let prev_blank = false
+        for i in 0..end {
+            let line = stripped[i]
+            let blank = line.is_empty()
+            if i > 0u64 {
+                if blank || prev_blank { out.push("\n") } else { out.push(" ") }
+            }
+            out.push(line)
+            prev_blank = blank
+        }
+        if !strip { out.push("\n") }
+    }
+    out
+}
+
+/// Parses a SKILL.md document: frontmatter between `---` lines plus body.
+pub fn parse_skill_file(content: str) -> ParsedSkill fails { fx.core.types.Error } {
+    let header_start: u64 = 0
+    if content.starts_with("---\r\n") { header_start = 5u64 }
+    else if content.starts_with("---\n") { header_start = 4u64 }
+    else if content == "---" { header_start = 3u64 }
+    else { fail fx.core.types.err("skill frontmatter is missing") }
+
+    // Locate the closing `---` line.
+    let pos = header_start
+    let closing_start: u64 = 0
+    let body_start: u64 = 0
+    let found = false
+    while pos <= content.len() {
+        let nl: Option<u64> = fx.core.util.find_opt(content[pos..], "\n")
+        let line_end: u64 = match nl { .Some(x) => pos + x, .None => content.len() }
+        let raw_line = content[pos..line_end].clone()
+        let line = strip_cr(raw_line)
+        if line == "---" {
+            closing_start = pos
+            body_start = if nl is .Some { line_end + 1u64 } else { line_end }
+            found = true
+            break
+        }
+        if nl is .None { break }
+        pos = line_end + 1u64
+        if pos - header_start > MAX_FRONTMATTER_BYTES + 4u64 {
+            fail fx.core.types.err("skill frontmatter exceeds 64 KiB")
+        }
+    }
+    if !found {
+        if content.len() > MAX_FRONTMATTER_BYTES { fail fx.core.types.err("skill frontmatter exceeds 64 KiB") }
+        fail fx.core.types.err("missing closing frontmatter delimiter")
+    }
+    if closing_start - header_start > MAX_FRONTMATTER_BYTES {
+        fail fx.core.types.err("skill frontmatter exceeds 64 KiB")
+    }
+
+    let header = content[header_start..closing_start].clone()
+    let lines = header.split("\n")
+    let saw_name = false
+    let saw_desc = false
+    let name: str = ""
+    let desc: str = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = strip_cr(lines[i])
+        i += 1u64
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            // Indented lines belong to a preceding key or nested map; the
+            // recognized keys live only at the top level.
+            continue
+        }
+        let colon: Option<u64> = fx.core.util.find_opt(trimmed, ":")
+        let .Some(ci) = colon else { continue }
+        let key = trimmed[0..ci].trim()
+        let raw_value = trimmed[ci + 1u64..].trim()
+        if key == "name" {
+            if saw_name { fail fx.core.types.err("duplicate skill key: name") }
+            saw_name = true
+            let parsed_name = unquote_value(raw_value)?
+            if parsed_name.is_empty() { fail fx.core.types.err("missing skill name") }
+            if parsed_name.len() > MAX_NAME_BYTES { fail fx.core.types.err("skill name is too long") }
+            if !validate_name(parsed_name) { fail fx.core.types.err("invalid skill name") }
+            name = parsed_name
+        } else if key == "description" {
+            if saw_desc { fail fx.core.types.err("duplicate skill key: description") }
+            saw_desc = true
+            if is_block_scalar(raw_value) {
+                let style = raw_value.trim()
+                let block_lines: Vec<str> = []
+                let base: Option<u64> = Option.None
+                let j: u64 = i
+                while j < lines.len() {
+                    let candidate = strip_cr(lines[j])
+                    if is_blank_line(candidate) {
+                        if base is .Some { block_lines.push(candidate.clone()) }
+                        j += 1u64
+                        continue
+                    }
+                    if !candidate.starts_with(" ") && !candidate.starts_with("\t") { break }
+                    let ind = lead_spaces(candidate)
+                    if base is .None { base = Option.Some(ind) }
+                    block_lines.push(candidate.clone())
+                    j += 1u64
+                }
+                i = j
+                let b: u64 = base ?? 0u64
+                desc = decode_block(block_lines, b, style)
+            } else {
+                desc = unquote_value(raw_value)?
+            }
+        }
+    }
+    if !saw_name { fail fx.core.types.err("missing skill name") }
+    if !validate_name(name) { fail fx.core.types.err("invalid skill name") }
+
+    let mut_body = content[body_start..].clone()
+    let start = skip_newlines(mut_body)
+    ParsedSkill { name: name, description: desc, body: mut_body[start..].clone() }
+}
+
+fn skip_newlines(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 10u8 || b == 13u8 { i += 1u64 } else { break }
+    }
+    i
+}
+
+fn collect_resources(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { root.clone() } else { fx.core.util.join_path(root, rel) }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let leaf = e.name.clone()
+        let child_rel = if rel.is_empty() { leaf.clone() } else { "${rel}/${leaf}" }
+        match e.kind {
+            .Dir => collect_resources(root, child_rel, mut out),
+            .File => {
+                if child_rel != "SKILL.md" && valid_resource_path(child_rel) {
+                    out.push(child_rel)
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn canonical_dir(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return path.clone() }
+}
+
+fn load_skill_dir(dir: str, source: str) -> Option<Skill> needs { std.sys.Fs } {
+    let skill_path = fx.core.util.join_path(dir, "SKILL.md")
+    let content: str = try { std.sys.Fs.read_text(skill_path)? } catch {
+        std.sys.IoError { .. } => return Option.None,
+        std.Malformed { .. } => return Option.None,
+    }
+    let parsed: ParsedSkill = try { parse_skill_file(content)? } catch { fx.core.types.Error { .. } => return Option.None }
+    let resources: Vec<str> = []
+    collect_resources(dir, "", mut resources)
+    Option.Some(Skill {
+        name: parsed.name,
+        description: parsed.description,
+        body: parsed.body,
+        dir: dir.clone(),
+        source: source.clone(),
+        resources: resources,
+    })
+}
+
+fn path_inside(base: str, path: str) -> bool needs { std.sys.Fs } {
+    if base.is_empty() { return false }
+    let b = canonical_dir(base)
+    let p = canonical_dir(path)
+    p == b || p.starts_with("${b}/")
+}
+
+/// Symlinked candidates are followed only inside the root's authority
+/// (workspace ancestor for workspace roots, home for ~/.agents/skills), the
+/// profile `skill_symlink_authorities`, or FX_SKILL_SYMLINK_AUTHORITIES.
+fn symlink_candidate_allowed(root: Root, real_dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if root.authority.is_empty() { return false }
+    if path_inside(root.authority.clone(), real_dir.clone()) { return true }
+    match fx.core.config.get_dotted("skill_symlink_authorities") {
+        .Some(v) => {
+            for auth0 in fx.core.util.str_list(v.clone(), "") {
+                let auth = auth0.clone()
+                if !auth.starts_with("/") || auth.contains("..") { continue }
+                if path_inside(auth, real_dir.clone()) { return true }
+            }
+        },
+        .None => (),
+    }
+    if std.sys.Env.var("FX_SKILL_SYMLINK_AUTHORITIES") is .Some(raw) {
+        for a in raw.split(":") {
+            let auth = a.trim().clone()
+            if !auth.starts_with("/") || auth.contains("..") { continue }
+            if path_inside(auth, real_dir.clone()) { return true }
+        }
+    }
+    false
+}
+
+fn discover_roots(roots: Vec<Root>, mut seen_paths: Vec<str>, mut out: Vec<Skill>) needs { std.sys.Fs, std.sys.Env } {
+    for root in roots {
+        let exists = try { std.sys.Fs.exists(root.path)? } catch { std.sys.IoError { .. } => false }
+        if !exists { continue }
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(root.path)? } catch { std.sys.IoError { .. } => continue }
+        for e in entries {
+            let linked = e.kind == .Symlink
+            if e.kind != .Dir && !linked { continue }
+            let dir = fx.core.util.join_path(root.path, e.name)
+            let real_dir = canonical_dir(dir.clone())
+            if linked && !symlink_candidate_allowed(root.clone(), real_dir.clone()) { continue }
+            let mut_dup = false
+            for s in seen_paths {
+                if s == real_dir { mut_dup = true }
+            }
+            if mut_dup { continue }
+            let loaded = load_skill_dir(dir.clone(), root.source)
+            if loaded is .Some(skill) {
+                seen_paths.push(real_dir)
+                out.push(skill)
+            }
+        }
+    }
+}
+
+fn skill_roots(workspace: str, home: str, managed: str) -> Vec<Root> needs { std.sys.Fs } {
+    let roots: Vec<Root> = []
+    // Walk workspace and each ancestor directory strictly below `home`
+    // (upstream skill_runtime.zig:682-714). When home is not above the
+    // workspace, the walk ends at the nearest repository root instead.
+    let home_above = !home.is_empty() && (workspace == home || workspace.starts_with("${home}/"))
+    let last_dir: str = if home_above { "".clone() } else {
+        // nearest repository root (a directory containing .git), or workspace
+        let mut_cur: str = workspace.clone()
+        let mut_found: str = workspace.clone()
+        let mut_guard: u64 = 0u64
+        while !mut_cur.is_empty() && mut_cur != "/" && mut_guard < 64u64 {
+            if (try { std.sys.Fs.exists("${mut_cur}/.git")? } catch { std.sys.IoError { .. } => false }) { mut_found = mut_cur.clone(); break }
+            let parent = fx.core.util.parent_path(mut_cur.clone())
+            if parent.is_empty() || parent == mut_cur { break }
+            mut_cur = parent
+            mut_guard += 1u64
+        }
+        mut_found
+    }
+    let cur = workspace.clone()
+    let guard: u64 = 0u64
+    while !cur.is_empty() && guard < 32u64 {
+        if !home.is_empty() && cur == home { break }
+        if cur == "/" { break }
+        roots.push(Root { path: fx.core.util.join_path(cur.clone(), ".fx/skills"), source: "workspace_fx".clone(), authority: cur.clone() })
+        roots.push(Root { path: fx.core.util.join_path(cur.clone(), ".agents/skills"), source: "workspace_agents".clone(), authority: cur.clone() })
+        if !last_dir.is_empty() && cur == last_dir { break }
+        let parent = fx.core.util.parent_path(cur.clone())
+        if parent.is_empty() || parent == cur { break }
+        cur = parent
+        guard += 1u64
+    }
+    roots.push(Root { path: managed.clone(), source: "global_fx".clone() })
+    roots.push(Root { path: fx.core.util.join_path(home.clone(), ".agents/skills"), source: "global_agents".clone(), authority: home.clone() })
+    roots
+}
+
+/// Discovers skills under explicit workspace/home/managed roots. Useful for
+/// tests and for callers that already resolved profile paths.
+pub fn discover_with(workspace: str, home: str, managed: str) -> Vec<Skill> needs { std.sys.Fs, std.sys.Env } {
+    let seen: Vec<str> = []
+    let out: Vec<Skill> = []
+    discover_roots(skill_roots(workspace, home, managed), mut seen, mut out)
+    // Stable alphabetical order, with directory as tie breaker.
+    out.sort_by({ a, b => {
+        let c = std.text.cmp(a.name, b.name)
+        if c == .Equal { std.text.cmp(a.dir, b.dir) } else { c }
+    } })
+    out
+}
+
+fn candidate_diagnostic(dir: str, reason: str) -> str {
+    "${DIAG_PREFIX}candidate \"${dir}\" was skipped because ${reason}"
+}
+
+fn link_diagnostic(path: str) -> str {
+    "${DIAG_PREFIX}candidate \"${path}\" is a symlink, and fx follows no links in this folder; move the skill folder here, or link it from ~/.agents/skills instead, then reload skills"
+}
+
+fn frontmatter_error(content: str) -> Option<str> {
+    let _ = parse_skill_file(content) catch { e => return Option.Some(e.message) }
+    Option.None
+}
+
+fn collect_link_resources(root: str, rel: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 8u64 { return }
+    let dir = if rel.is_empty() { root.clone() } else { fx.core.util.join_path(root, rel) }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let child_rel = if rel.is_empty() { e.name.clone() } else { "${rel}/${e.name}" }
+        if e.kind == .Symlink {
+            out.push(link_diagnostic(fx.core.util.join_path(root, child_rel)))
+        } else if e.kind == .Dir && valid_resource_path(child_rel.clone()) {
+            collect_link_resources(root, child_rel, depth + 1u64, mut out)
+        }
+    }
+}
+
+/// Reports discovery problems that `discover_with` otherwise skips silently:
+/// malformed `SKILL.md` frontmatter, invalid skill names, candidate folders
+/// without `SKILL.md`, and symlinked skill directories/files/resources
+/// (upstream `skill_runtime.zig:137-257`).
+pub fn collect_skill_diagnostics(workspace: str, home: str, managed: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    for root in skill_roots(workspace, home, managed) {
+        let exists = try { std.sys.Fs.exists(root.path)? } catch { std.sys.IoError { .. } => false }
+        if !exists { continue }
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(root.path)? } catch { std.sys.IoError { .. } => {
+            out.push("${DIAG_PREFIX}inventory incomplete because root \"${root.path}\" could not be read, so an unknown number of skills may be missing; fix access to the root and reload skills")
+            continue
+        } }
+        for e in entries {
+            let dir = fx.core.util.join_path(root.path, e.name.clone())
+            if e.kind == .Symlink {
+                let real_linked = canonical_dir(dir.clone())
+                if root.authority.is_empty() || !symlink_candidate_allowed(root.clone(), real_linked.clone()) {
+                    out.push(link_diagnostic(dir.clone()))
+                    continue
+                }
+                if !load_skill_dir(dir.clone(), root.source.clone()).is_some() {
+                    out.push(candidate_diagnostic(dir.clone(), "its metadata is invalid or SKILL.md is missing; fix the folder, then reload skills"))
+                }
+                continue
+            }
+            if e.kind != .Dir { continue }
+            let leaf: str = e.name.clone()
+            if !validate_name(leaf) {
+                out.push(candidate_diagnostic(dir.clone(), "its folder name is invalid; use one safe directory name without '/' or '\\\\', then reload skills"))
+                continue
+            }
+            let skill_md = fx.core.util.join_path(dir.clone(), "SKILL.md")
+            let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(skill_md.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+            let usable = true
+            match st_opt {
+                .Some(st) => {
+                    if st.kind == .Symlink {
+                        if !root.authority.is_empty() && path_inside(root.authority.clone(), canonical_dir(skill_md.clone())) {
+                            // Allowed: a SKILL.md link inside the root authority.
+                        } else {
+                            out.push(link_diagnostic(skill_md.clone()))
+                            usable = false
+                        }
+                    } else if st.kind != .File {
+                        out.push(candidate_diagnostic(dir.clone(), "SKILL.md is not a regular file; fix the file type or access, then reload skills"))
+                        usable = false
+                    }
+                },
+                .None => {
+                    out.push(candidate_diagnostic(dir.clone(), "SKILL.md is missing; add a SKILL.md with valid frontmatter or remove the folder, then reload skills"))
+                    usable = false
+                },
+            }
+            if !usable { continue }
+            let content: str = try { std.sys.Fs.read_text(skill_md)? } catch {
+                std.sys.IoError { .. } => {
+                    out.push(candidate_diagnostic(dir.clone(), "SKILL.md could not be read; fix the file type or access, then reload skills"))
+                    continue
+                },
+                std.Malformed { .. } => {
+                    out.push(candidate_diagnostic(dir.clone(), "SKILL.md is not valid UTF-8; fix the file, then reload skills"))
+                    continue
+                },
+            }
+            let err_opt = frontmatter_error(content)
+            if err_opt is .Some(reason) {
+                out.push(candidate_diagnostic(dir.clone(), "its metadata is invalid (${reason}); use one safe name and an optional inline description or a >, >-, or | block, then reload skills"))
+                continue
+            }
+            collect_link_resources(dir.clone(), "", 0u64, mut out)
+        }
+    }
+    out
+}
+
+pub fn managed_root() -> str needs { std.sys.Env } {
+    "${fx.core.util.fx_home()}/skills"
+}
+
+pub fn list_skills() -> Vec<Skill> needs { std.sys.Env, std.sys.Fs } {
+    discover_with(fx.core.util.cwd(), fx.core.util.home_dir(), managed_root())
+}
+
+pub fn find_skill(name: str) -> Option<Skill> needs { std.sys.Env, std.sys.Fs } {
+    for s in list_skills() {
+        if s.name == name { return Option.Some(s.clone()) }
+    }
+    Option.None
+}
+
+pub fn catalog_text() -> str needs { std.sys.Env, std.sys.Fs } {
+    let out: str = ""
+    for s in list_skills() {
+        out.push("- ${s.name}")
+        if !s.description.is_empty() {
+            out.push(": ")
+            // Keep catalog entries to one line.
+            let collapsed = s.description.replace("\n", " ").replace("\r", " ")
+            out.push(collapsed.trim())
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn skill_prompt_section() -> str needs { std.sys.Env, std.sys.Fs } {
+    let skills = list_skills()
+    if skills.len() == 0u64 { return "" }
+    let out: str = "Skills provide task instructions. Use named skills and skills that clearly match the task before you start.\n"
+    out.push("Read selected skills completely, including required references.\n")
+    out.push("<available_skills>\n")
+    for s in skills {
+        out.push("- ${s.name}")
+        if !s.description.is_empty() {
+            let collapsed = s.description.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+            out.push(": ${collapsed.trim()}")
+        }
+        out.push("\n")
+    }
+    out.push("</available_skills>\n")
+    out
+}
+
+pub fn skill_to_json(s: Skill) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", fx.core.util.jstr(s.name))
+    o.push("description", fx.core.util.jstr(s.description))
+    o.push("body", fx.core.util.jstr(s.body))
+    o.push("dir", fx.core.util.jstr(s.dir))
+    o.push("path", fx.core.util.jstr(fx.core.util.join_path(s.dir, "SKILL.md")))
+    o.push("source", fx.core.util.jstr(s.source))
+    o.push("managed", fx.core.util.jbool(s.source == "global_fx"))
+    o.push("resources", fx.core.util.jstr_list(s.resources))
+    o.finish()
+}
+
+pub fn skills_json() -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let arr = fx.core.util.jarr()
+    for s in list_skills() {
+        arr.push(skill_to_json(s))
+    }
+    .List { items: arr }
+}
+
+/// Canonical list response: valid skills plus discovery diagnostics.
+/// `skills_json()` remains unchanged for existing callers expecting a bare list.
+pub fn skills_list_envelope_json() -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let o = std.json.object()
+    o.push("ok", fx.core.util.jbool(true))
+    o.push("skills", skills_json())
+    let diags = collect_skill_diagnostics(fx.core.util.cwd(), fx.core.util.home_dir(), managed_root())
+    o.push("diagnostics", fx.core.util.jstr_list(diags))
+    o.finish()
+}
+
+fn floor_boundary(s: str, at: u64) -> u64 {
+    let i: u64 = if at > s.len() { s.len() } else { at }
+    while i > 0u64 && !s.is_char_boundary(i) { i -= 1u64 }
+    i
+}
+
+/// Opens a skill's SKILL.md body (resource empty) or one of its resource
+/// files, returning a bounded chunk with `next_offset` when more remains.
+pub fn open_skill_json(name: str, resource_opt: Option<str>, offset: u64) -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let o = std.json.object()
+    o.push("found", fx.core.util.jbool(false))
+    let .Some(skill) = find_skill(name) else {
+        o.push("error", fx.core.util.jstr("Skill '${name}' not found."))
+        return o.finish()
+    }
+    let resource = match resource_opt {
+        .Some(r) => if r.is_empty() { "SKILL.md".clone() } else { r.clone() },
+        .None => "SKILL.md".clone(),
+    }
+    let content: str = if resource == "SKILL.md" {
+        skill.body.clone()
+    } else {
+        if !valid_resource_path(resource) {
+            o.push("name", fx.core.util.jstr(skill.name))
+            o.push("error", fx.core.util.jstr("Invalid resource path '${resource}'."))
+            return o.finish()
+        }
+        let p = fx.core.util.join_path(skill.dir, resource)
+        let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(p.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+        let is_link: bool = match st_opt {
+            .Some(st) => st.kind == .Symlink,
+            .None => false,
+        }
+        if is_link {
+            o.push("name", fx.core.util.jstr(skill.name))
+            o.push("resource", fx.core.util.jstr(resource))
+            o.push("error", fx.core.util.jstr("Symlink resource '${resource}' is not allowed."))
+            return o.finish()
+        }
+        match fx.core.util.read_text_opt(p) {
+            .Some(text) => text,
+            .None => {
+                o.push("name", fx.core.util.jstr(skill.name))
+                o.push("resource", fx.core.util.jstr(resource))
+                o.push("error", fx.core.util.jstr("Resource '${resource}' not found."))
+                return o.finish()
+            },
+        }
+    }
+    let total = content.len()
+    let start = if offset > total { total } else { offset }
+    let mut_end = start + OPEN_CHUNK_BYTES
+    if mut_end > total { mut_end = total }
+    let safe_start = floor_boundary(content, start)
+    let safe_end = floor_boundary(content, mut_end)
+    let chunk = content[safe_start..safe_end].clone()
+    let next: Option<u64> = if safe_end < total { Option.Some(safe_end) } else { Option.None }
+    o.push("found", fx.core.util.jbool(true))
+    o.push("name", fx.core.util.jstr(skill.name))
+    o.push("description", fx.core.util.jstr(skill.description))
+    o.push("source", fx.core.util.jstr(skill.source))
+    o.push("dir", fx.core.util.jstr(skill.dir))
+    o.push("resource", fx.core.util.jstr(resource))
+    o.push("content", fx.core.util.jstr(chunk))
+    o.push("body", fx.core.util.jstr(chunk))
+    o.push("total_bytes", fx.core.util.ju64(total))
+    o.push("offset", fx.core.util.ju64(safe_start))
+    match next {
+        .Some(n) => o.push("next_offset", fx.core.util.ju64(n)),
+        .None => o.push("next_offset", .Null),
+    }
+    o.push("truncated", fx.core.util.jbool(safe_end < total))
+    o.push("resources", fx.core.util.jstr_list(skill.resources))
+    o.finish()
+}
+
+fn copy_dir_recursive(src: str, dst: str) needs { std.sys.Fs } fails { fx.core.types.Error } {
+    fx.core.util.make_dir_all(dst)?
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(src)? } catch { std.sys.IoError { .. } => fail fx.core.types.err("cannot list ${src}") }
+    for e in entries {
+        let from = fx.core.util.join_path(src, e.name)
+        let to = fx.core.util.join_path(dst, e.name)
+        match e.kind {
+            .Dir => copy_dir_recursive(from, to)?,
+            .File => {
+                let data: Vec<u8> = try { std.sys.Fs.read(from)? } catch { std.sys.IoError { .. } => fail fx.core.types.err("cannot read ${from}") }
+                try { fx.core.util.write_bytes(to, data)? } catch { fx.core.types.Error { .. } => fail fx.core.types.err("cannot write ${to}") }
+            },
+            _ => (),
+        }
+    }
+}
+
+struct InstallSource {
+    source: str,
+    filter: Option<str>,
+}
+
+fn parse_install_source(input: str, filter_in: Option<str>) -> InstallSource {
+    let trimmed = input.trim().clone()
+    let src = trimmed.clone()
+    let filter: Option<str> = clone_opt(filter_in)
+    // `npx skills add <source> --skill <name>` / `bunx skills add ...`
+    if trimmed.starts_with("npx ") || trimmed.starts_with("bunx ") {
+        let toks = fx.core.util.split_ws(trimmed)
+        let mut_filter: Option<str> = clone_opt(filter_in)
+        let mut_src: str = ""
+        let k: u64 = 0
+        while k < toks.len() {
+            let t = toks[k].clone()
+            if t == "--skill" && k + 1u64 < toks.len() {
+                mut_filter = Option.Some(toks[k + 1u64].clone())
+                k += 2u64
+                continue
+            }
+            if t.starts_with("--skill=") {
+                mut_filter = Option.Some(t[8u64..].clone())
+                k += 1u64
+                continue
+            }
+            if t.starts_with("-") || t == "npx" || t == "bunx" || t == "skills" || t == "add" {
+                k += 1u64
+                continue
+            }
+            if mut_src.is_empty() { mut_src = t.clone() }
+            k += 1u64
+        }
+        if !mut_src.is_empty() {
+            return InstallSource { source: mut_src, filter: mut_filter }
+        }
+    }
+    // `https://skills.sh/<owner>/<repo>/<skill>`
+    let marker = fx.core.util.find_opt(trimmed, "skills.sh/")
+    if marker is .Some(mi) {
+        let rest = trimmed[mi + 9u64..].clone()
+        let parts = rest.split("/")
+        if parts.len() >= 2u64 {
+            let repo = "${parts[0]}/${parts[1]}"
+            let mut_filter = clone_opt(filter_in)
+            if parts.len() >= 3u64 && !parts[2].is_empty() { mut_filter = Option.Some(parts[2].clone()) }
+            return InstallSource { source: repo.clone(), filter: mut_filter }
+        }
+    }
+    // `owner/repo@skill`
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") && !trimmed.starts_with("git@") && !trimmed.starts_with("/") && !trimmed.starts_with(".") && !trimmed.starts_with("~") {
+        let at = fx.core.util.rfind_opt(trimmed, "@")
+        if at is .Some(ai) {
+            let before = trimmed[0..ai].clone()
+            if before.contains("/") && ai + 1u64 < trimmed.len() {
+                let mut_filter = clone_opt(filter_in)
+                if mut_filter is .None { mut_filter = Option.Some(trimmed[ai + 1u64..].clone()) }
+                return InstallSource { source: before.clone(), filter: mut_filter }
+            }
+        }
+    }
+    InstallSource { source: src, filter: filter }
+}
+
+fn copy_installed_from_dir(source_dir: str, fallback_name: str, filter: Option<str>, managed_dir: str) -> Vec<str> needs { std.sys.Fs } fails { fx.core.types.Error } {
+    fx.core.util.make_dir_all(managed_dir)?
+    let installed: Vec<str> = []
+    // Is the source directory itself a skill?
+    let direct = fx.core.util.join_path(source_dir, "SKILL.md")
+    if fx.core.util.exists(direct) {
+        let content = try { fx.core.util.read_text(direct)? } catch { fx.core.types.Error { .. } => fail fx.core.types.err("cannot read ${direct}") }
+        let parsed = parse_skill_file(content)?
+        let ok = match filter {
+            .Some(f) => parsed.name == f || fallback_name == f,
+            .None => true,
+        }
+        if ok {
+            let dest = fx.core.util.join_path(managed_dir, parsed.name)
+            fx.core.util.remove_tree(dest)
+            copy_dir_recursive(source_dir, dest)?
+            installed.push(parsed.name)
+        }
+        return installed
+    }
+    // Otherwise scan folders for SKILL.md, up to a small nesting depth.
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(source_dir)? } catch { std.sys.IoError { .. } => fail fx.core.types.err("cannot list ${source_dir}") }
+    for e in entries {
+        if e.kind != .Dir { continue }
+        let child = fx.core.util.join_path(source_dir, e.name)
+        let skill_md = fx.core.util.join_path(child, "SKILL.md")
+        if fx.core.util.exists(skill_md) {
+            let content = try { fx.core.util.read_text(skill_md)? } catch { fx.core.types.Error { .. } => continue }
+            let parsed: ParsedSkill = try { parse_skill_file(content)? } catch { fx.core.types.Error { .. } => continue }
+            let ok = match filter {
+                .Some(f) => parsed.name == f || e.name == f,
+                .None => true,
+            }
+            if ok {
+                let dest = fx.core.util.join_path(managed_dir, parsed.name)
+                fx.core.util.remove_tree(dest)
+                copy_dir_recursive(child, dest)?
+                installed.push(parsed.name)
+            }
+        }
+    }
+    installed
+}
+
+fn install_local_dir(source_dir: str, filter: Option<str>, managed_dir: str) -> Vec<str> needs { std.sys.Fs } fails { fx.core.types.Error } {
+    let base = fx.core.util.basename(source_dir)
+    copy_installed_from_dir(source_dir, base, filter, managed_dir)?
+}
+
+fn install_git(source_url: str, filter: Option<str>, managed_dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { fx.core.types.Error } {
+    let url = if source_url.starts_with("http://") || source_url.starts_with("https://") || source_url.starts_with("git@") {
+        source_url.clone()
+    } else {
+        "https://github.com/${source_url}.git"
+    }
+    let tmp_base = fx.core.util.env_or("TMPDIR", "/tmp/opencode")
+    let nonce = fx.core.util.new_session_id()
+    let tmp_dir = fx.core.util.join_path(tmp_base, "fx-skill-install-${nonce}")
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "clone")
+    std.sys.arg(mut cmd, "--depth")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, url)
+    std.sys.arg(mut cmd, tmp_dir)
+    std.sys.timeout(mut cmd, 60_000_000_000u64)
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => fail fx.core.types.err("git clone could not start") }
+    let code: u8 = match out.status {
+        .Code { code } => code,
+        _ => 255u8,
+    }
+    if code != 0u8 {
+        fx.core.util.remove_tree(tmp_dir)
+        fail fx.core.types.err("git clone failed: ${out.stderr.trim()}")
+    }
+    let result = install_local_dir(tmp_dir, filter, managed_dir) catch { fx.core.types.Error { .. } => {
+        fx.core.util.remove_tree(tmp_dir)
+        return fail fx.core.types.err("cannot copy cloned skills")
+    } }
+    fx.core.util.remove_tree(tmp_dir)
+    result
+}
+
+/// Installs skills from a local directory or git/GitHub source into an
+/// explicit managed directory. Returns the installed skill names.
+pub fn install_skill_to(source: str, filter_opt: Option<str>, managed_dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { fx.core.types.Error } {
+    let parsed = parse_install_source(source, filter_opt)
+    if parsed.source.is_empty() { fail fx.core.types.err("install source is empty") }
+    let local = fx.core.util.expand_home(parsed.source)
+    let is_dir = fx.core.util.exists(local) && fx.core.util.exists(fx.core.util.join_path(local, "SKILL.md"))
+        || (fx.core.util.exists(local) && dir_has_file(local))
+    if is_dir {
+        return install_local_dir(local, parsed.filter, managed_dir)?
+    }
+    install_git(parsed.source, parsed.filter, managed_dir)?
+}
+
+fn dir_has_file(dir: str) -> bool needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        if e.kind == .Dir && fx.core.util.exists(fx.core.util.join_path(fx.core.util.join_path(dir, e.name), "SKILL.md")) {
+            return true
+        }
+    }
+    false
+}
+
+/// Installs skills into the managed root and returns a human summary.
+pub fn install_skill(source: str, filter_opt: Option<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { fx.core.types.Error } {
+    let root = managed_root()
+    let names = install_skill_to(source, filter_opt, root)?
+    if names.len() == 0u64 {
+        fail fx.core.types.err("No skills found (no SKILL.md files).")
+    }
+    let out: str = ""
+    for n in names {
+        if !out.is_empty() { out.push("\n") }
+        out.push("Installed skill '${n}' to ${fx.core.util.join_path(root, n)}")
+    }
+    out
+}
+
+pub fn create_skill(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    if !validate_name(name) { fail fx.core.types.err("Invalid skill name. Use a single directory name without '/' or '\\'.") }
+    let root = managed_root()
+    fx.core.util.make_dir_all(root)?
+    let dir = fx.core.util.join_path(root, name)
+    fx.core.util.make_dir_all(dir)?
+    let path = fx.core.util.join_path(dir, "SKILL.md")
+    if !fx.core.util.exists(path) {
+        let template = "---\nname: ${name}\ndescription: Describe when this skill should activate\n---\n\n# ${name}\n\nInstructions for this skill...\n"
+        fx.core.util.write_text(path, template)?
+    }
+    path
+}
+
+pub fn remove_skill(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { fx.core.types.Error } {
+    if !validate_name(name) { fail fx.core.types.err("Invalid skill name. Use a single directory name without '/' or '\\'.") }
+    let root = managed_root()
+    let .Some(skill) = find_skill(name) else { fail fx.core.types.err("Skill '${name}' not found.") }
+    if skill.source != "global_fx" {
+        fail fx.core.types.err("Skill '${name}' comes from ${skill.source}, not the fx managed install root. Remove it from ${skill.dir}.")
+    }
+    let dir = fx.core.util.join_path(root, name)
+    if !fx.core.util.exists(dir) {
+        // Metadata name can differ from the directory leaf.
+        let leaf = fx.core.util.basename(skill.dir)
+        fx.core.util.remove_tree(fx.core.util.join_path(root, leaf))
+        return fx.core.util.join_path(root, leaf)
+    }
+    fx.core.util.remove_tree(dir)
+    dir
+}
+
+fn json_notice(ok: bool, command: str, message: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("ok", fx.core.util.jbool(ok))
+    o.push("command", fx.core.util.jstr(command))
+    o.push("message", fx.core.util.jstr(message))
+    o.finish()
+}
+
+/// Handles `/skills ...` and `fx skill ...` argument lists.
+pub fn skills_commands(args: Vec<str>) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let sub = if args.len() == 0u64 || args[0].is_empty() { "list".clone() } else { args[0].clone() }
+    if sub == "list" {
+        let o = skills_list_envelope_json()
+        o = fx.core.config.json_obj_set(o, "command", fx.core.util.jstr("list"))
+        let skills = list_skills()
+        let msg: str = if skills.len() == 0u64 { "No skills installed.".clone() } else { "${skills.len()} skill(s) available.".clone() }
+        o = fx.core.config.json_obj_set(o, "message", fx.core.util.jstr(msg))
+        return o
+    }
+    if sub == "path" {
+        let o = std.json.object()
+        let ws = fx.core.util.cwd()
+        o.push("ok", fx.core.util.jbool(true))
+        o.push("command", fx.core.util.jstr("path"))
+        o.push("managed_root", fx.core.util.jstr(managed_root()))
+        o.push("roots", fx.core.util.jstr_list([
+            fx.core.util.join_path(ws, ".fx/skills"),
+            fx.core.util.join_path(ws, ".agents/skills"),
+            managed_root(),
+            fx.core.util.join_path(fx.core.util.home_dir(), ".agents/skills"),
+        ]))
+        o.push("message", fx.core.util.jstr("fx reads skills from .fx/skills and .agents/skills in the workspace, and from ~/.agents/skills. fx managed install root: ${managed_root()}"))
+        return o.finish()
+    }
+    if sub == "show" {
+        if args.len() < 2u64 || args[1].is_empty() { return json_notice(false, "show", "usage: /skills show <name>") }
+        let name = args[1].clone()
+        let resource: Option<str> = if args.len() >= 3u64 && !args[2].is_empty() { Option.Some(args[2].clone()) } else { Option.None }
+        let opened = open_skill_json(name, resource, 0u64)
+        if !fx.core.util.get_bool(opened, "found", false) {
+            let o = json_notice(false, "show", fx.core.util.get_str(opened, "error", "Skill not found."))
+            o = fx.core.config.json_obj_set(o, "result", opened)
+            return o
+        }
+        let o = std.json.object()
+        o.push("ok", fx.core.util.jbool(true))
+        o.push("command", fx.core.util.jstr("show"))
+        o.push("message", fx.core.util.jstr("Skill '${name}'."))
+        o.push("result", opened)
+        return o.finish()
+    }
+    if sub == "add" || sub == "install" {
+        if args.len() < 2u64 || args[1].is_empty() { return json_notice(false, sub, "usage: /skills install <source> [--skill <name>]") }
+        let source = args[1].clone()
+        let filter: Option<str> = if args.len() >= 4u64 && (args[2] == "--skill" || args[2] == "-s") {
+            Option.Some(args[3].clone())
+        } else if args.len() >= 3u64 && args[2].starts_with("--skill=") {
+            Option.Some(args[2][8u64..].clone())
+        } else { Option.None }
+        let msg: str = try { install_skill(source.clone(), filter)? } catch { fx.core.types.Error { .. } => {
+            return json_notice(false, sub, "Failed to install. Check the source path or URL and try again.")
+        } }
+        let o = json_notice(true, sub, msg)
+        o = fx.core.config.json_obj_set(o, "reload", fx.core.util.jbool(true))
+        return o
+    }
+    if sub == "create" {
+        if args.len() < 2u64 || args[1].is_empty() { return json_notice(false, "create", "usage: /skills create <name>") }
+        let path: str = try { create_skill(args[1].clone())? } catch { fx.core.types.Error { .. } => {
+            return json_notice(false, "create", "Invalid skill name. Use a single directory name without '/' or '\\'.")
+        } }
+        let o = json_notice(true, "create", "Created ${path}")
+        o = fx.core.config.json_obj_set(o, "path", fx.core.util.jstr(path))
+        o = fx.core.config.json_obj_set(o, "reload", fx.core.util.jbool(true))
+        return o
+    }
+    if sub == "remove" {
+        if args.len() < 2u64 || args[1].is_empty() { return json_notice(false, "remove", "usage: /skills remove <name>") }
+        let removed: str = try { remove_skill(args[1].clone())? } catch { fx.core.types.Error { .. } => {
+            return json_notice(false, "remove", "Skill '${args[1]}' not found or is not managed by fx.")
+        } }
+        let o = json_notice(true, "remove", "Removed skill '${args[1]}'.")
+        o = fx.core.config.json_obj_set(o, "path", fx.core.util.jstr(removed))
+        o = fx.core.config.json_obj_set(o, "reload", fx.core.util.jbool(true))
+        return o
+    }
+    json_notice(false, sub, "usage: /skills [list|add|install|show|create|remove|path] [name|url|path]")
+}

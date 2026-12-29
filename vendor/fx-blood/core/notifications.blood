@@ -1,0 +1,566 @@
+/// Notifications, sound cues, transcript file links and wait-state helpers.
+/// Port of upstream:
+///   src/core/notifications/notification_contract.zig,
+///   src/core/notifications/sound.zig (pure play decisions + cue cache files),
+///   src/core/file_links/file_links.zig,
+///   src/core/wait/wait.zig.
+/// Audio playback (afplay) and terminal OSC emission stay OS-only; the
+/// decision logic and pure formatting are ported and tested.
+namespace fx.core.notifications
+
+// ---------------------------------------------------------------------------
+// notification_contract.zig
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) pub struct Preferences {
+    turn_end: bool = false,
+    attention_required: bool = false,
+    /// Max retains the ordinary sound gates and enables additional direct cues.
+    max: bool = false,
+}
+
+@derive(Copy, Eq) pub enum Cue { Success, Error, Bloom, Press, Click, Release, Toggle }
+
+pub fn cue_name(cue: Cue) -> str {
+    match cue {
+        .Success => "success".clone(),
+        .Error => "error".clone(),
+        .Bloom => "bloom".clone(),
+        .Press => "press".clone(),
+        .Click => "click".clone(),
+        .Release => "release".clone(),
+        .Toggle => "toggle".clone(),
+    }
+}
+
+@derive(Copy, Eq) pub enum Kind { TurnEnd, AttentionRequired }
+
+@derive(Copy, Eq) pub struct Notification {
+    kind: Kind,
+    cue: Cue = Cue.Success,
+    /// Every message the turn a turn-end cue is for answered was a monitor's
+    /// event.
+    monitor_events_only: bool = false,
+}
+
+// ---------------------------------------------------------------------------
+// sound.zig: cue paths, cache checks and play decisions.
+// ---------------------------------------------------------------------------
+
+pub const MACOS_PLAYER_PATH: str = "/usr/bin/afplay"
+
+/// Sound defaults on only where a real audio player exists (macOS). Elsewhere
+/// the fallback is the terminal bell, so notifications stay opt-in.
+pub fn default_enabled(os: str) -> bool {
+    os == "macos"
+}
+
+/// Materialized chime file name for a cue: `fx-<cue>.caf`. The embedded CAF
+/// bytes are binary assets in upstream and are not part of this pure port.
+pub fn materialized_name(cue: Cue) -> str {
+    "fx-${cue_name(cue)}.caf"
+}
+
+/// Path under `tmpdir` (upstream TMPDIR or `/tmp`) for a materialized cue.
+pub fn sound_path(tmpdir: str, cue: Cue) -> str {
+    let dir = if tmpdir.is_empty() { "/tmp".clone() } else { tmpdir.clone() }
+    let sep: str = if dir.byte(dir.len - 1u64) == 47u8 { "".clone() } else { "/".clone() }
+    "${dir}${sep}${materialized_name(cue)}"
+}
+
+/// Content comparison for the cue cache: same length and every byte equal.
+pub fn cue_content_matches(actual: Vec<u8>, expected: Vec<u8>) -> bool {
+    let a = actual.view_of()
+    let e = expected.view_of()
+    if a.len() != e.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != e[i] { return false }
+    }
+    true
+}
+
+/// Reads `path` only when it is a plain file (not a symlink) of the expected
+/// size and content, matching `cueFileMatches`.
+pub fn cue_file_matches(path: str, expected: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(path.clone())?) } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let st = match st_opt { .Some(s) => s, .None => return false }
+    if !(st.kind is std.sys.FileKind.File) || st.len != expected.len() { return false }
+    let bytes_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path.clone())?) } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let actual = match bytes_opt { .Some(b) => b, .None => return false }
+    cue_content_matches(actual, expected)
+}
+
+/// Atomically replaces `path` with `bytes` (replaces a symlink at `path`
+/// without touching its target). Returns false on I/O failure.
+pub fn write_cue_file(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let af: std.sys.AtomicFile = try { std.sys.AtomicFile.create(path.clone(), 0o644u32)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let wr = try { af.write_all(bytes.view_of())? } catch {
+        std.sys.IoError { .. } => { std.sys.AtomicFile.abort(move af); return false },
+    }
+    let _ = wr
+    let cm = try { af.commit()? } catch { std.sys.IoError { .. } => return false }
+    let _ = cm
+    true
+}
+
+@derive(Copy, Eq) pub enum SoundPlatform { Macos, Linux, Unsupported }
+
+pub fn sound_platform(os: str) -> SoundPlatform {
+    if os == "macos" { SoundPlatform.Macos } else if os == "linux" { SoundPlatform.Linux } else { SoundPlatform.Unsupported }
+}
+
+/// The counts of observable effects for one notification play attempt.
+@derive(Copy, Eq) pub struct PlayOutcome {
+    bell_count: u64 = 0u64,
+    spawn_count: u64 = 0u64,
+    waiter_count: u64 = 0u64,
+    reap_count: u64 = 0u64,
+    sound_path_requests: u64 = 0u64,
+}
+
+/// Pure model of `Player.play` / `Player.playAttention`:
+/// - Attention notifications always emit one terminal BEL up front, even when
+///   macOS also plays the chime.
+/// - On macOS the chime is attempted: missing chime falls back to one bell
+///   only for a normal play; spawn failure falls back to one bell only for a
+///   normal play; a waiter startup failure still reaps the child synchronously;
+///   a waiter that starts reaps the child asynchronously.
+/// - Linux/unsupported emits exactly one bell and never requests a chime.
+pub fn simulate_play(platform: SoundPlatform, attention: bool, chime_available: bool, spawn_ok: bool, waiter_ok: bool) -> PlayOutcome {
+    let out = PlayOutcome {}
+    if attention {
+        out.bell_count = 1u64
+    }
+    if platform is .Macos {
+        out.sound_path_requests = 1u64
+        if !chime_available {
+            if !attention { out.bell_count = 1u64 }
+            return out
+        }
+        out.spawn_count = 1u64
+        if !spawn_ok {
+            if !attention { out.bell_count = 1u64 }
+            return out
+        }
+        out.waiter_count = 1u64
+        if !waiter_ok {
+            out.reap_count = 1u64
+            return out
+        }
+        out.reap_count = 1u64
+        return out
+    }
+    if !attention {
+        out.bell_count = 1u64
+    }
+    out
+}
+
+/// Executable argv for a macOS chime play.
+pub fn macos_play_argv(path: str) -> Vec<str> {
+    ["${MACOS_PLAYER_PATH}".clone(), path.clone()]
+}
+
+// ---------------------------------------------------------------------------
+// file_links.zig: transcript file links.
+// ---------------------------------------------------------------------------
+
+/// Extensions of files that macOS runs, installs, or follows when one is
+/// opened, so a Cmd+click on a link to one would act on it.
+pub const RUNNABLE_EXTENSIONS: Vec<str> = [".app".clone(), ".command".clone(), ".tool".clone(), ".terminal".clone(), ".workflow".clone(), ".action".clone(), ".pkg".clone(), ".mpkg".clone(), ".scpt".clone(), ".scptd".clone(), ".applescript".clone(), ".jar".clone(), ".fileloc".clone(), ".inetloc".clone(), ".webloc".clone(), ".prefpane".clone(), ".saver".clone(), ".kext".clone()]
+
+/// Terminal string limit for hyperlink addresses (upstream
+/// `terminal/engine.zig max_string_bytes`).
+pub const LINK_MAX_STRING_BYTES: u64 = 4096u64
+/// Upstream `Targets.max_destinations`.
+pub const TARGETS_MAX_DESTINATIONS: u64 = 512u64
+
+/// Path extension including the dot, or "" when there is none or the basename
+/// starts with the dot (Zig `std.fs.path.extension` rules).
+pub fn path_extension(name: str) -> str {
+    let mut_base_start = 0u64
+    let mut_i = 0u64
+    while mut_i < name.len {
+        if name.byte(mut_i) == 47u8 { mut_base_start = mut_i + 1u64 }
+        mut_i += 1u64
+    }
+    let base_start = mut_base_start
+    // Last '.' in the basename.
+    let mut_dot: Option<u64> = Option.None
+    let mut_j = base_start
+    while mut_j < name.len {
+        if name.byte(mut_j) == 46u8 { mut_dot = Option.Some(mut_j) }
+        mut_j += 1u64
+    }
+    let dot = match mut_dot { .Some(d) => d, .None => return "".clone() }
+    if dot == base_start { return "".clone() }
+    name[dot..name.len].clone()
+}
+
+/// Whether a link may open `name`. A file with no extension can be a program,
+/// which opens in Terminal and runs, so only a file whose extension is not a
+/// runnable kind gets a link.
+pub fn link_opens_safely(name: str) -> bool {
+    let extension = path_extension(name.clone())
+    if extension.is_empty() { return false }
+    for runnable in RUNNABLE_EXTENSIONS {
+        if fx.core.util.ascii_lower_str(extension.clone()) == fx.core.util.ascii_lower_str(runnable.clone()) { return false }
+    }
+    true
+}
+
+/// Percent-encodes a file URI path: alphanumerics and `/ - . _ ~` stay; every
+/// other byte becomes %XX with uppercase hex.
+pub fn write_file_url_path(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    for i in 0..path.len {
+        let b = path.byte(i)
+        let lower = fx.core.util.ascii_lower(b)
+        let keep = (lower >= 97u8 && lower <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 47u8 || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if keep {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            let hi: u8 = b >> 4u8
+            let lo: u8 = b & 15u8
+            out.push_byte(hex.byte(hi.to_u64()))
+            out.push_byte(hex.byte(lo.to_u64()))
+        }
+    }
+    let text: Option<str> = try { Option.Some(out.to_str()?) } catch { std.Malformed { .. } => Option.None }
+    match text {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+/// Whether an OSC 8 URI with `params` and `uri` fits the terminal limit:
+/// `"8;".len + params.len + ";".len + uri.len <= max_string_bytes`.
+pub fn link_fits(params: str, uri: str) -> bool {
+    2u64 + params.len + 1u64 + uri.len <= LINK_MAX_STRING_BYTES
+}
+
+/// Returns the encoded file URI without a location, or None when it does not
+/// fit the terminal limit.
+pub fn address(absolute: str) -> Option<str> {
+    let uri = "file://${write_file_url_path(absolute)}"
+    if link_fits("".clone(), uri.clone()) { return Option.Some(uri) }
+    Option.None
+}
+
+pub struct Location {
+    path: str,
+    line: Option<u32> = Option.None,
+    column: Option<u32> = Option.None,
+    end: Option<u32> = Option.None,
+}
+
+fn ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Positive u32 decimal: only ASCII digits, value > 0, no overflow.
+pub fn positive(text: str) -> Option<u32> {
+    if text.len == 0u64 { return Option.None }
+    let mut_acc = 0u64
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if !ascii_digit(b) { return Option.None }
+        mut_acc = mut_acc * 10u64 + (b - 48u8).to_u64()
+        if mut_acc > 4294967295u64 { return Option.None }
+    }
+    let acc = mut_acc
+    if acc == 0u64 { return Option.None }
+    Option.Some(acc.to_u32())
+}
+
+fn without_l(text: str) -> str {
+    if text.starts_with("L".clone()) { text[1..text.len].clone() } else { text.clone() }
+}
+
+fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let mut_found: Option<u64> = Option.None
+    for i in 0..s.len {
+        if s.byte(i) == target { mut_found = Option.Some(i) }
+    }
+    mut_found
+}
+
+fn find_byte(s: str, target: u8) -> Option<u64> {
+    for i in 0..s.len {
+        if s.byte(i) == target { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn find_either(s: str, a: u8, b: u8) -> Option<u64> {
+    for i in 0..s.len {
+        let x = s.byte(i)
+        if x == a || x == b { return Option.Some(i) }
+    }
+    Option.None
+}
+
+pub fn location(url: str) -> Location {
+    let lowered = fx.core.util.ascii_lower_str(url.clone())
+    let path: str = if lowered.starts_with("file:///".clone()) { url[7u64..url.len].clone() } else { url.clone() }
+    let plain = Location { path: path.clone() }
+    match rfind_byte(path.clone(), 35u8) {
+        .Some(hash) => {
+            let suffix = without_l(path[hash + 1u64..path.len].clone())
+            let name = path[0..hash].clone()
+            match find_byte(suffix.clone(), 45u8) {
+                .Some(dash) => {
+                    match positive(suffix[0..dash].clone()) {
+                        .Some(line) => match positive(without_l(suffix[dash + 1u64..suffix.len].clone())) {
+                            .Some(end) => {
+                                if end >= line {
+                                    return Location { path: name.clone(), line: Option.Some(line), column: Option.None, end: Option.Some(end) }
+                                }
+                            },
+                            .None => return plain,
+                        },
+                        .None => return plain,
+                    }
+                },
+                .None => match find_either(suffix.clone(), 58u8, 67u8) {
+                    .Some(colon) => match positive(suffix[0..colon].clone()) {
+                        .Some(line) => match positive(suffix[colon + 1u64..suffix.len].clone()) {
+                            .Some(col) => return Location { path: name.clone(), line: Option.Some(line), column: Option.Some(col), end: Option.None },
+                            .None => return plain,
+                        },
+                        .None => return plain,
+                    },
+                    .None => match positive(suffix.clone()) {
+                        .Some(line) => return Location { path: name.clone(), line: Option.Some(line), column: Option.None, end: Option.None },
+                        .None => {},
+                    },
+                },
+            }
+        },
+        .None => {},
+    }
+    let last: Option<u64> = rfind_byte(path.clone(), 58u8)
+    let last_at = match last {
+        .Some(at) => at,
+        .None => return plain,
+    }
+    let n = match positive(path[last_at + 1u64..path.len].clone()) {
+        .Some(v) => v,
+        .None => return plain,
+    }
+    match rfind_byte(path[0..last_at].clone(), 58u8) {
+        .Some(colon) => match positive(path[colon + 1u64..last_at].clone()) {
+            .Some(line) => return Location { path: path[0..colon].clone(), line: Option.Some(line), column: Option.Some(n), end: Option.None },
+            .None => {},
+        },
+        .None => {},
+    }
+    Location { path: path[0..last_at].clone(), line: Option.Some(n), column: Option.None, end: Option.None }
+}
+
+/// Fragment for a location: with range support, `#L:1-E.1`; else
+/// `#L:C` or `#L`; empty when there is no line.
+pub fn location_fragment(loc: Location, range_supported: bool) -> str {
+    let line: u32 = match loc.line { .Some(v) => v, .None => return "".clone() }
+    if range_supported {
+        match loc.end {
+            .Some(end) => return "#${line}:1-${end}.1",
+            .None => {},
+        }
+    }
+    match loc.column {
+        .Some(col) => "#${line}:${col}",
+        .None => "#${line}",
+    }
+}
+
+pub fn web(url: str) -> bool {
+    let lowered = fx.core.util.ascii_lower_str(url.clone())
+    lowered.starts_with("https://".clone()) || lowered.starts_with("http://".clone())
+}
+
+/// Upstream `pathing.pathInside`: true when candidate equals root or is under
+/// root at a path separator boundary.
+pub fn path_inside(root: str, candidate: str) -> bool {
+    if root == candidate { return true }
+    if !candidate.starts_with(root.clone()) { return false }
+    if root.len == 0u64 { return false }
+    if root.byte(root.len - 1u64) == 47u8 { return true }
+    candidate.len > root.len && candidate.byte(root.len) == 47u8
+}
+
+/// True for UTF-8 text with no ASCII control bytes, no DEL, no C1 controls,
+/// and none of the common invisible/bidi formatting codepoints. (Upstream
+/// `text_utils.isLinkAddressText` also rejects non-printing and format
+/// codepoints through its width tables.)
+pub fn is_link_address_text(text: str) -> bool {
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    // Reject bidi/format controls encoded as UTF-8 sequences.
+    let controls = ["\u{200e}".clone(), "\u{200f}".clone(), "\u{202a}".clone(), "\u{202b}".clone(), "\u{202c}".clone(), "\u{202d}".clone(), "\u{202e}".clone(), "\u{2066}".clone(), "\u{2067}".clone(), "\u{2068}".clone(), "\u{2069}".clone()]
+    for c in controls {
+        if text.contains(c.clone()) { return false }
+    }
+    true
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return Option.Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return Option.Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return Option.Some(b - 87u8) }
+    Option.None
+}
+
+/// Decodes %XX escapes; invalid escapes are kept literally (as the URI
+/// decoder tolerates byte text).
+pub fn percent_decode(encoded: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let mut_i = 0u64
+    while mut_i < encoded.len {
+        if encoded.byte(mut_i) == 37u8 && mut_i + 2u64 < encoded.len {
+            match hex_val(encoded.byte(mut_i + 1u64)) {
+                .Some(hi) => match hex_val(encoded.byte(mut_i + 2u64)) {
+                    .Some(lo) => {
+                        bytes.push_byte((hi << 4u8) | lo)
+                        mut_i += 3u64
+                        continue
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+        bytes.push_byte(encoded.byte(mut_i))
+        mut_i += 1u64
+    }
+    let text: Option<str> = try { Option.Some(bytes.to_str()?) } catch { std.Malformed { .. } => Option.None }
+    match text {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+fn basename_of(path: str) -> str {
+    match rfind_byte(path.clone(), 47u8) {
+        .Some(at) => path[at + 1u64..path.len].clone(),
+        .None => path.clone(),
+    }
+}
+
+/// Pure checks upstream `resolve` performs before filesystem resolution
+/// (percent decode, address text, no `?:\`, no leading `//`, no outer spaces
+/// mismatch, no `…`, no `..` segment, absolute path within root, safe
+/// basename). Returns the decoded candidate path, or None (link dropped).
+/// The realpath + stat-file checks stay host filesystem work.
+pub fn resolve_candidate_checks(root: str, encoded: str) -> Option<str> {
+    let path = percent_decode(encoded.clone())
+    if !is_link_address_text(path.clone()) { return Option.None }
+    for i in 0..path.len {
+        let b = path.byte(i)
+        if b == 63u8 || b == 58u8 || b == 92u8 { return Option.None }
+    }
+    if path.starts_with("//".clone()) { return Option.None }
+    if path != std.text.trim_matches(path.clone(), " \t".clone()) { return Option.None }
+    if path.contains("\u{2026}".clone()) { return Option.None }
+    let parts = path.split("/".clone())
+    for part in parts {
+        if part == ".." { return Option.None }
+    }
+    if path.starts_with("/".clone()) && !path_inside(root.clone(), path.clone()) { return Option.None }
+    if !link_opens_safely(basename_of(path.clone())) { return Option.None }
+    Option.Some(path)
+}
+
+/// `Targets.get`: append only this occurrence's location fragment to the
+/// shared base URI, and reject when the OSC 8 parameters plus URI exceed the
+/// terminal limit. Without a line, the base URI is returned unchanged.
+pub fn target_uri(base: Option<str>, url: str, params: str, range_supported: bool) -> Option<str> {
+    let base_uri = match base { .Some(b) => b, .None => return Option.None }
+    let target = location(url.clone())
+    let fragment = location_fragment(target, range_supported)
+    let uri: str = if fragment.is_empty() { base_uri.clone() } else { "${base_uri}${fragment}" }
+    if link_fits(params.clone(), uri.clone()) { return Option.Some(uri) }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// wait.zig: what fx waits for before it can go on.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) pub enum WaitName {
+    StartingTurn,
+    ReadingKeychain,
+    RefreshingSignIn,
+    SwitchingProvider,
+    SwitchingTeam,
+    CheckingTokenPass,
+    LoadingSkills,
+    LoadingMcpConfig,
+}
+
+pub fn wait_name_text(name: WaitName) -> str {
+    match name {
+        .StartingTurn => "starting_turn".clone(),
+        .ReadingKeychain => "reading_keychain".clone(),
+        .RefreshingSignIn => "refreshing_sign_in".clone(),
+        .SwitchingProvider => "switching_provider".clone(),
+        .SwitchingTeam => "switching_team".clone(),
+        .CheckingTokenPass => "checking_token_pass".clone(),
+        .LoadingSkills => "loading_skills".clone(),
+        .LoadingMcpConfig => "loading_mcp_config".clone(),
+    }
+}
+
+pub struct Wait {
+    name: WaitName,
+    started_ms: i64,
+}
+
+/// The wait an owner is in after it notes `name` at `now_ms`: the same wait
+/// keeps the time it started, and another wait starts now.
+pub fn wait_begin(current: Option<Wait>, name: WaitName, now_ms: i64) -> Wait {
+    match current {
+        .Some(wait) => {
+            if wait.name == name { return Wait { name: wait.name, started_ms: wait.started_ms } }
+        },
+        .None => {},
+    }
+    Wait { name: name, started_ms: now_ms }
+}
+
+/// What a running turn waits for: its own start, from its begin until its
+/// first step begins.
+pub struct TurnWait {
+    own: Option<Wait> = Option.None,
+}
+
+pub fn turn_wait_begin(t: TurnWait, now_ms: i64) -> TurnWait {
+    TurnWait { own: Option.Some(Wait { name: WaitName.StartingTurn, started_ms: now_ms }) }
+}
+
+pub fn turn_wait_settle(t: TurnWait) -> TurnWait {
+    let _ = t
+    TurnWait { own: Option.None }
+}
+
+pub fn turn_wait_end(t: TurnWait) -> TurnWait {
+    let _ = t
+    TurnWait { own: Option.None }
+}
+
+pub fn turn_wait_current(t: TurnWait) -> Option<Wait> {
+    match t.own {
+        .Some(w) => Option.Some(Wait { name: w.name, started_ms: w.started_ms }),
+        .None => Option.None,
+    }
+}

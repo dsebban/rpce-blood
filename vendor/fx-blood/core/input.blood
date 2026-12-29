@@ -1,0 +1,1604 @@
+/// Composer input helpers for FX, ported from upstream `src/core/input/**`:
+/// paste framing (bracketed paste state machine + late-rest dropping),
+/// suffix shape classification, kill ring line/range arithmetic, composer
+/// history navigation/record rules, picker pure query helpers and
+/// registered entity (image/skill token) span rules.
+/// Pure, testable functions: no I/O, no clock, no globals.
+namespace fx.core.input
+
+// ---------------------------------------------------------------------------
+// suffix_shape.zig: what the bytes after a paste end marker were, by kind.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) enum ShapeState { Ground, Escape, Csi, StringSeq, StringEscape }
+
+pub struct Shape {
+    report_bytes: u64 = 0u64,
+    reports: u64 = 0u64,
+    other_bytes: u64 = 0u64,
+    state: ShapeState = .Ground,
+    pending: u64 = 0u64,
+    csi_prefix: u8 = 0u8,
+    csi_dollar: bool = false,
+    csi_params: u64 = 0u64,
+}
+
+const MAX_SEQUENCE_BYTES: u64 = 4096u64
+
+fn shape_reset(mut s: Shape) {
+    s.state = .Ground
+    s.pending = 0u64
+}
+
+fn shape_end_report(mut s: Shape) {
+    s.report_bytes += s.pending
+    s.reports += 1u64
+    shape_reset(mut s)
+}
+
+fn shape_end_other(mut s: Shape) {
+    s.other_bytes += s.pending
+    shape_reset(mut s)
+}
+
+fn shape_end_csi(mut s: Shape, final: u8) {
+    let private = s.csi_prefix == 63u8 || s.csi_prefix == 62u8
+    let report = match final {
+        82u8 => true, // 'R' cursor position
+        110u8 => private, // 'n' private status report
+        99u8 => private, // 'c' device attributes
+        121u8 => s.csi_dollar, // 'y' DECRQM
+        117u8 => s.csi_prefix == 63u8, // 'u' kitty keyboard flags
+        73u8 | 79u8 => s.csi_params == 0u64, // 'I'/'O' focus in/out
+        116u8 => s.csi_params > 0u64, // 't' window report
+        _ => false,
+    }
+    if report { shape_end_report(mut s) } else { shape_end_other(mut s) }
+}
+
+pub fn shape_feed(mut s: Shape, byte: u8) {
+    match s.state {
+        .Ground => {
+            if byte == 27u8 {
+                s.state = .Escape
+                s.pending = 1u64
+            } else {
+                s.other_bytes += 1u64
+            }
+        }
+        .Escape => {
+            s.pending += 1u64
+            if byte == 91u8 {
+                s.state = .Csi
+                s.csi_prefix = 0u8
+                s.csi_dollar = false
+                s.csi_params = 0u64
+            } else if byte == 93u8 || byte == 80u8 {
+                s.state = .StringSeq
+            } else {
+                shape_end_other(mut s)
+            }
+        }
+        .Csi => {
+            s.pending += 1u64
+            if byte >= 64u8 && byte <= 126u8 {
+                shape_end_csi(mut s, byte)
+            } else {
+                if byte == 36u8 { s.csi_dollar = true }
+                if s.csi_params == 0u64 { s.csi_prefix = byte }
+                s.csi_params += 1u64
+                if byte < 32u8 || s.pending > MAX_SEQUENCE_BYTES {
+                    shape_end_other(mut s)
+                }
+            }
+        }
+        .StringSeq => {
+            s.pending += 1u64
+            if byte == 7u8 {
+                shape_end_report(mut s)
+            } else if byte == 27u8 {
+                s.state = .StringEscape
+            } else if s.pending > MAX_SEQUENCE_BYTES {
+                shape_end_other(mut s)
+            }
+        }
+        .StringEscape => {
+            s.pending += 1u64
+            if byte == 92u8 {
+                shape_end_report(mut s)
+            } else {
+                s.state = .StringSeq
+            }
+        }
+    }
+}
+
+pub fn shape_finish(mut s: Shape) {
+    if s.state != .Ground { shape_end_other(mut s) }
+}
+
+pub fn suffix_shape_of(bytes: str) -> Shape {
+    let shape = Shape {}
+    for i in 0..bytes.len {
+        shape_feed(mut shape, bytes.byte(i))
+    }
+    shape_finish(mut shape)
+    shape
+}
+
+// ---------------------------------------------------------------------------
+// paste_framing.zig: bracketed paste framing state machine.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) pub enum Owner { None, Composer, DecisionPrompt, QuestionFreeform, ApprovalAmendment, AuthCode, AuthPicker, CompactMenu }
+
+pub const PASTE_STALL_MS: i64 = 1000i64
+pub const PASTE_START_MARKER: str = "\x1b[200~"
+pub const PASTE_END_MARKER: str = "\x1b[201~"
+
+fn paste_marker_byte(marker: str, index: u64) -> u8 {
+    marker.byte(index)
+}
+
+pub fn owner_name(owner: Owner) -> str {
+    match owner {
+        .None => "none".clone(),
+        .Composer => "composer".clone(),
+        .DecisionPrompt => "decision_prompt".clone(),
+        .QuestionFreeform => "question_freeform".clone(),
+        .ApprovalAmendment => "approval_amendment".clone(),
+        .AuthCode => "auth_code".clone(),
+        .AuthPicker => "auth_picker".clone(),
+        .CompactMenu => "compact_menu".clone(),
+    }
+}
+
+fn owner_holds_secret(owner: Owner) -> bool {
+    match owner {
+        .AuthCode | .AuthPicker => true,
+        _ => false,
+    }
+}
+
+fn owner_is_decision(owner: Owner) -> bool {
+    match owner {
+        .DecisionPrompt | .ApprovalAmendment => true,
+        _ => false,
+    }
+}
+
+fn accepts_pasted_byte(owner: Owner, byte: u8) -> bool {
+    let printable = byte >= 32u8 && byte != 127u8
+    match owner {
+        .Composer => byte == 13u8 || byte == 10u8 || byte == 9u8 || printable,
+        .QuestionFreeform => byte == 13u8 || byte == 10u8 || printable,
+        .ApprovalAmendment => byte == 13u8 || byte == 10u8 || byte == 9u8 || printable,
+        .AuthCode | .AuthPicker => printable,
+        _ => false,
+    }
+}
+
+pub struct InputLimits {
+    composer_bytes: u64 = 8388608u64,
+    decision_bytes: u64 = 4096u64,
+}
+
+pub fn input_limits_single(max_bytes: u64) -> InputLimits {
+    InputLimits { composer_bytes: max_bytes, decision_bytes: max_bytes }
+}
+
+pub fn input_limits_for_owner(limits: InputLimits, owner: Owner) -> u64 {
+    match owner {
+        .Composer => limits.composer_bytes,
+        _ => limits.decision_bytes,
+    }
+}
+
+pub const DEFAULT_INPUT_LIMITS: InputLimits = InputLimits { composer_bytes: 8388608u64, decision_bytes: 4096u64 }
+
+@derive(Copy, Eq) pub enum ResetReason {
+    DecisionPromptActive,
+    SessionReset,
+    Shutdown,
+    FinalizeFailed,
+    InputLimit,
+    InvalidUtf8,
+    UnsupportedBytes,
+    NewPasteStaleState,
+    Stalled,
+}
+
+pub fn reset_reason_name(reason: ResetReason) -> str {
+    match reason {
+        .DecisionPromptActive => "decision_prompt_active".clone(),
+        .SessionReset => "session_reset".clone(),
+        .Shutdown => "shutdown".clone(),
+        .FinalizeFailed => "finalize_failed".clone(),
+        .InputLimit => "input_limit".clone(),
+        .InvalidUtf8 => "invalid_utf8".clone(),
+        .UnsupportedBytes => "unsupported_bytes".clone(),
+        .NewPasteStaleState => "new_paste_stale_state".clone(),
+        .Stalled => "stalled".clone(),
+    }
+}
+
+/// What is left of a paste that a stall ended (paste_framing.LateRest).
+pub struct LateRest {
+    owner: Owner = .None,
+    until_end_marker: bool = false,
+    end_marker_seen: bool = false,
+    in_next_block: bool = false,
+    event_after_gap: bool = false,
+    last_byte_after_gap: bool = false,
+    last_byte_ms: i64 = 0i64,
+    undecided_bytes: u64 = 0u64,
+    dropped_bytes: u64 = 0u64,
+}
+
+@derive(Copy, Eq) pub enum LateRestEnd { LateEndMarker, NewPaste, Stalled, Shutdown }
+
+pub fn late_rest_active(r: LateRest) -> bool {
+    r.owner != .None
+}
+
+pub fn late_rest_begin(mut r: LateRest, owner: Owner, now_ms: i64) {
+    r.owner = owner
+    r.last_byte_ms = now_ms
+    r.until_end_marker = owner_is_decision(owner)
+    r.end_marker_seen = false
+    r.in_next_block = false
+    r.event_after_gap = false
+    r.last_byte_after_gap = false
+    r.undecided_bytes = 0u64
+    r.dropped_bytes = 0u64
+}
+
+pub fn late_rest_hold_next_block_for_decision(mut r: LateRest, owner: Owner) -> bool {
+    if !late_rest_in_next_block(r) || r.until_end_marker || !owner_is_decision(owner) { return false }
+    r.until_end_marker = true
+    true
+}
+
+pub fn late_rest_holds_decision_paste(r: LateRest) -> bool {
+    late_rest_active(r) && r.until_end_marker
+}
+
+pub fn late_rest_hold_to_end_marker(mut r: LateRest) {
+    r.until_end_marker = true
+}
+
+pub fn late_rest_note_end_marker(mut r: LateRest) {
+    r.end_marker_seen = true
+    r.in_next_block = false
+}
+
+pub fn late_rest_note_start_marker(mut r: LateRest) -> bool {
+    if r.in_next_block { return false }
+    if !r.end_marker_seen { return true }
+    r.end_marker_seen = false
+    r.in_next_block = true
+    false
+}
+
+pub fn late_rest_in_next_block(r: LateRest) -> bool {
+    late_rest_active(r) && r.in_next_block
+}
+
+pub fn late_rest_cancel_acts(r: LateRest) -> bool {
+    !r.in_next_block || r.event_after_gap
+}
+
+pub fn late_rest_ends_at_delivery(r: LateRest) -> bool {
+    late_rest_active(r) && r.end_marker_seen
+}
+
+pub fn late_rest_note_byte(mut r: LateRest, now_ms: i64) {
+    if !late_rest_active(r) { return }
+    r.last_byte_after_gap = now_ms - r.last_byte_ms >= PASTE_STALL_MS
+    if r.undecided_bytes == 0u64 { r.event_after_gap = r.last_byte_after_gap }
+    if now_ms > r.last_byte_ms { r.last_byte_ms = now_ms }
+    r.undecided_bytes += 1u64
+}
+
+pub fn late_rest_drop_event(mut r: LateRest) {
+    r.dropped_bytes += r.undecided_bytes
+    r.undecided_bytes = 0u64
+}
+
+pub fn late_rest_keep_event(mut r: LateRest) {
+    r.undecided_bytes = 0u64
+}
+
+pub fn late_rest_keep_event_before_last_byte(mut r: LateRest) {
+    if r.undecided_bytes > 1u64 { r.undecided_bytes = 1u64 }
+    r.event_after_gap = r.last_byte_after_gap
+}
+
+pub fn late_rest_drop_before_last_byte(mut r: LateRest) {
+    let dropped = if r.undecided_bytes > 1u64 { r.undecided_bytes - 1u64 } else { 0u64 }
+    r.dropped_bytes += dropped
+    r.undecided_bytes -= dropped
+    r.event_after_gap = r.last_byte_after_gap
+}
+
+pub fn late_rest_sequence_timeout_ms(r: LateRest, may_start_paste: bool, escape_timeout_ms: i64) -> i64 {
+    if !late_rest_ends_at_delivery(r) || !may_start_paste { return escape_timeout_ms }
+    if PASTE_STALL_MS > escape_timeout_ms { PASTE_STALL_MS } else { escape_timeout_ms }
+}
+
+pub fn late_rest_quiet(r: LateRest, now_ms: i64) -> bool {
+    if !late_rest_active(r) || r.until_end_marker || r.end_marker_seen { return false }
+    now_ms - r.last_byte_ms >= PASTE_STALL_MS
+}
+
+pub fn late_rest_end(mut r: LateRest, reason: LateRestEnd) -> u64 {
+    match reason {
+        .Stalled | .Shutdown => late_rest_drop_event(mut r),
+        _ => (),
+    }
+    let dropped = r.dropped_bytes
+    r.owner = .None
+    r.until_end_marker = false
+    r.end_marker_seen = false
+    r.in_next_block = false
+    r.event_after_gap = false
+    r.last_byte_after_gap = false
+    r.last_byte_ms = 0i64
+    r.undecided_bytes = 0u64
+    r.dropped_bytes = 0u64
+    dropped
+}
+
+// ---------------------------------------------------------------------------
+// paste_framing.State
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) pub enum Boundary { Capturing, EndCandidate }
+
+@derive(Copy, Eq) pub struct FinishInfo {
+    dropped_suffix_bytes: u64 = 0u64,
+    reply_bytes: u64 = 0u64,
+}
+
+pub enum Settlement { None, Finish { info: FinishInfo } }
+
+pub struct PasteState {
+    owner: Owner = .None,
+    boundary: Boundary = .Capturing,
+    unsafe_suffix_bytes: u64 = 0u64,
+    reply_suffix_bytes: u64 = 0u64,
+    suffix: Shape = Shape {},
+    continuation_match_len: u64 = 0u64,
+    end_match_len: u64 = 0u64,
+    end_candidate_buffer_len: u64 = 0u64,
+    end_candidate_overflow_bytes: u64 = 0u64,
+    overflow_bytes: u64 = 0u64,
+    buffer_limit: u64 = 18446744073709551615u64,
+    decision_bytes: u64 = 0u64,
+    carried_bytes: u64 = 0u64,
+    last_bytes_ms: i64 = 0i64,
+    seen_bytes_at_last: u64 = 0u64,
+    seen_bytes: u64 = 0u64,
+    key_entries_opened: u32 = 0u32,
+    key_entry_held: bool = false,
+    buffer: Vec<u8> = Vec.new<u8>(),
+}
+
+pub fn paste_state_new() -> PasteState {
+    PasteState { suffix: Shape {}, buffer: Vec.new<u8>() }
+}
+
+fn vec_truncate(mut v: Vec<u8>, n: u64) {
+    while v.len() > n {
+        let _ = try { v.pop()? } catch { std.NotFound { .. } => 0u8 }
+    }
+}
+
+fn paste_clear(mut st: PasteState) {
+    st.owner = .None
+    st.boundary = .Capturing
+    st.unsafe_suffix_bytes = 0u64
+    st.reply_suffix_bytes = 0u64
+    st.suffix = Shape {}
+    st.continuation_match_len = 0u64
+    st.end_match_len = 0u64
+    st.end_candidate_buffer_len = 0u64
+    st.end_candidate_overflow_bytes = 0u64
+    st.overflow_bytes = 0u64
+    st.buffer_limit = 18446744073709551615u64
+    st.decision_bytes = 0u64
+    st.carried_bytes = 0u64
+    st.last_bytes_ms = 0i64
+    st.seen_bytes_at_last = 0u64
+    st.seen_bytes = 0u64
+    st.key_entries_opened = 0u32
+    st.key_entry_held = false
+    st.buffer.clear()
+}
+
+pub fn paste_active(st: PasteState) -> bool {
+    st.owner != .None
+}
+
+pub fn paste_begin(mut st: PasteState, owner: Owner, max_buffer_len: u64) {
+    paste_clear(mut st)
+    st.owner = owner
+    st.buffer_limit = max_buffer_len
+}
+
+pub fn paste_note_started(mut st: PasteState, now_ms: i64) {
+    st.last_bytes_ms = now_ms
+    st.seen_bytes_at_last = st.seen_bytes
+}
+
+fn paste_quiet_for(mut st: PasteState, now_ms: i64, quiet_ms: i64) -> bool {
+    if st.seen_bytes != st.seen_bytes_at_last {
+        paste_note_started(mut st, now_ms)
+        return false
+    }
+    now_ms - st.last_bytes_ms >= quiet_ms
+}
+
+pub fn paste_stalled(mut st: PasteState, now_ms: i64) -> bool {
+    if !paste_active(st) { return false }
+    if st.boundary == .EndCandidate { return false }
+    paste_quiet_for(mut st, now_ms, PASTE_STALL_MS)
+}
+
+fn paste_awaits_continuation(st: PasteState) -> bool {
+    st.continuation_match_len > 0u64
+}
+
+pub fn paste_continuation_stalled(mut st: PasteState, now_ms: i64) -> bool {
+    if !paste_active(st) || st.boundary != .EndCandidate || !paste_awaits_continuation(st) { return false }
+    paste_quiet_for(mut st, now_ms, PASTE_STALL_MS)
+}
+
+pub fn paste_stop_awaiting_continuation(mut st: PasteState) -> bool {
+    if st.boundary != .EndCandidate || !paste_awaits_continuation(st) { return false }
+    st.continuation_match_len = 0u64
+    true
+}
+
+fn paste_keep_byte(mut st: PasteState, byte: u8) {
+    if st.buffer.len() >= st.buffer_limit {
+        st.overflow_bytes += 1u64
+        return
+    }
+    st.buffer.push(byte)
+}
+
+fn paste_capture_byte(mut st: PasteState, byte: u8) {
+    match st.owner {
+        .None => (),
+        .DecisionPrompt | .CompactMenu => st.decision_bytes += 1u64,
+        _ => {
+            st.carried_bytes += 1u64
+            if st.key_entry_held { return }
+            let captured: u8 = if st.owner == .QuestionFreeform && byte == 9u8 { 32u8 } else { byte }
+            if accepts_pasted_byte(st.owner, captured) { paste_keep_byte(mut st, captured) }
+        }
+    }
+}
+
+pub fn paste_ingest(mut st: PasteState, bytes: str) {
+    if st.owner == .None { return }
+    st.seen_bytes += bytes.len
+    for i in 0..bytes.len {
+        paste_capture_byte(mut st, bytes.byte(i))
+    }
+}
+
+fn paste_advance_continuation_matcher(mut st: PasteState, byte: u8) -> bool {
+    let opens_suffix = st.unsafe_suffix_bytes == st.continuation_match_len
+    st.unsafe_suffix_bytes += 1u64
+    shape_feed(mut st.suffix, byte)
+    if !opens_suffix || byte != paste_marker_byte(PASTE_START_MARKER, st.continuation_match_len) {
+        st.continuation_match_len = 0u64
+        return false
+    }
+    st.continuation_match_len += 1u64
+    st.continuation_match_len == PASTE_START_MARKER.len
+}
+
+fn paste_continue_after_end_marker(mut st: PasteState) {
+    st.boundary = .Capturing
+    st.unsafe_suffix_bytes = 0u64
+    st.reply_suffix_bytes = 0u64
+    st.suffix = Shape {}
+    st.continuation_match_len = 0u64
+}
+
+fn paste_advance_end_matcher(mut st: PasteState, byte: u8) -> bool {
+    if byte == 27u8 {
+        st.end_match_len = 1u64
+        return false
+    }
+    if st.end_match_len == 0u64 { return false }
+    if byte != paste_marker_byte(PASTE_END_MARKER, st.end_match_len) {
+        st.end_match_len = 0u64
+        return false
+    }
+    st.end_match_len += 1u64
+    st.end_match_len == PASTE_END_MARKER.len
+}
+
+pub fn paste_consume_byte(mut st: PasteState, byte: u8) {
+    st.seen_bytes += 1u64
+    if st.boundary == .EndCandidate {
+        if paste_advance_continuation_matcher(mut st, byte) {
+            paste_continue_after_end_marker(mut st)
+        }
+        return
+    }
+
+    if st.owner == .None { return }
+    match st.owner {
+        .DecisionPrompt | .CompactMenu => (),
+        _ => {
+            if byte == 27u8 {
+                st.end_candidate_buffer_len = st.buffer.len()
+                st.end_candidate_overflow_bytes = st.overflow_bytes
+            }
+        }
+    }
+    paste_capture_byte(mut st, byte)
+
+    if !paste_advance_end_matcher(mut st, byte) { return }
+
+    match st.owner {
+        .DecisionPrompt | .CompactMenu => {
+            if st.decision_bytes >= PASTE_END_MARKER.len {
+                st.decision_bytes -= PASTE_END_MARKER.len
+            } else {
+                st.decision_bytes = 0u64
+            }
+        }
+        _ => {
+            if st.buffer.len() > st.end_candidate_buffer_len {
+                vec_truncate(mut st.buffer, st.end_candidate_buffer_len)
+            }
+            st.overflow_bytes = st.end_candidate_overflow_bytes
+            if st.carried_bytes >= PASTE_END_MARKER.len {
+                st.carried_bytes -= PASTE_END_MARKER.len
+            } else {
+                st.carried_bytes = 0u64
+            }
+        }
+    }
+    st.end_match_len = 0u64
+    st.end_candidate_buffer_len = 0u64
+    st.end_candidate_overflow_bytes = 0u64
+    st.boundary = .EndCandidate
+}
+
+pub fn paste_settle_delivery(st: PasteState) -> Settlement {
+    if !paste_active(st) { return Settlement.None }
+    if st.boundary != .EndCandidate { return Settlement.None }
+    if paste_awaits_continuation(st) { return Settlement.None }
+    Settlement.Finish { info: FinishInfo {
+        dropped_suffix_bytes: st.unsafe_suffix_bytes - st.reply_suffix_bytes,
+        reply_bytes: st.reply_suffix_bytes,
+    } }
+}
+
+pub fn paste_note_suffix_reply(mut st: PasteState, len: u64) {
+    st.reply_suffix_bytes += len
+}
+
+pub fn paste_suffix_shape(st: PasteState) -> Shape {
+    let shape = Shape {
+        report_bytes: st.suffix.report_bytes,
+        reports: st.suffix.reports,
+        other_bytes: st.suffix.other_bytes,
+        state: st.suffix.state,
+        pending: st.suffix.pending,
+        csi_prefix: st.suffix.csi_prefix,
+        csi_dollar: st.suffix.csi_dollar,
+        csi_params: st.suffix.csi_params,
+    }
+    shape
+}
+
+pub fn paste_after_end_marker(st: PasteState) -> bool {
+    paste_active(st) && st.boundary == .EndCandidate
+}
+
+pub fn paste_byte_count(st: PasteState) -> u64 {
+    match st.owner {
+        .None => 0u64,
+        .DecisionPrompt | .CompactMenu => st.decision_bytes,
+        _ => st.buffer.len(),
+    }
+}
+
+pub fn paste_brought_bytes(st: PasteState) -> u64 {
+    match st.owner {
+        .DecisionPrompt | .CompactMenu => st.decision_bytes,
+        _ => st.carried_bytes,
+    }
+}
+
+pub fn paste_attempted_bytes(st: PasteState) -> u64 {
+    st.buffer.len() + st.overflow_bytes
+}
+
+pub fn paste_begin_handling(mut st: PasteState) {
+    st.owner = .None
+    st.boundary = .Capturing
+    st.continuation_match_len = 0u64
+    st.end_match_len = 0u64
+    st.end_candidate_buffer_len = 0u64
+    st.end_candidate_overflow_bytes = 0u64
+}
+
+pub fn paste_finish_handled(mut st: PasteState) {
+    paste_clear(mut st)
+}
+
+pub fn paste_reset_with_trace(mut st: PasteState, _reason: ResetReason) {
+    paste_clear(mut st)
+}
+
+pub fn paste_reset_secret(mut st: PasteState, _reason: ResetReason) {
+    paste_clear(mut st)
+}
+
+pub fn paste_holds_secret(st: PasteState) -> bool {
+    owner_holds_secret(st.owner)
+}
+
+// ---------------------------------------------------------------------------
+// kill_ring.zig: logical line bounds, entity-aware delete ranges, text kill/yank.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) pub struct LineBounds { start: u64, cursor: u64, end: u64 }
+
+pub fn logical_line_start(text: str, cursor: u64) -> u64 {
+    let clamped = if cursor < text.len { cursor } else { text.len }
+    let mut_start = clamped
+    while mut_start > 0u64 && text.byte(mut_start - 1u64) != 10u8 { mut_start -= 1u64 }
+    mut_start
+}
+
+pub fn logical_line_end(text: str, cursor: u64) -> u64 {
+    let clamped = if cursor < text.len { cursor } else { text.len }
+    let mut_end = clamped
+    while mut_end < text.len && text.byte(mut_end) != 10u8 { mut_end += 1u64 }
+    mut_end
+}
+
+pub fn line_bounds(input: str, cursor: u64) -> LineBounds {
+    let clamped = if cursor < input.len { cursor } else { input.len }
+    LineBounds { start: logical_line_start(input, clamped), cursor: clamped, end: logical_line_end(input, clamped) }
+}
+
+@derive(Copy, Eq) pub struct DeleteRange { start: u64, end: u64 }
+@derive(Copy, Eq) pub struct Span { raw_start: u64, raw_end: u64 }
+
+fn ranges_overlap(a: DeleteRange, b: DeleteRange) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+fn range_contains(outer: DeleteRange, inner: DeleteRange) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+/// Expands a requested delete range to cover any pasted block or image token
+/// it overlaps, growing until stable. Returns None when the expansion leaves
+/// the line bounds (a cross-line span).
+pub fn actual_delete_range(bounds: LineBounds, requested: DeleteRange, pasted: [Span], images: [Span]) -> Option<DeleteRange> {
+    if requested.start >= requested.end { return Option.Some(requested) }
+    let actual = requested
+    let mut_changed = true
+    while mut_changed {
+        mut_changed = false
+        for block in pasted {
+            let span_range = DeleteRange { start: block.raw_start, end: block.raw_end }
+            if ranges_overlap(actual, span_range) && !range_contains(actual, span_range) {
+                if span_range.start < actual.start { actual.start = span_range.start }
+                if span_range.end > actual.end { actual.end = span_range.end }
+                if actual.start < bounds.start || actual.end > bounds.end { return Option.None }
+                mut_changed = true
+            }
+        }
+        for token in images {
+            let span_range = DeleteRange { start: token.raw_start, end: token.raw_end }
+            if ranges_overlap(actual, span_range) && !range_contains(actual, span_range) {
+                if span_range.start < actual.start { actual.start = span_range.start }
+                if span_range.end > actual.end { actual.end = span_range.end }
+                if actual.start < bounds.start || actual.end > bounds.end { return Option.None }
+                mut_changed = true
+            }
+        }
+    }
+    Option.Some(actual)
+}
+
+pub struct KillState {
+    text: str = "",
+    image_count: u64 = 0u64,
+}
+
+pub fn kill_state_new() -> KillState {
+    KillState { text: "", image_count: 0u64 }
+}
+
+pub fn kill_active(kill: KillState) -> bool {
+    kill.text.len > 0u64 || kill.image_count > 0u64
+}
+
+pub fn kill_clear(mut kill: KillState) {
+    kill.text = ""
+    kill.image_count = 0u64
+}
+
+fn replace_range(input: str, start: u64, end: u64, insert: str) -> str {
+    let out = input[0u64..start].clone()
+    out.push(insert)
+    out.push(input[end..input.len])
+    out
+}
+
+/// Captures `input[actual.start..actual.end]` into the kill ring and deletes it
+/// from `input`, leaving the cursor at `actual.start`.
+pub fn kill_delete(
+    mut kill: KillState,
+    mut input: str,
+    mut cursor: u64,
+    bounds: LineBounds,
+    requested: DeleteRange,
+    pasted: [Span],
+    images: [Span],
+) -> bool {
+    match actual_delete_range(bounds, requested, pasted, images) {
+        .Some(actual) => {
+            kill.text = input[actual.start..actual.end].clone()
+            input = replace_range(input, actual.start, actual.end, "")
+            cursor = actual.start
+            true
+        }
+        .None => false,
+    }
+}
+
+pub enum YankResult {
+    Inactive,
+    LimitExceeded { len: u64 },
+    Inserted { image_count: u64 },
+}
+
+/// Inserts the kill ring text at the cursor. Over `max_len` leaves both the
+/// input and the kill ring unchanged.
+pub fn kill_yank(kill: KillState, mut input: str, mut cursor: u64, max_len: u64) -> YankResult {
+    if !kill_active(kill) { return YankResult.Inactive }
+    let replacement_len = kill.text.len + kill.image_count
+    if input.len + replacement_len > max_len { return YankResult.LimitExceeded { len: replacement_len } }
+    let clamped = if cursor < input.len { cursor } else { input.len }
+    input = replace_range(input, clamped, clamped, kill.text)
+    cursor = clamped + kill.text.len
+    YankResult.Inserted { image_count: kill.image_count }
+}
+
+// ---------------------------------------------------------------------------
+// composer_history.zig: navigation target laws, recording, draft restore.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) pub enum NavigationTarget {
+    Unchanged,
+    Entry { index: u64 },
+    Draft,
+}
+
+pub fn navigation_target(index: Option<u64>, entry_count: u64, delta: i64) -> NavigationTarget {
+    if entry_count == 0u64 { return .Unchanged }
+    match index {
+        .Some(current) => { if current >= entry_count { return .Unchanged } },
+        .None => (),
+    }
+    if delta < 0i64 {
+        match index {
+            .Some(current) => {
+                if current == 0u64 { return .Unchanged }
+                return .Entry { index: current - 1u64 }
+            }
+            .None => return .Entry { index: entry_count - 1u64 },
+        }
+    }
+    let current = match index {
+        .Some(c) => c,
+        .None => return .Unchanged,
+    }
+    if current + 1u64 < entry_count { return .Entry { index: current + 1u64 } }
+    .Draft
+}
+
+pub struct HistoryState {
+    entries: Vec<str>,
+    draft: Option<str>,
+    index: Option<u64>,
+    recall_revision: u64,
+}
+
+pub fn history_state_new() -> HistoryState {
+    HistoryState { entries: [], draft: Option.None, index: Option.None, recall_revision: 0u64 }
+}
+
+pub fn history_count(s: HistoryState) -> u64 {
+    s.entries.len()
+}
+
+pub fn history_active_index(s: HistoryState) -> Option<u64> {
+    s.index
+}
+
+pub fn history_recall_edited(s: HistoryState, text_revision: u64) -> bool {
+    match s.index {
+        .Some(_) => text_revision != s.recall_revision,
+        .None => false,
+    }
+}
+
+pub fn history_draft_text(s: HistoryState) -> Option<str> {
+    match s.draft {
+        .Some(text) => Option.Some(text.clone()),
+        .None => Option.None,
+    }
+}
+
+pub fn history_entry_text(s: HistoryState, entry_index: u64) -> Option<str> {
+    if entry_index >= s.entries.len() { return Option.None }
+    Option.Some(s.entries[entry_index].clone())
+}
+
+/// Records `text`: adjacent duplicates are ignored and only the newest
+/// `max_entries` are kept.
+pub fn history_record(mut s: HistoryState, max_entries: u64, text: str) {
+    if s.entries.len() > 0u64 {
+        let last = s.entries.len() - 1u64
+        if s.entries[last] == text { return }
+    }
+    s.entries.push(text.clone())
+    while s.entries.len() > max_entries {
+        s.entries = s.entries.slice(1u64, s.entries.len()).clone()
+    }
+}
+
+pub fn history_install_text_entries(mut s: HistoryState, entries: [str]) {
+    s.entries.clear()
+    for entry in entries {
+        s.entries.push(entry.clone())
+    }
+    s.index = Option.None
+    s.recall_revision = 0u64
+    s.draft = Option.None
+}
+
+pub fn history_reset_navigation(mut s: HistoryState) {
+    s.index = Option.None
+    s.recall_revision = 0u64
+    s.draft = Option.None
+}
+
+pub fn history_clear(mut s: HistoryState) {
+    s.entries.clear()
+    history_reset_navigation(mut s)
+}
+
+pub enum HistoryNavResult {
+    Unchanged,
+    LimitExceeded { len: u64 },
+    Moved { image_count: u64 },
+}
+
+/// Moves the composer input to the history target. Going up past the newest
+/// entry saves the unsent draft; going down past it restores the draft.
+pub fn history_navigate(
+    mut s: HistoryState,
+    mut input: str,
+    mut cursor: u64,
+    delta: i64,
+    max_len: u64,
+    text_revision: u64,
+) -> HistoryNavResult {
+    let target = navigation_target(s.index, s.entries.len(), delta)
+    let is_draft = match target {
+        .Unchanged => return HistoryNavResult.Unchanged,
+        .Draft => true,
+        .Entry { .. } => false,
+    }
+    let entering_history = match s.index {
+        .None => true,
+        .Some(_) => false,
+    }
+    if is_draft {
+        match s.draft {
+            .Some(draft_text) => {
+                if draft_text.len > max_len { return HistoryNavResult.LimitExceeded { len: draft_text.len } }
+                input = draft_text.clone()
+                cursor = input.len
+            }
+            .None => {
+                input = ""
+                cursor = 0u64
+            }
+        }
+        s.draft = Option.None
+        s.index = Option.None
+        s.recall_revision = text_revision
+        return HistoryNavResult.Moved { image_count: 0u64 }
+    }
+    let idx = match target {
+        .Entry { index } => index,
+        _ => 0u64,
+    }
+    let next_text = s.entries[idx].clone()
+    if next_text.len > max_len { return HistoryNavResult.LimitExceeded { len: next_text.len } }
+    if entering_history {
+        s.draft = Option.Some(input.clone())
+    }
+    input = next_text
+    cursor = input.len
+    s.index = Option.Some(idx)
+    s.recall_revision = text_revision
+    HistoryNavResult.Moved { image_count: 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// picker_state.zig: pure query detection and completion filtering.
+// ---------------------------------------------------------------------------
+
+pub const EFFORT_PREFIX: str = "/effort "
+pub const MODEL_PREFIX: str = "/model "
+pub const PROVIDER_PREFIX: str = "/provider "
+pub const LOGIN_PREFIX: str = "/login "
+
+@derive(Copy, Eq) pub enum ModelPickerCommand { Model, Effort }
+
+@derive(Copy, Eq) pub struct ModelCommand { command: ModelPickerCommand, args_start: u64 }
+@derive(Eq) pub struct ProviderCommand { prefix: str, args_start: u64 }
+@derive(Eq) pub struct InlineSkillQuery { query: str, dollar_offset: u64, token_start: u64 }
+@derive(Eq) pub struct InlineSlashQuery { prefix: str }
+
+fn leading_whitespace_len(bytes: str) -> u64 {
+    let index = 0u64
+    while index < bytes.len && (bytes.byte(index) == 32u8 || bytes.byte(index) == 9u8) { index += 1u64 }
+    index
+}
+
+fn starts_with_at(text: str, offset: u64, prefix: str) -> bool {
+    if offset > text.len { return false }
+    let rest = text[offset..text.len]
+    rest.starts_with(prefix)
+}
+
+pub fn raw_model_command(input: str) -> Option<ModelCommand> {
+    let trim_start = leading_whitespace_len(input)
+    if starts_with_at(input, trim_start, EFFORT_PREFIX) {
+        return Option.Some(ModelCommand { command: ModelPickerCommand.Effort, args_start: trim_start + EFFORT_PREFIX.len })
+    }
+    if starts_with_at(input, trim_start, MODEL_PREFIX) {
+        return Option.Some(ModelCommand { command: ModelPickerCommand.Model, args_start: trim_start + MODEL_PREFIX.len })
+    }
+    Option.None
+}
+
+pub fn raw_provider_command(input: str) -> Option<ProviderCommand> {
+    let trim_start = leading_whitespace_len(input)
+    if starts_with_at(input, trim_start, PROVIDER_PREFIX) {
+        return Option.Some(ProviderCommand { prefix: PROVIDER_PREFIX.clone(), args_start: trim_start + PROVIDER_PREFIX.len })
+    }
+    if starts_with_at(input, trim_start, LOGIN_PREFIX) {
+        return Option.Some(ProviderCommand { prefix: LOGIN_PREFIX.clone(), args_start: trim_start + LOGIN_PREFIX.len })
+    }
+    Option.None
+}
+
+pub fn is_bare_model_command_at_cursor(input: str, cursor: u64) -> bool {
+    if cursor != input.len { return false }
+    let trim_start = leading_whitespace_len(input)
+    input[trim_start..input.len] == "/model"
+}
+
+pub fn is_bare_effort_command_at_cursor(input: str, cursor: u64) -> bool {
+    if cursor != input.len { return false }
+    let trim_start = leading_whitespace_len(input)
+    input[trim_start..input.len] == "/effort"
+}
+
+pub fn is_file_picker_terminator(byte: u8) -> bool {
+    byte == 32u8 || byte == 9u8 || byte == 10u8 || byte == 13u8
+}
+
+fn ascii_lower_u32(cp: u32) -> u32 {
+    if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+}
+
+/// Every fx menu's label filter (`fuzzy_match.LabelMatches`): the query is
+/// trimmed and matched case-insensitively as a fuzzy subsequence in order.
+pub fn fuzzy_label_matches(label: str, query: str) -> bool {
+    let q = query.trim()
+    if q.len == 0u64 { return true }
+    let mut_qi = 0u64
+    let mut_need_cp = q.byte(0u64)
+    // Compare byte-wise folded ASCII; multi-byte chars match byte-by-byte.
+    let q_need = if mut_need_cp >= 65u8 && mut_need_cp <= 90u8 { mut_need_cp + 32u8 } else { mut_need_cp }
+    let mut_need = q_need
+    for i in 0..label.len {
+        if mut_qi >= q.len { return true }
+        let b = label.byte(i)
+        let folded = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if folded == mut_need {
+            mut_qi += 1u64
+            if mut_qi >= q.len { return true }
+            let nb = q.byte(mut_qi)
+            mut_need = if nb >= 65u8 && nb <= 90u8 { nb + 32u8 } else { nb }
+        }
+    }
+    mut_qi >= q.len
+}
+
+/// Copies the options `query` keeps, in order.
+pub fn filter_completion_labels(query: str, options: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for option in options {
+        if fuzzy_label_matches(option, query) { out.push(option.clone()) }
+    }
+    out
+}
+
+pub struct FilteredLabels {
+    labels: Vec<str>,
+    annotations: Vec<str>,
+    count: u64,
+}
+
+/// Compacts labels and their parallel annotations to the matching rows,
+/// keeping the two aligned.
+pub fn filter_annotated_labels(query: str, labels: [str], annotations: [str]) -> FilteredLabels {
+    let kept_labels: Vec<str> = []
+    let kept_annotations: Vec<str> = []
+    let count = if labels.len < annotations.len { labels.len } else { annotations.len }
+    for i in 0..count {
+        if fuzzy_label_matches(labels[i], query) {
+            kept_labels.push(labels[i].clone())
+            kept_annotations.push(annotations[i].clone())
+        }
+    }
+    FilteredLabels { labels: kept_labels, annotations: kept_annotations, count: kept_labels.len() }
+}
+
+fn contains_file_path_position(items: str, cursor: u64) -> bool {
+    // `file_picker_path.contains_position`: a cursor inside an `@` token
+    // belongs to the file picker, not the `$` skill query.
+    let mut_i = 0u64
+    while mut_i < items.len {
+        let b = items.byte(mut_i)
+        if b == 64u8 {
+            // An `@` at a token boundary opens a path token that runs to the
+            // next whitespace or the end of the text.
+            let at_boundary = mut_i == 0u64 || is_file_picker_terminator(items.byte(mut_i - 1u64))
+            if at_boundary {
+                let mut_e = mut_i + 1u64
+                while mut_e < items.len && !is_file_picker_terminator(items.byte(mut_e)) { mut_e += 1u64 }
+                if cursor > mut_i && cursor <= mut_e { return true }
+                mut_i = mut_e
+                continue
+            }
+        }
+        mut_i += 1u64
+    }
+    false
+}
+
+/// The `$` word at the cursor, found back from the cursor without crossing
+/// whitespace; the nearest `$` wins (`findInlineSkillQuery`).
+pub fn find_inline_skill_query(items: str, cursor: u64) -> Option<InlineSkillQuery> {
+    if cursor > items.len { return Option.None }
+    let mut_index = cursor
+    while mut_index > 0u64 {
+        let byte = items.byte(mut_index - 1u64)
+        if is_file_picker_terminator(byte) { return Option.None }
+        mut_index -= 1u64
+        if byte != 36u8 { continue }
+        if contains_file_path_position(items, mut_index) { return Option.None }
+        return Option.Some(InlineSkillQuery {
+            query: items[(mut_index + 1u64)..cursor].clone(),
+            dollar_offset: mut_index,
+            token_start: mut_index + 1u64,
+        })
+    }
+    Option.None
+}
+
+/// A trailing `/command` after other text at the end of the composer.
+pub fn find_inline_slash_query(items: str, cursor: u64) -> Option<InlineSlashQuery> {
+    if cursor != items.len { return Option.None }
+    let mut_token_start = cursor
+    while mut_token_start > 0u64 && !is_file_picker_terminator(items.byte(mut_token_start - 1u64)) {
+        mut_token_start -= 1u64
+    }
+    if mut_token_start == 0u64 || mut_token_start + 1u64 >= cursor || items.byte(mut_token_start) != 47u8 { return Option.None }
+    if items[0u64..mut_token_start].trim().len == 0u64 { return Option.None }
+    Option.Some(InlineSlashQuery { prefix: items[mut_token_start..cursor].clone() })
+}
+
+/// True when `token` sits at `start` as a whole word (followed by whitespace
+/// or the end of the text).
+pub fn token_matches_at(bytes: str, start: u64, token: str) -> bool {
+    if start > bytes.len || bytes.len - start < token.len { return false }
+    if bytes[start..(start + token.len)] != token { return false }
+    let end = start + token.len
+    end == bytes.len || bytes.byte(end) == 32u8 || bytes.byte(end) == 9u8
+}
+
+// ---------------------------------------------------------------------------
+// registered_entities.zig: entity spans, image/skill tokens, separators.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq) pub enum EntityKind { Paste, Image, Skill }
+
+@derive(Copy, Eq) pub struct PlaceholderMatch { id: u64, length: u64 }
+@derive(Copy, Eq) pub struct ImageToken {
+    id: u64,
+    raw_start: u64,
+    raw_end: u64,
+    owns_trailing_separator: bool = false,
+}
+pub struct SkillToken {
+    raw_start: u64,
+    raw_end: u64,
+    name: str,
+    path: str,
+    owns_trailing_separator: bool = false,
+}
+@derive(Copy, Eq) pub struct PasteBlock {
+    id: u64,
+    line_count: u64,
+    raw_start: u64,
+    raw_end: u64,
+}
+
+pub const IMAGE_PLACEHOLDER_PREFIX: str = "[Image #"
+
+pub fn format_image_placeholder(id: u64) -> str {
+    let out = IMAGE_PLACEHOLDER_PREFIX.clone()
+    out.push_u64(id)
+    out.push("]")
+    out
+}
+
+/// Matches `[Image #<digits>]` at `start`; returns the id and byte length.
+pub fn match_image_placeholder(text: str, start: u64) -> Option<PlaceholderMatch> {
+    if start > text.len || text.len - start < IMAGE_PLACEHOLDER_PREFIX.len { return Option.None }
+    if text[start..(start + IMAGE_PLACEHOLDER_PREFIX.len)] != IMAGE_PLACEHOLDER_PREFIX { return Option.None }
+    let mut_i = start + IMAGE_PLACEHOLDER_PREFIX.len
+    let mut_id = 0u64
+    let mut_digits = 0u64
+    while mut_i < text.len && text.byte(mut_i) >= 48u8 && text.byte(mut_i) <= 57u8 {
+        // Overflow returns None, matching std.math.mul/add catch return null.
+        if mut_id > 1844674407370955161u64 { return Option.None }
+        let next = mut_id * 10u64 + (text.byte(mut_i) - 48u8).to_u64()
+        if next < mut_id { return Option.None }
+        mut_id = next
+        mut_digits += 1u64
+        mut_i += 1u64
+    }
+    if mut_digits == 0u64 { return Option.None }
+    if mut_i >= text.len || text.byte(mut_i) != 93u8 { return Option.None }
+    Option.Some(PlaceholderMatch { id: mut_id, length: mut_i + 1u64 - start })
+}
+
+pub fn span_is_valid(span: Span, input_len: u64) -> bool {
+    span.raw_start < span.raw_end && span.raw_end <= input_len
+}
+
+pub fn span_contains(span: Span, raw_offset: u64) -> bool {
+    span.raw_start < raw_offset && raw_offset < span.raw_end
+}
+
+pub fn span_overlaps(a: Span, b: Span) -> bool {
+    a.raw_start < b.raw_end && b.raw_start < a.raw_end
+}
+
+pub fn span_contains_span(outer: Span, inner: Span) -> bool {
+    outer.raw_start <= inner.raw_start && inner.raw_end <= outer.raw_end
+}
+
+pub fn after_insert(span: Span, raw_offset: u64, byte_len: u64) -> Option<Span> {
+    if byte_len == 0u64 || raw_offset >= span.raw_end { return Option.Some(span) }
+    if raw_offset > span.raw_start { return Option.None }
+    Option.Some(Span { raw_start: span.raw_start + byte_len, raw_end: span.raw_end + byte_len })
+}
+
+pub fn after_delete(span: Span, delete_start: u64, delete_end: u64) -> Option<Span> {
+    if delete_start >= delete_end || delete_start >= span.raw_end { return Option.Some(span) }
+    if delete_end <= span.raw_start {
+        let removed = delete_end - delete_start
+        return Option.Some(Span { raw_start: span.raw_start - removed, raw_end: span.raw_end - removed })
+    }
+    Option.None
+}
+
+pub fn valid_image_token(input: str, token: ImageToken) -> bool {
+    if !span_is_valid(Span { raw_start: token.raw_start, raw_end: token.raw_end }, input.len) { return false }
+    match match_image_placeholder(input, token.raw_start) {
+        .Some(m) => m.id == token.id && token.raw_start + m.length == token.raw_end,
+        .None => false,
+    }
+}
+
+pub fn valid_skill_token(input: str, token: SkillToken) -> bool {
+    if token.raw_start >= token.raw_end || token.raw_end > input.len { return false }
+    let raw = input[token.raw_start..token.raw_end]
+    raw.len == token.name.len + 1u64 && raw.byte(0u64) == 36u8 && raw[1u64..raw.len] == token.name
+}
+
+/// The canonical placeholder `[Pasted text #<id>, <lines> line[s]]`.
+pub fn format_paste_placeholder(id: u64, line_count: u64) -> str {
+    let out = "[Pasted text #".clone()
+    out.push_u64(id)
+    out.push(", ")
+    out.push_u64(line_count)
+    if line_count == 1u64 { out.push(" line]") } else { out.push(" lines]") }
+    out
+}
+
+pub fn valid_paste_placeholder(input: str, block: PasteBlock) -> bool {
+    if !span_is_valid(Span { raw_start: block.raw_start, raw_end: block.raw_end }, input.len) { return false }
+    let expected = format_paste_placeholder(block.id, block.line_count)
+    input[block.raw_start..block.raw_end] == expected
+}
+
+pub fn is_ascii_whitespace(byte: u8) -> bool {
+    byte == 32u8 || byte == 9u8 || byte == 10u8 || byte == 11u8 || byte == 12u8 || byte == 13u8
+}
+
+/// Whether an image placeholder inserted at `raw_offset` needs a space after
+/// it: text after it (or a character typed at the end) would touch it.
+pub fn image_separator_needed(input: str, raw_offset: u64) -> bool {
+    raw_offset >= input.len || !is_ascii_whitespace(input.byte(raw_offset))
+}
+
+fn text_touches_before(input: str, offset: u64) -> bool {
+    offset > 0u64 && !is_ascii_whitespace(input.byte(offset - 1u64))
+}
+
+fn text_touches_after(input: str, offset: u64) -> bool {
+    offset < input.len && !is_ascii_whitespace(input.byte(offset))
+}
+
+fn insert_splits_separator(entity_end: u64, raw_offset: u64) -> bool {
+    raw_offset == entity_end
+}
+
+fn delete_takes_separator(entity_end: u64, start: u64, end: u64) -> bool {
+    start <= entity_end && end > entity_end
+}
+
+@derive(Copy, Eq) pub struct PendingSeparator {
+    raw_offset: u64,
+    owner_is_skill: bool,
+    skill_raw_start: u64,
+}
+
+pub struct EntityState {
+    pasted: Vec<PasteBlock>,
+    images: Vec<ImageToken>,
+    skills: Vec<SkillToken>,
+    pending_auto_separator: Option<PendingSeparator>,
+}
+
+pub fn entity_state_new() -> EntityState {
+    EntityState {
+        pasted: [],
+        images: [],
+        skills: [],
+        pending_auto_separator: Option.None,
+    }
+}
+
+pub fn entity_add_paste(mut s: EntityState, id: u64, line_count: u64, raw_start: u64, raw_end: u64) {
+    s.pasted.push(PasteBlock { id: id, line_count: line_count, raw_start: raw_start, raw_end: raw_end })
+}
+
+pub fn entity_add_image(mut s: EntityState, id: u64, raw_start: u64, raw_end: u64, owns_separator: bool) {
+    s.images.push(ImageToken { id: id, raw_start: raw_start, raw_end: raw_end, owns_trailing_separator: owns_separator })
+}
+
+pub fn entity_add_skill(mut s: EntityState, raw_start: u64, raw_end: u64, name: str, path: str, owns_separator: bool) {
+    s.skills.push(SkillToken { raw_start: raw_start, raw_end: raw_end, name: name.clone(), path: path.clone(), owns_trailing_separator: owns_separator })
+}
+
+/// Projects every registered entity through an insertion.
+pub fn entity_shift_for_insert(mut s: EntityState, raw_offset: u64, byte_len: u64) {
+    if byte_len == 0u64 { return }
+    // Skills (sorted by raw_start).
+    let mut_si = 0u64
+    while mut_si < s.skills.len() {
+        if insert_splits_separator(s.skills[mut_si].raw_end, raw_offset) {
+            s.skills[mut_si].owns_trailing_separator = false
+        }
+        let span = Span { raw_start: s.skills[mut_si].raw_start, raw_end: s.skills[mut_si].raw_end }
+        match after_insert(span, raw_offset, byte_len) {
+            .Some(p) => {
+                s.skills[mut_si].raw_start = p.raw_start
+                s.skills[mut_si].raw_end = p.raw_end
+                mut_si += 1u64
+            }
+            .None => { vec_remove_str_skill(mut s.skills, mut_si) }
+        }
+    }
+    let mut_pi = 0u64
+    while mut_pi < s.pasted.len() {
+        let span = Span { raw_start: s.pasted[mut_pi].raw_start, raw_end: s.pasted[mut_pi].raw_end }
+        match after_insert(span, raw_offset, byte_len) {
+            .Some(p) => {
+                s.pasted[mut_pi].raw_start = p.raw_start
+                s.pasted[mut_pi].raw_end = p.raw_end
+                mut_pi += 1u64
+            }
+            .None => { vec_remove_paste(mut s.pasted, mut_pi) }
+        }
+    }
+    let mut_ii = 0u64
+    while mut_ii < s.images.len() {
+        if insert_splits_separator(s.images[mut_ii].raw_end, raw_offset) {
+            s.images[mut_ii].owns_trailing_separator = false
+        }
+        let span = Span { raw_start: s.images[mut_ii].raw_start, raw_end: s.images[mut_ii].raw_end }
+        match after_insert(span, raw_offset, byte_len) {
+            .Some(p) => {
+                s.images[mut_ii].raw_start = p.raw_start
+                s.images[mut_ii].raw_end = p.raw_end
+                mut_ii += 1u64
+            }
+            .None => { vec_remove_image(mut s.images, mut_ii) }
+        }
+    }
+}
+
+fn vec_remove_paste(mut v: Vec<PasteBlock>, at: u64) {
+    let out: Vec<PasteBlock> = []
+    for i in 0..v.len() {
+        if i != at { out.push(v[i].clone()) }
+    }
+    v = out
+}
+
+fn vec_remove_image(mut v: Vec<ImageToken>, at: u64) {
+    let out: Vec<ImageToken> = []
+    for i in 0..v.len() {
+        if i != at { out.push(v[i].clone()) }
+    }
+    v = out
+}
+
+fn vec_remove_str_skill(mut v: Vec<SkillToken>, at: u64) {
+    let out: Vec<SkillToken> = []
+    for i in 0..v.len() {
+        if i != at {
+            let t = v[i]
+            out.push(SkillToken { raw_start: t.raw_start, raw_end: t.raw_end, name: t.name.clone(), path: t.path.clone(), owns_trailing_separator: t.owns_trailing_separator })
+        }
+    }
+    v = out
+}
+
+/// Projects every registered entity through a deletion.
+pub fn entity_adjust_for_delete(mut s: EntityState, start: u64, end: u64) {
+    let mut_si = 0u64
+    while mut_si < s.skills.len() {
+        if delete_takes_separator(s.skills[mut_si].raw_end, start, end) {
+            s.skills[mut_si].owns_trailing_separator = false
+        }
+        let span = Span { raw_start: s.skills[mut_si].raw_start, raw_end: s.skills[mut_si].raw_end }
+        match after_delete(span, start, end) {
+            .Some(p) => {
+                s.skills[mut_si].raw_start = p.raw_start
+                s.skills[mut_si].raw_end = p.raw_end
+                mut_si += 1u64
+            }
+            .None => { vec_remove_str_skill(mut s.skills, mut_si) }
+        }
+    }
+    let mut_pi = 0u64
+    while mut_pi < s.pasted.len() {
+        let span = Span { raw_start: s.pasted[mut_pi].raw_start, raw_end: s.pasted[mut_pi].raw_end }
+        match after_delete(span, start, end) {
+            .Some(p) => {
+                s.pasted[mut_pi].raw_start = p.raw_start
+                s.pasted[mut_pi].raw_end = p.raw_end
+                mut_pi += 1u64
+            }
+            .None => { vec_remove_paste(mut s.pasted, mut_pi) }
+        }
+    }
+    let mut_ii = 0u64
+    while mut_ii < s.images.len() {
+        if delete_takes_separator(s.images[mut_ii].raw_end, start, end) {
+            s.images[mut_ii].owns_trailing_separator = false
+        }
+        let span = Span { raw_start: s.images[mut_ii].raw_start, raw_end: s.images[mut_ii].raw_end }
+        match after_delete(span, start, end) {
+            .Some(p) => {
+                s.images[mut_ii].raw_start = p.raw_start
+                s.images[mut_ii].raw_end = p.raw_end
+                mut_ii += 1u64
+            }
+            .None => { vec_remove_image(mut s.images, mut_ii) }
+        }
+    }
+}
+
+fn skill_index_starting_at(s: EntityState, raw_start: u64) -> Option<u64> {
+    for i in 0..s.skills.len() {
+        if s.skills[i].raw_start == raw_start { return Option.Some(i) }
+        if s.skills[i].raw_start > raw_start { return Option.None }
+    }
+    Option.None
+}
+
+fn claim_pending_auto_separator(mut s: EntityState, input: str, cursor: u64, byte: u8) -> bool {
+    let pending = match s.pending_auto_separator {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if byte != 32u8 || pending.raw_offset >= input.len || input.byte(pending.raw_offset) != 32u8 || cursor != pending.raw_offset + 1u64 {
+        s.pending_auto_separator = Option.None
+        return false
+    }
+    if pending.owner_is_skill {
+        match skill_index_starting_at(s, pending.skill_raw_start) {
+            .Some(index) => {
+                let token = s.skills[index]
+                if token.raw_end != pending.raw_offset || !token.owns_trailing_separator {
+                    s.pending_auto_separator = Option.None
+                    return false
+                }
+                s.skills[index].owns_trailing_separator = false
+            }
+            .None => {
+                s.pending_auto_separator = Option.None
+                return false
+            }
+        }
+    }
+    s.pending_auto_separator = Option.None
+    true
+}
+
+pub fn image_with_separator_ending_at(s: EntityState, input: str, cursor: u64) -> Option<ImageToken> {
+    if cursor == 0u64 || cursor > input.len || input.byte(cursor - 1u64) != 32u8 { return Option.None }
+    for i in 0..s.images.len() {
+        let token = s.images[i]
+        if token.raw_end + 1u64 != cursor { continue }
+        if !token.owns_trailing_separator || !valid_image_token(input, token) { return Option.None }
+        return Option.Some(token)
+    }
+    Option.None
+}
+
+pub fn claim_image_separator(mut s: EntityState, input: str, cursor: u64) -> bool {
+    match image_with_separator_ending_at(s, input, cursor) {
+        .Some(image) => {
+            for i in 0..s.images.len() {
+                if s.images[i].raw_start == image.raw_start && s.images[i].raw_end == image.raw_end {
+                    s.images[i].owns_trailing_separator = false
+                    return true
+                }
+            }
+            false
+        }
+        .None => false,
+    }
+}
+
+pub fn entity_claim_auto_separator(mut s: EntityState, input: str, cursor: u64, byte: u8) -> bool {
+    if claim_pending_auto_separator(mut s, input, cursor, byte) { return true }
+    byte == 32u8 && claim_image_separator(mut s, input, cursor)
+}
+
+/// The part of `pasted` a paste at `cursor` inserts: drops its first space
+/// when an image's own separator ends at `cursor`.
+pub fn text_to_paste_at(s: EntityState, input: str, cursor: u64, pasted: str) -> str {
+    if pasted.len == 0u64 || pasted.byte(0u64) != 32u8 { return pasted.clone() }
+    match image_with_separator_ending_at(s, input, cursor) {
+        .Some(_) => pasted[1u64..pasted.len].clone(),
+        .None => pasted.clone(),
+    }
+}
+
+@derive(Copy, Eq) pub struct EntityRef {
+    kind: EntityKind,
+    index: u64,
+    id: u64,
+    span: Span,
+}
+
+/// The image or skill entity starting exactly at `raw_start`, validated
+/// against `input`.
+pub fn entity_starting_at(s: EntityState, input: str, raw_start: u64) -> Option<EntityRef> {
+    for i in 0..s.pasted.len() {
+        let block = s.pasted[i]
+        if block.raw_start != raw_start { continue }
+        if !valid_paste_placeholder(input, block) { return Option.None }
+        return Option.Some(EntityRef { kind: EntityKind.Paste, index: i, id: block.id, span: Span { raw_start: block.raw_start, raw_end: block.raw_end } })
+    }
+    for i in 0..s.images.len() {
+        let token = s.images[i]
+        if token.raw_start != raw_start { continue }
+        if !valid_image_token(input, token) { return Option.None }
+        return Option.Some(EntityRef { kind: EntityKind.Image, index: i, id: token.id, span: Span { raw_start: token.raw_start, raw_end: token.raw_end } })
+    }
+    for i in 0..s.skills.len() {
+        let token = s.skills[i]
+        if token.raw_start != raw_start { continue }
+        if !valid_skill_token(input, token) { return Option.None }
+        return Option.Some(EntityRef { kind: EntityKind.Skill, index: i, id: 0u64, span: Span { raw_start: token.raw_start, raw_end: token.raw_end } })
+    }
+    Option.None
+}
+
+/// Where deleting `entity` whole ends: past the separator fx added after it
+/// when that separator would be left over.
+pub fn entity_atomic_delete_end(s: EntityState, input: str, cursor: u64, entity: EntityRef) -> u64 {
+    let owns_separator = match entity.kind {
+        .Paste => false,
+        .Skill => cursor == entity.span.raw_start && s.skills[entity.index].owns_trailing_separator,
+        .Image => s.images[entity.index].owns_trailing_separator &&
+            !(text_touches_before(input, entity.span.raw_start) && text_touches_after(input, entity.span.raw_end + 1u64)),
+    }
+    let raw_end = entity.span.raw_end
+    if !owns_separator || raw_end >= input.len || input.byte(raw_end) != 32u8 { return raw_end }
+    raw_end + 1u64
+}
+
+/// A skill token gets a trailing separator only before a word character or
+/// at the end of the text (`shouldAppendSkillTokenSeparator`).
+pub fn should_append_skill_token_separator(input: str, replace_end: u64) -> bool {
+    if replace_end >= input.len { return true }
+    let cp = decode_codepoint_at(input, replace_end)
+    is_word_codepoint(cp)
+}
+
+fn decode_codepoint_at(text: str, at: u64) -> u32 {
+    let b0 = text.byte(at)
+    if b0 < 128u8 { return b0.to_u32() }
+    let len = if (b0 & 224u8) == 192u8 { 2u64 } else if (b0 & 240u8) == 224u8 { 3u64 } else if (b0 & 248u8) == 240u8 { 4u64 } else { 1u64 }
+    if at + len > text.len { return 65533u32 }
+    if len == 2u64 { return (((b0 & 31u8).to_u32()) << 6u32) | (text.byte(at + 1u64) & 63u8).to_u32() }
+    if len == 3u64 {
+        return (((b0 & 15u8).to_u32()) << 12u32) | (((text.byte(at + 1u64) & 63u8).to_u32()) << 6u32) | (text.byte(at + 2u64) & 63u8).to_u32()
+    }
+    if len == 4u64 {
+        return (((b0 & 7u8).to_u32()) << 18u32) | (((text.byte(at + 1u64) & 63u8).to_u32()) << 12u32) | (((text.byte(at + 2u64) & 63u8).to_u32()) << 6u32) | (text.byte(at + 3u64) & 63u8).to_u32()
+    }
+    65533u32
+}
+
+/// Word-character classes used by `text_boundaries.isWordCharacter`: ASCII
+/// alnum and `_`, Latin letters, combining marks, and CJK/Kana/Hangul text.
+/// Punctuation, symbols, whitespace and emoji are not word characters.
+pub fn is_word_codepoint(cp: u32) -> bool {
+    if cp < 128u32 {
+        return cp == 95u32 || (cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+    }
+    if cp < 160u32 { return false }
+    if cp == 160u32 || cp == 0x200Bu32 || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0xFEFFu32 { return false }
+    if cp <= 0x24Fu32 {
+        // Latin-1/Extended letter-like entries; punctuation and symbols excluded.
+        if cp >= 0xC0u32 && cp <= 0xFFu32 && cp != 0xD7u32 && cp != 0xF7u32 { return true }
+        return cp == 0xB5u32 || cp == 0xB2u32 || cp == 0xB3u32 || cp == 0xB9u32 || cp == 0xBCu32 || cp == 0xBDu32 || cp == 0xBEu32
+    }
+    if cp == 0x30FBu32 { return false }
+    if cp >= 0x2010u32 && cp <= 0x2BFFu32 { return false }
+    if cp >= 0x1F000u32 { return false }
+    if cp >= 0x3000u32 && cp <= 0x30FFu32 {
+        // CJK punctuation/halfwidth forms are symbols; ideographs and kana are words.
+        return !(cp >= 0x3000u32 && cp <= 0x303Fu32);
+    }
+    if cp >= 0x3400u32 && cp <= 0x9FFFu32 { return true }
+    if cp >= 0xAC00u32 && cp <= 0xD7AFu32 { return true }
+    !(cp >= 0x2000u32 && cp <= 0x206Fu32)
+}
