@@ -419,7 +419,7 @@ def main() -> int:
         source = os.path.realpath(a.repo)
         bins = [("rpce-blood", os.path.realpath(a.blood_bin))]
         if a.ref_bin != "none":
-            bins.append(("rpce-cli", a.ref_bin))
+            bins.append(("rpce-cli", os.path.realpath(shutil.which(a.ref_bin) or a.ref_bin)))
         servers = [Server(label, binary, source, root) for label, binary in bins]
         results = []
         for case in cases():

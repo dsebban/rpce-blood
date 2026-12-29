@@ -25,6 +25,11 @@ SWIFT_APP_BIN="${SWIFT_APP_BIN:-/usr/local/bin/rpce-cli}"
 SWIFT_LOCAL_BIN="${SWIFT_LOCAL_BIN:-$ROOT_DIR/../repoprompt-ce/.build/arm64-apple-macosx/release/repoprompt-mcp}"
 REPO_SMALL="${REPO_SMALL:-$ROOT_DIR}"
 REPO_LARGE="${REPO_LARGE:-$ROOT_DIR/../repoprompt-ce}"
+
+# Both are used with the target repository as the working directory, so make overrides absolute.
+[[ "$BLOOD_BIN" == /* ]] || BLOOD_BIN="$PWD/$BLOOD_BIN"
+[[ "$REPO_SMALL" == /* ]] || REPO_SMALL="$PWD/$REPO_SMALL"
+[[ "$REPO_LARGE" == /* ]] || REPO_LARGE="$PWD/$REPO_LARGE"
 OUT_MD="${OUT_MD:-/tmp/rpce_benchmark_results.md}"
 ITERATIONS="${ITERATIONS:-7}"
 WARMUP="${WARMUP:-1}"

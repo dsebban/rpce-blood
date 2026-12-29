@@ -419,7 +419,7 @@ python3 tools/bench/bench_tools.py --blood-bin ./rpce-blood --repo ../repoprompt
 # worktree creation; --fs ext4,xfs,btrfs needs root on Linux
 python3 tools/bench/bench_worktree.py --bin sap=./rpce-blood --bin sap+git=./rpce-blood --repo large=../repoprompt-ce --out wt-mac.json
 # startup, size and memory
-BLOOD_BIN=./rpce-blood REPO_LARGE=../repoprompt-ce ./tools/bench/compare_rpce.sh --iterations 9 --warmup 2
+./tools/bench/compare_rpce.sh --iterations 9 --warmup 2
 make bench   # hot-path microbenchmarks
 ```
 
