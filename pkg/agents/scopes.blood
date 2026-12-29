@@ -1112,13 +1112,46 @@ priv fn authorize_reparent_targets(
     let _ = authorize_session_admin_scope("reparent", args, state_dir, now, targets.view_of())?
 }
 
-/// Record or grant the exact-target `session` scope associated with `become_overseer`.
-/// - When invoked by an agent session (`REPOPROMPT_SESSION_ID` set), inside a spawned agent
-///   child (`REPOPROMPT_AGENT_CHILD=1`), or over MCP (`REPOPROMPT_MCP_SERVER=1`), records a
-///   `pending_user_approval` request so an agent cannot self-grant control over arbitrary sessions.
-///   Rejects `has_message == true` while pending rather than silently dropping the message.
-/// - When invoked directly with local CLI operator authority, grants the exact-target `session`
-///   scope (`observe`, `control`, `restructure`) directly.
+priv fn scope_covers_overseer_target(
+    sc: DelegationScopeRecord,
+    caller_id: str,
+    target_id: str,
+) -> bool {
+    if sc.grantee_session_id != caller_id { return false }
+    if sc.kind != "session" || sc.target_session_id != target_id { return false }
+    scope_has_cap(sc.capabilities.view_of(), "observe")
+        && scope_has_cap(sc.capabilities.view_of(), "control")
+        && scope_has_cap(sc.capabilities.view_of(), "restructure")
+}
+
+/// Find an existing live `granted` or `pending_user_approval` exact-target overseer scope.
+priv fn find_existing_overseer_scope(
+    scopes: [DelegationScopeRecord],
+    caller_id: str,
+    target_id: str,
+    now: str,
+    want_status: str,
+) -> Option<DelegationScopeRecord> {
+    for i in 0..scopes.len() {
+        let sc = scopes[i]
+        if scope_effective_status(sc, now) == want_status
+            && scope_covers_overseer_target(sc, caller_id, target_id)
+        {
+            return .Some(sc.clone())
+        }
+    }
+    .None
+}
+
+/// Record or grant the exact-target `session` scope associated with `become_overseer`:
+/// - Reuses an existing live `granted` single-target scope for `(caller_id, target.id)` (never
+///   creating duplicates), allowing subsequent `become_overseer` calls (including with `message`)
+///   to link and dispatch once approved.
+/// - Otherwise, when invoked by an agent session (`REPOPROMPT_SESSION_ID`), inside an agent child
+///   (`REPOPROMPT_AGENT_CHILD=1`), or over MCP (`REPOPROMPT_MCP_SERVER=1`), verifies caller identity,
+///   rejects `has_message == true` while unapproved, and reuses or creates one `pending_user_approval`
+///   request.
+/// - Direct local CLI operator invocations grant the exact-target `session` scope directly.
 /// Returns `(scope_id, status, request_id)`.
 priv fn record_overseer_target_scope(
     args: std.json.Value,
@@ -1142,37 +1175,51 @@ priv fn record_overseer_target_scope(
                 "become_overseer caller identity does not match verified session '$verified_id'",
             )
         }
+    }
+
+    let lock = rp_core.acquire_exclusive_lock(scopes_lock_path_at(state_dir))?
+    defer rp_core.release_exclusive_lock(move lock)
+
+    let store = load_scope_store_at(state_dir)?
+    if find_existing_overseer_scope(store.scopes.view_of(), caller_id, target.id, now, "granted") is .Some(live) {
+        return (live.scope_id, "granted", live.request_id)
+    }
+
+    if require_approval {
         if has_message {
             fail rp_core.RpError.new(
                 "scope_approval_required",
-                "become_overseer with 'message' requires an approved scope first; omit 'message', approve the pending request via CLI `approve_scope`, then link and dispatch",
+                "become_overseer with 'message' requires an approved scope first; omit 'message', approve the pending request via CLI `approve_scope`, then call become_overseer again",
             )
         }
+        if find_existing_overseer_scope(store.scopes.view_of(), caller_id, target.id, now, "pending_user_approval") is .Some(pend) {
+            return (pend.scope_id, "pending_user_approval", pend.request_id)
+        }
     }
+
     let sid_grant = rp_core.new_uuid()
     let req_id = if require_approval { rp_core.new_uuid() } else { "" }
     let status = if require_approval { "pending_user_approval" } else { "granted" }
-    grant_scope_at(
-        state_dir,
-        DelegationScopeRecord {
-            scope_id: sid_grant.clone(),
-            request_id: req_id.clone(),
-            parent_scope_id: "",
-            grantee_session_id: caller_id.clone(),
-            kind: "session",
-            target_session_id: target.id.clone(),
-            workspace_id: target.workspace_id.clone(),
-            status: status.clone(),
-            capabilities: ["observe", "control", "restructure"],
-            reason: if require_approval {
-                "become_overseer single-target approval request"
-            } else {
-                "become_overseer single-target grant"
-            },
-            created_at: now.clone(),
-            updated_at: now.clone(),
-            expires_at: "",
+    store.scopes.push(DelegationScopeRecord {
+        scope_id: sid_grant.clone(),
+        request_id: req_id.clone(),
+        parent_scope_id: "",
+        grantee_session_id: caller_id.clone(),
+        kind: "session",
+        target_session_id: target.id.clone(),
+        workspace_id: target.workspace_id.clone(),
+        status: status.clone(),
+        capabilities: ["observe", "control", "restructure"],
+        reason: if require_approval {
+            "become_overseer single-target approval request"
+        } else {
+            "become_overseer single-target grant"
         },
-    )?
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        expires_at: "",
+    })
+    store.updated_at = now.clone()
+    save_scope_store_at(state_dir, store)?
     (sid_grant, status, req_id)
 }
