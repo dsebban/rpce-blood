@@ -7,10 +7,13 @@ priv const ACTIVITY_RECENT_S: i64 = 3600
 priv const ACTIVITY_MAX_ITEMS: u64 = 40
 
 /// Longest title or question copied into a row, in characters.
-priv const ACTIVITY_TEXT_CHARS: u64 = 160
+priv const ACTIVITY_TEXT_CHARS: u64 = 120
 
 /// A running Oracle call saved without a PID (before 0.13) counts as lost after this long.
 priv const ACTIVITY_NO_PID_LOST_S: i64 = 7200
+
+/// An interrupted run nobody resumed stops being listed this long after its turn started.
+priv const ACTIVITY_LOST_S: i64 = 86_400
 
 /// Row state, declared in display order: what needs the user first, finished work last.
 @derive(Copy, std.Eq, std.Ord, std.Show)
@@ -50,6 +53,15 @@ priv struct ActivityItem {
     pub question: str
     /// Turn start while active, finish time otherwise.
     pub at_ns: i64
+}
+
+/// Whether a row in `s` whose turn started or finished `age` seconds ago is still worth listing.
+priv fn ActivityState.is_listed(s: ActivityState, age: i64) -> bool {
+    match s {
+        .Waiting | .Running => true
+        .Lost => age <= ACTIVITY_LOST_S
+        .Failed | .Cancelled | .Completed => age <= ACTIVITY_RECENT_S
+    }
 }
 
 priv fn activity_ts_ns(raw: str) -> i64 {
@@ -110,7 +122,8 @@ priv fn collect_agent_activity(
         if e.archived { continue }
         let .Some(state) = activity_agent_state(e.status) else { continue }
         let at_ns = activity_ts_ns(e.updated_at)
-        if !state.is_active() && activity_age_s(now_ns, at_ns) > ACTIVITY_RECENT_S { continue }
+        let age = activity_age_s(now_ns, at_ns)
+        if !state.is_listed(age) { continue }
         let role = ""
         let question = ""
         if state.is_active() {
@@ -123,6 +136,7 @@ priv fn collect_agent_activity(
                 }
             }
         }
+        if !state.is_listed(age) { continue }
         out.push(ActivityItem {
             kind: "agent",
             id: e.id.clone(),
@@ -157,7 +171,7 @@ priv fn collect_oracle_activity(
         } else {
             .Completed
         }
-        if !state.is_active() && age > ACTIVITY_RECENT_S { continue }
+        if !state.is_listed(age) { continue }
         out.push(ActivityItem {
             kind: "oracle",
             id: e.id.clone(),
@@ -230,4 +244,40 @@ pub fn activity_json(ctx: RuntimeContext) -> str needs { std.sys.Env, std.sys.Fs
     out.push_byte(']')
     out.push_byte('}')
     out.into_str_lossy()
+}
+
+/// One heading and body in a transcript file.
+priv fn push_log_entry(mut out: std.bytes.Bytes, title: str, text: str) {
+    if text.trim().is_empty() { return () }
+    out.push_str("\n## $title\n\n${text.trim()}\n")
+}
+
+/// Write the transcript of agent or Oracle call `id` to a 0600 Markdown file in the temporary
+/// folder, which the system clears, and return its path. Read-only for session state.
+pub fn activity_log_file(ctx: RuntimeContext, id: str) -> str needs { std.sys.Env, std.sys.Fs } fails { rp_core.RpError } {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let file_id = id.clone()
+    if rp_agents.load_session_at(ctx.state_dir, id)? is .Some(rec) {
+        out.push_str("# ${rec.name}\n\n${rec.model_id} · ${rec.status.as_str()}\n")
+        for i in 0..rec.activities.len() {
+            let a = rec.activities[i]
+            if a.tool_name.is_empty() {
+                push_log_entry(mut out, a.role, a.text)
+            } else {
+                push_log_entry(mut out, "tool: ${a.tool_name}", "${a.tool_args}\n\n${a.text}")
+            }
+        }
+        if rec.pending_interaction is .Some(p) { push_log_entry(mut out, "waiting for your answer", p.prompt) }
+    } else {
+        let chat = rp_oracle.load_oracle_session_at(ctx.oracle_dir, id)?
+        file_id = chat.id.clone()
+        out.push_str("# Oracle ${chat.mode}\n\n${chat.primary_model} · ${chat.status}\n")
+        for i in 0..chat.messages.len() { push_log_entry(mut out, chat.messages[i].role, chat.messages[i].text) }
+    }
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let path = std.path.join(if tmp.is_empty() { "/tmp" } else { tmp }, "rpce-blood-${file_id}.md")
+    if !rp_core.write_private_atomic(path, out.into_str_lossy()) {
+        fail rp_core.RpError.io("failed to write '$path'")
+    }
+    path
 }
