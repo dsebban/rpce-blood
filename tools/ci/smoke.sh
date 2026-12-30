@@ -190,8 +190,8 @@ pass "context_builder skips disabled CodeMaps"
 # 6a. Modern 2026-07-28 server/discover + tools/list (32 tools)
 mcp_modern_out="$(
     printf '%s\n%s\n' \
-        '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"protocolVersion":"2026-07-28","clientInfo":{"name":"smoke","version":"1.0"}}}' \
-        '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+        '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
+        '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
         | "$BIN" --backend headless
 )"
 line1="$(printf '%s\n' "$mcp_modern_out" | sed -n '1p')"
@@ -223,7 +223,7 @@ pass "MCP unsupported protocolVersion returns -32022"
 # 6c. Legacy 2025-11-25 initialize
 legacy_out="$(
     printf '%s\n' \
-        '{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"smoke","version":"1.0"}}}' \
+        '{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"smoke","version":"1.0"}}}' \
         | "$BIN" --backend headless
 )"
 printf '%s' "$legacy_out" | jq -e '

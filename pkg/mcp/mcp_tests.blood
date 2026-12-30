@@ -1,5 +1,71 @@
 namespace rp_mcp
 
+/// `_meta` key carrying the modern MCP serverInfo object in responses.
+priv const MCP_META_SERVER_INFO: str = "io.modelcontextprotocol/serverInfo"
+
+/// Construct a pre-initialized (`Ready` at `2025-11-25`) MCP `Session` for direct single-line tests.
+priv fn new_ready_mcp_session() -> mcp.Session fails { mcp.Error } {
+    let session = new_mcp_session()?
+    let _ = session.feed(
+        "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"rp-test\",\"version\":\"1\"}}}",
+    )
+    let _ = session.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    let _ = session.take_outbound()
+    session
+}
+
+/// Feed one JSON-RPC line into `session`, execute any synchronous tool/prompt event, and return the
+/// first queued outbound reply (or `.None` for blank lines and notifications).
+priv fn handle_session_line(
+    ctx: RuntimeContext,
+    mut session: mcp.Session,
+    line: str,
+) -> Option<str> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    let raw: [u8] = line
+    let framer = match try mcp.LineFramer.new(session.max_message_bytes()) {
+        .Ok(f) => f
+        .Err(_) => return .None
+    }
+    let line_buf = std.bytes.Bytes.new()
+    let step = framer.feed(raw, mut line_buf)
+    let event: Option<mcp.Event> = match step {
+        .Line(_) => session.feed(line_buf.view_of())
+        .TooLong(_) => { session.reject_oversized(); .None }
+        .NeedMore => match framer.finish_into(mut line_buf) {
+            .Line => session.feed(line_buf.view_of())
+            .TooLong => { session.reject_oversized(); .None }
+            .Empty => return .None
+        }
+    }
+    match move event {
+        .Some(.CallTool(call)) => {
+            let outcome = run_tool_call_outcome(ctx, call.name, call.arguments_raw)
+            let _ = session.reply_tool(call.id, outcome_to_mcp_result(move outcome))
+        }
+        .Some(.ListPrompts(req)) => reply_prompts_list_event(mut session, req)
+        .Some(.GetPrompt(req)) => reply_prompt_event(mut session, req)
+        _ => ()
+    }
+    let frames = session.take_outbound()
+    for frame in move frames {
+        let mcp.Outbound { kind: _, bytes } = move frame
+        return .Some(bytes.into_str_lossy())
+    }
+    .None
+}
+
+/// Convenience helper: handle one JSON-RPC line on a pre-initialized `Ready` session.
+priv fn handle_jsonrpc_line(
+    ctx: RuntimeContext,
+    line: str,
+) -> Option<str> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    let session = match try new_ready_mcp_session() {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    handle_session_line(ctx, mut session, line)
+}
+
 /// Construct an isolated runtime context rooted at `state_dir` with explicit `cwd` (for tests).
 priv fn runtime_context_in_dir(state_dir: str, cwd: str) -> RuntimeContext {
     let norm_state = std.path.normalize(state_dir)
@@ -33,6 +99,9 @@ priv fn write_mem_file(path: str, content: str) needs { std.sys.Fs } fails { std
 priv fn extract_tool_result(resp_raw: str) -> (bool, str) fails { std.json.Bad } {
     let doc = parse_json_t(resp_raw)?
     let .Some(res) = doc.get_view("result") else {
+        if doc.get_view("error") is .Some(err) {
+            return (true, err.encode())
+        }
         return (true, "")
     }
     let is_err = match res.get_view("isError") {
@@ -92,17 +161,28 @@ test "mcp protocol: initialize, ping, notifications, id:null guard, Content-Leng
         http.Client.Stub(http.ClientStubConfig.empty()),
     } {
         let ctx = runtime_context_in_dir("/state", "/repo")
+        let session = new_mcp_session()?
 
-        // 1. initialize
-        let .Some(init_raw) = handle_jsonrpc_line(
+        // 0. Legacy tools/list before initialize is rejected with -32600 ("server not initialized")
+        let .Some(uninit_raw) = handle_session_line(
             ctx,
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
+            mut session,
+            "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"tools/list\"}",
+        ) else { assert false; return }
+        let uninit_doc = parse_json_t(uninit_raw)?
+        assert uninit_doc.get_view("error") is .Some(ue) && ue.get_view("code") is .Some(uc) && uc.as_i64() == .Some(-32600i64)
+
+        // 1. initialize (2024-11-05 negotiates to 2025-11-25 per MCP spec)
+        let .Some(init_raw) = handle_session_line(
+            ctx,
+            mut session,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"mcp-test\",\"version\":\"1.0\"}}}",
         ) else { assert false; return }
         let init_doc = parse_json_t(init_raw)?
         assert init_doc.get_view("jsonrpc") is .Some(v) && v.as_str() == .Some("2.0")
         assert init_doc.get_view("id") is .Some(v) && v.as_u64() == .Some(1)
         let .Some(init_res) = init_doc.get_view("result") else { assert false; return }
-        assert init_res.get_view("protocolVersion") is .Some(v) && v.as_str() == .Some("2024-11-05")
+        assert init_res.get_view("protocolVersion") is .Some(v) && v.as_str() == .Some("2025-11-25")
         let .Some(sinfo) = init_res.get_view("serverInfo") else { assert false; return }
         assert sinfo.get_view("name") is .Some(v) && v.as_str() == .Some("repoprompt-blood")
         assert sinfo.get_view("version") is .Some(v) && v.as_str() == .Some(RP_MCP_VERSION)
@@ -122,12 +202,12 @@ test "mcp protocol: initialize, ping, notifications, id:null guard, Content-Leng
         assert MCP_EXTERNAL_INSTRUCTIONS.contains("export_response: true")
 
         // 2. notifications/initialized & notifications/cancelled -> .None (no response)
-        assert handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").is_none()
-        assert handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}").is_none()
-        assert handle_jsonrpc_line(ctx, "   \t  ").is_none()
+        assert handle_session_line(ctx, mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").is_none()
+        assert handle_session_line(ctx, mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}").is_none()
+        assert handle_session_line(ctx, mut session, "   \t  ").is_none()
 
         // 3. ping -> {}
-        let .Some(ping_raw) = handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"id\":\"ping-1\",\"method\":\"ping\"}") else {
+        let .Some(ping_raw) = handle_session_line(ctx, mut session, "{\"jsonrpc\":\"2.0\",\"id\":\"ping-1\",\"method\":\"ping\"}") else {
             assert false
             return
         }
@@ -136,7 +216,7 @@ test "mcp protocol: initialize, ping, notifications, id:null guard, Content-Leng
         assert ping_doc.get_view("result") is .Some(v) && v.is_object() && v.len() == 0
 
         // 4. explicit `"id": null` -> -32600 Invalid Request
-        let .Some(null_id_raw) = handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}") else {
+        let .Some(null_id_raw) = handle_session_line(ctx, mut session, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}") else {
             assert false
             return
         }
@@ -144,18 +224,17 @@ test "mcp protocol: initialize, ping, notifications, id:null guard, Content-Leng
         let .Some(null_err) = null_id_doc.get_view("error") else { assert false; return }
         assert null_err.get_view("code") is .Some(v) && v.as_i64() == .Some(-32600i64)
 
-        // 5. LSP Content-Length header rejection -> -32600 + unsupported_stdio_framing
-        let .Some(lsp_raw) = handle_jsonrpc_line(ctx, "Content-Length: 42") else {
+        // 5. LSP Content-Length header rejection -> -32700 Parse error (non-JSON stdio frame)
+        let .Some(lsp_raw) = handle_session_line(ctx, mut session, "Content-Length: 42") else {
             assert false
             return
         }
         let lsp_doc = parse_json_t(lsp_raw)?
         let .Some(lsp_err) = lsp_doc.get_view("error") else { assert false; return }
-        assert lsp_err.get_view("code") is .Some(v) && v.as_i64() == .Some(-32600i64)
-        assert lsp_raw.contains("unsupported_stdio_framing")
+        assert lsp_err.get_view("code") is .Some(v) && v.as_i64() == .Some(-32700i64)
 
         // 6. Malformed JSON -> -32700 Parse error
-        let .Some(parse_raw) = handle_jsonrpc_line(ctx, "{not-valid-json") else {
+        let .Some(parse_raw) = handle_session_line(ctx, mut session, "{not-valid-json") else {
             assert false
             return
         }
@@ -164,7 +243,7 @@ test "mcp protocol: initialize, ping, notifications, id:null guard, Content-Leng
         assert parse_err.get_view("code") is .Some(v) && v.as_i64() == .Some(-32700i64)
 
         // 7. Unknown method -> -32601 Method not found
-        let .Some(unk_raw) = handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"unknown/method\"}") else {
+        let .Some(unk_raw) = handle_session_line(ctx, mut session, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"unknown/method\"}") else {
             assert false
             return
         }
@@ -173,7 +252,7 @@ test "mcp protocol: initialize, ping, notifications, id:null guard, Content-Leng
         assert unk_err.get_view("code") is .Some(v) && v.as_i64() == .Some(-32601i64)
 
         // 8. tools/list -> all 32 canonical tools
-        let .Some(tl_raw) = handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") else {
+        let .Some(tl_raw) = handle_session_line(ctx, mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") else {
             assert false
             return
         }
@@ -184,7 +263,7 @@ test "mcp protocol: initialize, ping, notifications, id:null guard, Content-Leng
         assert tools_arr.len() == 32
 
         // 9. prompts/list -> all 10 workflows with typed MCP arguments
-        let .Some(pl_raw) = handle_jsonrpc_line(ctx, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/list\"}") else {
+        let .Some(pl_raw) = handle_session_line(ctx, mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/list\"}") else {
             assert false
             return
         }
@@ -205,7 +284,7 @@ test "mcp protocol: initialize, ping, notifications, id:null guard, Content-Leng
         assert pl_raw.contains("rp-deep-swarm")
 
         // Verify exact typed arguments on rp-build (task, required=true), rp-investigate (issue, required=true),
-        // rp-deep-plan (topic, required=true), rp-reminder ([]), rp-review (scope, required=false)
+        // rp-deep-plan (topic, required=true), rp-reminder (omitted/empty), rp-review (scope, required=false)
         let .Some(p_build) = prompts_arr.at_view(0) else { assert false; return }
         assert p_build.get_view("name") is .Some(v) && v.as_str() == .Some("rp-build")
         assert p_build.get_view("description") is .Some(v) && v.as_str() == .Some(rp_workflows.workflow_prompt_descriptor(.Build).description)
@@ -233,8 +312,11 @@ test "mcp protocol: initialize, ping, notifications, id:null guard, Content-Leng
 
         let .Some(p_rem) = prompts_arr.at_view(3) else { assert false; return }
         assert p_rem.get_view("name") is .Some(v) && v.as_str() == .Some("rp-reminder")
-        let .Some(p_rem_args) = p_rem.get_view("arguments") else { assert false; return }
-        assert p_rem_args.is_array() && p_rem_args.len() == 0
+        let p_rem_empty = match p_rem.get_view("arguments") {
+            .None => true
+            .Some(v) => v.is_array() && v.len() == 0
+        }
+        assert p_rem_empty
 
         let .Some(p_rev) = prompts_arr.at_view(5) else { assert false; return }
         assert p_rev.get_view("name") is .Some(v) && v.as_str() == .Some("rp-review")
@@ -245,8 +327,9 @@ test "mcp protocol: initialize, ping, notifications, id:null guard, Content-Leng
         assert p_rev_a0.get_view("required") is .Some(v) && v.as_bool() == .Some(false)
 
         // 10. prompts/get -> rp-build rendered with .Mcp variant & $ARGUMENTS substituted
-        let .Some(pg_raw) = handle_jsonrpc_line(
+        let .Some(pg_raw) = handle_session_line(
             ctx,
+            mut session,
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/get\",\"params\":{\"name\":\"rp-build\",\"arguments\":{\"arguments\":\"Add caching layer to auth service\"}}}",
         ) else { assert false; return }
         let pg_doc = parse_json_t(pg_raw)?
@@ -258,8 +341,9 @@ test "mcp protocol: initialize, ping, notifications, id:null guard, Content-Leng
         assert pg_raw.contains("oracle_send")
 
         // 11. prompts/get -> rp-investigate with {"issue":"crash"} and rp-deep-plan with {"topic":"auth"}, plus omitted arguments on rp-reminder
-        let .Some(pg_inv_raw) = handle_jsonrpc_line(
+        let .Some(pg_inv_raw) = handle_session_line(
             ctx,
+            mut session,
             "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"prompts/get\",\"params\":{\"name\":\"rp-investigate\",\"arguments\":{\"issue\":\"crash\"}}}",
         ) else { assert false; return }
         let pg_inv_doc = parse_json_t(pg_inv_raw)?
@@ -268,8 +352,9 @@ test "mcp protocol: initialize, ping, notifications, id:null guard, Content-Leng
         assert pg_inv_raw.contains("crash")
         assert !pg_inv_raw.contains("$$ARGUMENTS")
 
-        let .Some(pg_dp_raw) = handle_jsonrpc_line(
+        let .Some(pg_dp_raw) = handle_session_line(
             ctx,
+            mut session,
             "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"prompts/get\",\"params\":{\"name\":\"rp-deep-plan\",\"arguments\":{\"topic\":\"auth\"}}}",
         ) else { assert false; return }
         let pg_dp_doc = parse_json_t(pg_dp_raw)?
@@ -278,8 +363,9 @@ test "mcp protocol: initialize, ping, notifications, id:null guard, Content-Leng
         assert pg_dp_raw.contains("auth")
         assert !pg_dp_raw.contains("$$ARGUMENTS")
 
-        let .Some(pg_rem_raw) = handle_jsonrpc_line(
+        let .Some(pg_rem_raw) = handle_session_line(
             ctx,
+            mut session,
             "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"prompts/get\",\"params\":{\"name\":\"rp-reminder\"}}",
         ) else { assert false; return }
         let pg_rem_doc = parse_json_t(pg_rem_raw)?
@@ -850,10 +936,10 @@ test "mcp tools/call: oracle_utils, context_builder, ask_oracle, oracle_chat_log
         assert !eos
         assert tos.contains("stubbed-oracle-plan-response")
 
-        // 10. Unknown tool call returns isError=true with structured error JSON
+        // 10. Unknown tool call is rejected with JSON-RPC -32602 (unknown tool)
         let (eunk, tunk) = call_mcp_tool(ctx, 120, "totally_nonexistent_tool", "{}")?
         assert eunk
-        assert tunk.contains("not_found")
+        assert tunk.contains("unknown tool")
     }
 }
 
@@ -916,7 +1002,7 @@ test "mcp tools/call git on real temp git repo and run_stdio_server newline loop
             // Feed a multi-frame newline-delimited MCP session into Stdio.Capture:
             // initialize -> notifications/initialized -> ping -> manage_workspaces create -> git status -> git log
             let frames = std.bytes.Bytes.new()
-            frames.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n")
+            frames.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"git-test\",\"version\":\"1.0\"}}}\n")
             frames.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
             frames.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
             frames.push_str(make_tool_call_line(
@@ -975,71 +1061,85 @@ test "mcp dual-era conformance: legacy initialize versions, 2026-07-28 server/di
     } {
         let ctx = runtime_context_in_dir("/state", "/repo")
 
-        // 1. Legacy initialize supports 2025-11-25, 2025-06-18, and 2024-11-05
-        let legacy_vers: [str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"]
-        for i in 0..legacy_vers.len() {
-            let v_req = legacy_vers[i].clone()
-            let .Some(resp) = handle_jsonrpc_line(
+        // 1. Legacy initialize supports 2025-11-25 and 2025-06-18 (echoed); 2024-11-05 negotiates to 2025-11-25
+        let legacy_cases: [(str, str); 3] = [
+            ("2025-11-25", "2025-11-25"),
+            ("2025-06-18", "2025-06-18"),
+            ("2024-11-05", "2025-11-25"),
+        ]
+        for i in 0..legacy_cases.len() {
+            let v_req = legacy_cases[i].0.clone()
+            let v_want = legacy_cases[i].1.clone()
+            let init_sess = new_mcp_session()?
+            let .Some(resp) = handle_session_line(
                 ctx,
-                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"${v_req}\"}}",
+                mut init_sess,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"${v_req}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}",
             ) else { assert false; return }
             let doc = parse_json_t(resp)?
             let .Some(res) = doc.get_view("result") else { assert false; return }
-            assert res.get_view("protocolVersion") is .Some(pv) && pv.as_str() == .Some(v_req)
+            assert res.get_view("protocolVersion") is .Some(pv) && pv.as_str() == .Some(v_want)
             // Legacy initialize does not carry modern resultType unless modern _meta was supplied
             assert res.get_view("resultType").is_none()
         }
 
-        // 2. Modern 2026-07-28 `server/discover`
-        let .Some(disc_raw) = handle_jsonrpc_line(
+        // 2. Modern 2026-07-28 `server/discover` (requires modern `_meta` on a fresh session)
+        let mod_sess = new_mcp_session()?
+        let .Some(disc_raw) = handle_session_line(
             ctx,
-            "{\"jsonrpc\":\"2.0\",\"id\":\"disc-1\",\"method\":\"server/discover\",\"params\":{}}",
+            mut mod_sess,
+            "{\"jsonrpc\":\"2.0\",\"id\":\"disc-1\",\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
         ) else { assert false; return }
         let disc_doc = parse_json_t(disc_raw)?
         let .Some(disc_res) = disc_doc.get_view("result") else { assert false; return }
         assert disc_res.get_view("resultType") is .Some(rt) && rt.as_str() == .Some("complete")
-        assert disc_res.get_view("supportedVersions") is .Some(sv) && sv.is_array() && sv.len() == 4
+        assert disc_res.get_view("supportedVersions") is .Some(sv) && sv.is_array() && sv.len() == 1
         assert disc_res.get_view("ttlMs") is .Some(tv) && tv.as_u64() == .Some(0u64)
         assert disc_res.get_view("cacheScope") is .Some(cs) && cs.as_str() == .Some("private")
         assert disc_raw.contains("2026-07-28")
-        assert disc_raw.contains("2025-11-25")
         let .Some(disc_meta) = disc_res.get_view("_meta") else { assert false; return }
         let .Some(si) = disc_meta.get_view("io.modelcontextprotocol/serverInfo") else { assert false; return }
         assert si.get_view("name") is .Some(nv) && nv.as_str() == .Some("repoprompt-blood")
 
-        // 3. Modern 2026-07-28 per-request `_meta` -> returns resultType:"complete" + _meta.serverInfo
-        let .Some(mod_ping) = handle_jsonrpc_line(
+        // 3. Modern 2026-07-28 per-request `_meta` on tools/list -> returns resultType:"complete" + _meta.serverInfo
+        let .Some(mod_tl) = handle_session_line(
             ctx,
-            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
+            mut mod_sess,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
         ) else { assert false; return }
-        let mod_doc = parse_json_t(mod_ping)?
+        let mod_doc = parse_json_t(mod_tl)?
         let .Some(mod_res) = mod_doc.get_view("result") else { assert false; return }
         assert mod_res.get_view("resultType") is .Some(rt) && rt.as_str() == .Some("complete")
         assert mod_res.get_view("_meta") is .Some(mv) && mv.get_view("io.modelcontextprotocol/serverInfo").is_some()
 
-        // 4. Partial modern `_meta` (missing clientCapabilities or protocolVersion) -> -32602
-        let .Some(part1) = handle_jsonrpc_line(
+        // 3b. Modern `_meta` on legacy `ping` -> -32601 Method not found (removed in 2026-07-28)
+        let .Some(mod_ping) = handle_session_line(
             ctx,
-            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}",
+            mut mod_sess,
+            "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"ping\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
+        ) else { assert false; return }
+        assert parse_json_t(mod_ping)?.get_view("error") is .Some(ev_p) && ev_p.get_view("code") is .Some(cv_p) && cv_p.as_i64() == .Some(-32601i64)
+
+        // 4. Partial modern `_meta` (missing clientCapabilities) -> -32602; invalid clientCapabilities type -> -32602
+        let .Some(part1) = handle_session_line(
+            ctx,
+            mut mod_sess,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}",
         ) else { assert false; return }
         assert parse_json_t(part1)?.get_view("error") is .Some(ev) && ev.get_view("code") is .Some(cv) && cv.as_i64() == .Some(-32602i64)
 
-        let .Some(part2) = handle_jsonrpc_line(
-            ctx,
-            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
-        ) else { assert false; return }
-        assert parse_json_t(part2)?.get_view("error") is .Some(ev) && ev.get_view("code") is .Some(cv) && cv.as_i64() == .Some(-32602i64)
-
         // Invalid clientCapabilities type (non-object) -> -32602
-        let .Some(bad_caps) = handle_jsonrpc_line(
+        let .Some(bad_caps) = handle_session_line(
             ctx,
-            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":[]}}}",
+            mut mod_sess,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":[]}}}",
         ) else { assert false; return }
         assert parse_json_t(bad_caps)?.get_view("error") is .Some(ev) && ev.get_view("code") is .Some(cv) && cv.as_i64() == .Some(-32602i64)
 
         // 5. Unsupported modern protocolVersion -> -32022 with data.{supported, requested}
-        let .Some(unsup) = handle_jsonrpc_line(
+        let .Some(unsup) = handle_session_line(
             ctx,
+            mut mod_sess,
             "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
         ) else { assert false; return }
         let unsup_doc = parse_json_t(unsup)?
@@ -1050,14 +1150,16 @@ test "mcp dual-era conformance: legacy initialize versions, 2026-07-28 server/di
             && dv.get_view("supported") is .Some(sv2) && sv2.is_array()
 
         // 5b. Modern `_meta` on legacy `initialize` -> -32601 Method not found, and lone surrogate -> -32700 Parse error
-        let .Some(mod_init) = handle_jsonrpc_line(
+        let .Some(mod_init) = handle_session_line(
             ctx,
-            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
+            mut mod_sess,
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}",
         ) else { assert false; return }
         assert parse_json_t(mod_init)?.get_view("error") is .Some(ev2) && ev2.get_view("code") is .Some(cv2) && cv2.as_i64() == .Some(-32601i64)
 
-        let .Some(surr) = handle_jsonrpc_line(
+        let .Some(surr) = handle_session_line(
             ctx,
+            mut mod_sess,
             "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"ping\",\"params\":{\"note\":\"\\ud800\"}}",
         ) else { assert false; return }
         assert parse_json_t(surr)?.get_view("error") is .Some(ev3) && ev3.get_view("code") is .Some(cv3) && cv3.as_i64() == .Some(-32700i64)
@@ -1836,5 +1938,78 @@ test "mcp tools that use no models keep working when models.json is invalid" {
         let _ = dispatch_ok(ctx, "get_file_tree", "{\"type\":\"files\"}")?
         let _ = dispatch_ok(ctx, "file_search", "{\"pattern\":\"MAIN\"}")?
         let _ = dispatch_ok(ctx, "manage_selection", "{\"op\":\"get\"}")?
+    }
+}
+
+test "mcp server supports tool aliases, prompt id aliases, and >64 pipelined in-flight calls" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        write_mem_file("/repo/hello.txt", "hello\n")?
+        let ctx = runtime_context_in_dir("/state", "/repo")
+        let session = new_ready_mcp_session()?
+
+        // 1. tools/list still advertises exactly 32 canonical tools (aliases stay unlisted)
+        let .Some(tl_raw) = handle_session_line(ctx, mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else {
+            assert false
+            return
+        }
+        let tl_doc = parse_json_t(tl_raw)?
+        let .Some(tl_res) = tl_doc.get_view("result") else { assert false; return }
+        let .Some(tools_arr) = tl_res.get_view("tools") else { assert false; return }
+        assert tools_arr.len() == 32
+
+        // 2. Legacy short alias ("tree") and hyphenated alias ("get-file-tree") both dispatch
+        let .Some(alias_raw) = handle_session_line(
+            ctx,
+            mut session,
+            make_tool_call_line(2, "tree", "{\"type\":\"files\"}"),
+        ) else { assert false; return }
+        let (alias_err, alias_txt) = extract_tool_result(alias_raw)?
+        assert !alias_err
+        assert alias_txt.contains("hello.txt")
+
+        let .Some(hyph_raw) = handle_session_line(
+            ctx,
+            mut session,
+            make_tool_call_line(3, "get-file-tree", "{\"type\":\"files\"}"),
+        ) else { assert false; return }
+        let (hyph_err, hyph_txt) = extract_tool_result(hyph_raw)?
+        assert !hyph_err
+        assert hyph_txt.contains("hello.txt")
+
+        // 3. prompts/get accepts workflow ID aliases (e.g. "builtin-build") while prompts/list stays canonical
+        let .Some(pg_raw) = handle_session_line(
+            ctx,
+            mut session,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/get\",\"params\":{\"name\":\"builtin-build\",\"arguments\":{\"user_text\":\"ship\"}}}",
+        ) else { assert false; return }
+        let pg_doc = parse_json_t(pg_raw)?
+        assert pg_doc.get_view("error").is_none()
+        let .Some(pg_res) = pg_doc.get_view("result") else { assert false; return }
+        assert pg_res.get_view("messages").is_some()
+
+        // 4. Pipelining >64 simultaneous in-flight tool calls succeeds (not capped at default 64)
+        let pending_ids: Vec<mcp.CallId> = []
+        for i in 0..80 {
+            let line = make_tool_call_line(100u64 + i, "tree", "{}")
+            let ev = session.feed(line)
+            match move ev {
+                .Some(.CallTool(call)) => pending_ids.push(call.id)
+                _ => assert false
+            }
+        }
+        assert pending_ids.len() == 80
+        assert session.in_flight_len() == 80
+        for i in 0..pending_ids.len() {
+            assert session.reply_tool(pending_ids[i], mcp.Tool.Result.text("ok")) is .Queued
+        }
+        assert session.take_outbound().len() == 80
     }
 }

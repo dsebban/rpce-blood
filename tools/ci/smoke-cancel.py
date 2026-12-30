@@ -105,8 +105,13 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         server = Server(pathlib.Path(tmp).resolve())
         try:
-            server.send("initialize", {"protocolVersion": "2025-11-25"}, id=0)
+            server.send(
+                "initialize",
+                {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "smoke-cancel", "version": "1.0"}},
+                id=0,
+            )
             server.reply(0)
+            server.send("notifications/initialized")
 
             # A running call: its child dies, and the next request is answered promptly.
             server.call(1, "ask_oracle", message="hi", model="claudeCode:slow", new_chat=True)
