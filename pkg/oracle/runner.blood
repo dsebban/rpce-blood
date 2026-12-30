@@ -1123,6 +1123,11 @@ priv struct PreparedLane {
     pub fallback_model: str
 }
 
+/// Elapsed time since `start_ns` in milliseconds (saturating at 0).
+priv fn elapsed_ms_since(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns >= start_ns { (end_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+}
+
 priv fn lane_result_from_prepared(
     lane: PreparedLane,
     status: str,
@@ -1132,6 +1137,8 @@ priv fn lane_result_from_prepared(
     output_tokens: u64,
     cache_read_tokens: u64,
     cache_creation_tokens: u64,
+    duration_ms: u64,
+    finished_at: str,
 ) -> OracleGroupLaneResult {
     let hit_pct = compute_cache_hit_pct(
         lane.provider_id,
@@ -1149,6 +1156,8 @@ priv fn lane_result_from_prepared(
         status: status.clone(),
         response: response.clone(),
         error: move safe_err,
+        duration_ms,
+        finished_at: finished_at.clone(),
         input_tokens,
         output_tokens,
         cache_read_tokens,
@@ -1157,10 +1166,39 @@ priv fn lane_result_from_prepared(
     }
 }
 
-/// Execute one prepared lane using only the shareable `http.Client` service.
-priv fn execute_prepared_lane(lane: PreparedLane) -> OracleGroupLaneResult needs { http.Client } {
+/// Emit a CLI progress line when a single Oracle lane completes or fails.
+priv fn emit_lane_done_progress(emit_prog: bool, lr: OracleGroupLaneResult) needs { std.sys.Fs } {
+    let elapsed = rp_core.format_elapsed_ms(lr.duration_ms)
+    let detail = if lr.status == "completed" {
+        "lane ${lr.lane_index} (${lr.role}, ${lr.model_id}) completed in ${elapsed} (out=${lr.output_tokens} tok)"
+    } else {
+        "lane ${lr.lane_index} (${lr.role}, ${lr.model_id}) failed in ${elapsed}: ${lr.error}"
+    }
+    rp_core.emit_cli_progress_if(emit_prog, "oracle", "lane-done", detail)
+}
+
+priv fn fail_prepared_lane_now(
+    lane: PreparedLane,
+    t0: u64,
+    emit_prog: bool,
+    err_msg: str,
+) -> OracleGroupLaneResult needs { std.sys.Fs, std.sys.Clock } {
+    let dur = elapsed_ms_since(t0, std.sys.Clock.now())
+    let done = lane_result_from_prepared(lane, "failed", "", err_msg, 0, 0, 0, 0, dur, rp_core.now_rfc3339())
+    emit_lane_done_progress(emit_prog, done)
+    done
+}
+
+priv fn lane_finished_timestamp(lr: OracleGroupLaneResult, fallback: str) -> str {
+    if !lr.finished_at.is_empty() { lr.finished_at.clone() } else { fallback.clone() }
+}
+
+/// Execute one prepared HTTP lane with per-lane timing, finish timestamp, and completion progress.
+priv fn execute_prepared_lane(lane: PreparedLane, emit_prog: bool) -> OracleGroupLaneResult needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    rp_core.emit_cli_progress_if(emit_prog, "oracle", "lane-start", "lane ${lane.lane_index} (${lane.role}, ${lane.model_id})")
     if !lane.prep_error.is_empty() {
-        return lane_result_from_prepared(lane, "failed", "", lane.prep_error, 0, 0, 0, 0)
+        return fail_prepared_lane_now(lane, t0, emit_prog, lane.prep_error)
     }
 
     if lane.http_req is .Some(hreq) {
@@ -1194,7 +1232,9 @@ priv fn execute_prepared_lane(lane: PreparedLane) -> OracleGroupLaneResult needs
             }
             parsed
         }
-        return match resp_res {
+        let dur = elapsed_ms_since(t0, std.sys.Clock.now())
+        let fin = rp_core.now_rfc3339()
+        let done = match resp_res {
             .Ok { value } => lane_result_from_prepared(
                 lane,
                 "completed",
@@ -1204,6 +1244,8 @@ priv fn execute_prepared_lane(lane: PreparedLane) -> OracleGroupLaneResult needs
                 value.output_tokens,
                 value.cache_read_tokens,
                 value.cache_creation_tokens,
+                dur,
+                fin,
             ),
             .Err { error } => lane_result_from_prepared(
                 lane,
@@ -1214,11 +1256,16 @@ priv fn execute_prepared_lane(lane: PreparedLane) -> OracleGroupLaneResult needs
                 0,
                 0,
                 0,
+                dur,
+                fin,
             ),
         }
+        emit_lane_done_progress(emit_prog, done)
+        return done
     }
 
-    lane_result_from_prepared(
+    let dur = elapsed_ms_since(t0, std.sys.Clock.now())
+    let done = lane_result_from_prepared(
         lane,
         "failed",
         "",
@@ -1227,7 +1274,11 @@ priv fn execute_prepared_lane(lane: PreparedLane) -> OracleGroupLaneResult needs
         0,
         0,
         0,
+        dur,
+        rp_core.now_rfc3339(),
     )
+    emit_lane_done_progress(emit_prog, done)
+    done
 }
 
 /// Prepare a single lane before parallel execution (`Env` is read here on the main thread).
@@ -1335,16 +1386,20 @@ priv fn prepare_lane(
     }
 }
 
-priv fn execute_cli_lane(lane: PreparedLane) -> OracleGroupLaneResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn execute_cli_lane(lane: PreparedLane, emit_prog: bool) -> OracleGroupLaneResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    rp_core.emit_cli_progress_if(emit_prog, "oracle", "lane-start", "lane ${lane.lane_index} (${lane.role}, ${lane.model_id})")
     if !lane.prep_error.is_empty() {
-        return lane_result_from_prepared(lane, "failed", "", lane.prep_error, 0, 0, 0, 0)
+        return fail_prepared_lane_now(lane, t0, emit_prog, lane.prep_error)
     }
     let .Some(creq) = lane.cli_req.clone() else {
-        return lane_result_from_prepared(lane, "failed", "", "missing CLI request for lane '${lane.model_id}'", 0, 0, 0, 0)
+        return fail_prepared_lane_now(lane, t0, emit_prog, "missing CLI request for lane '${lane.model_id}'")
     }
     let est_in = rp_core.estimate_tokens_str(creq.system_prompt) + rp_core.estimate_tokens_str(creq.prompt)
     let res = try rp_providers.run_cli_agent(creq)
-    match res {
+    let dur = elapsed_ms_since(t0, std.sys.Clock.now())
+    let fin = rp_core.now_rfc3339()
+    let done = match res {
         .Ok { value } => {
             if value.stop_reason == "refusal" {
                 lane_result_from_prepared(
@@ -1356,6 +1411,8 @@ priv fn execute_cli_lane(lane: PreparedLane) -> OracleGroupLaneResult needs { st
                     0,
                     0,
                     0,
+                    dur,
+                    fin,
                 )
             } else if value.stop_reason == "cancelled" {
                 lane_result_from_prepared(
@@ -1367,6 +1424,8 @@ priv fn execute_cli_lane(lane: PreparedLane) -> OracleGroupLaneResult needs { st
                     0,
                     0,
                     0,
+                    dur,
+                    fin,
                 )
             } else if value.exit_code != 0 && value.text.is_empty() {
                 let clean_stderr = rp_providers.redact_secrets_in_text(value.stderr)
@@ -1379,6 +1438,8 @@ priv fn execute_cli_lane(lane: PreparedLane) -> OracleGroupLaneResult needs { st
                     0,
                     0,
                     0,
+                    dur,
+                    fin,
                 )
             } else {
                 let in_tok = if value.input_tokens > 0 { value.input_tokens } else { est_in }
@@ -1392,6 +1453,8 @@ priv fn execute_cli_lane(lane: PreparedLane) -> OracleGroupLaneResult needs { st
                     out_tok,
                     value.cache_read_tokens,
                     value.cache_creation_tokens,
+                    dur,
+                    fin,
                 )
             }
         }
@@ -1404,8 +1467,12 @@ priv fn execute_cli_lane(lane: PreparedLane) -> OracleGroupLaneResult needs { st
             0,
             0,
             0,
+            dur,
+            fin,
         ),
     }
+    emit_lane_done_progress(emit_prog, done)
+    done
 }
 
 /// Run a multi-lane Oracle group concurrently across `2..=5` lanes with an explicit `timeout_ms`.
@@ -1452,11 +1519,12 @@ priv fn run_multi_oracle_lanes_with_timeout(
     }
 
     // Dispatch HTTP lanes concurrently with CLI lanes via `scope { let http_task = fork { ... } ... }`!
+    let emit_prog = rp_core.cli_progress_enabled()
     let (http_results, cli_results) = scope {
         let http_task = fork {
             if !prepared_http.is_empty() {
                 std.tasks.par_map(prepared_http.view_of(), |lane: PreparedLane| -> OracleGroupLaneResult {
-                    execute_prepared_lane(lane)
+                    execute_prepared_lane(lane, emit_prog)
                 })
             } else {
                 []
@@ -1464,7 +1532,7 @@ priv fn run_multi_oracle_lanes_with_timeout(
         }
         let local_cli: Vec<OracleGroupLaneResult> = Vec.with_capacity(prepared_cli.len())
         for i in 0..prepared_cli.len() {
-            local_cli.push(execute_cli_lane(prepared_cli[i]))
+            local_cli.push(execute_cli_lane(prepared_cli[i], emit_prog))
         }
         let joined_http = std.tasks.Task.join_ok(move http_task)
         (joined_http, local_cli)
@@ -1491,7 +1559,7 @@ priv fn run_multi_oracle_lanes_with_timeout(
         let lr = merged[i]
         rp_providers.debug_event(
             "oracle.lane",
-            "group_id=${oracle_group_id} lane=${lr.lane_index} model=${rp_providers.sanitize_model_id_for_debug(lr.model_id)} status=${lr.status} in_tok=${lr.input_tokens} out_tok=${lr.output_tokens} cache_read=${lr.cache_read_tokens}",
+            "group_id=${oracle_group_id} lane=${lr.lane_index} model=${rp_providers.sanitize_model_id_for_debug(lr.model_id)} status=${lr.status} ms=${lr.duration_ms} in_tok=${lr.input_tokens} out_tok=${lr.output_tokens} cache_read=${lr.cache_read_tokens}",
         )
         if lr.status != "completed" {
             any_failed = true
@@ -1918,6 +1986,8 @@ pub fn execute_oracle_turn_at(
     if additional_targets.is_empty() {
         let chat_id = rp_core.new_uuid()
         let short_id = make_short_id(chat_id)
+        let single_t0 = std.sys.Clock.now()
+        rp_core.emit_cli_progress("oracle", "lane-start", "lane 0 (primary, ${primary_display})")
 
         // Pre-flight persistence: write `"running"` session record before `dispatch_completion`.
         let running_session = OracleSession {
@@ -1956,6 +2026,12 @@ pub fn execute_oracle_turn_at(
         let resp = match resp_res {
             .Ok { value } => value,
             .Err { error } => {
+                let single_fail_ms = elapsed_ms_since(single_t0, std.sys.Clock.now())
+                rp_core.emit_cli_progress(
+                    "oracle",
+                    "lane-done",
+                    "lane 0 (primary, ${primary_display}) failed in ${rp_core.format_elapsed_ms(single_fail_ms)}: ${rp_providers.redact_secrets_in_text(error.message)}",
+                )
                 let failed_session = OracleSession {
                     id: chat_id.clone(),
                     short_id: short_id.clone(),
@@ -1985,6 +2061,12 @@ pub fn execute_oracle_turn_at(
         }
 
         let finished_at = rp_core.now_rfc3339()
+        let single_ms = elapsed_ms_since(single_t0, std.sys.Clock.now())
+        rp_core.emit_cli_progress(
+            "oracle",
+            "lane-done",
+            "lane 0 (primary, ${primary_display}) completed in ${rp_core.format_elapsed_ms(single_ms)} (out=${resp.output_tokens} tok)",
+        )
         let session = OracleSession {
             id: chat_id.clone(),
             short_id: short_id.clone(),
@@ -2103,18 +2185,17 @@ pub fn execute_oracle_turn_at(
         timeout_ms,
     )
 
-    // Update each lane's persisted OracleSession to `"completed"` or `"failed"` on finish.
-    // Record each lane's `lane_index` (0 = primary, 1.. = secondary) so `ContinueCurrent` prefers
-    // completed lane 0 sessions and never auto-selects a failed-primary group's secondary lane over
-    // a completed primary session.
-    let finished_at = rp_core.now_rfc3339()
+    // Update each lane's persisted OracleSession to `"completed"` or `"failed"` on finish,
+    // recording each lane's own `finished_at` timestamp (rather than one shared post-join clock).
+    let fallback_finished_at = rp_core.now_rfc3339()
     for i in 0..group_res.lane_results.len() {
         let lr = group_res.lane_results[i]
+        let lane_finished_at = lane_finished_timestamp(lr, fallback_finished_at)
         let lane_additional = if i == 0 { add_display_list.clone() } else { [] }
         let lane_msgs: Vec<OracleMessage> = if lr.status == "completed" {
             [
                 initial_user_msg.clone(),
-                OracleMessage { role: "assistant", text: lr.response.clone(), timestamp: finished_at.clone() },
+                OracleMessage { role: "assistant", text: lr.response.clone(), timestamp: lane_finished_at.clone() },
             ]
         } else {
             [
@@ -2134,7 +2215,7 @@ pub fn execute_oracle_turn_at(
             lane_index: lr.lane_index,
             messages: move lane_msgs,
             created_at: now.clone(),
-            updated_at: finished_at.clone(),
+            updated_at: lane_finished_at,
         }
         save_oracle_session_at(oracle_dir, lane_sess)?
     }
