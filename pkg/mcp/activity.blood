@@ -1,0 +1,233 @@
+namespace rp_mcp
+
+/// Finished agents and Oracle calls stay listed this long.
+priv const ACTIVITY_RECENT_S: i64 = 3600
+
+/// Most rows one report returns; active work sorts first, so only finished rows are ever cut.
+priv const ACTIVITY_MAX_ITEMS: u64 = 40
+
+/// Longest title or question copied into a row, in characters.
+priv const ACTIVITY_TEXT_CHARS: u64 = 160
+
+/// A running Oracle call saved without a PID (before 0.13) counts as lost after this long.
+priv const ACTIVITY_NO_PID_LOST_S: i64 = 7200
+
+/// Row state, declared in display order: what needs the user first, finished work last.
+@derive(Copy, std.Eq, std.Ord, std.Show)
+priv enum ActivityState {
+    Waiting
+    Running
+    Lost
+    Failed
+    Cancelled
+    Completed
+}
+
+priv fn ActivityState.as_str(s: ActivityState) -> str {
+    match s {
+        .Waiting => "waiting"
+        .Running => "running"
+        .Lost => "lost"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+        .Completed => "completed"
+    }
+}
+
+priv fn ActivityState.is_active(s: ActivityState) -> bool {
+    s == .Waiting || s == .Running || s == .Lost
+}
+
+@derive(std.Eq, std.Show)
+priv struct ActivityItem {
+    pub kind: str
+    pub id: str
+    pub state: ActivityState
+    pub title: str
+    pub role: str
+    pub model: str
+    pub workspace: str
+    pub question: str
+    /// Turn start while active, finish time otherwise.
+    pub at_ns: i64
+}
+
+priv fn activity_ts_ns(raw: str) -> i64 {
+    let parsed: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(raw.trim())
+    match parsed {
+        .Ok(ts) => ts.ns
+        .Err(_) => 0
+    }
+}
+
+priv fn activity_age_s(now_ns: i64, at_ns: i64) -> i64 {
+    if at_ns <= 0 || now_ns <= at_ns { 0 } else { (now_ns - at_ns) / 1_000_000_000 }
+}
+
+/// First line of `raw`, cut to a bounded length on a character boundary.
+priv fn activity_text(raw: str) -> str {
+    let line = raw.trim().split("\n")[0].trim()
+    let out = ""
+    let n: u64 = 0
+    for c in line.chars() {
+        if n == ACTIVITY_TEXT_CHARS { return "${out}…" }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+/// Workspace display name for a stored workspace UUID or folder path.
+priv fn activity_workspace(store: rp_context.WorkspaceStore, raw: str) -> str {
+    for i in 0..store.workspaces.len() {
+        if store.workspaces[i].id == raw { return store.workspaces[i].name.clone() }
+    }
+    if raw.contains("/") { (try std.path.file_name(raw)).ok() ?? "" } else { "" }
+}
+
+priv fn activity_agent_state(st: rp_agents.SessionRunState) -> Option<ActivityState> {
+    match st {
+        .Running => .Some(.Running)
+        .WaitingForInput => .Some(.Waiting)
+        .Completed => .Some(.Completed)
+        .Cancelled => .Some(.Cancelled)
+        .Failed => .Some(.Failed)
+        .Idle | .Expired => .None
+    }
+}
+
+/// Active and recently finished agents. Only active ones have their session file read, for the
+/// runner PID, the role and the pending question.
+priv fn collect_agent_activity(
+    state_dir: str,
+    store: rp_context.WorkspaceStore,
+    now_ns: i64,
+    mut out: Vec<ActivityItem>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { rp_core.RpError } {
+    let idx = rp_agents.load_session_index_at(state_dir)?
+    for i in 0..idx.sessions.len() {
+        let e = idx.sessions[i]
+        if e.archived { continue }
+        let .Some(state) = activity_agent_state(e.status) else { continue }
+        let at_ns = activity_ts_ns(e.updated_at)
+        if !state.is_active() && activity_age_s(now_ns, at_ns) > ACTIVITY_RECENT_S { continue }
+        let role = ""
+        let question = ""
+        if state.is_active() {
+            let loaded: Result<Option<rp_agents.AgentSessionRecord>, rp_core.RpError> = try rp_agents.load_session_at(state_dir, e.id)
+            if loaded is .Ok(.Some(rec)) {
+                role = rec.task_role.clone()
+                if rec.pending_interaction is .Some(p) { question = activity_text(p.prompt) }
+                if state == .Running && rec.active_runner_pid > 0 && !rp_agents.is_process_alive(rec.active_runner_pid) {
+                    state = .Lost
+                }
+            }
+        }
+        out.push(ActivityItem {
+            kind: "agent",
+            id: e.id.clone(),
+            state: state,
+            title: activity_text(e.name),
+            role: role,
+            model: e.model_id.clone(),
+            workspace: activity_workspace(store, e.workspace_id),
+            question: question,
+            at_ns: at_ns,
+        })
+    }
+}
+
+/// Active and recently finished Oracle calls, one row per lane.
+priv fn collect_oracle_activity(
+    oracle_dir: str,
+    store: rp_context.WorkspaceStore,
+    now_ns: i64,
+    mut out: Vec<ActivityItem>,
+) needs { std.sys.Fs, std.sys.Process } fails { rp_core.RpError } {
+    let idx = rp_oracle.load_oracle_index_at(oracle_dir)?
+    for i in 0..idx.sessions.len() {
+        let e = idx.sessions[i]
+        let at_ns = activity_ts_ns(e.updated_at)
+        let age = activity_age_s(now_ns, at_ns)
+        let gone = if e.runner_pid > 0 { !rp_agents.is_process_alive(e.runner_pid) } else { age > ACTIVITY_NO_PID_LOST_S }
+        let state: ActivityState = if e.status == "running" {
+            if gone { .Lost } else { .Running }
+        } else if e.status == "failed" {
+            .Failed
+        } else {
+            .Completed
+        }
+        if !state.is_active() && age > ACTIVITY_RECENT_S { continue }
+        out.push(ActivityItem {
+            kind: "oracle",
+            id: e.id.clone(),
+            state: state,
+            // Context Builder names a call after its prompt's first heading (`## Task`), which says nothing.
+            title: if e.name.starts_with("#") { "" } else { activity_text(e.name) },
+            role: e.mode.clone(),
+            model: e.primary_model.clone(),
+            workspace: activity_workspace(store, e.workspace_id),
+            question: "",
+            at_ns: at_ns,
+        })
+    }
+}
+
+priv fn activity_cmp(a: ActivityItem, b: ActivityItem) -> Ordering {
+    let rank = std.Ord.cmp(a.state, b.state)
+    if a.state.is_active() || b.state.is_active() {
+        // Longest-running first within a state.
+        return if rank != Ordering.Equal { rank } else { std.Ord.cmp(a.at_ns, b.at_ns) }
+    }
+    std.Ord.cmp(b.at_ns, a.at_ns)
+}
+
+/// Compact JSON report of running, waiting, lost and recently finished agents and Oracle calls
+/// across all workspaces (`rpce-blood activity`). Read-only: it takes no lock and repairs nothing,
+/// so a status bar can poll it.
+pub fn activity_json(ctx: RuntimeContext) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { rp_core.RpError } {
+    let store_res: Result<rp_context.WorkspaceStore, rp_core.RpError> = try rp_context.load_workspace_store_at(ctx.store_path, false)
+    let store = store_res.ok() ?? rp_context.WorkspaceStore.empty()
+    let now_ns = std.sys.Clock.wall().ns
+    let items: Vec<ActivityItem> = []
+    collect_agent_activity(ctx.state_dir, store, now_ns, mut items)?
+    collect_oracle_activity(ctx.oracle_dir, store, now_ns, mut items)?
+    items.sort_by { a, b => activity_cmp(a, b) }
+
+    let waiting: u64 = 0
+    let running: u64 = 0
+    let lost: u64 = 0
+    for i in 0..items.len() {
+        if items[i].state == .Waiting { waiting += 1 }
+        if items[i].state == .Running { running += 1 }
+        if items[i].state == .Lost { lost += 1 }
+    }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", true, true)
+    rp_core.json_push_u64_field(mut out, "version", 1, false)
+    rp_core.json_push_u64_field(mut out, "waiting", waiting, false)
+    rp_core.json_push_u64_field(mut out, "running", running, false)
+    rp_core.json_push_u64_field(mut out, "lost", lost, false)
+    rp_core.json_push_key(mut out, "items", false)
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i == ACTIVITY_MAX_ITEMS { break }
+        let it = items[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        rp_core.json_push_str_field(mut out, "kind", it.kind, true)
+        rp_core.json_push_str_field(mut out, "id", it.id, false)
+        rp_core.json_push_str_field(mut out, "state", it.state.as_str(), false)
+        rp_core.json_push_str_field(mut out, "title", it.title, false)
+        rp_core.json_push_str_field(mut out, "role", it.role, false)
+        rp_core.json_push_str_field(mut out, "model", it.model, false)
+        rp_core.json_push_str_field(mut out, "workspace", it.workspace, false)
+        rp_core.json_push_str_field(mut out, "question", it.question, false)
+        rp_core.json_push_i64_field(mut out, "at_s", it.at_ns / 1_000_000_000, false)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    out.into_str_lossy()
+}
