@@ -245,7 +245,7 @@ Note: for `ollama`, if `OLLAMA_HOST` omits `/v1` (e.g. `127.0.0.1:11434`), `rpce
     "design": "devin:gemini-4-neon-high"
   },
   "providers": { "custom": { "base_url": "http://localhost:8787/v1" } },
-  "permissions": { "fxBlood": "yolo", "acp": "workspace" },
+  "permissions": { "fxBlood": "yolo", "acp": "workspace", "claude": "workspace" },
   "cli": { "claude": "/usr/local/bin/claude" }
 }
 ```
@@ -255,6 +255,8 @@ Every key is optional, and nothing has a built-in model: using an unset role or 
 `permissions.fxBlood` applies to every FX start and resume, including scouts. Omit it for `yolo` (`full-access`), which permits ordinary file writes and shell commands without approval. FX still protects its control files. `auto` and `ask` may fail a noninteractive turn when approval is required. Choose the mode in the active profile's `models.json`.
 
 `permissions.acp` decides what happens when an ACP agent (`devin`, `cursor`, `openCode`, `grokBuild`, `antigravity`) asks for permission during a writable turn. The default, `workspace`, approves only reads and edits inside the workspace and refuses everything else, including builds, tests and other commands. `full-access` approves every request once, including commands and paths outside the workspace, so use it only in trusted repositories. Read-only turns are always refused. Actions the agent's own configuration already allows never reach this check.
+
+`permissions.claude` sets what Claude Code agents (`claudeCode`, `claudeCodeGLM`, `kimiCode`, `customClaudeCompatible`) may do during a writable turn. The default, `workspace`, runs them with `--permission-mode acceptEdits`: they read and edit inside the workspace, but other actions such as shell commands are refused unless your Claude settings already allow them. `full-access` runs them with `bypassPermissions`, so every tool, including shell commands and paths outside the workspace, runs without asking; use it only in trusted repositories. Read-only turns, such as `explore`, are unchanged.
 
 `app_settings` edits the same file and keeps fields it does not know.
 
