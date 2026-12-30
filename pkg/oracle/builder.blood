@@ -1156,6 +1156,8 @@ priv struct DiscoveryPicks {
     pub selected_paths: Vec<str>
     pub selected_rels: Vec<str>
     pub selected_tokens: u64
+    /// Git compare spec the discovery agent read from review instructions, not yet validated.
+    pub compare: Option<str> = .None
 }
 
 /// Walk every workspace root exactly once; the result is parallel to `roots` and shared by
@@ -1489,6 +1491,7 @@ priv fn build_discovery_agent_prompt(
     raw_instructions: str,
     git_changed_rel_paths: [str],
     budget: u64,
+    ask_compare: bool,
 ) -> str {
     let out = std.bytes.Bytes.with_capacity(raw_instructions.len() + 4096)
     out.push_str("<instructions>\n")
@@ -1518,7 +1521,10 @@ priv fn build_discovery_agent_prompt(
         out.push_byte('\n')
         listed += 1
     }
-    out.push_str("</candidate_files>\n\nChoose the files needed for these instructions, at most ${MAX_DISCOVERY_FULL_FILES} files and about $budget tokens in total. You may name other workspace files you find.\nReply with exactly one block, one workspace path per line, most important first:\n<selected_files>\npath/to/file\n</selected_files>\n")
+    out.push_str("</candidate_files>\n\nChoose the files needed for these instructions, at most ${MAX_DISCOVERY_FULL_FILES} files and about $budget tokens in total. You may name other workspace files you find.\nReply with one <selected_files> block, one workspace path per line, most important first:\n<selected_files>\npath/to/file\n</selected_files>\n")
+    if ask_compare {
+        out.push_str("\nThis is a code review. If the instructions say what to compare (commits, a branch, a revision range or staged changes), also name it for git on one more line:\n<compare>SPEC</compare>\nSPEC is uncommitted, staged, back:N (the last N commits), main, mergebase:BRANCH, or a revision range such as abc123..HEAD.\n")
+    }
     out.into_str_lossy()
 }
 
@@ -1602,11 +1608,12 @@ priv fn run_discovery_agent(
     raw_instructions: str,
     git_changed_rel_paths: [str],
     budget: u64,
+    ask_compare: bool,
 ) -> Option<DiscoveryPicks> needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if roots.is_empty() {
         return .None
     }
-    let prompt = build_discovery_agent_prompt(roots, candidates, raw_instructions, git_changed_rel_paths, budget)
+    let prompt = build_discovery_agent_prompt(roots, candidates, raw_instructions, git_changed_rel_paths, budget, ask_compare)
     let sys_prompt = "You are a read-only context discovery agent. Do not modify files. Select the workspace files needed for the task."
     if target.is_http {
         let http_req = rp_providers.CompletionRequest {
@@ -1626,6 +1633,9 @@ priv fn run_discovery_agent(
             .Ok(res) => {
                 let picks = confine_agent_picks(roots, candidates, res.text, budget)
                 if !picks.selected_paths.is_empty() {
+                    if ask_compare {
+                        picks.compare = extract_xml_tag_content(res.text, "compare")
+                    }
                     return .Some(picks)
                 }
                 "no_eligible_picks"
@@ -1653,6 +1663,9 @@ priv fn run_discovery_agent(
             if res.exit_code == 0 {
                 let picks = confine_agent_picks(roots, candidates, res.text, budget)
                 if !picks.selected_paths.is_empty() {
+                    if ask_compare {
+                        picks.compare = extract_xml_tag_content(res.text, "compare")
+                    }
                     return .Some(picks)
                 }
                 "no_eligible_picks"
@@ -1780,6 +1793,7 @@ priv struct BuilderDiscovery {
     pub disc: ContextDiscoveryResult
     pub walked_by_root: Vec<Vec<rp_fs.FileEntry>>
     pub mode: str
+    pub compare: Option<str>
 }
 
 /// One walk -> ranking -> agent or heuristic picks -> codemaps, tree preview, and clarified prompt.
@@ -1792,6 +1806,7 @@ priv fn discover_builder_context(
     sanitized_instructions: str,
     response_type: ContextBuilderResponseType,
     git_changed_by_root: [Vec<str>],
+    ask_compare: bool,
 ) -> BuilderDiscovery needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { rp_core.RpError } {
     let ignore = rp_context.ignore_settings_from_doc(settings)
     let codemaps_disabled = settings.get_bool("code_maps.globally_disabled", false)
@@ -1801,7 +1816,7 @@ priv fn discover_builder_context(
     let budget = context_builder_effective_budget(response_type)
     let file_budget = builder_full_file_budget(budget)
     let agent_picks: Option<DiscoveryPicks> = match resolve_discovery_agent_target(settings) {
-        .Some(target) => run_discovery_agent(target, ws_roots, candidates.view_of(), raw_instructions, agent_git_paths.view_of(), file_budget)
+        .Some(target) => run_discovery_agent(target, ws_roots, candidates.view_of(), raw_instructions, agent_git_paths.view_of(), file_budget, ask_compare)
         .None => .None
     }
     let mode = if agent_picks.is_some() { "agent" } else { "heuristic" }
@@ -1809,6 +1824,7 @@ priv fn discover_builder_context(
         .Some(chosen) => chosen
         .None => pick_heuristic_candidates(candidates.view_of(), file_budget)
     }
+    let compare = picks.compare.clone()
     let disc = finalize_discovery(
         roots,
         walked_by_root.view_of(),
@@ -1824,7 +1840,7 @@ priv fn discover_builder_context(
         "builder.discovery",
         "mode=$mode scanned=${disc.scanned_files} selected=${disc.selected_paths.len()} codemaps=${disc.auto_codemap_paths.len()} tokens=${disc.selected_tokens}",
     )
-    BuilderDiscovery { disc: move disc, walked_by_root: move walked_by_root, mode: mode }
+    BuilderDiscovery { disc: move disc, walked_by_root: move walked_by_root, mode: mode, compare: move compare }
 }
 
 priv struct PersistedBuilderSelection {
@@ -2286,6 +2302,8 @@ pub fn handle_context_builder_at(
         turn_verify_frozen_roots = true
     }
 
+    // An explicit `compare` wins; otherwise a review takes the scope discovery read from the instructions.
+    let review_compare = compare_override.clone()
     let packaged_pack_body_opt: Option<str> = .None
     let created_tab_id_opt: Option<str> = .None
     let discovery_opt: Option<ContextDiscoveryResult> = if frozen_pack_opt.is_none() {
@@ -2311,10 +2329,19 @@ pub fn handle_context_builder_at(
             sanitized_instructions,
             response_type,
             git_changed_by_root.view_of(),
+            response_type == .Review && compare_override is .None,
         )?
         // A cancelled discovery falls back to partial picks; do not save those over the tab's selection.
         rp_core.fail_if_cancelled()?
         discovery_mode = found.mode.clone()
+        if found.compare is .Some(spec) {
+            // Model text: use it only if every Git root resolves it as a compare spec.
+            if (try collect_builder_git_changes_by_root(canon_roots.view_of(), state_dir, .Some(spec.clone()))).is_ok() {
+                review_compare = .Some(spec.clone())
+            }
+            let used = review_compare is .Some
+            rp_providers.debug_event("builder.compare", "from=agent spec=${rp_providers.sanitize_debug_token(spec, 64)} used=$used")
+        }
         let disc_ms = elapsed_ms_since(disc_t0, std.sys.Clock.now())
         rp_core.emit_cli_progress(
             "context_builder",
@@ -2425,7 +2452,7 @@ pub fn handle_context_builder_at(
         follow_up_msg,
         export_response,
         effective_model_override,
-        compare_override,
+        review_compare,
     )
 
     // Pin the packaged prefix-first context and its workspace/tab/roots/selection so `new_tab=true`
