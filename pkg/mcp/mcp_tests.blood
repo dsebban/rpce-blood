@@ -42,6 +42,7 @@ priv fn handle_session_line(
             let outcome = run_tool_call_outcome(ctx, call.name, call.arguments_raw)
             let _ = session.reply_tool(call.id, outcome_to_mcp_result(move outcome))
         }
+        .Some(.ListPrompts(req)) => reply_prompts_list_event(mut session, req)
         .Some(.GetPrompt(req)) => reply_prompt_event(mut session, req)
         _ => ()
     }
@@ -1937,5 +1938,78 @@ test "mcp tools that use no models keep working when models.json is invalid" {
         let _ = dispatch_ok(ctx, "get_file_tree", "{\"type\":\"files\"}")?
         let _ = dispatch_ok(ctx, "file_search", "{\"pattern\":\"MAIN\"}")?
         let _ = dispatch_ok(ctx, "manage_selection", "{\"op\":\"get\"}")?
+    }
+}
+
+test "mcp server supports tool aliases, prompt id aliases, and >64 pipelined in-flight calls" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Process.Test,
+        std.tasks.PoolTasks,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        write_mem_file("/repo/hello.txt", "hello\n")?
+        let ctx = runtime_context_in_dir("/state", "/repo")
+        let session = new_ready_mcp_session()?
+
+        // 1. tools/list still advertises exactly 32 canonical tools (aliases stay unlisted)
+        let .Some(tl_raw) = handle_session_line(ctx, mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else {
+            assert false
+            return
+        }
+        let tl_doc = parse_json_t(tl_raw)?
+        let .Some(tl_res) = tl_doc.get_view("result") else { assert false; return }
+        let .Some(tools_arr) = tl_res.get_view("tools") else { assert false; return }
+        assert tools_arr.len() == 32
+
+        // 2. Legacy short alias ("tree") and hyphenated alias ("get-file-tree") both dispatch
+        let .Some(alias_raw) = handle_session_line(
+            ctx,
+            mut session,
+            make_tool_call_line(2, "tree", "{\"type\":\"files\"}"),
+        ) else { assert false; return }
+        let (alias_err, alias_txt) = extract_tool_result(alias_raw)?
+        assert !alias_err
+        assert alias_txt.contains("hello.txt")
+
+        let .Some(hyph_raw) = handle_session_line(
+            ctx,
+            mut session,
+            make_tool_call_line(3, "get-file-tree", "{\"type\":\"files\"}"),
+        ) else { assert false; return }
+        let (hyph_err, hyph_txt) = extract_tool_result(hyph_raw)?
+        assert !hyph_err
+        assert hyph_txt.contains("hello.txt")
+
+        // 3. prompts/get accepts workflow ID aliases (e.g. "builtin-build") while prompts/list stays canonical
+        let .Some(pg_raw) = handle_session_line(
+            ctx,
+            mut session,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/get\",\"params\":{\"name\":\"builtin-build\",\"arguments\":{\"user_text\":\"ship\"}}}",
+        ) else { assert false; return }
+        let pg_doc = parse_json_t(pg_raw)?
+        assert pg_doc.get_view("error").is_none()
+        let .Some(pg_res) = pg_doc.get_view("result") else { assert false; return }
+        assert pg_res.get_view("messages").is_some()
+
+        // 4. Pipelining >64 simultaneous in-flight tool calls succeeds (not capped at default 64)
+        let pending_ids: Vec<mcp.CallId> = []
+        for i in 0..80 {
+            let line = make_tool_call_line(100u64 + i, "tree", "{}")
+            let ev = session.feed(line)
+            match move ev {
+                .Some(.CallTool(call)) => pending_ids.push(call.id)
+                _ => assert false
+            }
+        }
+        assert pending_ids.len() == 80
+        assert session.in_flight_len() == 80
+        for i in 0..pending_ids.len() {
+            assert session.reply_tool(pending_ids[i], mcp.Tool.Result.text("ok")) is .Queued
+        }
+        assert session.take_outbound().len() == 80
     }
 }

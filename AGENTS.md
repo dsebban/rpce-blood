@@ -147,7 +147,7 @@ When invoked via `rpce-blood-debug` (or `REPOPROMPT_BLOOD_FLAVOR=debug`), `rpce-
 
 `rpce-blood` speaks both MCP protocol eras on the same stdio transport:
 - **Modern `2026-07-28`**: `server/discover`, per-request `_meta` (`io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientCapabilities`), `resultType: "complete"`, `_meta["io.modelcontextprotocol/serverInfo"]`, and JSON-RPC error `-32022` on unsupported protocol versions.
-- **Legacy `2025-11-25` / `2025-06-18` / `2024-11-05`**: classic `initialize` handshake.
+- **Legacy `2025-11-25` / `2025-06-18`**: classic `initialize` handshake (older requests such as `2024-11-05` negotiate up to `2025-11-25` per MCP spec).
 - **Strict JSON-RPC 2.0**: rejects `null` request IDs and batch arrays with `-32600`.
 
 ---
