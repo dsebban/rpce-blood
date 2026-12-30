@@ -28,7 +28,7 @@ A 100% pure [Blood](https://github.com/anomalyco/blood) rewrite of the **RepoPro
 - `agent_run` starts, polls, steers and cancels agents, and `agent_explore` runs short exploration probes. Detached turns keep running after the caller returns, for up to 30 minutes by default, and report partial diagnostics if they fail.
 - Agents run through `claudeCode`, `codexExec`, `openCode`, `cursor`, `grokBuild`, `antigravity`, `devin` or the built-in [FX Blood worker](vendor/fx-blood/core), which needs no separate CLI.
 - Give each writing agent its own checkout with `worktree_create: true`.
-- [Permissions](AGENTS.md#step-4-choose-models-modelsjson-or-app_settings): when an ACP agent such as Devin asks permission, only reads and edits inside the workspace are approved unless `permissions.acp` is `full-access`. Actions the agent's own configuration already allows are never asked. FX Blood defaults to `--yolo`.
+- [Permissions](AGENTS.md#step-4-choose-models-modelsjson-or-app_settings): when an ACP agent such as Devin asks permission, only reads and edits inside the workspace are approved unless `permissions.acp` is `full-access`. Claude Code agents use `acceptEdits` unless `permissions.claude` is `full-access`. Actions the agent's own configuration already allows are never asked. FX Blood defaults to `--yolo`.
 - `history` searches past sessions and reports time spent.
 
 ### Models and providers
