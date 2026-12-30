@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_VERSION=0.0.28
 
 FROM ubuntu:24.04 AS builder
 
