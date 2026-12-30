@@ -651,7 +651,11 @@ priv fn is_slow_progress_tool(canonical_tool: str, args: std.json.Value) -> bool
     false
 }
 
-/// Dispatch an MCP tool in CLI mode with `--single-oracle` injection and `[progress]` stderr reporting.
+/// Interval between CLI `[progress] ... [waiting]` heartbeat lines on stderr (30 seconds).
+priv const CLI_PROGRESS_HEARTBEAT_NS: u64 = 30_000_000_000
+
+/// Dispatch an MCP tool in CLI mode with `--single-oracle` injection, `[progress]` stderr
+/// reporting, and a periodic `[waiting]` heartbeat while slow tools run.
 priv fn dispatch_cli_tool(
     ctx: rp_mcp.RuntimeContext,
     tool_name_or_alias: str,
@@ -662,14 +666,40 @@ priv fn dispatch_cli_tool(
     let canonical = rp_mcp.resolve_tool_alias(tool_name_or_alias)
     let eff_args = maybe_apply_single_oracle(canonical, raw_args, single_oracle)
     let show_prog = emit_progress && is_slow_progress_tool(canonical, eff_args)
-    if show_prog {
-        std.sys.Stdio.eprintln("[progress] $canonical [starting]: Running $canonical...")
+    if !show_prog {
+        return rp_mcp.dispatch_tool_call(ctx, canonical, eff_args)
     }
-    let res = rp_mcp.dispatch_tool_call(ctx, canonical, eff_args)
-    if show_prog {
-        let state_lbl = if res.is_error { "failed" } else { "complete" }
-        std.sys.Stdio.eprintln("[progress] $canonical [$state_lbl]: Completed in ${res.elapsed_ms}ms")
+
+    std.sys.Stdio.eprintln("[progress] $canonical [starting]: Running $canonical...")
+    let start_ns = std.sys.Clock.now()
+    let stop_ch = std.sync.Channel.new<bool>(1u64)
+    defer std.sync.Channel.release(move stop_ch)
+
+    let prog_patch = (try std.sys.EnvPatch.new().set("REPOPROMPT_CLI_PROGRESS", "1")).ok() ?? std.sys.EnvPatch.new()
+    let res = provide { std.sys.Env.Overlay(move prog_patch) } {
+        scope {
+            let hb = fork {
+                loop {
+                    match stop_ch.recv_timeout(CLI_PROGRESS_HEARTBEAT_NS) {
+                        .Ok(_) => break
+                        .Err(std.sync.RecvTimeoutError.Closed) => break
+                        .Err(std.sync.RecvTimeoutError.Timeout) => {
+                            let now_ns = std.sys.Clock.now()
+                            let el_ms = if now_ns >= start_ns { (now_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+                            rp_core.emit_cli_progress_if(true, canonical, "waiting", "Still running (${rp_core.format_elapsed_ms(el_ms)} elapsed)...")
+                        }
+                    }
+                }
+            }
+            let out = rp_mcp.dispatch_tool_call(ctx, canonical, eff_args)
+            let _ = stop_ch.try_send(true)
+            stop_ch.close()
+            let _ = std.tasks.Task.join_ok(move hb)
+            out
+        }
     }
+    let state_lbl = if res.is_error { "failed" } else { "complete" }
+    std.sys.Stdio.eprintln("[progress] $canonical [$state_lbl]: Completed in ${res.elapsed_ms}ms")
     res
 }
 
