@@ -43,6 +43,7 @@ interface McpSnap {
 
 interface McpState {
   nextId: number;
+  initializedLegacy: boolean;
   invalidReplies: string[];
   protocolViolations: string[];
   toolCountViolations: string[];
@@ -191,13 +192,17 @@ interface McpHostApp {
 }
 
 function buildJsonRpcRequest(op: McpAction["op"], id: number): string {
+  const modernMeta = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+  };
   switch (op) {
     case "discover_2026":
       return JSON.stringify({
         jsonrpc: "2.0",
         id,
         method: "server/discover",
-        params: {},
+        params: { _meta: modernMeta },
       });
     case "init_2025":
       return JSON.stringify({
@@ -215,12 +220,7 @@ function buildJsonRpcRequest(op: McpAction["op"], id: number): string {
         jsonrpc: "2.0",
         id,
         method: "tools/list",
-        params: {
-          _meta: {
-            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities": {},
-          },
-        },
+        params: { _meta: modernMeta },
       });
     case "tree":
       return JSON.stringify({
@@ -230,6 +230,7 @@ function buildJsonRpcRequest(op: McpAction["op"], id: number): string {
         params: {
           name: "get_file_tree",
           arguments: { max_depth: 1 },
+          _meta: modernMeta,
         },
       });
     case "search":
@@ -243,6 +244,7 @@ function buildJsonRpcRequest(op: McpAction["op"], id: number): string {
             pattern: "state_root_dir",
             filter: { extensions: [".blood"] },
           },
+          _meta: modernMeta,
         },
       });
     case "read_file":
@@ -257,6 +259,7 @@ function buildJsonRpcRequest(op: McpAction["op"], id: number): string {
             start_line: 1,
             limit: 12,
           },
+          _meta: modernMeta,
         },
       });
     case "code_structure":
@@ -269,6 +272,7 @@ function buildJsonRpcRequest(op: McpAction["op"], id: number): string {
           arguments: {
             paths: ["pkg/core/lib.blood"],
           },
+          _meta: modernMeta,
         },
       });
     case "unsupported_version":
@@ -427,15 +431,15 @@ export default test<McpAction, McpState, { mcp: typeof mcpHost }>({
   },
   state: () => ({
     nextId: 1,
+    initializedLegacy: false,
     invalidReplies: [],
     protocolViolations: [],
     toolCountViolations: [],
     seenOps: [],
   }),
-  choices(): Choice<McpAction>[] {
-    return [
+  choices(w): Choice<McpAction>[] {
+    const base: Choice<McpAction>[] = [
       choice<McpAction>({ op: "discover_2026" }, 2),
-      choice<McpAction>({ op: "init_2025" }, 2),
       choice<McpAction>({ op: "tools_list" }, 2),
       choice<McpAction>({ op: "tree" }, 2),
       choice<McpAction>({ op: "search" }, 2),
@@ -445,9 +449,16 @@ export default test<McpAction, McpState, { mcp: typeof mcpHost }>({
       choice<McpAction>({ op: "null_id" }, 2),
       choice<McpAction>({ op: "batch_array" }, 2),
     ];
+    if (!w.state.initializedLegacy) {
+      base.push(choice<McpAction>({ op: "init_2025" }, 2));
+    }
+    return base;
   },
   act(w, action) {
     w.state.nextId += 1;
+    if (action.op === "init_2025") {
+      w.state.initializedLegacy = true;
+    }
     if (!w.state.seenOps.includes(action.op)) {
       w.state.seenOps.push(action.op);
     }
@@ -489,9 +500,9 @@ export default test<McpAction, McpState, { mcp: typeof mcpHost }>({
       case "search":
       case "read_file":
       case "code_structure":
-        if (!r.hasResult || r.hasError || r.isToolError || r.hasModernEnvelope) {
+        if (!r.hasResult || r.hasError || r.isToolError || !r.hasModernEnvelope) {
           w.state.protocolViolations.push(
-            `step ${sent.step} ${r.op}: expected non-error legacy tool result (isError=false), got errorCode=${String(r.errorCode)} isToolError=${r.isToolError}`,
+            `step ${sent.step} ${r.op}: expected non-error modern tool result (isError=false), got errorCode=${String(r.errorCode)} isToolError=${r.isToolError}`,
           );
         }
         break;
