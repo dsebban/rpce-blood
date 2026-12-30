@@ -139,14 +139,14 @@ docker-smoke:
 	printf '%s\n' "$$ver"; \
 	printf '%s' "$$ver" | grep -q 'repoprompt-blood'; \
 	modern="$$(printf '%s\n%s\n' \
-		'{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"protocolVersion":"2026-07-28","clientInfo":{"name":"docker-smoke","version":"1.0"}}}' \
-		'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+		'{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
+		'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
 		| $(DOCKER) run -i --rm -v "$(CURDIR):/workspace:ro" $(DOCKER_IMAGE) --backend headless)"; \
 	printf '%s\n' "$$modern" | sed -n '1p' | jq -e '.id == 1 and .result.resultType == "complete" and (.result._meta["io.modelcontextprotocol/serverInfo"].name == "repoprompt-blood")' >/dev/null; \
 	tool_count="$$(printf '%s\n' "$$modern" | sed -n '2p' | jq -r '.result.tools | length')"; \
 	test "$$tool_count" -eq 32; \
 	legacy="$$(printf '%s\n' \
-		'{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"docker-smoke","version":"1.0"}}}' \
+		'{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"docker-smoke","version":"1.0"}}}' \
 		| $(DOCKER) run -i --rm -v "$(CURDIR):/workspace:ro" $(DOCKER_IMAGE) --backend headless)"; \
 	printf '%s\n' "$$legacy" | jq -e '.id == 3 and .result.protocolVersion == "2025-11-25" and .result.serverInfo.name == "repoprompt-blood"' >/dev/null; \
 	printf 'docker-smoke: all checks passed (%s, %s tools)\n' "$(DOCKER_IMAGE)" "$$tool_count"
