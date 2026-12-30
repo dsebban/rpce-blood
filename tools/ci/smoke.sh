@@ -37,6 +37,7 @@ pass "--version and --help"
 
 python3 "$(dirname "$0")/smoke-fx.py" "$BIN"
 pass "Embedded FX worker starts and resumes against a local OpenCode Go fixture"
+python3 "$(dirname "$0")/smoke-cancel.py" "$BIN"
 
 # Worktree creation must start at the commit, even with a dirty donor and index.
 (
