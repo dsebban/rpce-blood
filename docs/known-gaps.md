@@ -25,9 +25,11 @@ Remove an entry when you fix it.
 
 ## Surf (Gemini Web)
 
-- **`surf/gemini-4-neon-*` can fail with a timeout or a canned error reply:** on the one Workspace account tested (2026-12-31), `StreamGenerate` requests naming Neon stalled or returned "I encountered an error doing what you asked", while Hydrogen answered. A request without the model header answered quickly, but from `Auto`, not Neon, so surf keeps the header and fails instead. The cause is not known.
-- **`surf/gemini-4-carbon-*` (the default) has not been checked live** since the user tier was removed from the model header.
-- **A surf completion gives up after 300 s,** retries included, even if the caller allows longer.
+- **The browser route depends on Gemini's page.** `pkg/surf/browser.blood` knows the two page versions Google served on 2026-12-31. A redesign shows up as `page_changed`.
+- **One request at a time per profile.** Requests that share a sign-in wait for each other.
+- **The thinking level is not set.** The account tested had no such control, so `-high`, `-medium` and `-low` behave the same.
+- **Hemoglobin is young, unaudited and GPL-3.0.** surf runs it as a separate program; do not link it in.
+- **Without `hemo`, surf uses direct requests with saved cookies.** On the account tested, Carbon and Neon stalled or failed that way.
 
 ## Performance
 

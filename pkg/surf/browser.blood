@@ -1,0 +1,349 @@
+namespace rp_surf
+
+// Gemini through an embedded headless browser: Hemoglobin (`hemo`), itself written in Blood.
+//
+// Runs as a separate program, on Linux and macOS, only while a request is open. It keeps its own
+// sign-in in a named profile, presents itself as what it is, and needs no window after that sign-in.
+
+pub const BROWSER_DEADLINE_MS: u64 = 900_000u64
+pub const DEFAULT_BROWSER_PROFILE: str = "gemini"
+/// Longest prompt accepted; Gemini's own limit depends on the account and is checked on the page.
+pub const BROWSER_MAX_PROMPT_BYTES: u64 = 1_000_000u64
+/// `eval` cuts a result at 50,000 characters, so the answer is read in slices.
+priv const RESULT_SLICE: u64 = 20_000u64
+priv const RESULT_SLICES: u64 = 25u64
+
+/// Path of `hemo`: `REPOPROMPT_HEMO_COMMAND`, `PATH`, then `~/.local/bin`.
+pub fn hemo_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("REPOPROMPT_HEMO_COMMAND") is .Some(explicit) && !explicit.trim().is_empty() {
+        return .Some(explicit.trim())
+    }
+    let dirs = (std.sys.Env.var("PATH") ?? "").split(":")
+    if std.sys.Env.var("HOME") is .Some(home) { dirs.push(std.path.join(home, ".local/bin")) }
+    for i in 0..dirs.len() {
+        if dirs[i].is_empty() { continue }
+        let candidate = std.path.join(dirs[i], "hemo")
+        if (try std.sys.Fs.exists(candidate)).ok() == .Some(true) { return .Some(candidate) }
+    }
+    .None
+}
+
+/// Whether surf requests go through the browser: always when `hemo` is installed, unless
+/// `SURF_GEMINI_TRANSPORT=http`. `browser` insists on it, so a missing `hemo` is an error.
+pub fn uses_browser() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let transport = std.sys.Env.var("SURF_GEMINI_TRANSPORT") ?? ""
+    if transport == "http" { return false }
+    transport == "browser" || hemo_path().is_some()
+}
+
+pub fn browser_profile() -> str needs { std.sys.Env } {
+    let named = (std.sys.Env.var("SURF_BROWSER_PROFILE") ?? "").trim()
+    if named.is_empty() { DEFAULT_BROWSER_PROFILE.clone() } else { named }
+}
+
+/// How the user signs in once.
+pub fn sign_in_hint(profile: str) -> str {
+    "Sign in once with `hemo --profile $profile $GEMINI_APP_URL`, then close that window."
+}
+
+/// Names the page's model picker uses for a model.
+pub fn picker_names(base_model: str) -> Vec<str> {
+    if base_model == "gemini-4-hydrogen" { return ["hydrogen", "helium"] }
+    [base_model.replace("gemini-4-", "")]
+}
+
+priv fn browser_error(message: str) -> rp_core.RpError {
+    rp_core.RpError.new("browser_unavailable", message)
+}
+
+priv fn push_tool_call(mut out: std.bytes.Bytes, id: u64, tool: str, arguments: str) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":")
+    out.push_str(arguments)
+    out.push_str("}}\n")
+}
+
+/// The whole request as MCP input for `hemo mcp`: open the page, start the script, wait for it,
+/// read what it found. Sent at once over stdin; the browser ends when its input does.
+pub fn browser_request(names: [str], prompt: str, wait_ms: u64) -> str {
+    let cfg = std.bytes.Bytes.with_capacity(prompt.len() + 128)
+    cfg.push_str("{\"names\":")
+    rp_core.json_push_str_list(mut cfg, names)
+    cfg.push_str(",\"prompt\":")
+    cfg.push_str(std.json.encode(prompt))
+    cfg.push_byte('}')
+    let script = "$GEMINI_PAGE_JS(${cfg.into_str_lossy()})"
+
+    let out = std.bytes.Bytes.with_capacity(script.len() * 2 + 4096)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"rpce-blood\",\"version\":\"1\"}}}\n")
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    push_tool_call(mut out, 2, "open", "{\"url\":\"$GEMINI_APP_URL\"}")
+    push_tool_call(mut out, 3, "eval", "{\"script\":${std.json.encode(script)}}")
+    push_tool_call(mut out, 4, "do", "{\"steps\":[[\"wait\",\"script=window.__rpce.done\",\"$wait_ms\"]]}")
+    for i in 0..RESULT_SLICES {
+        let read = "((window.__rpce||{}).json||'').slice(${i * RESULT_SLICE},${(i + 1) * RESULT_SLICE})"
+        push_tool_call(mut out, 5 + i, "eval", "{\"script\":${std.json.encode(read)}}")
+    }
+    out.into_str_lossy()
+}
+
+/// The reply text of one call, or its error text.
+priv fn tool_reply(reply: std.json.Value) -> (bool, str) {
+    let .Some(result) = reply.get_view("result") else { return (false, "no result") }
+    let failed = if result.get_view("isError") is .Some(e) { e.as_bool() == .Some(true) } else { false }
+    let text = ""
+    if result.get_view("content") is .Some(content) && content.at_view(0) is .Some(first) {
+        if first.get_view("text") is .Some(t) { text = t.as_str() ?? "" }
+    }
+    (!failed, text)
+}
+
+priv fn str_field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(f) { return f.as_str() ?? "" }
+    ""
+}
+
+/// The answer in the output of `browser_request`.
+pub fn parse_browser_output(output: str, profile: str) -> str fails { rp_core.RpError } {
+    let json = std.bytes.Bytes.with_capacity(output.len())
+    let trouble = ""
+    let lines = output.split("\n")
+    for i in 0..lines.len() {
+        if lines[i].is_empty() { continue }
+        let .Some(reply) = (try std.json.Value.parse(lines[i])).ok() else {
+            if trouble.is_empty() { trouble = lines[i].trim() }
+            continue
+        }
+        let id: u64 = if reply.get_view("id") is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+        if id < 2 { continue }
+        let (ok, text) = tool_reply(reply)
+        if !ok {
+            if trouble.is_empty() { trouble = text }
+            continue
+        }
+        if id >= 5 {
+            let slice = (try std.json.Value.parse(text)).ok() ?? std.json.Value.Null
+            json.push_str(slice.as_str() ?? "")
+        }
+    }
+    if json.is_empty() {
+        // The page's own words can be long; the first line says what went wrong.
+        trouble = trouble.split("\n")[0].trim()
+        if trouble.contains("belongs to another browser") {
+            fail browser_error("the browser profile '$profile' is open in another window; close it and try again")
+        }
+        if trouble.is_empty() { fail browser_error("the browser ended without an answer") }
+        fail browser_error("the browser failed: $trouble")
+    }
+    let .Some(found) = (try std.json.Value.parse(json.into_str_lossy())).ok() else {
+        fail rp_core.RpError.new("answer_too_long", "Gemini's answer is too long to read from the page")
+    }
+    let code = str_field(found, "code")
+    if !code.is_empty() {
+        let hint = if code == "signed_out" { " ${sign_in_hint(profile)}" } else { "" }
+        fail rp_core.RpError.new(code, "${str_field(found, "message")}.$hint")
+    }
+    str_field(found, "text")
+}
+
+priv fn run_hemo(exe: str, args: [str], stdin_text: str, timeout_ms: u64) -> str needs { std.sys.Process } fails { rp_core.RpError } {
+    let cmd = std.sys.command(exe)
+    for i in 0..args.len() { cmd.args.push(args[i].clone()) }
+    cmd.timeout_ns = timeout_ms * 1_000_000u64
+    std.sys.Process.ignore_sigpipe()
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let raw: [u8] = stdin_text
+        let _ = try child.write_all(raw)
+        child.close_stdin()
+        let out = child.close()?
+        // A refusal to start, such as a busy profile, is plain text on stderr.
+        "${out.stdout}\n${out.stderr}"
+    } catch {
+        std.sys.IoError { .. } => fail browser_error("the browser did not start or did not finish in time")
+    }
+}
+
+priv fn elapsed_ms(t0: u64) -> u64 { (std.perf.now_ns() - t0) / 1_000_000u64 }
+
+/// A profile serves one browser at a time, so requests wait for each other until the deadline.
+priv fn acquire_browser_lock(spec: SurfModelSpec, profile: str, t0: u64, deadline_ms: u64) -> rp_core.HeldFileLock needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { rp_core.RpError } {
+    let path = std.path.join(std.path.join(rp_core.state_root_dir(), "locks"), "surf-browser-${safe_profile_name(profile)}.lock")
+    loop {
+        match try rp_core.acquire_exclusive_lock(path) {
+            .Ok(lock) => return move lock
+            .Err(e) => {
+                if e.code != "conflict" { fail e }
+                if elapsed_ms(t0) >= deadline_ms { fail stream_timeout_error(spec, deadline_ms) }
+            }
+        }
+    }
+}
+
+/// Answer `prompt` in the embedded browser. Retries Gemini's canned error replies in a new chat.
+pub fn complete_gemini_browser(
+    spec: SurfModelSpec,
+    prompt: str,
+    timeout_ms: u64,
+    max_retries: u64,
+) -> SurfCompletionResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { rp_core.RpError } {
+    let .Some(exe) = hemo_path() else {
+        fail browser_error("surf needs the Hemoglobin browser (`hemo`). Install it from https://github.com/G-man3207/Hemoglobin/releases or set REPOPROMPT_HEMO_COMMAND.")
+    }
+    if prompt.len() > BROWSER_MAX_PROMPT_BYTES {
+        fail rp_core.RpError.invalid_params("the prompt is ${prompt.len()} bytes; surf takes at most $BROWSER_MAX_PROMPT_BYTES. Select fewer files.")
+    }
+    let t0 = std.perf.now_ns()
+    let deadline_ms = if timeout_ms == 0u64 { BROWSER_DEADLINE_MS } else { std.num.min(timeout_ms, BROWSER_DEADLINE_MS) }
+    let profile = browser_profile()
+    let lock = acquire_browser_lock(spec, profile, t0, deadline_ms)?
+    defer rp_core.release_exclusive_lock(move lock)
+    let names = picker_names(spec.base_model)
+    let attempt: u64 = 0
+    loop {
+        attempt += 1
+        let budget_ms = remaining_budget_ms(spec, t0, deadline_ms)?
+        let request = browser_request(names.view_of(), prompt, budget_ms)
+        let output = run_hemo(exe, ["--profile", profile.clone(), "--session", "rpce-$profile", "mcp"], request, budget_ms + 45_000)?
+        let text = parse_browser_output(output, profile)?
+        if !is_gemini_transient_error_reply(text) {
+            return SurfCompletionResult {
+                text: move text,
+                model: spec.id.clone(),
+                conversation_id: "",
+                attempts: attempt,
+                rotated_cookies: false,
+                elapsed_ms: elapsed_ms(t0),
+            }
+        }
+        if attempt > max_retries || elapsed_ms(t0) + 5_000 >= deadline_ms {
+            fail rp_core.RpError.new("gemini_provider_error", "Gemini returned an error reply: $text")
+        }
+        std.time.sleep(std.time.Duration { ns: (2_000_000_000u64 * attempt).to_i64() })
+    }
+}
+
+/// Runs on the Gemini page: picks the model, sends the prompt, waits, and turns the answer into
+/// Markdown. Leaves `{done, json}` in `window.__rpce`. Knows both page versions Google serves.
+priv const GEMINI_PAGE_JS: str = r#"(cfg => {
+  const out = window.__rpce = { done: false }, sleep = ms => new Promise(r => setTimeout(r, ms));
+  const one = s => document.querySelector(s), all = s => [...document.querySelectorAll(s)];
+  const text = e => (e ? e.innerText || e.textContent || '' : '').replace(/\s+/g, ' ').trim();
+  const EDITOR = '.ql-editor[contenteditable=true],[data-test-id=prompt-input][contenteditable=true]';
+  const PICKER = 'button[data-test-id=bard-mode-menu-button]', SEND = 'button[aria-label="Send message"]';
+  const ANSWER = 'model-response,[data-model-response-turn-id]', ASKED = 'user-query,[data-test-id=user-query]';
+  const stop = (code, message) => { throw { code, message } };
+  const until = async (f, ms, code, message) => {
+    for (const end = Date.now() + ms; ;) { const v = f(); if (v) return v; if (Date.now() > end) stop(code, message); await sleep(50) }
+  };
+  const press = e => { for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) e.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true })); e.click() };
+  const isModel = s => cfg.names.some(n => s.toLowerCase().includes(n));
+
+  const pick = async () => {
+    const picker = await until(() => one(PICKER), 20000, 'page_changed', 'Gemini has no model picker');
+    await sleep(300);
+    if (isModel(text(picker))) return;
+    if (all('a,button').some(e => /^sign in$/i.test(text(e)))) stop('signed_out', 'Gemini is signed out');
+    for (let i = 0; i < 3 && !isModel(text(one(PICKER))); i++) {
+      one(PICKER).click();
+      const row = await until(() => all('[role=menuitemradio]').find(e => isModel(text(e))), 6000, 'model_missing', 'this account does not offer the model');
+      row.click();
+      for (let k = 0; k < 30 && !isModel(text(one(PICKER))); k++) {
+        const offer = all('[role=dialog]').map(text).find(t => /unlock|upgrade|subscribe/i.test(t));
+        if (offer) stop('model_locked', 'this account has to be upgraded to use the model');
+        await sleep(100);
+      }
+    }
+    if (!isModel(text(one(PICKER)))) stop('model_missing', 'Gemini did not switch to the model');
+  };
+
+  const inline = n => [...n.childNodes].map(c => {
+    if (c.nodeType === 3) return c.data.replace(/\s+/g, ' ');
+    if (c.nodeType !== 1 || skip(c)) return '';
+    const t = c.tagName, v = () => inline(c);
+    if (c.dataset.math) return '$' + c.dataset.math + '$';
+    if (t === 'CODE') { const s = c.textContent; return s.includes('`') ? '`` ' + s + ' ``' : '`' + s + '`' }
+    if (t === 'STRONG' || t === 'B') return v().trim() ? '**' + v().trim() + '**' : v();
+    if (t === 'EM' || t === 'I') return v().trim() ? '*' + v().trim() + '*' : v();
+    if (t === 'A' && /^https?:/.test(c.href)) return '[' + v().trim() + '](' + c.href + ')';
+    if (t === 'BR') return '\n';
+    return v();
+  }).join('');
+  const skip = e => /^(BUTTON|SVG|STYLE|SCRIPT|MAT-ICON|SOURCES-LIST|TABLE-FOOTER)$/i.test(e.tagName) || e.getAttribute('aria-hidden') === 'true'
+    || e.classList.contains('cdk-visually-hidden') || (!e.children.length && /^gemini said$/i.test(e.textContent.trim())) || isMarker(e);
+  const isMarker = e => { const li = e.closest('ol > li'), t = e.textContent.trim(); return !!li && e !== li && /^\d+\.$/.test(t) && li.textContent.trim().startsWith(t) && !e.closest('p') };
+  const BLOCK = 'p,ul,ol,pre,table,blockquote,h1,h2,h3,h4,h5,h6,hr';
+  const indent = (s, by) => s.split('\n').map((l, i) => i && l ? by + l : l).join('\n');
+  const blocks = n => {
+    const parts = []; let run = '';
+    const flush = () => { if (run.trim()) parts.push(run.trim()); run = '' };
+    for (const c of n.childNodes) {
+      if (c.nodeType === 3) { run += c.data.replace(/\s+/g, ' '); continue }
+      if (c.nodeType !== 1 || skip(c)) continue;
+      const b = block(c);
+      if (b === null) { run += inline({ childNodes: [c] }) } else { flush(); if (b) parts.push(b) }
+    }
+    flush(); return parts.join('\n\n');
+  };
+  const block = e => {
+    const t = e.tagName;
+    if (/^H[1-6]$/.test(t)) return '#'.repeat(+t[1]) + ' ' + inline(e).trim();
+    if (t === 'P') return inline(e).trim();
+    if (t === 'HR') return '---';
+    if (t === 'BLOCKQUOTE') return blocks(e).split('\n').map(l => ('> ' + l).trim()).join('\n');
+    if (t === 'UL' || t === 'OL') return [...e.children].filter(l => l.tagName === 'LI').map((l, i) => {
+      const mark = t === 'OL' ? (e.start || 1) + i + '. ' : '- ';
+      return mark + indent(blocks(l).replace(/\n\n(?=\s*(?:[-*]|\d+\.) )/g, '\n'), ' '.repeat(mark.length));
+    }).join('\n');
+    if (t === 'TABLE') {
+      const rows = [...e.rows].map(r => '| ' + [...r.cells].map(c => inline(c).trim().replace(/\|/g, '\\|')).join(' | ') + ' |');
+      if (rows.length) rows.splice(1, 0, '|' + ' --- |'.repeat(e.rows[0].cells.length));
+      return rows.join('\n');
+    }
+    let pre = t === 'PRE' ? e : null, label = '';
+    if (!pre && e.querySelectorAll(BLOCK).length === 1 && e.querySelector('pre')) {
+      const around = e.cloneNode(true);
+      around.querySelectorAll('pre,button,mat-icon,svg').forEach(x => x.remove());
+      label = text(around);
+      if (label.length < 25) pre = e.querySelector('pre');
+    }
+    if (pre) {
+      const code = (pre.querySelector('code') || pre).textContent.replace(/\n$/, ''), fence = code.includes('```') ? '````' : '```';
+      const named = /language-([\w+#-]+)/.exec((pre.querySelector('code') || pre).className);
+      return fence + (named ? named[1] : /^(plain ?text|code snippet)?$/i.test(label) ? '' : label.toLowerCase()) + '\n' + code + '\n' + fence;
+    }
+    return e.querySelector(BLOCK) ? blocks(e) : /^(DIV|SECTION|LI)$/.test(t) ? inline(e).trim() : null;
+  };
+
+  (async () => {
+    await until(() => one(EDITOR), 30000, 'page_changed', 'Gemini did not show a prompt box');
+    if (cfg.names.length) await pick();
+    const editor = one(EDITOR), answers = all(ANSWER).length, asked = all(ASKED).length;
+    editor.focus();
+    document.execCommand('insertText', false, cfg.prompt);
+    const bare = s => s.replace(/\s/g, '').length, want = bare(cfg.prompt);
+    for (let i = 0; bare(editor.textContent) < want * 0.999; i++) {
+      if (i > 100) stop('prompt_too_long', `Gemini kept ${bare(editor.textContent)} of ${want} characters`);
+      await sleep(100);
+    }
+    for (let i = 0; all(ASKED).length <= asked; i++) {
+      if (i > 150) stop('not_sent', 'Gemini did not accept the prompt');
+      if (i % 10 === 0 && one(SEND)) one(SEND).click();
+      await sleep(100);
+    }
+    let last = '', since = Date.now();
+    for (; ;) {
+      await sleep(250);
+      const a = all(ANSWER).slice(answers).pop(), now = a ? a.textContent : '';
+      if (now !== last) { last = now; since = Date.now() }
+      if (!a || one('button[aria-label^="Stop"]') || a.querySelector('[aria-busy=true]') || Date.now() - since < 1000) continue;
+      const md = blocks(a.querySelector('.markdown') || a);
+      if (md) { out.text = md; break }
+    }
+    out.model = text(one(PICKER));
+  })().catch(e => { out.code = e.code || 'script_error'; out.message = e.message || String(e) }).finally(() => {
+    // ASCII only, so that it can be read in slices.
+    out.json = JSON.stringify({ text: out.text, code: out.code, message: out.message, model: out.model }).replace(/[^\x00-\x7f]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+    out.done = true;
+  });
+  return 1;
+})"#

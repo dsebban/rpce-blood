@@ -6,7 +6,7 @@ namespace rp_cli
 priv fn surf_usage_text() -> str {
     let out = std.bytes.Bytes.with_capacity(768)
     out.push_str("Usage: rpce-blood surf <subcommand> [options]\n\n")
-    out.push_str("Pure-Blood Gemini Web ('surf') plugin for rpce-blood (zero WebKit/Chromium needed).\n\n")
+    out.push_str("Pure-Blood Gemini Web ('surf') plugin for rpce-blood.\nUses the embedded Hemoglobin browser (`hemo`) when installed, with its own sign-in; otherwise cookies.\n\n")
     out.push_str("Subcommands:\n")
     out.push_str("  wizard [--file <cookies.json> | --stdin] [--profile <name>] [--model <id>] [--no-probe] [--set-oracle]\n")
     out.push_str("                                  Guided setup: import/migrate cookies, rotate & validate live session,\n")
@@ -137,6 +137,7 @@ priv fn run_surf_status(args: [str], raw_json: bool) -> u8 needs { http.Client, 
     if raw_json {
         write_stdout_line_quiet(render_surf_status_json(profile, health, live, live_ok, rotated, err_msg))
     } else {
+        write_stdout_line_quiet("browser: ${if rp_surf.uses_browser() { rp_surf.hemo_path() ?? "hemo not found" } else { "not used" }}")
         write_stdout_line_quiet("surf profile: ${profile}")
         write_stdout_line_quiet("cookie source: ${health.source_path}")
         write_stdout_line_quiet("cookies: total=${health.total_count} live=${health.live_count} expired=${health.expired_count} 1PSID=${health.has_1psid} 1PSIDTS=${health.has_1psidts}")
@@ -252,20 +253,17 @@ priv fn run_surf_export(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, s
     0u8
 }
 
-priv fn run_surf_wizard(
-    ctx: rp_mcp.RuntimeContext,
+/// Import or find cookies, then check the live session. Returns whether cookies were rotated, or
+/// `.None` after reporting a failure.
+priv fn prepare_surf_cookies(
     args: [str],
+    profile: str,
     raw_json: bool,
-) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-    let profile = parse_flag_value(args, "--profile") ?? rp_surf.DEFAULT_PROFILE
-    let model = parse_flag_value(args, "--model") ?? rp_surf.DEFAULT_MODEL
-    let no_probe = has_flag(args, "--no-probe")
-    let set_oracle = has_flag(args, "--set-oracle")
-
+) -> Option<bool> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     // Step 1: Import from --file or --stdin if explicitly provided; otherwise check existing/legacy store.
     if has_flag(args, "--stdin") || parse_flag_value(args, "--file").is_some() {
         let rc = run_surf_import(args)
-        if rc != 0u8 { return rc }
+        if rc != 0u8 { return .None }
     } else {
         match try rp_surf.load_cookies_for_profile(profile) {
             .Ok((src, cookies)) => {
@@ -283,7 +281,7 @@ priv fn run_surf_wizard(
                 write_error_stderr("To set up once:")
                 write_error_stderr("  - macOS: run `surf-blood login` or export cookies from a signed-in browser, then re-run `rpce-blood surf wizard`")
                 write_error_stderr("  - Linux / container: pipe a portable bundle from macOS: `rpce-blood surf export | container exec -i <id> rpce-blood surf wizard --stdin`")
-                return 1u8
+                return .None
             }
         }
     }
@@ -293,11 +291,33 @@ priv fn run_surf_wizard(
         .Ok(res) => res
         .Err(err) => {
             write_error_stderr("[wizard] Live Gemini validation failed: ${err.message}")
-            return 1u8
+            return .None
         }
     }
     if !raw_json {
         write_stdout_line_quiet("[wizard] Live Gemini /app session verified (live_cookies=${health.live_count}, rotated=${rotated})")
+    }
+    .Some(rotated)
+}
+
+priv fn run_surf_wizard(
+    ctx: rp_mcp.RuntimeContext,
+    args: [str],
+    raw_json: bool,
+) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let profile = parse_flag_value(args, "--profile") ?? rp_surf.DEFAULT_PROFILE
+    let model = parse_flag_value(args, "--model") ?? rp_surf.DEFAULT_MODEL
+    let no_probe = has_flag(args, "--no-probe")
+    let set_oracle = has_flag(args, "--set-oracle")
+
+    // Steps 1 and 2 are only for the cookie route; the browser keeps its own sign-in.
+    let via_browser = rp_surf.uses_browser()
+    let rotated = false
+    if via_browser {
+        if !raw_json { write_stdout_line_quiet("[wizard] Using the embedded browser, profile '${rp_surf.browser_profile()}'. ${rp_surf.sign_in_hint(rp_surf.browser_profile())}") }
+    } else {
+        let .Some(did_rotate) = prepare_surf_cookies(args, profile, raw_json) else { return 1u8 }
+        rotated = did_rotate
     }
 
     // Step 3: Optional live generation probe with transparent retry mitigation.
@@ -310,7 +330,7 @@ priv fn run_surf_wizard(
             "",
             "Reply with exactly: SURF_WIZARD_OK",
             profile,
-            180_000u64,
+            if via_browser { 300_000u64 } else { 180_000u64 },
             rp_surf.DEFAULT_RETRY_ATTEMPTS,
         )
         match probe_res {
