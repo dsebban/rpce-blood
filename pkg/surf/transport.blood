@@ -88,13 +88,16 @@ pub fn format_role_labeled_prompt(system_prompt: str, user_prompt: str) -> str {
     "<system_instructions>\n${sys}\n</system_instructions>\n\n<user_message>\n${usr}\n</user_message>"
 }
 
-pub fn build_mode_header_jspb(mode_id: str, thinking_level: str) -> str {
+/// Value of `x-goog-ext-525001261-jspb`. Array index `i` is protobuf field `i + 1`: 5 mode id,
+/// 12 user tier, 15 mode category, 16 thinking level. The user tier stays null: sending one made
+/// `StreamGenerate` accept the prompt and then return only heartbeats.
+pub fn build_mode_header_jspb(mode_id: str, mode_category: u64, thinking_level: str) -> str {
     let code = match thinking_level {
         "low" => "1"
         "high" => "2"
         _ => "null"
     }
-    "[1,null,null,null,${std.json.encode(mode_id)},null,\"en\",0,[4],null,null,2,null,null,8,$code]"
+    "[1,null,null,null,${std.json.encode(mode_id)},null,\"en\",0,[4],null,null,null,null,null,$mode_category,$code]"
 }
 
 pub fn build_stream_generate_freq(prompt: str, mode_id: str) -> str {
@@ -377,29 +380,48 @@ pub fn validate_and_refresh_profile(
     (tokens, health, rotated)
 }
 
+priv fn stream_timeout_error(spec: SurfModelSpec, budget_ms: u64) -> rp_core.RpError {
+    rp_core.RpError.new(
+        "timeout",
+        "Gemini sent no reply for surf/${spec.id} (waited at most ${budget_ms / 1_000u64}s); the request was not retried. Try again, or use another surf model.",
+    )
+}
+
+/// The caller's `timeout_ms` (`0` for none), capped at `COMPLETION_DEADLINE_MS`.
+priv fn completion_deadline_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 { return COMPLETION_DEADLINE_MS }
+    std.num.min(timeout_ms, COMPLETION_DEADLINE_MS)
+}
+
+/// What is left of the completion deadline for the next `StreamGenerate` call.
+priv fn remaining_budget_ms(spec: SurfModelSpec, t0: u64, deadline_ms: u64) -> u64 fails { rp_core.RpError } {
+    let spent_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    if spent_ms >= deadline_ms { fail stream_timeout_error(spec, deadline_ms) }
+    deadline_ms - spent_ms
+}
+
 /// Execute a single `StreamGenerate` call over direct HTTPS.
 priv fn call_stream_generate_once(
     spec: SurfModelSpec,
     tokens: PageTokens,
     prompt: str,
     mut cookies: Vec<SurfCookie>,
-    timeout_ms: u64,
+    budget_ms: u64,
 ) -> (str, str, bool) needs { http.Client, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
     let now_s = wall_now_secs()
     let cookie_hdr = build_cookie_header(cookies.view_of(), GEMINI_APP_HOST, now_s)
     let freq = build_stream_generate_freq(prompt, spec.mode_id)
-    let mode_hdr = build_mode_header_jspb(spec.mode_id, spec.thinking_level)
+    let mode_hdr = build_mode_header_jspb(spec.mode_id, spec.mode_category, spec.thinking_level)
     let url = build_stream_generate_url(tokens, random_reqid())
     let body = encode_form_body(freq, tokens.at)
-    let eff_timeout = if timeout_ms > 0u64 { timeout_ms } else { DEFAULT_REQUEST_TIMEOUT_MS }
 
     let req = http.ClientRequest.post(url)
         .with_text_body(body)
         .with_timeout(http.ClientTimeout {
             connect_ms: 15_000,
-            headers_ms: eff_timeout,
-            total_ms: eff_timeout,
-            idle_ms: eff_timeout,
+            headers_ms: std.num.min(budget_ms, STREAM_HEADERS_TIMEOUT_MS),
+            total_ms: budget_ms,
+            idle_ms: std.num.min(budget_ms, STREAM_IDLE_TIMEOUT_MS),
         })
         .with_max_response_bytes(MAX_HTTP_BODY_BYTES)
     let req_ok = try {
@@ -418,6 +440,7 @@ priv fn call_stream_generate_once(
     let resp = try {
         http.Client.execute(req_ok)?
     } catch {
+        http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } => fail stream_timeout_error(spec, budget_ms)
         err => fail rp_core.RpError.io("Gemini StreamGenerate request failed: ${err.describe()}")
     }
 
@@ -446,7 +469,8 @@ priv fn call_stream_generate_once(
 /// - Transparent retries (at least `max_retries` = 3, i.e. 4 total attempts) on
 ///   `gemini_provider_error` ("I seem to be encountering an error. Can I try something else for you?",
 ///   etc.) with fresh `/app` token refresh + cookie rotation between retries
-/// - Atomic 0600 cookie write-back whenever Google rotates session cookies.
+/// - Atomic 0600 cookie write-back whenever Google rotates session cookies
+/// - One deadline over all attempts: `timeout_ms`, capped at `COMPLETION_DEADLINE_MS`
 pub fn complete_gemini_web(
     model_name: str,
     explicit_effort: Option<str>,
@@ -457,6 +481,7 @@ pub fn complete_gemini_web(
     max_retries: u64,
 ) -> SurfCompletionResult needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { rp_core.RpError } {
     let t0 = std.perf.now_ns()
+    let deadline_ms = completion_deadline_ms(timeout_ms)
     let spec = resolve_surf_model(model_name, explicit_effort)?
     let eff_profile = if profile.trim().is_empty() { DEFAULT_PROFILE.clone() } else { profile.trim() }
     let (_, cookies) = load_cookies_for_profile(eff_profile)?
@@ -486,7 +511,8 @@ pub fn complete_gemini_web(
     let attempt: u64 = 0u64
     loop {
         attempt += 1u64
-        let res = try call_stream_generate_once(spec, tokens, prompt, mut cookies, timeout_ms)
+        let budget_ms = remaining_budget_ms(spec, t0, deadline_ms)?
+        let res = try call_stream_generate_once(spec, tokens, prompt, mut cookies, budget_ms)
         match res {
             .Ok((answer, conv_id, changed)) => {
                 if changed { rotated_any = true }
@@ -506,14 +532,15 @@ pub fn complete_gemini_web(
             .Err(err) => {
                 let is_retryable = err.code == "gemini_provider_error"
                     || (err.code == "denied" && attempt == 1u64)
-                if !is_retryable || attempt > retries_allowed {
+                let backoff_ms: u64 = 2_000u64 + (attempt - 1u64) * 1_500u64
+                let out_of_time = (std.perf.now_ns() - t0) / 1_000_000u64 + backoff_ms >= deadline_ms
+                if !is_retryable || attempt > retries_allowed || out_of_time {
                     if rotated_any {
                         let _ = try save_cookies_for_profile(eff_profile, cookies.view_of())
                     }
                     fail err
                 }
                 // Backoff + rotate cookies + fetch fresh SNlM0e/f.sid tokens before retrying!
-                let backoff_ms: u64 = 2_000u64 + (attempt - 1u64) * 1_500u64
                 std.time.sleep(std.time.Duration { ns: (backoff_ms * 1_000_000u64).to_i64() })
                 if rotate_google_cookies(mut cookies) {
                     rotated_any = true

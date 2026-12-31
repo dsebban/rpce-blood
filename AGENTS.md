@@ -306,6 +306,8 @@ Deep Swarm uses `antigravity:gemini-4-neon-xhigh` via the signed-in `agy acp` CL
 
 `rpce-blood surf wizard|status|refresh|import|export|models` manages the Google session cookies for `surf/gemini-4-{carbon,neon,hydrogen}-{high,medium,low}`. Cookies are stored mode `0600` under `<config_dir>/surf/cookies/`, rotated automatically, and first imported from `~/.surf-blood` if present. Set `providers.surf.base_url` or `SURF_BLOOD_BASE_URL` to use a running surf-blood server instead.
 
+A surf completion gives up after 300 s, retries included, and a stalled reply is not retried. `neon` currently fails for some accounts; see [known gaps](docs/known-gaps.md#surf-gemini-web).
+
 ### Step 6: Verify Model Configuration
 
 ```sh
