@@ -24,6 +24,7 @@ Executes an isolated disposable Git workspace with a deterministic `codex` CLI s
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -968,6 +969,16 @@ def print_matrix(results: list[CheckResult], ref_available: bool) -> None:
     print(f"Summary: {passed}/{len(results)} checks passed (all 32 canonical MCP tools exercised).\n")
 
 
+@contextlib.contextmanager
+def scratch_dir(prefix: str):
+    """Temp dir whose cleanup tolerates a spawned runner still writing into it (Python 3.9 safe)."""
+    path = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Live 32-tool differential parity validator for rpce-blood vs rpce-cli")
     parser.add_argument(
@@ -1011,9 +1022,7 @@ def main() -> int:
             ref_bin = None
     profile = "parity-verify"
 
-    with tempfile.TemporaryDirectory(prefix="rpce-parity-blood-", ignore_cleanup_errors=True) as b_tmp, tempfile.TemporaryDirectory(
-        prefix="rpce-parity-ref-", ignore_cleanup_errors=True
-    ) as r_tmp:
+    with scratch_dir("rpce-parity-blood-") as b_tmp, scratch_dir("rpce-parity-ref-") as r_tmp:
         b_repo, b_state, b_bin = seed_isolated_repo_and_shim(Path(b_tmp), profile)
         blood_data = run_21_shared_tools("rpce-blood", [blood_bin, "--backend", "headless"], b_repo, b_state, b_bin, profile)
 
