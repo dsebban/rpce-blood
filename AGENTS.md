@@ -318,6 +318,8 @@ docker run --rm -v rpce-state:/state ghcr.io/dsebban/rpce-blood:latest surf wiza
 
 On a remote host, reach port 5900 through `ssh -L 5900:127.0.0.1:5900 HOST`. Never publish it on a public address. Everyone who can read the volume can use that Google account.
 
+**Changed in v0.15.0:** wherever `hemo` is installed, the container image included, surf no longer uses saved cookies. Sign in once as above, or set `SURF_GEMINI_TRANSPORT=http` to keep them.
+
 ### Step 6: Verify Model Configuration
 
 ```sh
