@@ -38,6 +38,8 @@ pass "--version and --help"
 python3 "$(dirname "$0")/smoke-fx.py" "$BIN"
 pass "Embedded FX worker starts and resumes against a local OpenCode Go fixture"
 python3 "$(dirname "$0")/smoke-cancel.py" "$BIN"
+python3 "$(dirname "$0")/smoke-surf.py" "$BIN"
+pass "surf models, cookie import/status (0600, no values printed) and ask_oracle against a mock surf server"
 
 # Worktree creation must start at the commit, even with a dirty donor and index.
 (
