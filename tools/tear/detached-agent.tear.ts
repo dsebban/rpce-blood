@@ -42,6 +42,8 @@ interface AgentState {
   startedSlots: number[];
   /** Sessions cancelled in a round that did NOT also contain a concurrent `steer_detached` on the same session. */
   cancelledSids: string[];
+  /** Step in which each session was cancelled. */
+  cancelledAt: Record<string, number>;
   crashes: string[];
   cancelResurrections: string[];
   seenOps: AgentAction["op"][];
@@ -442,6 +444,7 @@ export default test<AgentAction, AgentState, { agent: typeof agentHost }>({
   state: () => ({
     startedSlots: [],
     cancelledSids: [],
+    cancelledAt: {},
     crashes: [],
     cancelResurrections: [],
     seenOps: [],
@@ -507,12 +510,15 @@ export default test<AgentAction, AgentState, { agent: typeof agentHost }>({
     ) {
       if (!w.state.cancelledSids.includes(sid)) {
         w.state.cancelledSids.push(sid);
+        w.state.cancelledAt[sid] = sent.step;
       }
     }
     if (
       (reply.op === "poll" || reply.op === "wait_short") &&
       sid &&
       w.state.cancelledSids.includes(sid) &&
+      // A poll that ran at the same time as the cancel may have read the status just before it.
+      (w.state.cancelledAt[sid] ?? sent.step) < sent.step &&
       reply.status !== null &&
       reply.status !== "cancelled" &&
       reply.status !== "skipped"
