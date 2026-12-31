@@ -50,7 +50,7 @@ def main():
         (repo / "a.txt").write_text("a\n")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("REPOPROMPT_", "SURF_"))}
         # HOME is replaced so a developer's real ~/.surf-blood cookies are never picked up.
-        env.update(HOME=str(root), REPOPROMPT_STATE_DIR=str(root / "state"))
+        env.update(HOME=str(root), REPOPROMPT_STATE_DIR=str(root / "state"), SURF_GEMINI_TRANSPORT="http")
 
         def run(*args, extra=None):
             return subprocess.run(

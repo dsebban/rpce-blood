@@ -55,6 +55,7 @@ class Server:
             REPOPROMPT_STATE_DIR=str(root / "state"),
             REPOPROMPT_MCP_WORKING_DIRS=str(repo),
             REPOPROMPT_CLAUDE_COMMAND=str(slow),
+            REPOPROMPT_HEMO_COMMAND=str(slow),
         )
         self.proc = subprocess.Popen(
             [BIN, "--backend", "headless"], cwd=repo, env=env, text=True, bufsize=1,
@@ -120,6 +121,12 @@ def main():
             server.send("ping", id=2)
             server.reply(2)
             wait_for("the cancelled CLI to exit", lambda: not alive(pid))
+
+            # The surf browser is stopped the same way.
+            server.call(20, "ask_oracle", message="hi", model="surf/gemini-4-neon-high", new_chat=True)
+            pid = server.slow_pid()
+            server.cancel(20)
+            wait_for("the cancelled browser to exit", lambda: not alive(pid))
 
             # A queued call never starts. A string id is not the integer id with the same digits.
             server.call(3, "ask_oracle", message="hi", model="claudeCode:slow", new_chat=True)
