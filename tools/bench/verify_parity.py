@@ -1004,6 +1004,11 @@ def main() -> int:
         ref_bin = args.ref_bin if os.path.exists(args.ref_bin) else None
     else:
         ref_bin = args.ref_bin if os.path.exists(args.ref_bin) else shutil.which("rpce-cli")
+    # `make install-cli` links rpce-cli to rpce-blood; comparing it with itself is not a reference.
+    if ref_bin:
+        probe = subprocess.run([ref_bin, "--version"], capture_output=True, text=True, timeout=30)
+        if "repoprompt-blood" in probe.stdout:
+            ref_bin = None
     profile = "parity-verify"
 
     with tempfile.TemporaryDirectory(prefix="rpce-parity-blood-") as b_tmp, tempfile.TemporaryDirectory(

@@ -1,0 +1,243 @@
+namespace rp_surf
+
+// Native pure-Blood Gemini Web ("surf") plugin for `rpce-blood`.
+//
+// Zero WebKit / Chromium / Apple-only dependencies — runs identically on macOS arm64,
+// Linux x86_64, and Linux arm64 (including Apple native containers).
+//
+// Features:
+// - Direct HTTPS transport (`GET /app` token extraction, `StreamGenerate`, `RotateCookies`)
+// - Atomic 0600 cookie store under `<config_dir>/surf/cookies/<profile>.json`
+//   with seamless fallback/import from `~/.surf-blood/cookies/gemini/<profile>.cookies.json`
+// - Automatic `Set-Cookie` persistence + `accounts.google.com/RotateCookies` refresh
+// - Transparent retry policy (at least 3 retries = 4 attempts) for Gemini's canned
+//   upstream errors ("I seem to be encountering an error. Can I try something else for you?",
+//   "I'm having a hard time fulfilling your request...", etc.) with fresh page-token refresh
+//   between retries.
+
+pub const GEMINI_APP_URL: str = "https://gemini.google.com/app"
+pub const ROTATE_COOKIES_URL: str = "https://accounts.google.com/RotateCookies"
+pub const STREAM_REQ_URL_BASE: str = "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
+pub const DEFAULT_PROFILE: str = "default"
+pub const DEFAULT_MODEL: str = "gemini-4-carbon-high"
+pub const DEFAULT_RETRY_ATTEMPTS: u64 = 3u64 // 3 retries = 4 total attempts
+pub const MAX_HTTP_BODY_BYTES: u64 = 16_777_216u64
+pub const PAGE_TIMEOUT_MS: u64 = 40_000u64
+pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 600_000u64
+
+priv const DIRECT_UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15"
+priv const GEMINI_APP_HOST: str = "gemini.google.com"
+
+/// Resolved Gemini Web model + thinking effort specification.
+@derive(std.Eq, std.Show)
+pub struct SurfModelSpec {
+    pub id: str
+    pub base_model: str
+    pub mode_id: str
+    pub thinking_level: str
+    pub display_name: str
+    pub context_window: u64
+}
+
+/// Stored browser cookie entry (values are never logged or printed).
+@derive(std.Eq, std.Show)
+pub struct SurfCookie {
+    pub name: str
+    pub value: str
+    pub domain: str
+    pub path: str
+    pub expires: u64
+    pub http_only: bool
+    pub secure: bool
+}
+
+/// Cookie health summary (never contains cookie values).
+@derive(std.Eq, std.Show)
+pub struct CookieHealth {
+    pub total_count: u64
+    pub live_count: u64
+    pub expired_count: u64
+    pub has_1psid: bool
+    pub has_1psidts: bool
+    pub expired_1psid: bool
+    pub expired_1psidts: bool
+    pub source_path: str
+}
+
+/// Tokens parsed from `https://gemini.google.com/app`.
+@derive(std.Eq, std.Show)
+pub struct PageTokens {
+    pub at: str
+    pub bl: str
+    pub sid: str
+}
+
+/// Completion result from `complete_gemini_web`.
+@derive(std.Eq, std.Show)
+pub struct SurfCompletionResult {
+    pub text: str
+    pub model: str
+    pub conversation_id: str
+    pub attempts: u64
+    pub rotated_cookies: bool
+    pub elapsed_ms: u64
+}
+
+// =============================================================================
+// Model Catalog & Normalization
+// =============================================================================
+
+pub fn surf_model_catalog() -> Vec<SurfModelSpec> {
+    [
+        SurfModelSpec {
+            id: "gemini-4-carbon-high",
+            base_model: "gemini-4-carbon",
+            mode_id: "95a4c0abcba24364",
+            thinking_level: "high",
+            display_name: "Surf · Gemini 4 Carbon High",
+            context_window: 1_000_000,
+        },
+        SurfModelSpec {
+            id: "gemini-4-carbon-medium",
+            base_model: "gemini-4-carbon",
+            mode_id: "95a4c0abcba24364",
+            thinking_level: "medium",
+            display_name: "Surf · Gemini 4 Carbon Medium",
+            context_window: 1_000_000,
+        },
+        SurfModelSpec {
+            id: "gemini-4-carbon-low",
+            base_model: "gemini-4-carbon",
+            mode_id: "95a4c0abcba24364",
+            thinking_level: "low",
+            display_name: "Surf · Gemini 4 Carbon Low",
+            context_window: 1_000_000,
+        },
+        SurfModelSpec {
+            id: "gemini-4-neon-high",
+            base_model: "gemini-4-neon",
+            mode_id: "e6fa609c3fa255c0",
+            thinking_level: "high",
+            display_name: "Surf · Gemini 4 Neon High",
+            context_window: 1_000_000,
+        },
+        SurfModelSpec {
+            id: "gemini-4-neon-medium",
+            base_model: "gemini-4-neon",
+            mode_id: "e6fa609c3fa255c0",
+            thinking_level: "medium",
+            display_name: "Surf · Gemini 4 Neon Medium",
+            context_window: 1_000_000,
+        },
+        SurfModelSpec {
+            id: "gemini-4-neon-low",
+            base_model: "gemini-4-neon",
+            mode_id: "e6fa609c3fa255c0",
+            thinking_level: "low",
+            display_name: "Surf · Gemini 4 Neon Low",
+            context_window: 1_000_000,
+        },
+        SurfModelSpec {
+            id: "gemini-4-hydrogen-high",
+            base_model: "gemini-4-hydrogen",
+            mode_id: "56fdd199312815e2",
+            thinking_level: "high",
+            display_name: "Surf · Gemini 4 Hydrogen High",
+            context_window: 1_000_000,
+        },
+        SurfModelSpec {
+            id: "gemini-4-hydrogen-medium",
+            base_model: "gemini-4-hydrogen",
+            mode_id: "56fdd199312815e2",
+            thinking_level: "medium",
+            display_name: "Surf · Gemini 4 Hydrogen Medium",
+            context_window: 1_000_000,
+        },
+        SurfModelSpec {
+            id: "gemini-4-hydrogen-low",
+            base_model: "gemini-4-hydrogen",
+            mode_id: "56fdd199312815e2",
+            thinking_level: "low",
+            display_name: "Surf · Gemini 4 Hydrogen Low",
+            context_window: 1_000_000,
+        },
+    ]
+}
+
+/// Normalize thinking effort to `low` | `medium` | `high` (mapping `minimal`->`low`, `xhigh`/`max`->`high`).
+pub fn normalize_thinking_level(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "low" || low == "minimal" { return "low" }
+    if low == "medium" || low == "med" { return "medium" }
+    "high"
+}
+
+/// Resolve a model name (with optional `:low|:medium|:high` suffix or short alias like `carbon`, `neon`, `hydrogen`).
+pub fn resolve_surf_model(raw_model: str, explicit_effort: Option<str>) -> SurfModelSpec fails { rp_core.RpError } {
+    let trimmed = raw_model.trim()
+    let norm = std.text.ascii_lower_str(trimmed)
+    if norm.is_empty() || norm == "default" {
+        return resolve_surf_model(DEFAULT_MODEL, explicit_effort)?
+    }
+
+    // Split optional `:effort` suffix
+    let model_part = norm.clone()
+    let suffix_effort: Option<str> = .None
+    if (try norm.find(":")) is .Ok(colon_idx) {
+        model_part = norm[0..colon_idx].clone()
+        let eff = norm[(colon_idx + 1)..norm.len()].trim()
+        if !eff.is_empty() {
+            suffix_effort = .Some(normalize_thinking_level(eff))
+        }
+    }
+
+    // Check exact catalog id match first
+    let cat = surf_model_catalog()
+    for i in 0..cat.len() {
+        if cat[i].id == model_part {
+            let spec = cat[i].clone()
+            if explicit_effort is .Some(e) && !e.trim().is_empty() {
+                spec.thinking_level = normalize_thinking_level(e)
+            } else if suffix_effort is .Some(e) {
+                spec.thinking_level = e
+            }
+            return spec
+        }
+    }
+
+    // Alias matching: base model + optional `-low` / `-medium` / `-high`
+    let effort_from_name: Option<str> = if model_part.ends_with("-low") {
+        .Some("low")
+    } else if model_part.ends_with("-medium") {
+        .Some("medium")
+    } else if model_part.ends_with("-high") || model_part.ends_with("-xhigh") {
+        .Some("high")
+    } else {
+        .None
+    }
+
+    let base = if model_part.contains("carbon") {
+        "gemini-4-carbon"
+    } else if model_part.contains("hydrogen") || model_part.contains("helium") {
+        "gemini-4-hydrogen"
+    } else if model_part.contains("neon") || model_part == "gemini" || model_part == "gemini-pro" {
+        "gemini-4-neon"
+    } else {
+        fail rp_core.RpError.invalid_params("unknown surf Gemini model '$raw_model' (try gemini-4-carbon-high, gemini-4-neon-high, or gemini-4-hydrogen-high)")
+    }
+
+    let eff = match explicit_effort {
+        .Some(e) if !e.trim().is_empty() => normalize_thinking_level(e)
+        _ => match suffix_effort {
+            .Some(e) => e
+            .None => effort_from_name ?? "high"
+        }
+    }
+    let target_id = "${base}-${eff}"
+    for i in 0..cat.len() {
+        if cat[i].id == target_id {
+            return cat[i].clone()
+        }
+    }
+    cat[0].clone()
+}

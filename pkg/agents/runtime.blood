@@ -516,8 +516,8 @@ priv fn signal_process_group_posix(pgid: u64, sig_name: str) needs { std.sys.Pro
     }
 }
 
-/// Terminate `pid` and its process group politely (`SIGTERM`), waiting briefly before escalating
-/// to `SIGKILL` so neither the leader nor any grandchild command survives cancellation.
+/// Terminate `pid` and its process group politely (`SIGTERM`), polling briefly for clean exit
+/// before escalating to `SIGKILL` so neither the leader nor any grandchild command survives.
 priv fn terminate_pid_best_effort(pid: u64) needs { std.sys.Process, std.sys.Clock } {
     if pid == 0u64 { return }
     // Signal the entire process group first (terminates grandchildren spawned by the worker).
@@ -528,9 +528,14 @@ priv fn terminate_pid_best_effort(pid: u64) needs { std.sys.Process, std.sys.Clo
     } catch {
         std.os.Errno { .. } => false
     }
-    std.time.sleep(std.time.Duration { ns: 150_000_000i64 })
-    signal_process_group_posix(pid, "KILL")
+    // Bounded poll (up to 150ms in 5ms steps) instead of an unconditional 150ms sleep.
+    let waited_ms: u64 = 0
+    while waited_ms < 150u64 && is_process_alive(pid) {
+        std.time.sleep(std.time.Duration { ns: 5_000_000i64 })
+        waited_ms += 5u64
+    }
     if is_process_alive(pid) {
+        signal_process_group_posix(pid, "KILL")
         let _kill_ok = try {
             std.sys.Process.kill(pid, std.sys.SIGKILL)?
             true
@@ -2310,11 +2315,16 @@ pub fn handle_agent_session_link(
         let .Some(rec) = load_session_at(state_dir, sid)? else {
             fail rp_core.RpError.not_found("session '$sid' not found")
         }
+        let prev_pid = rec.active_runner_pid
+        let prev_tok = rec.active_turn_token.clone()
         rec.status = .Cancelled
         rec.pending_interaction = .None
+        rec.active_runner_pid = 0u64
+        rec.active_turn_token = ""
         rec.updated_at = now.clone()
         rec.last_activity_at = now
         save_session_at(state_dir, rec)?
+        terminate_active_turn_processes(state_dir, rec.id, prev_pid, prev_tok)
         let out = std.bytes.Bytes.with_capacity(256)
         out.push_byte('{')
         rp_core.json_push_bool_field(mut out, "ok", true, true)
@@ -2388,13 +2398,19 @@ pub fn handle_agent_session_link(
         let .Some(lane) = load_session_at(state_dir, sid)? else {
             fail rp_core.RpError.not_found("lane session '$sid' not found")
         }
+        let prev_pid = lane.active_runner_pid
+        let prev_tok = lane.active_turn_token.clone()
         lane.archived = true
         lane.auto_wake = false
         if lane.status.is_active() {
             lane.status = .Cancelled
+            lane.pending_interaction = .None
         }
+        lane.active_runner_pid = 0u64
+        lane.active_turn_token = ""
         lane.updated_at = now.clone()
         save_session_at(state_dir, lane)?
+        terminate_active_turn_processes(state_dir, lane.id, prev_pid, prev_tok)
 
         // Unlink from caller if linked.
         if resolve_caller_session(args, state_dir, false)? is .Some(caller) {
@@ -2456,7 +2472,7 @@ pub fn handle_session_admin(
     state_dir: str,
     settings_path: str,
     cwd: str,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { rp_core.RpError } {
     let .Some(op) = rp_core.arg_opt_str(args, "op") else {
         fail rp_core.RpError.invalid_params("session_admin requires 'op'")
     }
@@ -2662,6 +2678,8 @@ pub fn handle_session_admin(
                     rec.auto_wake = false
                     rec.outbound_links = []
                 } else if op == "retire" {
+                    let prev_pid = rec.active_runner_pid
+                    let prev_tok = rec.active_turn_token.clone()
                     rec.auto_wake = false
                     rec.outbound_links = []
                     rec.archived = true
@@ -2669,6 +2687,9 @@ pub fn handle_session_admin(
                         rec.status = .Cancelled
                         rec.pending_interaction = .None
                     }
+                    rec.active_runner_pid = 0u64
+                    rec.active_turn_token = ""
+                    terminate_active_turn_processes(state_dir, rec.id, prev_pid, prev_tok)
                 }
                 rec.updated_at = now.clone()
                 save_session_at(state_dir, rec)?
@@ -2776,6 +2797,9 @@ pub fn handle_session_admin(
         forked.parent_session_id = src.id.clone()
         forked.status = .Idle
         forked.pending_interaction = .None
+        forked.active_runner_pid = 0u64
+        forked.active_turn_token = ""
+        forked.provider_session_id = ""
         forked.created_at = now.clone()
         forked.updated_at = now.clone()
         forked.last_activity_at = now

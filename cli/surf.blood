@@ -1,0 +1,391 @@
+namespace rp_cli
+
+// Pure-Blood `rpce-blood surf ...` CLI plugin & guided setup wizard.
+// Works identically on macOS arm64 and Linux x86_64/arm64 (including Apple native containers).
+
+priv fn surf_usage_text() -> str {
+    let out = std.bytes.Bytes.with_capacity(768)
+    out.push_str("Usage: rpce-blood surf <subcommand> [options]\n\n")
+    out.push_str("Pure-Blood Gemini Web ('surf') plugin for rpce-blood (zero WebKit/Chromium needed).\n\n")
+    out.push_str("Subcommands:\n")
+    out.push_str("  wizard [--file <cookies.json> | --stdin] [--profile <name>] [--model <id>] [--no-probe] [--set-oracle]\n")
+    out.push_str("                                  Guided setup: import/migrate cookies, rotate & validate live session,\n")
+    out.push_str("                                  and optionally pin surf/<model> as models.planning_model\n")
+    out.push_str("  status [--live] [--profile <name>] [--raw-json]\n")
+    out.push_str("                                  Inspect cookie health, expiry, and optional live Gemini /app check\n")
+    out.push_str("  refresh [--profile <name>] [--raw-json]\n")
+    out.push_str("                                  Rotate Google session cookies (RotateCookies) and verify live session\n")
+    out.push_str("  import (<file.json> | --stdin) [--profile <name>]\n")
+    out.push_str("                                  Import portable cookie bundle with atomic 0600 permissions\n")
+    out.push_str("  export [--profile <name>]       Export portable cookie bundle JSON to stdout\n")
+    out.push_str("  models [--raw-json]             List built-in surf Gemini models\n")
+    out.into_str_lossy()
+}
+
+priv fn parse_flag_value(args: [str], flag: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+    }
+    .None
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn render_surf_status_json(
+    profile: str,
+    health: rp_surf.CookieHealth,
+    live_checked: bool,
+    live_ok: bool,
+    rotated: bool,
+    err_msg: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_byte('{')
+    rp_core.json_push_bool_field(mut out, "ok", err_msg.is_empty() && health.has_1psid, true)
+    rp_core.json_push_str_field(mut out, "profile", profile, false)
+    rp_core.json_push_str_field(mut out, "source_path", health.source_path, false)
+    rp_core.json_push_u64_field(mut out, "total_cookies", health.total_count, false)
+    rp_core.json_push_u64_field(mut out, "live_cookies", health.live_count, false)
+    rp_core.json_push_u64_field(mut out, "expired_cookies", health.expired_count, false)
+    rp_core.json_push_bool_field(mut out, "has_1psid", health.has_1psid, false)
+    rp_core.json_push_bool_field(mut out, "has_1psidts", health.has_1psidts, false)
+    rp_core.json_push_bool_field(mut out, "expired_1psid", health.expired_1psid, false)
+    rp_core.json_push_bool_field(mut out, "expired_1psidts", health.expired_1psidts, false)
+    rp_core.json_push_bool_field(mut out, "live_checked", live_checked, false)
+    rp_core.json_push_bool_field(mut out, "live_ok", live_ok, false)
+    rp_core.json_push_bool_field(mut out, "rotated_cookies", rotated, false)
+    if !err_msg.is_empty() {
+        rp_core.json_push_str_field(mut out, "error", err_msg, false)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn run_surf_models(raw_json: bool) -> u8 needs { std.sys.Stdio } {
+    let specs = rp_surf.surf_model_catalog()
+    if raw_json {
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_str("{\"ok\":true,\"provider\":\"surf\",\"models\":[")
+        for i in 0..specs.len() {
+            if i > 0 { out.push_byte(',') }
+            let s = specs[i]
+            out.push_byte('{')
+            rp_core.json_push_str_field(mut out, "id", "surf/${s.id}", true)
+            rp_core.json_push_str_field(mut out, "display_name", s.display_name, false)
+            rp_core.json_push_str_field(mut out, "thinking_level", s.thinking_level, false)
+            rp_core.json_push_u64_field(mut out, "context_window", s.context_window, false)
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        write_stdout_line_quiet(out.into_str_lossy())
+        return 0u8
+    }
+    for i in 0..specs.len() {
+        let s = specs[i]
+        write_stdout_line_quiet("surf/${s.id}  (${s.display_name}, thinking=${s.thinking_level})")
+    }
+    0u8
+}
+
+priv fn run_surf_status(args: [str], raw_json: bool) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let profile = parse_flag_value(args, "--profile") ?? rp_surf.DEFAULT_PROFILE
+    let live = has_flag(args, "--live")
+    let loaded = try rp_surf.load_cookies_for_profile(profile)
+    let (src, cookies) = match loaded {
+        .Ok(pair) => pair
+        .Err(err) => {
+            if raw_json {
+                let empty_h = rp_surf.CookieHealth {
+                    total_count: 0, live_count: 0, expired_count: 0,
+                    has_1psid: false, has_1psidts: false,
+                    expired_1psid: false, expired_1psidts: false,
+                    source_path: "",
+                }
+                write_stdout_line_quiet(render_surf_status_json(profile, empty_h, live, false, false, err.message))
+            } else {
+                write_error_stderr(err.message)
+            }
+            return 1u8
+        }
+    }
+    let now_s = rp_surf.wall_now_secs()
+    let health = rp_surf.inspect_cookie_health(cookies.view_of(), src, now_s)
+    let live_ok = false
+    let rotated = false
+    let err_msg = ""
+
+    if live {
+        match try rp_surf.validate_and_refresh_profile(profile) {
+            .Ok((_, h2, rot)) => {
+                health = h2
+                live_ok = true
+                rotated = rot
+            }
+            .Err(err) => {
+                err_msg = err.message.clone()
+            }
+        }
+    }
+
+    if raw_json {
+        write_stdout_line_quiet(render_surf_status_json(profile, health, live, live_ok, rotated, err_msg))
+    } else {
+        write_stdout_line_quiet("surf profile: ${profile}")
+        write_stdout_line_quiet("cookie source: ${health.source_path}")
+        write_stdout_line_quiet("cookies: total=${health.total_count} live=${health.live_count} expired=${health.expired_count} 1PSID=${health.has_1psid} 1PSIDTS=${health.has_1psidts}")
+        if live {
+            if live_ok {
+                write_stdout_line_quiet("live check: OK (rotated=${rotated})")
+            } else {
+                write_stdout_line_quiet("live check: FAILED (${err_msg})")
+            }
+        }
+    }
+    if !err_msg.is_empty() || !health.has_1psid { 1u8 } else { 0u8 }
+}
+
+priv fn run_surf_refresh(args: [str], raw_json: bool) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let profile = parse_flag_value(args, "--profile") ?? rp_surf.DEFAULT_PROFILE
+    let (src, cookies) = match try rp_surf.load_cookies_for_profile(profile) {
+        .Ok(pair) => pair
+        .Err(err) => {
+            write_error_stderr(err.message)
+            return 1u8
+        }
+    }
+    let rotated = rp_surf.rotate_google_cookies(mut cookies)
+    let live_res = try rp_surf.fetch_gemini_page_tokens(mut cookies)
+    let (live_ok, err_msg) = match live_res {
+        .Ok((_, rot2)) => {
+            if rot2 { rotated = true }
+            (true, "")
+        }
+        .Err(err) => (false, err.message.clone())
+    }
+    if rotated {
+        let _ = try rp_surf.save_cookies_for_profile(profile, cookies.view_of())
+    }
+    let health = rp_surf.inspect_cookie_health(cookies.view_of(), src, rp_surf.wall_now_secs())
+    if raw_json {
+        write_stdout_line_quiet(render_surf_status_json(profile, health, true, live_ok, rotated, err_msg))
+    } else if live_ok {
+        write_stdout_line_quiet("surf refresh OK: profile=${profile} rotated=${rotated} live_cookies=${health.live_count}")
+    } else {
+        write_error_stderr("surf refresh FAILED: ${err_msg}")
+    }
+    if live_ok { 0u8 } else { 1u8 }
+}
+
+priv fn run_surf_import(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let profile = parse_flag_value(args, "--profile") ?? rp_surf.DEFAULT_PROFILE
+    let from_stdin = has_flag(args, "--stdin")
+    let raw = if from_stdin {
+        match try read_all_stdin() {
+            .Ok(s) => s
+            .Err(_) => {
+                write_error_stderr("failed reading cookie JSON from stdin")
+                return 1u8
+            }
+        }
+    } else {
+        let file_path: Option<str> = match parse_flag_value(args, "--file") {
+            .Some(fp) => .Some(fp)
+            .None => if args.len() > 0 && !args[0].starts_with("-") { .Some(args[0].clone()) } else { .None }
+        }
+        let .Some(fp) = file_path else {
+            write_error_stderr("usage: rpce-blood surf import (<cookies.json> | --stdin) [--profile <name>]")
+            return 2u8
+        }
+        let content_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(fp)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        let .Some(c) = content_opt else {
+            write_error_stderr("failed to read cookie file: $fp")
+            return 1u8
+        }
+        c
+    }
+    let cookies = match try rp_surf.parse_cookies_json(raw) {
+        .Ok(c) => c
+        .Err(err) => {
+            write_error_stderr(err.message)
+            return 1u8
+        }
+    }
+    if cookies.is_empty() {
+        write_error_stderr("no valid cookies found in input")
+        return 1u8
+    }
+    let saved = match try rp_surf.save_cookies_for_profile(profile, cookies.view_of()) {
+        .Ok(p) => p
+        .Err(err) => {
+            write_error_stderr(err.message)
+            return 1u8
+        }
+    }
+    let health = rp_surf.inspect_cookie_health(cookies.view_of(), saved, rp_surf.wall_now_secs())
+    write_stdout_line_quiet("Imported ${health.total_count} cookies (live=${health.live_count}, 1PSID=${health.has_1psid}, 1PSIDTS=${health.has_1psidts}) -> ${saved} (mode 0600)")
+    0u8
+}
+
+priv fn run_surf_export(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let profile = parse_flag_value(args, "--profile") ?? rp_surf.DEFAULT_PROFILE
+    let (_, cookies) = match try rp_surf.load_cookies_for_profile(profile) {
+        .Ok(pair) => pair
+        .Err(err) => {
+            write_error_stderr(err.message)
+            return 1u8
+        }
+    }
+    let encoded = rp_surf.encode_cookies_json(cookies.view_of(), profile, rp_surf.wall_now_secs())
+    write_stdout_line_quiet(encoded)
+    0u8
+}
+
+priv fn run_surf_wizard(
+    ctx: rp_mcp.RuntimeContext,
+    args: [str],
+    raw_json: bool,
+) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let profile = parse_flag_value(args, "--profile") ?? rp_surf.DEFAULT_PROFILE
+    let model = parse_flag_value(args, "--model") ?? rp_surf.DEFAULT_MODEL
+    let no_probe = has_flag(args, "--no-probe")
+    let set_oracle = has_flag(args, "--set-oracle")
+
+    // Step 1: Import from --file or --stdin if explicitly provided; otherwise check existing/legacy store.
+    if has_flag(args, "--stdin") || parse_flag_value(args, "--file").is_some() {
+        let rc = run_surf_import(args)
+        if rc != 0u8 { return rc }
+    } else {
+        match try rp_surf.load_cookies_for_profile(profile) {
+            .Ok((src, cookies)) => {
+                // Migrate legacy ~/.surf-blood cookies into <config_dir>/surf/cookies/<profile>.json (0600)
+                let primary = rp_surf.surf_cookie_path(profile)
+                if src != primary {
+                    let _ = try rp_surf.save_cookies_for_profile(profile, cookies.view_of())
+                    if !raw_json {
+                        write_stdout_line_quiet("[wizard] Migrated ${cookies.len()} cookies from ${src} -> ${primary} (0600)")
+                    }
+                }
+            }
+            .Err(_) => {
+                write_error_stderr("No Gemini cookies found for profile '${profile}'.")
+                write_error_stderr("To set up once:")
+                write_error_stderr("  - macOS: run `surf-blood login` or export cookies from a signed-in browser, then re-run `rpce-blood surf wizard`")
+                write_error_stderr("  - Linux / container: pipe a portable bundle from macOS: `rpce-blood surf export | container exec -i <id> rpce-blood surf wizard --stdin`")
+                return 1u8
+            }
+        }
+    }
+
+    // Step 2: Validate live Gemini /app session (auto-rotating cookies if needed).
+    let (_, health, rotated) = match try rp_surf.validate_and_refresh_profile(profile) {
+        .Ok(res) => res
+        .Err(err) => {
+            write_error_stderr("[wizard] Live Gemini validation failed: ${err.message}")
+            return 1u8
+        }
+    }
+    if !raw_json {
+        write_stdout_line_quiet("[wizard] Live Gemini /app session verified (live_cookies=${health.live_count}, rotated=${rotated})")
+    }
+
+    // Step 3: Optional live generation probe with transparent retry mitigation.
+    let probe_attempts: u64 = 0u64
+    let probe_ms: u64 = 0u64
+    if !no_probe {
+        let probe_res = try rp_surf.complete_gemini_web(
+            model,
+            .None,
+            "",
+            "Reply with exactly: SURF_WIZARD_OK",
+            profile,
+            180_000u64,
+            rp_surf.DEFAULT_RETRY_ATTEMPTS,
+        )
+        match probe_res {
+            .Ok(r) => {
+                probe_attempts = r.attempts
+                probe_ms = r.elapsed_ms
+                if !raw_json {
+                    write_stdout_line_quiet("[wizard] Live probe succeeded on surf/${r.model} in ${r.elapsed_ms}ms (attempts=${r.attempts})")
+                }
+            }
+            .Err(err) => {
+                write_error_stderr("[wizard] Live probe failed: ${err.message}")
+                return 1u8
+            }
+        }
+    }
+
+    // Step 4: Optionally pin `models.planning_model` to `surf/<model>`.
+    if set_oracle {
+        let full_id = if model.starts_with("surf/") { model.clone() } else { "surf/${model}" }
+        let set_args = "{\"op\":\"set\",\"key\":\"models.planning_model\",\"value\":${std.json.encode(full_id)}}"
+        if (try std.json.Value.parse(set_args)) is .Ok(jargs) {
+            let _ = rp_mcp.dispatch_tool_call(ctx, "app_settings", jargs)
+            if !raw_json {
+                write_stdout_line_quiet("[wizard] Set models.planning_model = ${full_id}")
+            }
+        }
+    }
+
+    if raw_json {
+        let out = std.bytes.Bytes.with_capacity(384)
+        out.push_byte('{')
+        rp_core.json_push_bool_field(mut out, "ok", true, true)
+        rp_core.json_push_str_field(mut out, "profile", profile, false)
+        rp_core.json_push_str_field(mut out, "model", "surf/${model}", false)
+        rp_core.json_push_bool_field(mut out, "rotated_cookies", rotated, false)
+        rp_core.json_push_u64_field(mut out, "probe_attempts", probe_attempts, false)
+        rp_core.json_push_u64_field(mut out, "probe_ms", probe_ms, false)
+        rp_core.json_push_bool_field(mut out, "oracle_pinned", set_oracle, false)
+        out.push_byte('}')
+        write_stdout_line_quiet(out.into_str_lossy())
+    }
+    0u8
+}
+
+/// Top-level dispatcher for `rpce-blood surf ...`.
+pub fn run_surf_cli(
+    ctx: rp_mcp.RuntimeContext,
+    args: [str],
+    raw_json: bool,
+) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+        write_stdout_line_quiet(surf_usage_text())
+        return 0u8
+    }
+    let sub = std.text.ascii_lower_str(args[0].trim())
+    let rest = if args.len() > 1 { args[1..args.len()] } else { [] }
+    if sub == "wizard" || sub == "setup" {
+        return run_surf_wizard(ctx, rest, raw_json)
+    }
+    if sub == "status" {
+        return run_surf_status(rest, raw_json)
+    }
+    if sub == "refresh" || sub == "rotate" {
+        return run_surf_refresh(rest, raw_json)
+    }
+    if sub == "import" {
+        return run_surf_import(rest)
+    }
+    if sub == "export" {
+        return run_surf_export(rest)
+    }
+    if sub == "models" {
+        return run_surf_models(raw_json)
+    }
+    write_error_stderr("unknown surf subcommand '${args[0]}'\n\n${surf_usage_text()}")
+    2u8
+}

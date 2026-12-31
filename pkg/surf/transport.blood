@@ -1,0 +1,528 @@
+namespace rp_surf
+
+// Direct HTTPS Gemini Web transport, cookie rotation (`accounts.google.com/RotateCookies`),
+// and transparent retry mitigation for Gemini's transient upstream error replies.
+
+priv fn build_cookie_header(cookies: [SurfCookie], host: str, now_s: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(cookies.len() * 64)
+    let first = true
+    let low_host = std.text.ascii_lower_str(host)
+    for i in 0..cookies.len() {
+        let c = cookies[i]
+        if c.name.is_empty() || c.value.is_empty() { continue }
+        if now_s > 0 && c.expires > 0 && c.expires <= now_s { continue }
+        let dom = std.text.ascii_lower_str(c.domain.trim())
+        let dom_clean = if dom.starts_with(".") { dom[1..dom.len()].clone() } else { dom }
+        let matches = dom_clean.is_empty()
+            || low_host == dom_clean
+            || low_host.ends_with(".${dom_clean}")
+        if !matches { continue }
+        if !first { out.push_str("; ") }
+        out.push_str(c.name)
+        out.push_byte('=')
+        out.push_str(c.value)
+        first = false
+    }
+    out.into_str_lossy()
+}
+
+priv fn collect_set_cookie_values(resp: http.ClientResponse) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = resp.headers.get_all("set-cookie")
+    for i in 0..all.len() {
+        out.push(all[i].clone())
+    }
+    out
+}
+
+priv fn extract_html_quoted_value(html: str, key: str) -> Option<str> {
+    let needle = "\"$key\":\""
+    let start_idx = std.text.find(html, needle) catch { std.NotFound { .. } => return .None }
+    let val_start = start_idx + needle.len()
+    let end_idx = std.text.find_from(html, "\"", val_start) catch { std.NotFound { .. } => return .None }
+    .Some(html[val_start..end_idx].clone())
+}
+
+pub fn is_gemini_host(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url.trim())
+    if !lower.starts_with("https://") { return false }
+    let rest = lower[8..lower.len()]
+    let host_end = rest.len()
+    if (try std.text.find(rest, "/")) is .Ok(i) && i < host_end { host_end = i }
+    if (try std.text.find(rest, "?")) is .Ok(i) && i < host_end { host_end = i }
+    if (try std.text.find(rest, "#")) is .Ok(i) && i < host_end { host_end = i }
+    let authority = rest[0..host_end]
+    authority == GEMINI_APP_HOST || authority == "gemini.google.com:443"
+}
+
+pub fn parse_page_tokens(final_url: str, html: str) -> Option<PageTokens> {
+    if !is_gemini_host(final_url) { return .None }
+    let .Some(at) = extract_html_quoted_value(html, "SNlM0e") else { return .None }
+    if at.is_empty() { return .None }
+    let bl = extract_html_quoted_value(html, "cfb2h") ?? ""
+    let sid = extract_html_quoted_value(html, "FdrFJe") ?? ""
+    .Some(PageTokens { at: move at, bl: move bl, sid: move sid })
+}
+
+/// Detect Gemini's transient upstream error replies that should be retried transparently.
+pub fn is_gemini_transient_error_reply(text: str) -> bool {
+    let trimmed = std.text.ascii_lower_str(text.trim())
+    if trimmed.is_empty() || trimmed.len() > 220 { return false }
+    let plain = std.text.replace(trimmed, "\u{2019}", "'")
+    if plain.contains("having a hard time fulfilling your request") { return true }
+    if plain.contains("seem to be encountering an error") { return true }
+    if plain.contains("encountered an error doing what you asked") { return true }
+    if plain.contains("something went wrong") && plain.contains("try") { return true }
+    if plain.contains("can't help with that right now") || plain.contains("cannot help with that right now") { return true }
+    if plain.contains("can't handle this request") || plain.contains("cannot handle this request") { return true }
+    if plain.contains("unable to handle this request") || plain.contains("not able to handle this request") { return true }
+    false
+}
+
+/// Format system + user prompt with explicit role framing so Gemini Web preserves
+/// system instructions separately from user input.
+pub fn format_role_labeled_prompt(system_prompt: str, user_prompt: str) -> str {
+    let sys = system_prompt.trim()
+    let usr = user_prompt.trim()
+    if sys.is_empty() { return usr.clone() }
+    "<system_instructions>\n${sys}\n</system_instructions>\n\n<user_message>\n${usr}\n</user_message>"
+}
+
+pub fn build_mode_header_jspb(mode_id: str, thinking_level: str) -> str {
+    let code = match thinking_level {
+        "low" => "1"
+        "high" => "2"
+        _ => "null"
+    }
+    "[1,null,null,null,${std.json.encode(mode_id)},null,\"en\",0,[4],null,null,2,null,null,8,$code]"
+}
+
+pub fn build_stream_generate_freq(prompt: str, mode_id: str) -> str {
+    let message = "[${std.json.encode(prompt)},0,null,null,null,null,0]"
+    let cursor = "[\"\",\"\",\"\",null,null,null,null,null,null,\"\"]"
+    let head = "$message,[\"en\"],$cursor,null,null,null,[1],1,null,null,1,0,null,null,null,null,null"
+    let middle = "[[0]],0,null,null,null,null,null,null,null,null,1,null,null,[4],null,null,null,null,null,null,null,null,null,null,[2]"
+    let tail = "null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null"
+    let inner = "[$head,$middle,$tail,${std.json.encode(mode_id)}]"
+    "[null,${std.json.encode(inner)}]"
+}
+
+priv fn encode_form_body(freq: str, at: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(freq.len() + at.len() + 64)
+    out.push_str("f.req=")
+    let enc_freq = ""
+    std.enc.push_percent(mut enc_freq, freq, std.enc.PercentSet.Component)
+    out.push_str(enc_freq)
+    out.push_str("&at=")
+    let enc_at = ""
+    std.enc.push_percent(mut enc_at, at, std.enc.PercentSet.Component)
+    out.push_str(enc_at)
+    out.push_byte('&')
+    out.into_str_lossy()
+}
+
+priv fn random_reqid() -> u64 needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(3u64) catch {
+        std.os.Errno { .. } => return 100_000u64
+    }
+    if raw.len() < 3u64 { return 100_000u64 }
+    let v: u64 = (raw[0].to_u64() << 16) | (raw[1].to_u64() << 8) | raw[2].to_u64()
+    100_000u64 + (v % 899_999u64)
+}
+
+priv fn build_stream_generate_url(tokens: PageTokens, reqid: u64) -> str {
+    let bl_enc = ""
+    std.enc.push_percent(mut bl_enc, tokens.bl, std.enc.PercentSet.Component)
+    let sid_enc = ""
+    std.enc.push_percent(mut sid_enc, tokens.sid, std.enc.PercentSet.Component)
+    "${STREAM_REQ_URL_BASE}?bl=${bl_enc}&f.sid=${sid_enc}&hl=en&_reqid=${reqid}&rt=c"
+}
+
+priv fn doc_str_at(node: std.json.DocNode, path: [u64]) -> Option<str> {
+    let .Some(first) = node.at(path[0]) else { return .None }
+    if path.len() == 1 { return first.as_str() }
+    doc_str_at(first, path[1..path.len()])
+}
+
+priv fn doc_u64_at(node: std.json.DocNode, path: [u64]) -> Option<u64> {
+    let .Some(first) = node.at(path[0]) else { return .None }
+    if path.len() == 1 { return first.as_u64() }
+    doc_u64_at(first, path[1..path.len()])
+}
+
+priv struct StreamScan {
+    text: str
+    conversation_id: str
+    rate_limited: bool
+    upstream_code: Option<u64>
+}
+
+priv fn scan_reply_payload(mut scan: StreamScan, payload: std.json.DocNode) {
+    if doc_str_at(payload, [1, 0]) is .Some(wire_id) {
+        if wire_id.starts_with("c_") && wire_id.len() > 2 {
+            scan.conversation_id = "https://gemini.google.com/app/${wire_id[2..wire_id.len()]}"
+        }
+    }
+    if doc_str_at(payload, [4, 0, 1, 0]) is .Some(text) {
+        if !text.trim().is_empty() && text.len() >= scan.text.len() {
+            scan.text = text.clone()
+        }
+    }
+}
+
+priv fn scan_wire_frame(mut scan: StreamScan, frame: std.json.DocNode) {
+    let tag = doc_str_at(frame, [0]) ?? ""
+    if tag == "er" {
+        if doc_u64_at(frame, [5]) is .Some(status) {
+            scan.upstream_code = .Some(status)
+            if status == 429u64 { scan.rate_limited = true }
+        }
+        return
+    }
+    if tag != "wrb.fr" { return }
+    if doc_str_at(frame, [2]) is .Some(nested) {
+        if (try std.json.Doc.parse(nested)) is .Ok(doc) {
+            scan_reply_payload(mut scan, doc.root())
+        }
+        return
+    }
+    let grpc = doc_u64_at(frame, [5, 0])
+    let bard = doc_u64_at(frame, [5, 2, 0, 1, 0])
+    if bard is .Some(code) {
+        scan.upstream_code = .Some(code)
+    } else if grpc is .Some(code) {
+        scan.upstream_code = .Some(code)
+    }
+    if (bard ?? 0u64) == 1037u64 || (bard ?? 0u64) == 1060u64 || (grpc ?? 0u64) == 8u64 {
+        scan.rate_limited = true
+    }
+}
+
+/// Parse Gemini `StreamGenerate` `)]}'`-prefixed response body into `(text, conversation_id)`.
+pub fn parse_stream_generate_body(raw: str) -> (str, str) fails { rp_core.RpError } {
+    let scan = StreamScan {
+        text: "",
+        conversation_id: "",
+        rate_limited: false,
+        upstream_code: .None,
+    }
+    for line in raw.split("\n") {
+        let t = line.trim()
+        if !t.starts_with("[[") { continue }
+        if (try std.json.Doc.parse(t)) is .Ok(doc) {
+            let frames = doc.root()
+            for i in 0..frames.len() {
+                if frames.at(i) is .Some(frame) {
+                    scan_wire_frame(mut scan, frame)
+                }
+            }
+        }
+    }
+    if scan.text.is_empty() {
+        let detail = match scan.upstream_code {
+            .Some(c) => " (upstream code $c)"
+            .None => ""
+        }
+        if scan.rate_limited {
+            fail rp_core.RpError.new("rate_limited", "Gemini StreamGenerate is rate limited$detail")
+        }
+        fail rp_core.RpError.new("provider_error", "Gemini StreamGenerate returned no candidate text$detail")
+    }
+    if is_gemini_transient_error_reply(scan.text) {
+        fail rp_core.RpError.new("gemini_provider_error", "Gemini returned a transient upstream error reply: ${scan.text}")
+    }
+    (scan.text, scan.conversation_id)
+}
+
+/// Call `https://accounts.google.com/RotateCookies` to refresh `__Secure-1PSIDTS` in place.
+/// Returns `true` when at least one cookie was updated.
+pub fn rotate_google_cookies(
+    mut cookies: Vec<SurfCookie>,
+) -> bool needs { http.Client, std.sys.Clock } {
+    let now_s = wall_now_secs()
+    let cookie_hdr = build_cookie_header(cookies.view_of(), "accounts.google.com", now_s)
+    if cookie_hdr.is_empty() { return false }
+
+    let req = http.ClientRequest.post(ROTATE_COOKIES_URL)
+        .with_text_body("[000,\"-0000000000000000000\"]")
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 10_000,
+            headers_ms: 20_000,
+            total_ms: 20_000,
+            idle_ms: 20_000,
+        })
+        .with_max_response_bytes(262_144)
+    let req_res = try {
+        req = req.with_header("user-agent", DIRECT_UA)?
+        req = req.with_header("content-type", "application/json")?
+        req = req.with_header("cookie", cookie_hdr)?
+        req
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return false
+    }
+    let resp = try {
+        http.Client.execute(req_res)?
+    } catch {
+        http.ClientError.Request { .. } => return false
+        http.ClientError.Response { .. } => return false
+    }
+    let set_cookies = collect_set_cookie_values(resp)
+    if set_cookies.is_empty() { return false }
+    let (merged, changed) = merge_set_cookie_headers(cookies.view_of(), set_cookies.view_of(), now_s)
+    if changed {
+        cookies = move merged
+    }
+    changed
+}
+
+priv fn merge_response_cookies(
+    resp: http.ClientResponse,
+    mut cookies: Vec<SurfCookie>,
+    now_s: u64,
+) -> bool {
+    let set_cookies = collect_set_cookie_values(resp)
+    if set_cookies.is_empty() { return false }
+    let (merged, changed) = merge_set_cookie_headers(cookies.view_of(), set_cookies.view_of(), now_s)
+    if changed {
+        cookies = move merged
+    }
+    changed
+}
+
+/// Fetch `https://gemini.google.com/app` and extract `SNlM0e` / `cfb2h` / `FdrFJe` tokens.
+/// Merges any returned `Set-Cookie` headers into `cookies`.
+pub fn fetch_gemini_page_tokens(
+    mut cookies: Vec<SurfCookie>,
+) -> (PageTokens, bool) needs { http.Client, std.sys.Clock } fails { rp_core.RpError } {
+    let now_s = wall_now_secs()
+    let cookie_hdr = build_cookie_header(cookies.view_of(), GEMINI_APP_HOST, now_s)
+    if cookie_hdr.is_empty() {
+        fail rp_core.RpError.denied("surf Gemini cookies are empty or expired. Run `rpce-blood surf wizard` to re-authenticate.")
+    }
+
+    let req = http.ClientRequest.get(GEMINI_APP_URL)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 15_000,
+            headers_ms: PAGE_TIMEOUT_MS,
+            total_ms: PAGE_TIMEOUT_MS,
+            idle_ms: PAGE_TIMEOUT_MS,
+        })
+        .with_max_response_bytes(MAX_HTTP_BODY_BYTES)
+    let req_ok = try {
+        req = req.with_header("user-agent", DIRECT_UA)?
+        req = req.with_header("cookie", cookie_hdr)?
+        req
+    } catch {
+        _ => fail rp_core.RpError.internal("failed to build Gemini /app HTTP request")
+    }
+    let resp = try {
+        http.Client.execute(req_ok)?
+    } catch {
+        err => fail rp_core.RpError.io("Gemini /app request failed: ${err.describe()}")
+    }
+
+    let rotated = merge_response_cookies(resp, mut cookies, now_s)
+
+    if resp.status == 429u16 {
+        fail rp_core.RpError.new("rate_limited", "Gemini /app returned HTTP 429 rate limited")
+    }
+    if resp.status == 401u16 || resp.status == 403u16 {
+        fail rp_core.RpError.denied("Gemini /app returned HTTP ${resp.status} (login_required). Run `rpce-blood surf wizard` or `rpce-blood surf refresh`.")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail rp_core.RpError.new("provider_error", "Gemini /app returned HTTP ${resp.status}")
+    }
+    let html = try {
+        resp.text()?
+    } catch {
+        err => fail rp_core.RpError.io("failed to decode Gemini /app body: ${err.describe()}")
+    }
+    let .Some(tokens) = parse_page_tokens(resp.url, html) else {
+        fail rp_core.RpError.denied("Gemini /app rendered signed-out page (login_required: missing SNlM0e). Run `rpce-blood surf refresh` or `rpce-blood surf wizard`.")
+    }
+    (tokens, rotated)
+}
+
+/// Validate live Gemini session, automatically attempting cookie rotation once if initial
+/// `/app` check fails with `denied` (`login_required`). Persists rotated cookies atomically (0600).
+pub fn validate_and_refresh_profile(
+    profile: str,
+) -> (PageTokens, CookieHealth, bool) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { rp_core.RpError } {
+    let (src_path, cookies) = load_cookies_for_profile(profile)?
+    let rotated = false
+
+    let first_try = try fetch_gemini_page_tokens(mut cookies)
+    let tokens = match first_try {
+        .Ok((toks, changed)) => {
+            if changed { rotated = true }
+            toks
+        }
+        .Err(err) => {
+            if err.code == "denied" {
+                let did_rot = rotate_google_cookies(mut cookies)
+                if did_rot { rotated = true }
+                let (toks2, changed2) = fetch_gemini_page_tokens(mut cookies)?
+                if changed2 { rotated = true }
+                toks2
+            } else {
+                fail err
+            }
+        }
+    }
+
+    if rotated {
+        let _ = try save_cookies_for_profile(profile, cookies.view_of())
+    }
+    let health = inspect_cookie_health(cookies.view_of(), src_path, wall_now_secs())
+    (tokens, health, rotated)
+}
+
+/// Execute a single `StreamGenerate` call over direct HTTPS.
+priv fn call_stream_generate_once(
+    spec: SurfModelSpec,
+    tokens: PageTokens,
+    prompt: str,
+    mut cookies: Vec<SurfCookie>,
+    timeout_ms: u64,
+) -> (str, str, bool) needs { http.Client, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let now_s = wall_now_secs()
+    let cookie_hdr = build_cookie_header(cookies.view_of(), GEMINI_APP_HOST, now_s)
+    let freq = build_stream_generate_freq(prompt, spec.mode_id)
+    let mode_hdr = build_mode_header_jspb(spec.mode_id, spec.thinking_level)
+    let url = build_stream_generate_url(tokens, random_reqid())
+    let body = encode_form_body(freq, tokens.at)
+    let eff_timeout = if timeout_ms > 0u64 { timeout_ms } else { DEFAULT_REQUEST_TIMEOUT_MS }
+
+    let req = http.ClientRequest.post(url)
+        .with_text_body(body)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 15_000,
+            headers_ms: eff_timeout,
+            total_ms: eff_timeout,
+            idle_ms: eff_timeout,
+        })
+        .with_max_response_bytes(MAX_HTTP_BODY_BYTES)
+    let req_ok = try {
+        req = req.with_header("user-agent", DIRECT_UA)?
+        req = req.with_header("content-type", "application/x-www-form-urlencoded;charset=utf-8")?
+        req = req.with_header("x-same-domain", "1")?
+        req = req.with_header("origin", "https://gemini.google.com")?
+        req = req.with_header("referer", "https://gemini.google.com/")?
+        req = req.with_header("x-goog-ext-525001261-jspb", mode_hdr)?
+        req = req.with_header("cookie", cookie_hdr)?
+        req
+    } catch {
+        _ => fail rp_core.RpError.internal("failed to build Gemini StreamGenerate request")
+    }
+
+    let resp = try {
+        http.Client.execute(req_ok)?
+    } catch {
+        err => fail rp_core.RpError.io("Gemini StreamGenerate request failed: ${err.describe()}")
+    }
+
+    let rotated = merge_response_cookies(resp, mut cookies, now_s)
+
+    if resp.status == 429u16 {
+        fail rp_core.RpError.new("rate_limited", "Gemini StreamGenerate returned HTTP 429")
+    }
+    if resp.status == 401u16 || resp.status == 403u16 {
+        fail rp_core.RpError.denied("Gemini StreamGenerate returned HTTP ${resp.status} (login_required)")
+    }
+    if resp.status != 200u16 {
+        fail rp_core.RpError.new("provider_error", "Gemini StreamGenerate returned HTTP ${resp.status}")
+    }
+    let reply_text = try {
+        resp.text()?
+    } catch {
+        err => fail rp_core.RpError.io("failed to decode Gemini StreamGenerate response: ${err.describe()}")
+    }
+    let (answer, conv_id) = parse_stream_generate_body(reply_text)?
+    (answer, conv_id, rotated)
+}
+
+/// Complete a prompt via Gemini Web directly in-process with:
+/// - Automatic cookie rotation on `login_required` (`denied`)
+/// - Transparent retries (at least `max_retries` = 3, i.e. 4 total attempts) on
+///   `gemini_provider_error` ("I seem to be encountering an error. Can I try something else for you?",
+///   etc.) with fresh `/app` token refresh + cookie rotation between retries
+/// - Atomic 0600 cookie write-back whenever Google rotates session cookies.
+pub fn complete_gemini_web(
+    model_name: str,
+    explicit_effort: Option<str>,
+    system_prompt: str,
+    user_prompt: str,
+    profile: str,
+    timeout_ms: u64,
+    max_retries: u64,
+) -> SurfCompletionResult needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { rp_core.RpError } {
+    let t0 = std.perf.now_ns()
+    let spec = resolve_surf_model(model_name, explicit_effort)?
+    let eff_profile = if profile.trim().is_empty() { DEFAULT_PROFILE.clone() } else { profile.trim() }
+    let (_, cookies) = load_cookies_for_profile(eff_profile)?
+    let prompt = format_role_labeled_prompt(system_prompt, user_prompt)
+    let retries_allowed = if max_retries < DEFAULT_RETRY_ATTEMPTS { DEFAULT_RETRY_ATTEMPTS } else { max_retries }
+    let rotated_any = false
+
+    // Initial page tokens (auto-rotate cookies once on login_required)
+    let tokens = match try fetch_gemini_page_tokens(mut cookies) {
+        .Ok((toks, changed)) => {
+            if changed { rotated_any = true }
+            toks
+        }
+        .Err(err) => {
+            if err.code == "denied" {
+                let did_rot = rotate_google_cookies(mut cookies)
+                if did_rot { rotated_any = true }
+                let (toks2, changed2) = fetch_gemini_page_tokens(mut cookies)?
+                if changed2 { rotated_any = true }
+                toks2
+            } else {
+                fail err
+            }
+        }
+    }
+
+    let attempt: u64 = 0u64
+    loop {
+        attempt += 1u64
+        let res = try call_stream_generate_once(spec, tokens, prompt, mut cookies, timeout_ms)
+        match res {
+            .Ok((answer, conv_id, changed)) => {
+                if changed { rotated_any = true }
+                if rotated_any {
+                    let _ = try save_cookies_for_profile(eff_profile, cookies.view_of())
+                }
+                let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+                return SurfCompletionResult {
+                    text: move answer,
+                    model: spec.id.clone(),
+                    conversation_id: move conv_id,
+                    attempts: attempt,
+                    rotated_cookies: rotated_any,
+                    elapsed_ms: elapsed_ms,
+                }
+            }
+            .Err(err) => {
+                let is_retryable = err.code == "gemini_provider_error"
+                    || (err.code == "denied" && attempt == 1u64)
+                if !is_retryable || attempt > retries_allowed {
+                    if rotated_any {
+                        let _ = try save_cookies_for_profile(eff_profile, cookies.view_of())
+                    }
+                    fail err
+                }
+                // Backoff + rotate cookies + fetch fresh SNlM0e/f.sid tokens before retrying!
+                let backoff_ms: u64 = 2_000u64 + (attempt - 1u64) * 1_500u64
+                std.time.sleep(std.time.Duration { ns: (backoff_ms * 1_000_000u64).to_i64() })
+                if rotate_google_cookies(mut cookies) {
+                    rotated_any = true
+                }
+                if (try fetch_gemini_page_tokens(mut cookies)) is .Ok((fresh_toks, changed)) {
+                    tokens = move fresh_toks
+                    if changed { rotated_any = true }
+                }
+            }
+        }
+    }
+}

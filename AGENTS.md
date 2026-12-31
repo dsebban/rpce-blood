@@ -191,6 +191,7 @@ Environment variables are checked **first** (in the exact order listed), falling
 | `kimi` | `moonshot`, `kimicode` | `KIMI_API_KEY` | `KIMI_BASE_URL` | `https://api.moonshot.ai/v1` |
 | `azure` | `azure-openai`, `azure_openai` | `AZURE_OPENAI_API_KEY` | `AZURE_OPENAI_ENDPOINT` | *(required)* |
 | `ollama` | — | `OLLAMA_HOST`, `OLLAMA_API_KEY` | `OLLAMA_HOST` | `http://127.0.0.1:11434/v1` |
+| `surf` | `surf-blood`, `gemini-web` | *(browser cookies; `rpce-blood surf wizard`)* | `SURF_BLOOD_BASE_URL` | *(in-process Gemini Web)* |
 | `custom` | — | `REPOPROMPT_CUSTOM_API_KEY` | `REPOPROMPT_CUSTOM_BASE_URL` | *(required)* |
 
 If storing keys on disk instead of env vars, create `<config_dir>/credentials.json` (`chmod 600`):
@@ -300,6 +301,10 @@ Override CLI agent binary paths via environment variables (or `cli` in `models.j
 | `fxBlood` | Embedded in `rpce-blood` | `REPOPROMPT_FX_BLOOD_COMMAND` (optional external FX CLI) |
 
 Deep Swarm uses `antigravity:gemini-4-neon-xhigh` via the signed-in `agy acp` CLI and `fxBlood:opencode-go/deepseek-v4.1-flash` for workers. No additional worker CLI is needed. Only set `cli.fx-blood` in `models.json` or the environment override to deliberately use an external FX build. Batch through `agent_explore` if `roles.explore` matches. Otherwise use `agent_run` with the explicit worker model. Keep shared settings unchanged.
+
+### Surf: Gemini Web as an Oracle
+
+`rpce-blood surf wizard|status|refresh|import|export|models` manages the Google session cookies for `surf/gemini-4-{carbon,neon,hydrogen}-{high,medium,low}`. Cookies are stored mode `0600` under `<config_dir>/surf/cookies/`, rotated automatically, and first imported from `~/.surf-blood` if present. Set `providers.surf.base_url` or `SURF_BLOOD_BASE_URL` to use a running surf-blood server instead.
 
 ### Step 6: Verify Model Configuration
 

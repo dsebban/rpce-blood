@@ -373,18 +373,45 @@ priv fn resolve_merge_base_or_ref(repo_dir: str, target: str) -> str needs { std
     fail rp_core.RpError.not_found("could not resolve base ref or merge-base for: ${target}")
 }
 
-priv fn parse_numstat_z(
-    raw: str,
-    mut add_map: Map<str, u64>,
-    mut del_map: Map<str, u64>,
-    mut bin_map: Map<str, bool>,
-) {
+/// Parse combined `git diff --raw --numstat -z` output in a single pass.
+/// `--raw -z` records begin with `:` (5 space-separated fields ending in status, followed by NUL and
+/// 1 path or 2 paths for `R`/`C`). `--numstat -z` records follow without a leading `:`.
+priv fn parse_raw_and_numstat_z(raw: str) -> Vec<DiffFileStat> {
     let recs = raw.split("\x00")
+    let raw_entries: Vec<(str, str, str)> = []
+    let add_map: Map<str, u64> = Map.new()
+    let del_map: Map<str, u64> = Map.new()
+    let bin_map: Map<str, bool> = Map.new()
     let i: u64 = 0u64
     while i < recs.len() {
         let rec = recs[i]
         if rec.is_empty() {
             i += 1u64
+            continue
+        }
+        if rec.byte(0) == ':' {
+            // Format: `:<oldmode> <newmode> <oldsha> <newsha> <status>`
+            let sp = rec.split(" ")
+            let raw_status = if sp.len() >= 5 { sp[sp.len() - 1].clone() } else { "M" }
+            if raw_status.is_empty() || i + 1u64 >= recs.len() {
+                i += 1u64
+                continue
+            }
+            let sc = raw_status.byte(0)
+            let is_rc = sc == 'R' || sc == 'C'
+            let old_p = if is_rc && i + 2u64 < recs.len() { recs[i + 1u64].clone() } else { "" }
+            let new_p = if is_rc && i + 2u64 < recs.len() {
+                let np = recs[i + 2u64].clone()
+                i += 3u64
+                np
+            } else {
+                let np = recs[i + 1u64].clone()
+                i += 2u64
+                np
+            }
+            if !new_p.is_empty() {
+                raw_entries.push((move raw_status, move new_p, move old_p))
+            }
             continue
         }
         let parts = std.text.splitn(rec, "\t", 3)
@@ -413,43 +440,16 @@ priv fn parse_numstat_z(
             bin_map.insert(eff_path, false)
         }
     }
-}
-
-priv fn parse_name_status_z(
-    raw: str,
-    add_map: Map<str, u64>,
-    del_map: Map<str, u64>,
-    bin_map: Map<str, bool>,
-) -> Vec<DiffFileStat> {
-    let recs = raw.split("\x00")
-    let stats: Vec<DiffFileStat> = []
-    let i: u64 = 0u64
-    while i < recs.len() {
-        let raw_status = recs[i]
-        if raw_status.is_empty() || i + 1u64 >= recs.len() {
-            i += 1u64
-            continue
-        }
-        let sc = raw_status.byte(0)
-        let is_rc = sc == 'R' || sc == 'C'
-        let old_p = if is_rc && i + 2u64 < recs.len() { recs[i + 1u64].clone() } else { "" }
-        let new_p = if is_rc && i + 2u64 < recs.len() {
-            let np = recs[i + 2u64].clone()
-            i += 3u64
-            np
-        } else {
-            let np = recs[i + 1u64].clone()
-            i += 2u64
-            np
-        }
-        if new_p.is_empty() { continue }
+    let stats: Vec<DiffFileStat> = Vec.with_capacity(raw_entries.len())
+    for k in 0..raw_entries.len() {
+        let (st, new_p, old_p) = raw_entries[k]
         let adds = add_map.lookup(new_p) ?? 0u64
         let dels = del_map.lookup(new_p) ?? 0u64
         let is_bin = bin_map.lookup(new_p) ?? false
         stats.push(DiffFileStat {
-            status: raw_status.clone(),
-            path: move new_p,
-            old_path: move old_p,
+            status: st.clone(),
+            path: new_p.clone(),
+            old_path: old_p.clone(),
             additions: adds,
             deletions: dels,
             binary: is_bin,
@@ -458,32 +458,20 @@ priv fn parse_name_status_z(
     stats
 }
 
-/// Parse `git diff --numstat -z` and `git diff --name-status -z` outputs into structured file stats.
+/// Collect structured file stats in a single `git diff --raw --numstat -z` invocation.
 pub fn collect_diff_file_stats(
     repo_dir: str,
     spec: CompareSpec,
     detect_renames: bool,
     paths: [str],
 ) -> Vec<DiffFileStat> needs { std.sys.Process } fails { rp_core.RpError } {
-    let ns_args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z"]
-    if detect_renames { ns_args.push("-M") } else { ns_args.push("--no-renames") }
-    for i in 0..spec.args.len() { ns_args.push(spec.args[i].clone()) }
-    ns_args.push("--")
-    for i in 0..paths.len() { ns_args.push(paths[i].clone()) }
-    let ns_out = run_git_checked(repo_dir, ns_args.view_of(), 15)?
-
-    let num_args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z"]
-    if detect_renames { num_args.push("-M") } else { num_args.push("--no-renames") }
-    for i in 0..spec.args.len() { num_args.push(spec.args[i].clone()) }
-    num_args.push("--")
-    for i in 0..paths.len() { num_args.push(paths[i].clone()) }
-    let num_out = run_git_checked(repo_dir, num_args.view_of(), 15)?
-
-    let add_map: Map<str, u64> = Map.new()
-    let del_map: Map<str, u64> = Map.new()
-    let bin_map: Map<str, bool> = Map.new()
-    parse_numstat_z(num_out.stdout, mut add_map, mut del_map, mut bin_map)
-    parse_name_status_z(ns_out.stdout, add_map, del_map, bin_map)
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--raw", "--numstat", "-z"]
+    if detect_renames { args.push("-M") } else { args.push("--no-renames") }
+    for i in 0..spec.args.len() { args.push(spec.args[i].clone()) }
+    args.push("--")
+    for i in 0..paths.len() { args.push(paths[i].clone()) }
+    let out = run_git_checked(repo_dir, args.view_of(), 15)?
+    parse_raw_and_numstat_z(out.stdout)
 }
 
 /// Split NUL-delimited Git stdout into non-empty strings.
@@ -1968,15 +1956,14 @@ priv fn handle_git_diff(
         full_patch = pout.stdout
     }
 
-    let head_sha_opt: Option<str> = try {
-        let ho = run_git_checked(repo_root, ["rev-parse", "HEAD"], 5)?
-        .Some(ho.stdout.trim())
-    } catch {
-        rp_core.RpError { .. } => .None
-    }
-    let head_sha = head_sha_opt ?? ""
-
     let maybe_artifacts: Option<DiffArtifacts> = if emit_artifacts {
+        let head_sha_opt: Option<str> = try {
+            let ho = run_git_checked(repo_root, ["rev-parse", "HEAD"], 5)?
+            .Some(ho.stdout.trim())
+        } catch {
+            rp_core.RpError { .. } => .None
+        }
+        let head_sha = head_sha_opt ?? ""
         .Some(write_diff_artifacts(
             state_dir,
             repo_root,
@@ -2137,13 +2124,22 @@ priv fn handle_git_show(repo_root: str, args: std.json.Value) -> str needs { std
     let context_lines = rp_core.arg_opt_u64(args, "context_lines") ?? DEFAULT_CONTEXT_LINES
     let paths = arg_paths(args)
 
-    // Metadata
-    let meta_out = run_git_checked(
-        repo_root,
-        ["show", "--no-patch", "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%B", ref_name.clone(), "--"],
-        10,
-    )?
-    let fields = meta_out.stdout.split("\x1f")
+    // Metadata + stat summary in one git invocation (delimited by 0x1e between message and stat).
+    let meta_stat_args: Vec<str> = [
+        "show",
+        "--stat",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%B%x1e",
+        ref_name.clone(),
+        "--",
+    ]
+    for i in 0..paths.len() { meta_stat_args.push(paths[i].clone()) }
+    let meta_stat_out = run_git_checked(repo_root, meta_stat_args.view_of(), 15)?
+    let split_ms = std.text.splitn(meta_stat_out.stdout, "\x1e", 2)
+    let meta_raw = if split_ms.len() > 0 { split_ms[0] } else { "" }
+    let stat_raw = if split_ms.len() > 1 { split_ms[1].trim() } else { "" }
+    let fields = meta_raw.split("\x1f")
     let hash = if fields.len() > 0 { fields[0].trim() } else { ref_name.clone() }
     let short_hash = if fields.len() > 1 { fields[1].trim() } else { "" }
     let author = if fields.len() > 2 { fields[2].trim() } else { "" }
@@ -2151,11 +2147,6 @@ priv fn handle_git_show(repo_root: str, args: std.json.Value) -> str needs { std
     let date = if fields.len() > 4 { fields[4].trim() } else { "" }
     let parents_raw = if fields.len() > 5 { fields[5].trim() } else { "" }
     let message = if fields.len() > 6 { fields[6].trim() } else { "" }
-
-    // Stat summary
-    let stat_args: Vec<str> = ["show", "--stat", "--no-ext-diff", "--no-textconv", "--format=", ref_name.clone(), "--"]
-    for i in 0..paths.len() { stat_args.push(paths[i].clone()) }
-    let stat_out = run_git_checked(repo_root, stat_args.view_of(), 15)?
 
     // Patch
     let patch_text = ""
@@ -2201,7 +2192,7 @@ priv fn handle_git_show(repo_root: str, args: std.json.Value) -> str needs { std
     rp_core.json_push_str_field(mut jb, "date", date, false)
     rp_core.json_push_str_field(mut jb, "parents", parents_raw, false)
     rp_core.json_push_str_field(mut jb, "message", message, false)
-    rp_core.json_push_str_field(mut jb, "stat", stat_out.stdout.trim(), false)
+    rp_core.json_push_str_field(mut jb, "stat", stat_raw, false)
     if include_patch {
         rp_core.json_push_str_field(mut jb, "patch", patch_text, false)
         rp_core.json_push_bool_field(mut jb, "truncated", truncated, false)

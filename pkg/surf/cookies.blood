@@ -1,0 +1,328 @@
+namespace rp_surf
+
+// Atomic 0600 cookie storage, health inspection, and `surf-blood` migration/interoperability.
+// Cookie values are NEVER logged, printed, or included in error messages.
+
+priv fn safe_profile_name(profile: str) -> str {
+    let trimmed = profile.trim()
+    if trimmed.is_empty() { return DEFAULT_PROFILE.clone() }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+        if ok { out.push_byte(b) } else { out.push_byte('_') }
+    }
+    let s = out.into_str_lossy()
+    if s.is_empty() { DEFAULT_PROFILE.clone() } else { s }
+}
+
+/// Primary cookie store directory inside `<config_dir>/surf/cookies`.
+pub fn surf_cookies_dir() -> str needs { std.sys.Env } {
+    let cfg_root = rp_core.config_root_for_state(rp_core.state_root_dir())
+    std.path.join(std.path.join(cfg_root, "surf"), "cookies")
+}
+
+/// Primary cookie file path for `profile` (`<config_dir>/surf/cookies/<profile>.json`).
+pub fn surf_cookie_path(profile: str) -> str needs { std.sys.Env } {
+    let name = safe_profile_name(profile)
+    std.path.join(surf_cookies_dir(), "${name}.json")
+}
+
+/// Legacy `surf-blood` cookie snapshot path (`~/.surf-blood/cookies/gemini/<profile>.cookies.json`).
+pub fn legacy_surf_blood_cookie_path(profile: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("SURF_GEMINI_COOKIE_SNAPSHOT_FILE") is .Some(explicit) {
+        let t = explicit.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    if std.sys.Env.var("SURF_GEMINI_COOKIE_BUNDLE") is .Some(bundle) {
+        let t = bundle.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let h = home.trim()
+        if !h.is_empty() {
+            let name = safe_profile_name(profile)
+            return .Some(std.path.join(h, ".surf-blood/cookies/gemini/${name}.cookies.json"))
+        }
+    }
+    .None
+}
+
+/// Parse cookies from either `rp_surf` JSON or `surf-blood` snapshot/bundle JSON (`{"cookies":[...]}`).
+pub fn parse_cookies_json(raw: str) -> Vec<SurfCookie> fails { rp_core.RpError } {
+    let root = rp_core.parse_json_repaired(raw) catch {
+        std.json.Bad { .. } => fail rp_core.RpError.invalid_params("invalid surf cookie JSON")
+    }
+    let arr_val = match root.get_view("cookies") {
+        .Some(v) => v.to_owned()
+        .None => root
+    }
+    let out: Vec<SurfCookie> = []
+    if arr_val.is_array() {
+        for i in 0..arr_val.len() {
+            let .Some(el) = arr_val.at_view(i) else { continue }
+            let item = el.to_owned()
+            let name = rp_core.arg_opt_str(item, "name") ?? ""
+            let value = rp_core.arg_raw_str(item, "value") ?? ""
+            if name.is_empty() || value.is_empty() { continue }
+            let domain = rp_core.arg_opt_str(item, "domain") ?? ".google.com"
+            let path = rp_core.arg_opt_str(item, "path") ?? "/"
+            let expires = rp_core.arg_opt_u64(item, "expires") ?? 0u64
+            let http_only = rp_core.arg_opt_bool(item, "httpOnly")
+                ?? (rp_core.arg_opt_bool(item, "http_only") ?? false)
+            let secure = rp_core.arg_opt_bool(item, "secure") ?? true
+            out.push(SurfCookie {
+                name: move name,
+                value: move value,
+                domain: move domain,
+                path: move path,
+                expires: expires,
+                http_only: http_only,
+                secure: secure,
+            })
+        }
+    }
+    out
+}
+
+/// Serialize cookies in portable `surf-blood` + `rpce-blood` compatible JSON format.
+pub fn encode_cookies_json(cookies: [SurfCookie], profile: str, exported_at_s: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(cookies.len() * 128 + 128)
+    out.push_byte('{')
+    rp_core.json_push_u64_field(mut out, "version", 1u64, true)
+    rp_core.json_push_str_field(mut out, "kind", "surf-blood-cookie-bundle", false)
+    rp_core.json_push_str_field(mut out, "provider", "gemini", false)
+    rp_core.json_push_str_field(mut out, "profile", safe_profile_name(profile), false)
+    rp_core.json_push_u64_field(mut out, "exported_at_s", exported_at_s, false)
+    rp_core.json_push_key(mut out, "cookies", false)
+    out.push_byte('[')
+    for i in 0..cookies.len() {
+        if i > 0 { out.push_byte(',') }
+        let c = cookies[i]
+        out.push_byte('{')
+        rp_core.json_push_str_field(mut out, "name", c.name, true)
+        rp_core.json_push_str_field(mut out, "value", c.value, false)
+        rp_core.json_push_str_field(mut out, "domain", c.domain, false)
+        rp_core.json_push_str_field(mut out, "path", c.path, false)
+        rp_core.json_push_u64_field(mut out, "expires", c.expires, false)
+        rp_core.json_push_bool_field(mut out, "httpOnly", c.http_only, false)
+        rp_core.json_push_bool_field(mut out, "secure", c.secure, false)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// Write `bytes` atomically with `0600` permissions (never leaving world-readable cookie files).
+pub fn write_private_file_0600(path: str, content: str) needs { std.sys.Fs, std.sys.Random } fails { rp_core.RpError } {
+    if (try std.path.parent(path)).ok() is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => fail rp_core.RpError.io("failed to create cookie directory: $parent")
+            }
+        }
+    }
+    let nonce = rp_core.new_uuid()
+    let tmp = "${path}.tmp.${nonce}"
+    let tmp_os = std.path.OsPath.from_str(tmp)
+    let fd = std.sys.Fs.open_mode_os(tmp_os, std.sys.OpenHow.ReadWriteCreateNew, 0o600u32) catch {
+        std.sys.IoError { .. } => fail rp_core.RpError.io("failed to create private cookie temp file")
+    }
+    let raw: [u8] = content
+    let write_res = try std.sys.Fs.write_all(fd, raw)
+    let _mode_res = try std.sys.set_file_mode(fd, 0o600u32)
+    let close_res = try std.sys.Fs.close(move fd)
+    if write_res is .Err(_) || close_res is .Err(_) {
+        let _ = try std.sys.Fs.remove(tmp)
+        fail rp_core.RpError.io("failed to write private cookie file")
+    }
+    std.sys.Fs.rename(tmp, path) catch {
+        std.sys.IoError { .. } => {
+            let _ = try std.sys.Fs.remove(tmp)
+            fail rp_core.RpError.io("failed to commit private cookie file")
+        }
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Load cookies for `profile` from `<config_dir>/surf/cookies/<profile>.json`, falling back
+/// to `~/.surf-blood/cookies/gemini/<profile>.cookies.json` if present.
+pub fn load_cookies_for_profile(profile: str) -> (str, Vec<SurfCookie>) needs { std.sys.Env, std.sys.Fs } fails { rp_core.RpError } {
+    let primary = surf_cookie_path(profile)
+    if read_text_opt(primary) is .Some(raw) {
+        let parsed = parse_cookies_json(raw)?
+        if !parsed.is_empty() {
+            return (primary, parsed)
+        }
+    }
+    if legacy_surf_blood_cookie_path(profile) is .Some(legacy) {
+        if read_text_opt(legacy) is .Some(raw) {
+            let parsed = parse_cookies_json(raw)?
+            if !parsed.is_empty() {
+                return (legacy, parsed)
+            }
+        }
+    }
+    fail rp_core.RpError.denied(
+        "no surf Gemini cookies found for profile '${safe_profile_name(profile)}'. Run `rpce-blood surf wizard` (or `surf-blood login`) to configure cookies.",
+    )
+}
+
+pub fn wall_now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 { return 0u64 }
+    (ns / 1_000_000_000i64).to_u64()
+}
+
+/// Save cookies atomically (mode 0600) to `<config_dir>/surf/cookies/<profile>.json`.
+pub fn save_cookies_for_profile(
+    profile: str,
+    cookies: [SurfCookie],
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rp_core.RpError } {
+    let now_s = wall_now_secs()
+    let path = surf_cookie_path(profile)
+    let encoded = encode_cookies_json(cookies, profile, now_s)
+    write_private_file_0600(path, encoded)?
+    path
+}
+
+/// Inspect cookie health without exposing any cookie values.
+pub fn inspect_cookie_health(cookies: [SurfCookie], source_path: str, now_s: u64) -> CookieHealth {
+    let live: u64 = 0
+    let expired: u64 = 0
+    let has_1psid = false
+    let has_1psidts = false
+    let exp_1psid = false
+    let exp_1psidts = false
+
+    for i in 0..cookies.len() {
+        let c = cookies[i]
+        if c.name.is_empty() || c.value.is_empty() { continue }
+        let is_exp = now_s > 0 && c.expires > 0 && c.expires <= now_s
+        if is_exp { expired += 1 } else { live += 1 }
+        if c.name == "__Secure-1PSID" {
+            if is_exp { exp_1psid = true } else { has_1psid = true }
+        } else if c.name == "__Secure-1PSIDTS" {
+            if is_exp { exp_1psidts = true } else { has_1psidts = true }
+        }
+    }
+
+    CookieHealth {
+        total_count: live + expired,
+        live_count: live,
+        expired_count: expired,
+        has_1psid: has_1psid,
+        has_1psidts: has_1psidts,
+        expired_1psid: exp_1psid && !has_1psid,
+        expired_1psidts: exp_1psidts && !has_1psidts,
+        source_path: source_path.clone(),
+    }
+}
+
+/// Quick check used by `rp_providers` catalog availability (never touches network).
+/// Checks for the presence of a non-empty `__Secure-1PSID` cookie on disk.
+pub fn has_usable_surf_cookies() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let res = try load_cookies_for_profile(DEFAULT_PROFILE)
+    match res {
+        .Ok((src, cookies)) => {
+            let h = inspect_cookie_health(cookies.view_of(), src, 0u64)
+            h.has_1psid
+        }
+        .Err(_) => false
+    }
+}
+
+/// Merge updated cookie values (e.g. from `Set-Cookie` headers) into `existing`, returning
+/// `(merged, changed)`.
+pub fn merge_set_cookie_headers(
+    existing: [SurfCookie],
+    set_cookies: [str],
+    now_s: u64,
+) -> (Vec<SurfCookie>, bool) {
+    let out: Vec<SurfCookie> = Vec.with_capacity(existing.len() + set_cookies.len())
+    for i in 0..existing.len() {
+        out.push(existing[i].clone())
+    }
+    let changed = false
+
+    for i in 0..set_cookies.len() {
+        let header = set_cookies[i].trim()
+        if header.is_empty() { continue }
+        let parts = header.split(";")
+        if parts.is_empty() { continue }
+        let nv = parts[0].trim()
+        let eq_opt = (try nv.find("=")).ok()
+        let .Some(eq) = eq_opt else { continue }
+        let name = nv[0..eq].trim()
+        let val = nv[(eq + 1)..nv.len()].trim()
+        if name.is_empty() || val.is_empty() { continue }
+
+        let domain = ".google.com"
+        let path = "/"
+        let expires: u64 = 0
+        let http_only = false
+        let secure = true
+        for p in 1..parts.len() {
+            let attr = parts[p].trim()
+            let low = std.text.ascii_lower_str(attr)
+            if low == "httponly" {
+                http_only = true
+            } else if low == "secure" {
+                secure = true
+            } else if low.starts_with("domain=") {
+                domain = attr[7..attr.len()].trim()
+            } else if low.starts_with("path=") {
+                path = attr[5..attr.len()].trim()
+            } else if low.starts_with("max-age=") {
+                let sec_opt: Option<u64> = try {
+                    .Some(std.text.parse_u64(attr[8..attr.len()].trim())?)
+                } catch {
+                    std.Malformed { .. } => .None
+                    std.Overflow { .. } => .None
+                }
+                if sec_opt is .Some(sec) {
+                    expires = now_s + sec
+                }
+            }
+        }
+
+        let found = false
+        for k in 0..out.len() {
+            if out[k].name == name {
+                found = true
+                if out[k].value != val {
+                    out[k].value = val.clone()
+                    if expires > 0 { out[k].expires = expires }
+                    changed = true
+                }
+                break
+            }
+        }
+        if !found {
+            out.push(SurfCookie {
+                name: move name,
+                value: move val,
+                domain: move domain,
+                path: move path,
+                expires: expires,
+                http_only: http_only,
+                secure: secure,
+            })
+            changed = true
+        }
+    }
+
+    (out, changed)
+}
