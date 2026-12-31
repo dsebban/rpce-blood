@@ -21,7 +21,7 @@ export PATH="$HOME/.local/bin:$PATH"
 rpce-blood --version
 ```
 
-Flags: `--version v0.14.1`, `--bin-dir /custom/bin`, `--no-cli-symlink` (keep an existing `rpce-cli` untouched), `--with-skills`.
+Flags: `--version v0.15.0`, `--bin-dir /custom/bin`, `--no-cli-symlink` (keep an existing `rpce-cli` untouched), `--with-skills`.
 
 ### Copy-Paste Zero-Touch Agent Self-Bootstrap Playbook
 
@@ -49,7 +49,7 @@ rpce-blood -c bind_context -j "{\"op\":\"bind\",\"working_dirs\":[\"$PWD\"]}" --
 rpce-blood -e 'tree --max-depth 2'
 ```
 
-### Option B — Manual Verified Linux Release Tarball (`v0.14.1`)
+### Option B — Manual Verified Linux Release Tarball (`v0.15.0`)
 
 Targets: `linux-x86_64`, `linux-arm64`.
 
@@ -59,7 +59,7 @@ mkdir -p "${HOME}/.local/bin"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 TARGET="linux-x86_64" # or linux-arm64
-TAG="v0.14.1"
+TAG="v0.15.0"
 ARCHIVE="rpce-blood-${TAG}-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/dsebban/rpce-blood/releases/download/${TAG}/${ARCHIVE}"
 curl -fsSLO "https://github.com/dsebban/rpce-blood/releases/download/${TAG}/SHA256SUMS.txt"
@@ -306,7 +306,17 @@ Deep Swarm uses `antigravity:gemini-4-neon-xhigh` via the signed-in `agy acp` CL
 
 `rpce-blood surf wizard|status|refresh|import|export|models` manages the Google session cookies for `surf/gemini-4-{carbon,neon,hydrogen}-{high,medium,low}`. Cookies are stored mode `0600` under `<config_dir>/surf/cookies/`, rotated automatically, and first imported from `~/.surf-blood` if present. Set `providers.surf.base_url` or `SURF_BLOOD_BASE_URL` to use a running surf-blood server instead.
 
-A surf completion gives up after 300 s, retries included, and a stalled reply is not retried. `neon` currently fails for some accounts; see [known gaps](docs/known-gaps.md#surf-gemini-web).
+When [Hemoglobin](https://github.com/G-man3207/Hemoglobin/releases) (`hemo`) is on `PATH` or in `REPOPROMPT_HEMO_COMMAND`, surf answers through that embedded headless browser on Linux and macOS and needs no cookies. Sign in once with `hemo --profile gemini https://gemini.google.com/app`, close the window, then run `rpce-blood surf wizard`. The browser runs only during a request (about 0.7 GB at its peak). `SURF_BROWSER_PROFILE` names another profile and `SURF_GEMINI_TRANSPORT=http` goes back to cookies. In containers keep the profile on a private volume: it holds a live login. See [known gaps](docs/known-gaps.md#surf-gemini-web).
+
+The container image includes `hemo`. Sign in once over a password-protected remote screen that only your machine can reach, then run as usual with the same volume:
+
+```sh
+docker build -f Dockerfile.login -t rpce-blood-login .
+docker run --rm -it -p 127.0.0.1:5900:5900 -v rpce-state:/state rpce-blood-login   # open the printed vnc:// address
+docker run --rm -v rpce-state:/state ghcr.io/dsebban/rpce-blood:latest surf wizard --model gemini-4-neon-high --set-oracle
+```
+
+On a remote host, reach port 5900 through `ssh -L 5900:127.0.0.1:5900 HOST`. Never publish it on a public address. Everyone who can read the volume can use that Google account.
 
 ### Step 6: Verify Model Configuration
 
