@@ -21,7 +21,7 @@ export PATH="$HOME/.local/bin:$PATH"
 rpce-blood --version
 ```
 
-Flags: `--version v0.13.0`, `--bin-dir /custom/bin`, `--no-cli-symlink` (keep an existing `rpce-cli` untouched), `--with-skills`.
+Flags: `--version v0.13.2`, `--bin-dir /custom/bin`, `--no-cli-symlink` (keep an existing `rpce-cli` untouched), `--with-skills`.
 
 ### Copy-Paste Zero-Touch Agent Self-Bootstrap Playbook
 
@@ -49,7 +49,7 @@ rpce-blood -c bind_context -j "{\"op\":\"bind\",\"working_dirs\":[\"$PWD\"]}" --
 rpce-blood -e 'tree --max-depth 2'
 ```
 
-### Option B — Manual Verified Linux Release Tarball (`v0.13.0`)
+### Option B — Manual Verified Linux Release Tarball (`v0.13.2`)
 
 Targets: `linux-x86_64`, `linux-arm64`.
 
@@ -59,7 +59,7 @@ mkdir -p "${HOME}/.local/bin"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 TARGET="linux-x86_64" # or linux-arm64
-TAG="v0.13.0"
+TAG="v0.13.2"
 ARCHIVE="rpce-blood-${TAG}-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/dsebban/rpce-blood/releases/download/${TAG}/${ARCHIVE}"
 curl -fsSLO "https://github.com/dsebban/rpce-blood/releases/download/${TAG}/SHA256SUMS.txt"
@@ -252,7 +252,7 @@ Note: for `ollama`, if `OLLAMA_HOST` omits `/v1` (e.g. `127.0.0.1:11434`), `rpce
 
 Every key is optional, and nothing has a built-in model: using an unset role or Oracle is an error that names the key. `pair` is the default for `agent_run`. A mistake in the file is reported with its path and field. Do not put API keys here; `api_key` fields are refused.
 
-`permissions.fxBlood` applies to every FX start and resume, including scouts. Omit it for `yolo` (`full-access`), which permits ordinary file writes and shell commands without approval. FX still protects its control files. `auto` and `ask` may fail a noninteractive turn when approval is required. Choose the mode in the active profile's `models.json`.
+`permissions.fxBlood` applies to every FX start and resume, including scouts. Omit it for `yolo` (`full-access`), which permits ordinary file writes and shell commands without approval. FX still protects its control files. `auto` and `ask` may fail a noninteractive turn when approval is required. Choose the mode in the active profile's `models.json`. The exception is `context_builder` discovery with `context_builder.model = fxBlood:<model>`: it always runs in `ask` mode with every tool that is not read-only denied.
 
 `permissions.acp` decides what happens when an ACP agent (`devin`, `cursor`, `openCode`, `grokBuild`, `antigravity`) asks for permission during a writable turn. The default, `workspace`, approves only reads and edits inside the workspace and refuses everything else, including builds, tests and other commands. `full-access` approves every request once, including commands and paths outside the workspace, so use it only in trusted repositories. Read-only turns are always refused. Actions the agent's own configuration already allows never reach this check.
 

@@ -13,6 +13,10 @@ Remove an entry when you fix it.
 - **Live side-by-side comparison with Swift `rpce-cli` requires macOS.** CI runs `python3 ./tools/bench/verify_parity.py --ref-bin none` (standalone verification of all 32 tools) and `@anomaly/tear` on Linux `x86_64` and `arm64`, while full side-by-side differential comparison against `/usr/local/bin/rpce-cli` runs on developer macOS machines (`make parity`).
 - **macOS has no hosted GitHub Actions runner job** (kept Linux-only intentionally to avoid macOS runner queues). The [focused sanitizer checks](testing.md#other-blood-test-modes) passed locally on macOS `arm64` with Blood `0.0.24`.
 
+## Context Builder
+
+- **Heuristic discovery cannot read a review's scope from the instructions:** a `context_builder` review takes committed changes from the scope the discovery agent names, as `rpce-cli`'s agent selects diff artifacts. With no `context_builder.model` (or `context_builder.agent: builtin`, or a failed agent) it diffs uncommitted changes only, unless the call passes `compare`.
+
 ## Agent administration
 
 - **13 of the 34 advertised `session_admin` operations are refused as unknown:** `reorder_pins`, `reorder_groups`, `adopt`, `set_effort`, `worktree_create`, `worktree_bind`, `worktree_unbind`, `worktree_release`, `worktree_inventory`, `merge_preview`, `merge_apply`, `undo` and `open_workspace`.
