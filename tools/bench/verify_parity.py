@@ -1011,8 +1011,8 @@ def main() -> int:
             ref_bin = None
     profile = "parity-verify"
 
-    with tempfile.TemporaryDirectory(prefix="rpce-parity-blood-") as b_tmp, tempfile.TemporaryDirectory(
-        prefix="rpce-parity-ref-"
+    with tempfile.TemporaryDirectory(prefix="rpce-parity-blood-", ignore_cleanup_errors=True) as b_tmp, tempfile.TemporaryDirectory(
+        prefix="rpce-parity-ref-", ignore_cleanup_errors=True
     ) as r_tmp:
         b_repo, b_state, b_bin = seed_isolated_repo_and_shim(Path(b_tmp), profile)
         blood_data = run_21_shared_tools("rpce-blood", [blood_bin, "--backend", "headless"], b_repo, b_state, b_bin, profile)
