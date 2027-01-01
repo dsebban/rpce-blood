@@ -99,9 +99,9 @@ docker run -i --rm \
 
 Pass provider keys via `-e OPENAI_API_KEY` / `-e ANTHROPIC_API_KEY` (or mount/store `credentials.json` inside the `rpce-state` volume). For local Docker builds and smoke tests, see `make docker-build` and `make docker-smoke`.
 
-### Option D — Build from Source & Install onto `$PATH` (Blood `0.0.28`, Linux & macOS)
+### Option D — Build from Source & Install onto `$PATH` (Linux & macOS)
 
-Prerequisites: `clang`, `lld`, `jq` on Linux; Xcode Command Line Tools + `jq` on macOS.
+Prerequisites: `clang`, `lld`, `jq` on Linux; Xcode Command Line Tools + `jq` on macOS. The installer uses the Blood version pinned in [`workspace.blood`](workspace.blood).
 
 ```sh
 ./tools/ci/install-blood.sh
@@ -445,7 +445,7 @@ make install-cli
 
 ## 5. Developer & Contributor Guidelines (Modifying `rpce-blood`)
 
-If you are editing `.blood` source files in this repository, follow these Blood `0.0.28` language rules and workspace gates. Run `blood guide` (syntax/laws) and `blood guide std` (typed stdlib signatures) before guessing APIs.
+If you are editing `.blood` source files in this repository, use the Blood version pinned in [`workspace.blood`](workspace.blood) and follow these language rules and workspace gates. Run `blood guide` (syntax/laws) and `blood guide std` (typed stdlib signatures) before guessing APIs.
 
 Read these first:
 
@@ -454,7 +454,7 @@ Read these first:
 - [`docs/ci-cd.md`](docs/ci-cd.md) before editing workflows, install scripts or Dockerfiles.
 - [`docs/known-gaps.md`](docs/known-gaps.md) for open problems. Remove an entry when you fix it.
 
-### Blood `0.0.28` Language Rules
+### Blood Language Rules
 
 - **No `let mut`**: all `let` bindings are reassignable by default; write `let x = 0`, never `let mut x = 0`. Use `mut` only on function parameters and call-site arguments (`fn push(mut out: Bytes)` / `push(mut out)`).
 - **No block comments (`/* ... */`)**: use `//` and `///` line comments only.
