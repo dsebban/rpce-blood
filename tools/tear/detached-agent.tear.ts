@@ -45,7 +45,7 @@ interface AgentState {
   /** Step in which each session was cancelled. */
   cancelledAt: Record<string, number>;
   crashes: string[];
-  cancelResurrections: string[];
+  cancelResurrections: { sid: string; step: number; status: string }[];
   seenOps: AgentAction["op"][];
   stepSteeredSlots: number[];
   lastStep: number;
@@ -500,6 +500,10 @@ export default test<AgentAction, AgentState, { agent: typeof agentHost }>({
     if (reply.op === "steer_detached" && reply.exitCode === 0 && sid) {
       // Explicit steer reactivates a session by design; clear any prior cancelled record for this exact sid.
       w.state.cancelledSids = w.state.cancelledSids.filter((s) => s !== sid);
+      // A concurrent poll may observe the new turn before the successful steer reply arrives.
+      w.state.cancelResurrections = w.state.cancelResurrections.filter(
+        (event) => event.sid !== sid || event.step !== sent.step,
+      );
     }
     if (
       reply.op === "cancel" &&
@@ -523,9 +527,7 @@ export default test<AgentAction, AgentState, { agent: typeof agentHost }>({
       reply.status !== "cancelled" &&
       reply.status !== "skipped"
     ) {
-      w.state.cancelResurrections.push(
-        `step ${sent.step} sid=<uuid> resurrected after cancel to status=${reply.status}`,
-      );
+      w.state.cancelResurrections.push({ sid, step: sent.step, status: reply.status });
     }
   },
   check(w) {
@@ -547,7 +549,10 @@ export default test<AgentAction, AgentState, { agent: typeof agentHost }>({
       `agents/sessions/*.json corrupted: ${snap.sessionsError ?? "unknown"}`,
     );
 
-    expect(w.state.cancelResurrections, "cancelled-never-resurrected").toEqual([]);
+    const resurrections = w.state.cancelResurrections.map(
+      ({ step, status }) => `step ${step} sid=<uuid> resurrected after cancel to status=${status}`,
+    );
+    expect(resurrections, "cancelled-never-resurrected").toEqual([]);
     expect(w.state.crashes, "zero-crashes").toEqual([]);
   },
 });
