@@ -84,6 +84,8 @@ Give each writer a separate checkout with `agent_run` and `worktree_create: true
 
 **FX Blood defaults to `--yolo`, including scouts.** Use trusted workspaces: workers can run commands and write files without approval. To opt out, set `{"permissions":{"fxBlood":"auto"}}` or `"ask"` in the active [models.json](AGENTS.md#step-4-choose-models-modelsjson-or-app_settings). A permission request can fail a noninteractive turn. This setting also applies when a worker resumes.
 
+To run DeepSeek V4.1 Flash through FX Blood's Vercel AI Gateway connector, set `context_builder` or a role in `models.json` to `fxBlood:vercel/deepseek/deepseek-v4.1-flash`. Supply a Gateway API key through `AI_GATEWAY_API_KEY` or a Vercel OIDC token through `VERCEL_OIDC_TOKEN` (takes precedence). Keep the credential out of `models.json`.
+
 For normal use, supply an `opencode-go` credential or export `OPENCODE_API_KEY` or `OPENCODE_GO_API_KEY`. The optional benchmark uses isolated profiles, so export one of those variables and put `agy` on `PATH` before running it from a built checkout:
 
 ```sh

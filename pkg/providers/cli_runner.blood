@@ -2719,14 +2719,27 @@ pub fn run_acp_cli(
 // FX Blood CLI runner (`fxBlood` -> `fx-blood ask --stream-events ...`)
 // ---------------------------------------------------------------------------
 
-/// Bare FX model IDs retain their Anthropic connection. Never pass a provider prefix on the wire.
+/// Bare FX model IDs retain their Anthropic connection. Gateway model IDs keep their lab prefix.
 priv fn fx_blood_target(req: CliRunRequest) -> (str, str, str) {
     let (raw, suffix) = split_model_effort(req.model)
     let effort = if req.reasoning_effort.trim().is_empty() { move suffix } else { std.text.ascii_lower_str(req.reasoning_effort.trim()) }
     if raw.starts_with("opencode-go/") {
         return ("opencode-go", raw["opencode-go/".len()..].trim(), move effort)
     }
+    if raw.starts_with("vercel/") {
+        return ("gateway", raw["vercel/".len()..].trim(), move effort)
+    }
     ("anthropic", move raw, move effort)
+}
+
+priv fn fx_gateway_credential() -> Option<(str, str)> needs { std.sys.Env } {
+    let names = ["VERCEL_OIDC_TOKEN", "AI_GATEWAY_API_KEY"]
+    for name in names {
+        if std.sys.Env.var(name) is .Some(value) && !value.trim().is_empty() {
+            return .Some((name.clone(), value.trim()))
+        }
+    }
+    .None
 }
 
 /// FX uses its own permission mode, including on resumed and explore turns.
@@ -2825,20 +2838,82 @@ pub fn parse_fx_blood_stream_events(
     (move text, move sid, events, usage, move err_opt)
 }
 
+priv fn render_fx_blood_settings(
+    provider: str, clean_model: str, effort: str, key_env: str, deny_mutations: bool, config: ProviderConfig,
+) -> str needs { std.sys.Env } {
+    let settings_buf = std.bytes.Bytes.with_capacity(512)
+    settings_buf.push_byte('{')
+    if deny_mutations {
+        // A denied call returns an error to the model; an unanswerable prompt would abort the turn.
+        settings_buf.push_str("\"permission\":{\"*\":\"deny\"},")
+    }
+    settings_buf.push_str("\"provider\":\"$provider\",\"models\":{")
+    rp_core.json_push_str_field(mut settings_buf, provider, clean_model, true)
+    settings_buf.push_byte('}')
+    if provider != "gateway" {
+        let base_url = resolve_base_url(provider, "", config)
+        let protocol = if provider == "opencode-go" { "openai-chat-completions" } else { "anthropic-messages" }
+        settings_buf.push_str(",\"providers\":{\"$provider\":{\"protocol\":\"$protocol\",")
+        rp_core.json_push_str_field(mut settings_buf, "base_url", base_url, true)
+        settings_buf.push_str(",\"auth\":{\"type\":\"bearer\",\"env\":\"$key_env\"}")
+        if provider == "opencode-go" {
+            settings_buf.push_str(",\"headers\":{\"x-opencode-session\":{\"env\":\"RPCE_GO_SESSION\"}}")
+        }
+        // fx-blood rejects `--effort` unless a custom connection declares it for the model.
+        if is_valid_reasoning_effort(effort) {
+            rp_core.json_push_key(mut settings_buf, "model_metadata", false)
+            settings_buf.push_byte('{')
+            rp_core.json_push_key(mut settings_buf, clean_model, true)
+            settings_buf.push_str("{\"reasoning_efforts\":{")
+            rp_core.json_push_key(mut settings_buf, effort, true)
+            if provider == "opencode-go" {
+                settings_buf.push_str("{\"reasoning_effort\":\"$effort\"}")
+            } else {
+                settings_buf.push_str("{\"output_config\":{")
+                // Anthropic accepts low|medium|high|max; map minimal->low and xhigh->max.
+                let anthropic_eff = if effort == "minimal" {
+                    "low"
+                } else if effort == "xhigh" {
+                    "max"
+                } else {
+                    effort
+                }
+                rp_core.json_push_str_field(mut settings_buf, "effort", anthropic_eff, true)
+                settings_buf.push_str("}}")
+            }
+            settings_buf.push_str("}}}")
+        }
+        settings_buf.push_str("}}")
+    }
+    settings_buf.push_str("}\n")
+    settings_buf.into_str_lossy()
+}
+
 priv fn prepare_fx_blood_home(
     req: CliRunRequest,
     config: ProviderConfig,
 ) -> (Option<str>, str, Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs } fails { rp_core.RpError } {
     let (provider, clean_model, effort) = fx_blood_target(req)
-    if clean_model.is_empty() || clean_model == "default" || clean_model.contains("/") {
-        fail rp_core.RpError.invalid_params("fxBlood requires a bare model or 'opencode-go/<model>'")
+    let (key_env, api_key) = if provider == "gateway" {
+        let parts = (try std.text.split_once(clean_model, "/")).ok()
+        if parts is .Some(p) && !p.before.is_empty() && !p.after.is_empty() && !p.after.contains("/") {
+            let .Some(credential) = fx_gateway_credential() else {
+                fail rp_core.RpError.denied("missing AI_GATEWAY_API_KEY or VERCEL_OIDC_TOKEN for fxBlood Vercel AI Gateway")
+            }
+            credential
+        } else {
+            fail rp_core.RpError.invalid_params("fxBlood Vercel models use 'vercel/<publisher>/<model>'")
+        }
+    } else {
+        if clean_model.is_empty() || clean_model == "default" || clean_model.contains("/") {
+            fail rp_core.RpError.invalid_params("fxBlood requires a bare model, 'opencode-go/<model>', or 'vercel/<publisher>/<model>'")
+        }
+        let key_env = env_vars_for_provider(provider)[0].clone()
+        let .Some(api_key) = resolve_api_key(provider) else {
+            fail rp_core.RpError.denied("missing $key_env (or stored '$provider' credential) for fxBlood")
+        }
+        (move key_env, move api_key)
     }
-    let key_env = env_vars_for_provider(provider)[0].clone()
-    let .Some(api_key) = resolve_api_key(provider) else {
-        fail rp_core.RpError.denied("missing $key_env (or stored '$provider' credential) for fxBlood")
-    }
-    let base_url = resolve_base_url(provider, "", config)
-    let protocol = if provider == "opencode-go" { "openai-chat-completions" } else { "anthropic-messages" }
 
     let custom_dir = req.sessions_dir.trim()
     let is_ephemeral = custom_dir.is_empty()
@@ -2850,46 +2925,8 @@ priv fn prepare_fx_blood_home(
         std.os.temp_name(tmp_base, "rpce-fx-blood", pid, seed)
     }
 
-    let settings_buf = std.bytes.Bytes.with_capacity(512)
-    settings_buf.push_byte('{')
-    if req.deny_mutations {
-        // A denied call returns an error to the model; an unanswerable prompt would abort the turn.
-        settings_buf.push_str("\"permission\":{\"*\":\"deny\"},")
-    }
-    settings_buf.push_str("\"provider\":\"$provider\",\"models\":{")
-    rp_core.json_push_str_field(mut settings_buf, provider, clean_model, true)
-    settings_buf.push_str("},\"providers\":{\"$provider\":{\"protocol\":\"$protocol\",")
-    rp_core.json_push_str_field(mut settings_buf, "base_url", base_url, true)
-    settings_buf.push_str(",\"auth\":{\"type\":\"bearer\",\"env\":\"$key_env\"}")
-    if provider == "opencode-go" {
-        settings_buf.push_str(",\"headers\":{\"x-opencode-session\":{\"env\":\"RPCE_GO_SESSION\"}}")
-    }
-    // fx-blood rejects `--effort` unless the connection declares that level for the model.
-    if is_valid_reasoning_effort(effort) {
-        rp_core.json_push_key(mut settings_buf, "model_metadata", false)
-        settings_buf.push_byte('{')
-        rp_core.json_push_key(mut settings_buf, clean_model, true)
-        settings_buf.push_str("{\"reasoning_efforts\":{")
-        rp_core.json_push_key(mut settings_buf, effort, true)
-        if provider == "opencode-go" {
-            settings_buf.push_str("{\"reasoning_effort\":\"$effort\"}")
-        } else {
-            settings_buf.push_str("{\"output_config\":{")
-            // Anthropic accepts low|medium|high|max; map minimal->low and xhigh->max.
-            let anthropic_eff = if effort == "minimal" {
-                "low"
-            } else if effort == "xhigh" {
-                "max"
-            } else {
-                effort
-            }
-            rp_core.json_push_str_field(mut settings_buf, "effort", anthropic_eff, true)
-            settings_buf.push_str("}}")
-        }
-        settings_buf.push_str("}}}")
-    }
-    settings_buf.push_str("}}}\n")
-    let settings_bytes: [u8] = settings_buf.into_str_lossy()
+    let settings = render_fx_blood_settings(provider, clean_model, effort, key_env, req.deny_mutations, config)
+    let settings_bytes: [u8] = settings
 
     let setup_ok = try {
         std.sys.Fs.make_dir_all(fx_home)?
