@@ -278,8 +278,12 @@ def seed_isolated_repo_and_shim(base_dir: Path, profile: str) -> tuple[str, str,
         "import json, sys\n"
         "prompt = sys.stdin.read()\n"
         "tag = 'FOLLOWUP_OK' if 'FOLLOWUP_PING' in prompt else 'INITIAL_OK'\n"
+        "text = f'SHIM_{tag}: Greeter verified.'\n"
+        "if '<candidate_files>' in prompt:\n"
+        "    pick = prompt.split('<candidate_files>\\n', 1)[1].splitlines()[0]\n"
+        "    text = f'<selected_files>\\n{pick}\\n</selected_files>'\n"
         "print(json.dumps({'thread_id': 'shim-thread-1', 'type': 'item.completed', "
-        "'item': {'type': 'agent_message', 'text': f'SHIM_{tag}: Greeter verified.'}}))\n"
+        "'item': {'type': 'agent_message', 'text': text}}))\n"
     )
     codex_shim.chmod(0o755)
 

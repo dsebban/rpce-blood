@@ -15,7 +15,7 @@ Remove an entry when you fix it.
 
 ## Context Builder
 
-- **Heuristic discovery cannot read a review's scope from the instructions:** a `context_builder` review takes committed changes from the scope the discovery agent names, as `rpce-cli`'s agent selects diff artifacts. With no `context_builder.model` (or `context_builder.agent: builtin`, or a failed agent) it diffs uncommitted changes only, unless the call passes `compare`.
+- **Local discovery cannot infer review scope:** with `context_builder.agent: builtin`, pass `compare` to review committed changes. Otherwise local discovery uses uncommitted changes only.
 
 ## Agent administration
 

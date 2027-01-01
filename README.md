@@ -88,6 +88,8 @@ To run DeepSeek V4.1 Flash through FX Blood's Vercel AI Gateway connector, set `
 
 To use FX Blood's native Codex connector, run `rpce-blood fx-codex-login` in the same profile you will use for agent runs, and complete the ChatGPT sign-in in a browser on that machine. Set `context_builder` or a role in `models.json` to `fxBlood:codex/gpt-6-luna`. Model access depends on your ChatGPT account.
 
+Fresh Context Builder requests require a working discovery model (`context_builder` in `models.json`, or `context_builder.model` in `app_settings`). If discovery fails or selects no usable files, the builder stops before changing the tab, saving a pack, or calling the Oracle. Passing `model` chooses the follow-up Oracle only. To use local ranking deliberately, set `context_builder.agent` to `builtin` in `app_settings`. Replaying a saved `context_pack_ref` skips discovery.
+
 For normal use, supply an `opencode-go` credential or export `OPENCODE_API_KEY` or `OPENCODE_GO_API_KEY`. The optional benchmark uses isolated profiles, so export one of those variables and put `agy` on `PATH` before running it from a built checkout:
 
 ```sh

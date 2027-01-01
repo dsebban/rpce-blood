@@ -105,6 +105,7 @@ workflow_edit_patch() {
 
 workflow_plan_export_and_worktree() {
     setup_workspace d
+    tool app_settings '{"op":"set","key":"context_builder.agent","value":"builtin"}'
     local wt_dir="$tmp/d/wt_isolated"
     local pack
     tool context_builder '{"instructions":"<task>Investigate total and add overflow behavior</task><constraints>Preserve u64 signature</constraints>","response_type":"clarify"}'
@@ -131,6 +132,7 @@ workflow_plan_export_and_worktree() {
 
 workflow_context_pack() {
     setup_workspace c
+    tool app_settings '{"op":"set","key":"context_builder.agent","value":"builtin"}'
     local pack chat_id
     local task="<task>Plan overflow handling for total and add. Answer in under 60 words.</task>"
     tool context_builder "$(jq -nc --arg i "$task" '{instructions:$i, response_type:"clarify"}')"

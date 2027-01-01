@@ -2,7 +2,7 @@
 # Single- or multi-Oracle review of the diff from <compare-ref> with rpce-blood's context_builder, as Markdown.
 # usage: tools/ci/review.sh <rpce-blood-bin> <compare-ref> <out.md> [<debug.log>]
 #
-#   RPCE_REVIEW_DISCOVERY_MODEL  context_builder.model (CLI discovery agent with heuristic fallback)
+#   RPCE_REVIEW_DISCOVERY_MODEL  context_builder.model (discovery must succeed before review)
 #   RPCE_REVIEW_ORACLE_MODEL     primary Oracle (fallback: RPCE_REVIEW_MODEL)
 #   RPCE_REVIEW_SECOND_ORACLE    optional second Oracle (default: empty = single Oracle)
 #   RPCE_REVIEW_PR_COMMENT_OUT   also write a copy of at most 60000 characters for a PR comment

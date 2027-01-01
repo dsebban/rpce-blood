@@ -178,6 +178,10 @@ printf 'struct Consumer { let peer: PeerType }\n' > "$map_repo/Consumer.swift"
 printf 'struct PeerType {}\n' > "$map_repo/Peer.swift"
 builder=("$BIN" --working-dir "$map_repo" --raw-json)
 clarify=(-c context_builder -j '{"instructions":"Inspect Consumer","response_type":"clarify"}')
+for state in maps-on maps-off; do
+    REPOPROMPT_STATE_DIR="$TMPSTATE/$state" "${builder[@]}" -c app_settings -j '{"op":"set","key":"context_builder.agent","value":"builtin"}' |
+        jq -e '.ok' >/dev/null || fail "could not select builtin discovery"
+done
 REPOPROMPT_STATE_DIR="$TMPSTATE/maps-on" "${builder[@]}" "${clarify[@]}" |
     jq -e '.ok and (.auto_codemap_paths | length == 1) and (.auto_codemap_paths[0] | endswith("/Peer.swift"))' >/dev/null \
     || fail "builder control did not discover Peer.swift"
@@ -281,12 +285,13 @@ mkdir -p "$MOCK"
 # The model name picks the behaviour: mock-fail exits 1, mock-big answers with over 65536 characters.
 cat >"$MOCK/claude" <<'EOF'
 #!/usr/bin/env bash
-cat >/dev/null
+prompt=$(cat)
 case " $* " in
     *" --model mock-fail "*) echo "mock failure" >&2; exit 1 ;;
     *" --model mock-big "*) text="$(jq -nr '"```text\n" + ("é finding line\n" * 6000)')" ;;
     *) text="MOCK_REVIEW_OK" ;;
 esac
+if [[ "$prompt" == *'<candidate_files>'* ]]; then text=$'<selected_files>\na.txt\n</selected_files>'; fi
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Skill","input":{"skill":"blood"}}]}}'
 printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}'
 jq -nc --arg t "$text" '{type:"result", subtype:"success", result:$t, usage:{input_tokens:7, output_tokens:3, cache_read_input_tokens:5}}'

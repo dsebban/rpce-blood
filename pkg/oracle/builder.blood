@@ -1406,7 +1406,7 @@ priv fn finalize_discovery(
 }
 
 // ---------------------------------------------------------------------------
-// Optional discovery model (`context_builder.model = <agent>:<model>[:<effort>]` OR `<http_provider>/<model>[:<effort>]`)
+// Discovery model (`context_builder.model = <agent>:<model>[:<effort>]` OR `<http_provider>/<model>[:<effort>]`)
 // ---------------------------------------------------------------------------
 
 priv struct DiscoveryAgentTarget {
@@ -1432,16 +1432,16 @@ priv fn is_readonly_enforced_discovery_agent(agent: str) -> bool {
 /// - a CLI agent whose runner enforces read-only sandboxing (`codexExec` `--sandbox read-only`, Claude
 ///   `--permission-mode plan`, `devin` ACP `mode = "plan"` + isolated tool/MCP sandbox, or
 ///   `fxBlood` with `deny_mutations`).
-/// Other ACP runners fall back to heuristic discovery.
-priv fn resolve_discovery_agent_target(settings: rp_settings.SettingsDocument) -> Option<DiscoveryAgentTarget> {
+/// Only an explicit `builtin` selection returns `.None`.
+priv fn resolve_discovery_agent_target(settings: rp_settings.SettingsDocument) -> Option<DiscoveryAgentTarget> fails { rp_core.RpError } {
     let agent_setting = settings.get_opt_str("context_builder.agent") ?? "auto"
     if std.text.ascii_lower_str(agent_setting.trim()) == "builtin" {
         return .None
     }
-    let .Some(raw_model) = settings.get_opt_str("context_builder.model") else { return .None }
+    let raw_model = settings.get_opt_str("context_builder.model") ?? ""
     let trimmed = raw_model.trim()
     if trimmed.is_empty() {
-        return .None
+        fail rp_core.RpError.invalid_params("No discovery model configured. Set 'context_builder' in models.json or 'context_builder.model' in app_settings to provider/model or agent:model.")
     }
     // Check direct HTTP provider first (`<provider>/<model>[:<effort>]`, e.g. `anthropic/claude-haiku-4-5` or `anthropic/claude-sonnet-4-6`).
     if (try std.text.split_once(trimmed, "/")).ok() is .Some(pair) {
@@ -1460,10 +1460,10 @@ priv fn resolve_discovery_agent_target(settings: rp_settings.SettingsDocument) -
     let (compound, effort) = rp_providers.split_model_effort(trimmed)
     let sel = match (try rp_providers.parse_model_selection_id(compound)) {
         .Ok(parsed) => parsed
-        .Err(_) => return .None
+        .Err(_) => fail rp_core.RpError.invalid_params("Invalid context_builder.model. Use provider/model or agent:model for discovery.")
     }
     if !is_readonly_enforced_discovery_agent(sel.agent) {
-        return .None
+        fail rp_core.RpError.unsupported("context_builder.model must support read-only discovery. Choose an HTTP provider or a read-only runner such as fxBlood, claudeCode or codexExec.")
     }
     .Some(DiscoveryAgentTarget {
         is_http: false,
@@ -1600,7 +1600,7 @@ priv fn confine_agent_picks(
     picks
 }
 
-/// Ask the configured HTTP provider or CLI agent for picks; `.None` means "fall back to the heuristic picks".
+/// Both transports must return at least one confined, in-budget file before publication.
 priv fn run_discovery_agent(
     target: DiscoveryAgentTarget,
     roots: [rp_fs.WorkspaceRoot],
@@ -1609,13 +1609,13 @@ priv fn run_discovery_agent(
     git_changed_rel_paths: [str],
     budget: u64,
     ask_compare: bool,
-) -> Option<DiscoveryPicks> needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+) -> DiscoveryPicks needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { rp_core.RpError } {
     if roots.is_empty() {
-        return .None
+        fail rp_core.RpError.invalid_params("Bind a workspace folder before running context_builder discovery.")
     }
     let prompt = build_discovery_agent_prompt(roots, candidates, raw_instructions, git_changed_rel_paths, budget, ask_compare)
     let sys_prompt = "You are a read-only context discovery agent. Do not modify files. Select the workspace files needed for the task."
-    if target.is_http {
+    let reply = if target.is_http {
         let http_req = rp_providers.CompletionRequest {
             provider: target.agent.clone(),
             model: target.model.clone(),
@@ -1629,54 +1629,33 @@ priv fn run_discovery_agent(
             timeout_ms: BUILDER_AGENT_TIMEOUT_SEC * 1000,
             stream: false,
         }
-        let failure = match (try rp_providers.call_http_provider(http_req)) {
-            .Ok(res) => {
-                let picks = confine_agent_picks(roots, candidates, res.text, budget)
-                if !picks.selected_paths.is_empty() {
-                    if ask_compare {
-                        picks.compare = extract_xml_tag_content(res.text, "compare")
-                    }
-                    return .Some(picks)
-                }
-                "no_eligible_picks"
-            }
-            .Err(err) => err.code.clone()
-        }
-        rp_providers.debug_event("builder.agent.fallback", "agent=${rp_providers.sanitize_debug_token(target.agent, 32)} reason=$failure")
-        return .None
+        let res = rp_providers.call_http_provider(http_req)?
+        res.text
+    } else {
+        let res = rp_providers.run_cli_agent(rp_providers.CliRunRequest {
+            agent: target.agent.clone(),
+            model: target.model.clone(),
+            prompt: move prompt,
+            system_prompt: sys_prompt,
+            cwd: roots[0].path.clone(),
+            sandbox: "read-only",
+            reasoning_effort: target.reasoning_effort.clone(),
+            mcp_config_path: "",
+            resume_session_id: "",
+            timeout_sec: BUILDER_AGENT_TIMEOUT_SEC,
+            deny_mutations: true,
+        })?
+        if res.stop_reason == "cancelled" { fail rp_core.RpError.cancelled() }
+        if res.stop_reason == "refusal" { fail rp_core.RpError.denied("Discovery agent refused the request") }
+        res.text
     }
-    let req = rp_providers.CliRunRequest {
-        agent: target.agent.clone(),
-        model: target.model.clone(),
-        prompt: move prompt,
-        system_prompt: sys_prompt,
-        cwd: roots[0].path.clone(),
-        sandbox: "read-only",
-        reasoning_effort: target.reasoning_effort.clone(),
-        mcp_config_path: "",
-        resume_session_id: "",
-        timeout_sec: BUILDER_AGENT_TIMEOUT_SEC,
-        deny_mutations: true,
+    rp_core.fail_if_cancelled()?
+    let picks = confine_agent_picks(roots, candidates, reply, budget)
+    if picks.selected_paths.is_empty() {
+        fail rp_core.RpError.new("no_eligible_picks", "Expected <selected_files> with at least one readable workspace file within budget.")
     }
-    let failure = match (try rp_providers.run_cli_agent(req)) {
-        .Ok(res) => {
-            if res.exit_code == 0 {
-                let picks = confine_agent_picks(roots, candidates, res.text, budget)
-                if !picks.selected_paths.is_empty() {
-                    if ask_compare {
-                        picks.compare = extract_xml_tag_content(res.text, "compare")
-                    }
-                    return .Some(picks)
-                }
-                "no_eligible_picks"
-            } else {
-                "exit_code"
-            }
-        }
-        .Err(err) => err.code.clone()
-    }
-    rp_providers.debug_event("builder.agent.fallback", "agent=${rp_providers.sanitize_debug_token(target.agent, 32)} reason=$failure")
-    .None
+    if ask_compare { picks.compare = extract_xml_tag_content(reply, "compare") }
+    picks
 }
 
 /// Follow-up Oracle model override: explicit `model` -> `.None` when an Oracle model is
@@ -1808,6 +1787,7 @@ priv fn discover_builder_context(
     git_changed_by_root: [Vec<str>],
     ask_compare: bool,
 ) -> BuilderDiscovery needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { rp_core.RpError } {
+    let target = resolve_discovery_agent_target(settings)?
     let ignore = rp_context.ignore_settings_from_doc(settings)
     let codemaps_disabled = settings.get_bool("code_maps.globally_disabled", false)
     let walked_by_root = walk_builder_roots(ws_roots, ignore)?
@@ -1815,13 +1795,22 @@ priv fn discover_builder_context(
     let candidates = rank_builder_candidates(walked_by_root.view_of(), raw_instructions, response_type, rank_git_rels.view_of())
     let budget = context_builder_effective_budget(response_type)
     let file_budget = builder_full_file_budget(budget)
-    let agent_picks: Option<DiscoveryPicks> = match resolve_discovery_agent_target(settings) {
-        .Some(target) => run_discovery_agent(target, ws_roots, candidates.view_of(), raw_instructions, agent_git_paths.view_of(), file_budget, ask_compare)
-        .None => .None
-    }
-    let mode = if agent_picks.is_some() { "agent" } else { "heuristic" }
-    let picks = match agent_picks {
-        .Some(chosen) => chosen
+    let mode = if target.is_some() { "agent" } else { "heuristic" }
+    let picks = match target {
+        .Some(agent) => run_discovery_agent(agent, ws_roots, candidates.view_of(), raw_instructions, agent_git_paths.view_of(), file_budget, ask_compare) catch {
+            rp_core.RpError { code, message } => {
+                if code == "cancelled" { fail rp_core.RpError.cancelled() }
+                let reason = match code {
+                    "no_eligible_picks" => message.clone()
+                    "rate_limited" => "Retry later or choose another discovery model."
+                    "denied" => "Check provider credentials and permission to run this request."
+                    "not_found" => "Check that the configured runner is installed and on PATH."
+                    _ => "Check the model, credentials and runner availability."
+                }
+                let backend = if !agent.is_http || rp_providers.is_canonical_http_provider(agent.agent) { agent.agent.clone() } else { "HTTP" }
+                fail rp_core.RpError.new(code, "Discovery failed for context_builder.model ($backend, $code). $reason")
+            }
+        }
         .None => pick_heuristic_candidates(candidates.view_of(), file_budget)
     }
     let compare = picks.compare.clone()
@@ -2331,7 +2320,7 @@ pub fn handle_context_builder_at(
             git_changed_by_root.view_of(),
             response_type == .Review && compare_override is .None,
         )?
-        // A cancelled discovery falls back to partial picks; do not save those over the tab's selection.
+        // Cancellation can arrive during finalization. Never publish partial work.
         rp_core.fail_if_cancelled()?
         discovery_mode = found.mode.clone()
         if found.compare is .Some(spec) {
