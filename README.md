@@ -86,6 +86,8 @@ Give each writer a separate checkout with `agent_run` and `worktree_create: true
 
 To run DeepSeek V4.1 Flash through FX Blood's Vercel AI Gateway connector, set `context_builder` or a role in `models.json` to `fxBlood:vercel/deepseek/deepseek-v4.1-flash`. Supply a Gateway API key through `AI_GATEWAY_API_KEY` or a Vercel OIDC token through `VERCEL_OIDC_TOKEN` (takes precedence). Keep the credential out of `models.json`.
 
+To use FX Blood's native Codex connector, run `rpce-blood fx-codex-login` in the same profile you will use for agent runs, and complete the ChatGPT sign-in in a browser on that machine. Set `context_builder` or a role in `models.json` to `fxBlood:codex/gpt-6-luna`. Model access depends on your ChatGPT account.
+
 For normal use, supply an `opencode-go` credential or export `OPENCODE_API_KEY` or `OPENCODE_GO_API_KEY`. The optional benchmark uses isolated profiles, so export one of those variables and put `agy` on `PATH` before running it from a built checkout:
 
 ```sh
