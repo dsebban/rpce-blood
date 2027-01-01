@@ -2,10 +2,10 @@
 # Install the pinned Hemoglobin browser (GPL-3.0, a separate program that surf runs) into /usr/local.
 # usage: tools/docker/install-hemo.sh   (needs curl, tar and root)
 set -eu
-VERSION=0.8.0
+VERSION=0.8.1
 case "$(uname -m)" in
-    x86_64) arch=x86_64 sha=b0d5c95885b667f18589dfeb4d75ecfc8d225bd801bb9ba162b978ea216c605b ;;
-    aarch64 | arm64) arch=aarch64 sha=d658f9e22db91c39b941cd8ebad8043f75aaf4b29ecc93d0c252ab0ce477c9f6 ;;
+    x86_64) arch=x86_64 sha=50c7aca4bc1a1280722bfb4ef68b25077b85c471e8af4d512ef7f1a7ff8b4cc7 ;;
+    aarch64 | arm64) arch=aarch64 sha=508d4e7b5f2d0134e6d393c44a6cda249fb78fce30ca4260c1d45f4df6c6ef74 ;;
     *) echo "install-hemo: unsupported machine $(uname -m)" >&2; exit 1 ;;
 esac
 src="https://github.com/G-man3207/Hemoglobin"

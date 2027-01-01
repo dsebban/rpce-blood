@@ -3,8 +3,8 @@
 # usage: tools/ci/dogfood-e2e.sh [<rpce-blood-bin>]
 #
 # Workflows A (overseer + worker) and B (edit + git patch) are local and always run.
-# Workflow C (context_builder + oracle_send) calls a model when OPENAI_API_KEY or
-# ANTHROPIC_API_KEY is set. RPCE_DOGFOOD_FAST_MODEL overrides that model.
+# Workflow C (context_builder + oracle_send) defaults to FX Blood Vercel DeepSeek
+# when AI_GATEWAY_API_KEY or VERCEL_OIDC_TOKEN is set. RPCE_DOGFOOD_FAST_MODEL overrides it.
 set -euo pipefail
 
 bin="${1:-./rpce-blood-debug}"
@@ -153,23 +153,15 @@ workflow_context_pack() {
 }
 
 fast_model="${RPCE_DOGFOOD_FAST_MODEL:-}"
-if [ -z "$fast_model" ]; then
-    if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
-        if [ -n "${REPOPROMPT_CLAUDE_COMMAND:-}" ]; then
-            fast_model="claudeCode:claude-haiku-4-5"
-        else
-            fast_model="anthropic/claude-haiku-4-5"
-        fi
-    elif [ -n "${OPENAI_API_KEY:-}" ]; then
-        fast_model="openai/gpt-5.4-mini"
-    fi
+if [ -z "$fast_model" ] && { [ -n "${AI_GATEWAY_API_KEY:-}" ] || [ -n "${VERCEL_OIDC_TOKEN:-}" ]; }; then
+    fast_model="fxBlood:vercel/deepseek/deepseek-v4.1-flash"
 fi
 
 workflows=(workflow_overseer_mesh workflow_edit_patch workflow_plan_export_and_worktree)
 if [ -n "$fast_model" ]; then
     workflows+=(workflow_context_pack)
 else
-    echo "dogfood: OPENAI_API_KEY and ANTHROPIC_API_KEY are unset; skipping the live model workflow"
+    echo "dogfood: no Vercel AI Gateway credential or RPCE_DOGFOOD_FAST_MODEL; skipping the live model workflow"
 fi
 
 pids=()

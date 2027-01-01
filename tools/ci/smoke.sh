@@ -30,9 +30,9 @@ printf 'smoke: testing %s (state=%s)\n' "$BIN" "$TMPSTATE"
 
 # 1. --version and --help
 ver_out="$("$BIN" --version)"
-printf '%s' "$ver_out" | grep -q 'repoprompt-blood 0.15.0-blood' || fail "--version missing repoprompt-blood 0.15.0-blood: $ver_out"
+grep -q 'repoprompt-blood 0.15.0-blood' <<<"$ver_out" || fail "--version missing repoprompt-blood 0.15.0-blood: $ver_out"
 help_out="$("$BIN" --help)"
-printf '%s' "$help_out" | grep -q -- '--backend headless' || fail "--help missing --backend headless"
+grep -q -- '--backend headless' <<<"$help_out" || fail "--help missing --backend headless"
 pass "--version and --help"
 
 python3 "$(dirname "$0")/smoke-fx.py" "$BIN"
@@ -308,14 +308,15 @@ EOF
 chmod +x "$MOCK/claude" "$MOCK/rpce-blood"
 
 offline() {
-    env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u RPCE_DOGFOOD_FAST_MODEL -u RPCE_REVIEW_MODEL \
+    env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u AI_GATEWAY_API_KEY -u VERCEL_OIDC_TOKEN \
+        -u RPCE_DOGFOOD_FAST_MODEL -u RPCE_REVIEW_MODEL \
         -u RPCE_REVIEW_ORACLE_MODEL -u RPCE_REVIEW_DISCOVERY_MODEL -u RPCE_REVIEW_SECOND_ORACLE \
         -u RPCE_REVIEW_PR_COMMENT_OUT REPOPROMPT_CLAUDE_COMMAND="$MOCK/claude" "$@"
 }
 
 dog_out="$(offline "$ROOT_DIR/tools/ci/dogfood-e2e.sh" "$ABS_BIN" 2>&1)" || fail "dogfood-e2e.sh without keys: $dog_out"
 printf '%s' "$dog_out" | grep -q '3 workflows passed' || fail "dogfood-e2e.sh without keys ran the wrong workflows: $dog_out"
-dog_out="$(offline ANTHROPIC_API_KEY=mock "$ROOT_DIR/tools/ci/dogfood-e2e.sh" "$ABS_BIN" 2>&1)" || fail "dogfood-e2e.sh mock model: $dog_out"
+dog_out="$(offline RPCE_DOGFOOD_FAST_MODEL=claudeCode:mock "$ROOT_DIR/tools/ci/dogfood-e2e.sh" "$ABS_BIN" 2>&1)" || fail "dogfood-e2e.sh mock model: $dog_out"
 printf '%s' "$dog_out" | grep -q '4 workflows passed' || fail "dogfood-e2e.sh mock model skipped a workflow: $dog_out"
 pass "dogfood-e2e.sh local and mock-model workflows"
 

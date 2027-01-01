@@ -5,7 +5,7 @@
 | Workflow | Trigger | Does |
 | :--- | :--- | :--- |
 | `.github/workflows/ci.yml` | Push to `main`, pull requests | Check, lint, test, bandage (+ PR `bandage audit --fail-on warn`), release build, smoke test, 32-tool standalone `verify_parity.py`, Tear suites (`bun run test:all` + `--plant-bug`), and container smoke test on Linux x86_64 and arm64 |
-| `ci.yml` job `review` (`rpce-blood live E2E & review`) | After `ci` passes | Starts `rpce-blood auth-proxy --provider anthropic` with an ephemeral loopback token, then runs `tools/ci/dogfood-e2e.sh` and `tools/ci/review.sh` on the diff (PR base, the pushed range, or `origin/main`). Does not run on fork PRs |
+| `ci.yml` job `review` (`rpce-blood live E2E & review`) | After `ci` passes | Runs `tools/ci/dogfood-e2e.sh` with FX Blood Vercel DeepSeek when configured, then runs `tools/ci/review.sh` on the diff through an Anthropic auth-proxy with an ephemeral loopback token. Does not run on fork PRs |
 | `.github/workflows/release.yml` | A `v*` tag, or by hand | Checks out exact tag ref, runs test, `--lto full` build, smoke test, archives, verified `SHA256SUMS.txt` (cross-checked against existing tag assets), GitHub release, multi-architecture image |
 
 CI passed on both architectures for `50cdf7d` in under 3 minutes.
@@ -25,11 +25,11 @@ This does not change published archives. If a v0.9.0 tarball reports `GLIBC_ABI_
 
 The `review` job installs Blood, Claude Code and the toolchain's `blood` skill, starts `rpce-blood auth-proxy --provider anthropic` with a per-run loopback proxy token (keeping the real `ANTHROPIC_API_KEY` out of child processes), then runs the release binary under the name `rpce-blood-debug`, which turns on debug logging.
 
-- `tools/ci/dogfood-e2e.sh <bin>` runs workflows in parallel on a 3-file Blood repo. The overseer/worker and edit/patch workflows need no model. With `ANTHROPIC_API_KEY` (proxied through `auth-proxy` in CI), a third runs `context_builder` clarify, a plan from the frozen `context_pack_ref`, and an `oracle_send` continuation. `RPCE_DOGFOOD_FAST_MODEL` overrides its model.
+- `tools/ci/dogfood-e2e.sh <bin>` runs workflows in parallel on a 3-file Blood repo. Three workflows run offline. With `AI_GATEWAY_API_KEY` or `VERCEL_OIDC_TOKEN`, a fourth runs `context_builder` clarify, a plan from the frozen `context_pack_ref`, and an `oracle_send` continuation via `fxBlood:vercel/deepseek/deepseek-v4.1-flash`. `RPCE_DOGFOOD_FAST_MODEL` overrides the model.
 - `tools/ci/review.sh <bin> <compare-ref> <out.md> [<debug.log>]` asks for concrete P0/P1 defects only. The primary Oracle is `claudeCode:claude-sonnet-5-6:high` (`RPCE_REVIEW_ORACLE_MODEL`, or `RPCE_REVIEW_MODEL`). An optional second Oracle can be opted into via `RPCE_REVIEW_SECOND_ORACLE` (empty by default). `RPCE_REVIEW_DISCOVERY_MODEL` sets `context_builder.model` (`claudeCode:claude-sonnet-5-6:low` by default, running a confined read-only CLI discovery agent with deterministic heuristic fallback).
 - The review fails on a bad compare ref, or when files changed but the diff did not reach the Oracle. A failed second lane or a truncated review diff (`diff_truncated: true` with `omitted_diff_count`) emits a `::warning::`.
 - The job summary gets the full review and the structural debug telemetry lines. The PR comment gets a copy cut to 60,000 characters, because GitHub rejects comments over 65,536.
-- The job needs the `ANTHROPIC_API_KEY` repo secret for the live E2E model lane and review, and skips the review when the secret is missing.
+- CI supplies `AI_GATEWAY_API_KEY` only to dogfood and `ANTHROPIC_API_KEY` only to the separate diff review. If either secret is missing, that step skips its live model calls.
 
 ## Read-only PR review in another repository
 
@@ -102,7 +102,7 @@ A run went from about 14 minutes to about 2.
 - Bandage is pinned by release version (`0.1.2`) and SHA-256 in `tools/ci/install-bandage.sh`.
 - `package.lock` is committed.
 
-To upgrade Blood, change `toolchain: "0.0.28"` in `workspace.blood` and the version/checksums in `ci.yml`, `release.yml`, `Dockerfile` and `install-blood.sh`.
+To upgrade Blood, change the toolchain pin in `workspace.blood`, regenerate the lockfiles, and update the version and checksums in `ci.yml`, `release.yml`, `Dockerfile` and `install-blood.sh`.
 
 ## Failures we hit
 
